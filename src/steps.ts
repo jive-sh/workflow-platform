@@ -1,0 +1,774 @@
+/**
+ * THE ONE WAY TO DEFINE A WORKFLOW AND ITS STEPS.
+ *
+ * A workflow states its phase (where the project shows it), its steps and the item it works on, and each step states
+ * whether it needs an agent; nothing else defines a step. Every run of every step goes through the same code here, which
+ * writes its one record (`storage/step-records.ts`): start, end, outcome, tokens, compiles, and a heartbeat while an agent
+ * works. A dashboard derives all it says from those records and these declarations.
+ *
+ *   const PICK = defineStep({ name: 'Pick', agent: false, description: '...', at: import.meta.path, success: Schema.Number });
+ *   export const MyWorkflow = defineWorkflow({ phase: 'main', description: '...', at: import.meta.path, steps: () => [PICK],
+ *     graph: () => [{ from: RUN_STARTS, to: PICK.name, when: 'each run' }, { from: PICK.name, to: RUN_ENDS, when: 'always' }] })('My workflow', { payload, success, error, idempotencyKey });
+ *   ... yield* PICK.run(Effect.gen(...)); a repeating step gives its number: PICK.run(body, { call: 2 })
+ *
+ * Its `graph` says which step can follow which, and when, in plain words (`StepEdge`): a dashboard draws it, and a run that
+ * takes an edge it does not declare fails in tests.
+ *
+ * A step can name the run's item from its result (`subject`), usually at Pick, and later steps inherit it. When the run
+ * ends the definer records each item's real outcome (`outcomes`). A workflow with an agent step and a list of work needs no
+ * trigger: the trigger (`keep-running.ts`) keeps its budget's number of runs of it going, so its payload is `{ run }`.
+ *
+ * AN ITEM IS TESTED BEFORE AN AGENT SEES IT. Alex, 2026-11-04: "work in the queue should probably undergo an initial round
+ * of testing before the work gets handed to an agent". A no-agent test step (`defineItemTest`) comes before a workflow's
+ * first agent step: an item that passes now is finished, with no agent and no tokens; one that fails gives the agent the
+ * exact failure as its input; one that cannot be tested says why.
+ *
+ * An agent call needs `AgentStep`, which only an `agent: true` step provides, so it cannot compile anywhere else.
+ *
+ * A BUDGET LIMITS THE AGENTS WORKING, NOT ONLY THE RUNS STARTED. Before each agent step, a run its workflow's budget has no
+ * room for ends: oldest runs keep their places, so with 10 going and a budget of 5 exactly the newest 5 end, and no two runs
+ * have to agree on anything. No agent call is cut off. The check is part of the step's activity, so a resumed run decides
+ * the same way. The step fails with `STOOD_DOWN`, and the run ends through its failure path, or through its normal one where
+ * it asks `isStoodDown`.
+ *
+ * EVERY ITEM IS A TASK, in a bucket the engine keeps (`tasks.ts`). A Pick orders its own candidates through `pickOrder`, or
+ * takes its queue's head; a Pick that finds nothing waits for an event that can change that (`picked`, `pick-wakes.ts`),
+ * so a run never ends for want of an item.
+ *
+ * WHAT A STEP USES IS MEASURED, never reported (`step-meter.ts`): time, tokens, CPU, peak memory, files written and
+ * compiles, on its one record. A step working on items says which: `subject` names the run's one, `eachItem` gives a batch
+ * step one record per item, and a step whose work no one item owns declares `shared` rather than dividing it up.
+ */
+import path from 'node:path';
+import { Cause, Context, Effect, Exit, pipe, Schedule, Schema, Semaphore } from 'effect';
+import { Activity, Workflow, WorkflowEngine } from 'effect/workflow';
+import { describeFailure, startAndEnd } from './failure';
+import { oneLine, standardReason } from './reasons';
+import type { ProcessIdentity, UsageSink } from './project';
+import type { PickWakes } from './pick-wakes';
+import { filesChanged, type StepFiles, type TreeHashes, type Undone } from './step-files';
+import { A_STEP_FAILS, edgeDeclared, RUN_ENDS, RUN_STARTS, type StepEdge } from './graph';
+import { meterClosed, meterOpened, StepMeter } from './step-meter';
+import { runLimit, type LimitStore, type WorkflowLimits } from './storage/budgets';
+import type { EngineRecords } from './storage/engine-records';
+import { AGENT_BEAT_MS, noSpend, type StepRecords, type StepScope, type StepSpend } from './storage/step-records';
+import type { InputRecords } from './storage/input-records';
+import { inPickOrder, listOf, queueOrder, type PendingWork, type Tasks } from './tasks';
+
+export { A_STEP_FAILS, edgeDeclared, isRetry, RUN_ENDS, RUN_STARTS, type StepEdge } from './graph';
+
+/** Where a workflow or step is defined, for its link: a file relative to the project's source root, and a text on the line. */
+export interface SourceRef {
+  readonly path: string;
+  readonly anchor: string;
+}
+
+/** A request's usage as the model's API reports it. */
+export interface ApiUsage {
+  readonly input_tokens?: number | null;
+  readonly cache_read_input_tokens?: number | null;
+  readonly cache_creation_input_tokens?: number | null;
+  readonly output_tokens?: number | null;
+}
+
+/** Provided only inside an `agent: true` step; an agent call reports what it spent through it. */
+export class AgentStep extends Context.Service<AgentStep, {
+  /** A request's usage so far, by the message it belongs to, as it arrives: the step's record shows it at once. */
+  readonly usage: (message: string, model: string | null, usage: ApiUsage) => void;
+  /** A finished call's final figures, which replace its running sum. */
+  readonly report: (spent: Partial<StepSpend>) => void;
+  /** What the agent asked its tools to do, which attributes the files it changed. */
+  readonly touched: (toolInputs: ReadonlyArray<string>) => void;
+  /** What the step waits on that is not its agent, on its record; null once it no longer waits. */
+  readonly waiting: (why: string | null) => void;
+}>()('AgentStep') {}
+
+/** The outcome of an item its test passed: finished, with no agent. */
+export const CLEARED_BY_TEST = 'cleared by its test, no agent';
+
+/** What an agent step fails with when its run is one too many for its workflow's budget. Stored as the step's result. */
+export const STOOD_DOWN = 'stood down: its workflow has more runs going than its budget';
+export const isStoodDown = (failure: unknown): boolean => failure === STOOD_DOWN;
+
+/** Whether a run is surplus: it is past the budget in the workflow's runs, oldest first. A run not listed is not counted. Pure. */
+export const surplusRun = (oldestFirst: ReadonlyArray<string>, run: string, budget: number): boolean => oldestFirst.indexOf(run) >= budget;
+
+export interface StepDeclaration {
+  readonly name: string;
+  /** Whether this step needs an agent. */
+  readonly agent: boolean;
+  /** Whether this is the no-agent test an item goes through before any agent sees it. */
+  readonly test?: boolean;
+  /** One line on what it does, for its hover. */
+  readonly description: string;
+  /** Its link: the agent's prompt file, or the line that defines it. */
+  readonly source: SourceRef;
+  /** Whether its work is shared across items, so no item is charged for it. */
+  readonly shared?: boolean;
+  /** Whether it is a batch, with one record per item. */
+  readonly perItem?: boolean;
+  /** Whether it picks its run's work, waiting while there is none. */
+  readonly picks?: boolean;
+  /** The paths, from the project's root, whose changed files are counted to it: where it may write and where it writes. */
+  readonly writes?: ReadonlyArray<string>;
+}
+
+/** What the test said of an item: it passes now, the exact failure the agent gets, or why it cannot be tested. */
+export const ItemTest = Schema.Union([
+  Schema.Struct({ result: Schema.Literal('passes'), detail: Schema.String }),
+  Schema.Struct({ result: Schema.Literal('fails'), failure: Schema.String }),
+  Schema.Struct({ result: Schema.Literal('cannot'), why: Schema.String }),
+]);
+export type ItemTest = typeof ItemTest.Type;
+
+/** What became of one item when its run ended. */
+export interface RunOutcome {
+  /** The run's own item when absent. */
+  readonly subject?: string;
+  readonly outcome: string;
+  /** Whether this ended the item's work: recovered, provided, fixed. */
+  readonly finished: boolean;
+}
+
+/** The check a workflow's finished items must pass, in plain words, and whether an outcome reached it. */
+export interface WorkflowGate {
+  readonly says: string;
+  readonly judged: (outcome: string) => boolean;
+}
+
+/** What a workflow works on: one item per run or several, or, stated, none. */
+export type WorkflowItem<Result> =
+  | { readonly item: null }
+  | {
+    /** Its name for one, as a page says it: "function", "Windows call". */
+    readonly item: string;
+    /** A page's word for a finished one: "recovered", "provided", "fixed". */
+    readonly finishedWord: string;
+    /** From the run's result, each item's real outcome. */
+    readonly outcomes: (result: Result) => ReadonlyArray<RunOutcome>;
+    /** What accuracy means for it: the gate, and which outcomes that gate judged. A finished item is one that passed. */
+    readonly gate?: WorkflowGate;
+  };
+
+/**
+ * WHAT A WORKFLOW RUNS ON, so it runs only when that changed. Alex approved it on 2026-11-12: "a workflow declares its
+ * inputs and runs only when they change; each result is stored under its inputs and reused. A timer is only a fallback
+ * check for changes." `read` gives a fingerprint of everything its result depends on, cheap to take; the trigger starts a
+ * run only when it differs from its last successful run's (`runIfInputsChanged`).
+ */
+export interface WorkflowInputs<R> {
+  /** What its inputs are, in plain words, for its page. */
+  readonly says: string;
+  readonly read: () => Effect.Effect<string, unknown, R>;
+}
+
+/** A workflow as it states itself. `Phase` is where the project shows it; `R` what its list of work runs under. */
+export interface WorkflowDeclaration<Phase extends string = string, R = never> {
+  readonly name: string;
+  readonly phase: Phase;
+  readonly description: string;
+  readonly source: SourceRef;
+  readonly steps: () => ReadonlyArray<StepDeclaration>;
+  /** The item it works on and the word for a finished one; none where it works on no single item. */
+  readonly item: string | null;
+  readonly finishedWord: string | null;
+  readonly gate: WorkflowGate | null;
+  /** Starts one run, for the trigger alone. */
+  readonly start: (run: string) => Effect.Effect<unknown, unknown, WorkflowEngine.WorkflowEngine>;
+  /** Its work now. A workflow with an agent step and a list runs only on this. */
+  readonly pending?: () => Effect.Effect<PendingWork, unknown, R>;
+  /** Its Pick takes the first task of its queue it can claim (`tasks.ts` `queueOrder`), so a dashboard lists that queue. */
+  readonly picksQueueHead?: true;
+  /** Its step graph (`StepEdge`); none until it declares one. */
+  readonly graph?: () => ReadonlyArray<StepEdge>;
+  /** What it runs on (`WorkflowInputs`); none until it declares them, and it runs whenever its trigger says. */
+  readonly inputs?: WorkflowInputs<R>;
+  /** Starts a run on `payload`, waiting for it to end or not. */
+  readonly startOn: (payload: object, options: { readonly wait: boolean }) => Effect.Effect<void, unknown, WorkflowEngine.WorkflowEngine>;
+  /** The engine's id for the run on `payload`: what its step records and its end carry. */
+  readonly executionIdOf: (payload: object) => Effect.Effect<string>;
+}
+
+/** Whether a workflow's budget rules it: an agent step and a declared list of work. Pure. */
+export const keptRunningByItsBudget = (d: Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'steps'>): boolean =>
+  d.pending !== undefined && d.steps().some((s) => s.agent);
+
+/**
+ * HOW MANY RUNS OF A WORKFLOW ITS LIMITS KEEP GOING, for the trigger and a waiting Pick alike: its run limit (`runLimit`),
+ * whose default is its agents' limit, and one at 0 agents for a workflow whose Pick takes its queue's head. That one costs
+ * nothing: it waits at Pick for work, tests new input with no agent at once, and stands down before any agent step. Pure.
+ */
+export const runsKept = (input: { readonly declaration: { readonly picksQueueHead?: true }; readonly limits: WorkflowLimits }): number =>
+  runLimit({ limits: input.limits, picksQueueHead: input.declaration.picksQueueHead === true });
+
+/** An unfinished run of a workflow with an agent step. */
+export interface AssignedRun<Phase extends string = string> {
+  readonly workflow: string;
+  readonly phase: Phase | 'upkeep';
+  readonly run: string;
+  readonly step: string;
+  readonly subject: string | null;
+  /** When it started, unix seconds. */
+  readonly started: number;
+}
+
+const CurrentMeter = Context.Reference<StepMeter | null>('CurrentStepMeter', { defaultValue: () => null });
+
+/**
+ * Whether this run stands down before its next agent call, whether its Pick, finding nothing, waits for work, and whether an
+ * agent slot is free for it now.
+ */
+export interface AgentBudgetRules {
+  readonly standsDown: (workflow: string, run: string) => boolean;
+  readonly waitsForWork: (workflow: string, run: string) => boolean;
+  /** Its workflow's other runs in an agent step now are fewer than its agents' limit; why not, when they are not. */
+  readonly agentSlot: (workflow: string, run: string) => { readonly free: true } | { readonly free: false; readonly why: string };
+}
+
+/** A workflow: what it states about itself, then `Workflow.make`'s own name and options. */
+type WorkflowBody = (payload: object, executionId: string) => Effect.Effect<unknown, unknown, unknown>;
+interface RunnableWorkflow {
+  readonly execute: (payload: object, options?: { readonly discard: true }) => Effect.Effect<unknown, unknown, WorkflowEngine.WorkflowEngine>;
+  readonly executionId: (payload: object) => Effect.Effect<string>;
+  readonly toLayer: (execute: WorkflowBody) => unknown;
+}
+
+/** The definer of one project's workflows and steps, on its stores. */
+export const makeSteps = <Phase extends string, R>(deps: {
+  readonly sourceRoot: string;
+  readonly stepRecords: StepRecords;
+  readonly engine: EngineRecords;
+  readonly tasks: Tasks;
+  readonly wakes: PickWakes;
+  readonly budgets: LimitStore;
+  readonly stepFiles: StepFiles;
+  readonly CurrentStepUsage: Context.Reference<UsageSink | null>;
+  readonly isTransientFailure: (failure: unknown) => boolean;
+  /** This process, to tell its own records from another's. */
+  readonly thisProcess: () => ProcessIdentity;
+  readonly inputs: InputRecords;
+}) => {
+  const { stepRecords: records, stepFiles } = deps;
+  type Declaration = WorkflowDeclaration<Phase, R>;
+  const DECLARED = new Map<string, Declaration>();
+  const PICKING = new Map<string, Semaphore.Semaphore>();
+  const RUN_ENDED = new Set<() => void>();
+  const undeclaredSaid = new Set<string>();
+  /**
+   * EACH RUN'S LAST STEP, as this process ran it, until the run ends. A run resumed from another process has none here, and
+   * the records of that process say; a record this process wrote for a run that has ended is no step of this one. Read from
+   * the records alone, a test that names no records file saw every step as a run's first, and two tests reusing a run's id
+   * saw the other's last step.
+   */
+  const lastStepRan = new Map<string, { readonly step: string; readonly failed: boolean }>();
+  const lastStepBefore = (run: string): { readonly step: string; readonly failed: boolean } | null => {
+    const ran = lastStepRan.get(run);
+    if (ran !== undefined) return ran;
+    const recorded = records.lastStepOf(run);
+    const self = deps.thisProcess();
+    return recorded === null || (recorded.owner !== null && recorded.owner.pid === self.pid && recorded.owner.startedAt === self.startedAt) ? null : recorded;
+  };
+
+  /** A file's path relative to the project's source root, from its absolute path. */
+  const sourcePath = (absolute: string) => path.relative(deps.sourceRoot, absolute).split(path.sep).join('/');
+
+  /** The runs of these workflows not finished now, oldest first. */
+  const runsOldestFirst = (workflows: ReadonlyArray<string>): ReadonlyArray<string> => deps.engine.runsOldestFirst(workflows);
+  /** The runs of a workflow not finished now, by the id its step records carry. */
+  const runningRunIds = (workflow: string): ReadonlyArray<string> => deps.engine.runsOldestFirst([workflow]);
+  /** Runs of a workflow not finished now. */
+  const runningRuns = (workflow: string): number => deps.engine.runningRuns(workflow);
+
+  /**
+   * One item's part of a batch step: its own record under the step's, with its own time and CPU, and what it used added to
+   * the step's. Outside a step it just runs the work.
+   */
+  const eachItem = <A, E, R2>(subject: string, work: Effect.Effect<A, E, R2>): Effect.Effect<A, E, R2> =>
+    Effect.flatMap(CurrentMeter, (step) => {
+      if (step === null) return work;
+      return Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const id = step.record === null ? null : records.openStepItem({ stepRun: step.record, subject });
+          const meter = new StepMeter(step.record, false, step.writes, step);
+          meterOpened(meter);
+          return { id, meter };
+        }),
+        ({ meter }) => pipe(work, Effect.provideService(deps.CurrentStepUsage, meter)),
+        ({ id, meter }, exit) => Effect.sync(() => {
+          meterClosed(meter);
+          if (id !== null) records.closeStepItem({ id, outcome: Exit.isSuccess(exit) ? 'success' : Cause.hasInterrupts(exit.cause) ? 'interrupted' : 'failure', used: meter.used() });
+        }),
+      );
+    });
+
+  /**
+   * Whether this run should stand down before its next agent call, and whether its Pick, finding nothing it can claim, waits
+   * for work rather than ending its run. A test supplies others.
+   */
+  /** A budgeted workflow's limits; none for one no budget rules, or with no store to read. */
+  const limitsOf = (workflow: string): { readonly declaration: Declaration; readonly limits: WorkflowLimits } | null => {
+    const d = DECLARED.get(workflow);
+    if (d === undefined || !keptRunningByItsBudget(d)) return null;
+    const limits = deps.budgets.limitsOf(workflow);
+    return limits === null ? null : { declaration: d, limits };
+  };
+
+  const AgentBudgets = Context.Reference<AgentBudgetRules>('AgentBudgets', {
+    defaultValue: () => ({
+      // Among its workflow's unfinished runs, oldest first, the run is past those its run limit keeps, or no agent may come
+      // (0 agents). A run not listed is not counted.
+      standsDown: (workflow, run) => {
+        const w = limitsOf(workflow);
+        return w !== null && surplusRun(runsOldestFirst([workflow]), run, w.limits.agents === 0 ? 0 : runsKept(w));
+      },
+      waitsForWork: (workflow, run) => {
+        const w = limitsOf(workflow);
+        return w === null || !surplusRun(runsOldestFirst([workflow]), run, runsKept(w));
+      },
+      // At 0 agents no slot ever frees: whether the run goes on is `standsDown`'s alone.
+      agentSlot: (workflow, run) => {
+        const w = limitsOf(workflow);
+        if (w === null || w.limits.agents === 0) return { free: true };
+        const going = new Set(runsOldestFirst([workflow]));
+        const busy = records.runsInAgentStep(workflow).filter((r) => r !== run && going.has(r)).length;
+        return busy < w.limits.agents ? { free: true } : { free: false, why: `waits for an agent: ${busy} of its ${w.limits.agents} in use` };
+      },
+    }),
+  });
+
+  /**
+   * AN AGENT STEP TAKES AN AGENT SLOT FIRST: with its workflow's agents' limit in use by its other runs it waits, its record
+   * saying so, until an agent step ends or a limit changes (`pick-wakes.ts`), and never polls. Its record starts again when
+   * it has a slot, since the wait was no work. A limit lowered meanwhile to 0 agents, or below its run, stands it down.
+   */
+  const untilAgentSlot = (instance: { readonly workflow: { readonly _tag: string }; readonly executionId: string }, record: () => number | null) => Effect.gen(function* () {
+    const rules = yield* AgentBudgets;
+    const workflow = instance.workflow._tag;
+    let waited = false;
+    for (;;) {
+      const wakes = deps.wakes.pickWakesSoFar(workflow);
+      if (rules.standsDown(workflow, instance.executionId)) return yield* Effect.fail(STOOD_DOWN);
+      const slot = rules.agentSlot(workflow, instance.executionId);
+      const id = record();
+      if (slot.free) {
+        if (waited && id !== null) {
+          records.setStepWaiting({ id, waiting: null });
+          records.restartStepRun(id);
+        }
+        return;
+      }
+      if (id !== null) records.setStepWaiting({ id, waiting: slot.why });
+      waited = true;
+      yield* deps.wakes.untilPickWoken({ workflow, after: wakes });
+    }
+  });
+
+  /** Checks the move to `step` against its workflow's graph: in tests an undeclared one fails the run; live, it is said once. */
+  const checkEdge = (workflow: string, run: string, step: string): void => {
+    const graph = DECLARED.get(workflow)?.graph?.();
+    if (graph === undefined) return;
+    const last = lastStepBefore(run);
+    if (edgeDeclared(graph, last, step)) return;
+    const move = `${workflow}: ${last === null ? RUN_STARTS : `${last.step}${last.failed ? ' (failed)' : ''}`} to ${step}`;
+    if (process.env.NODE_ENV === 'test') throw new Error(`a run took an edge its workflow does not declare: ${move}`);
+    if (!undeclaredSaid.has(move)) {
+      undeclaredSaid.add(move);
+      console.error(`[steps] a run took an edge its workflow does not declare: ${move}`);
+    }
+  };
+
+  /** Runs `execute` as this step of the workflow it is in, and writes its record. */
+  const measured = <A, E, R2>(step: StepDeclaration, call: number | null, subject: string | null, subjectOf: ((a: A) => string | null) | undefined, reasonOf: ((a: A) => string | null) | undefined, mayWrite: ReadonlyArray<string> | undefined, execute: Effect.Effect<A, E, R2>) =>
+    Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) => {
+      // A call's running sum is by request; its final figures replace it. `settled` is what finished calls reported.
+      const settled = noSpend();
+      const running = new Map<string, StepSpend>();
+      const spendNow = (): StepSpend => {
+        const out = { ...settled };
+        for (const r of running.values()) {
+          out.fresh += r.fresh; out.cacheWrite += r.cacheWrite; out.cacheRead += r.cacheRead; out.output += r.output; out.requests += 1;
+        }
+        return out;
+      };
+      const usage = (message: string, model: string | null, u: ApiUsage) => {
+        const was = running.get(message) ?? noSpend();
+        running.set(message, {
+          ...was,
+          fresh: u.input_tokens ?? was.fresh,
+          cacheRead: u.cache_read_input_tokens ?? was.cacheRead,
+          cacheWrite: u.cache_creation_input_tokens ?? was.cacheWrite,
+          output: u.output_tokens ?? was.output,
+        });
+        if (recordId !== null) records.updateStepSpend({ id: recordId, spend: spendNow(), model });
+      };
+      const report = (spent: Partial<StepSpend>) => {
+        const requests = running.size;
+        running.clear();
+        for (const [k, v] of Object.entries(spent)) settled[k as keyof StepSpend] += v ?? 0;
+        if (spent.requests === undefined) settled.requests += requests;
+      };
+      const toolInputs: string[] = [];
+      let before: TreeHashes | null = null;
+      let recordId: number | null = null;
+      let meter = new StepMeter(null, step.agent, [], null);
+      return Effect.acquireUseRelease(
+        Effect.flatMap(Effect.sync(() => {
+          checkEdge(instance.workflow._tag, instance.executionId, step.name);
+          const id = records.openStepRun({ workflow: instance.workflow._tag, run: instance.executionId, step: step.name, call, agent: step.agent, subject });
+          const beat = step.agent && id !== null ? setInterval(() => records.beatStepRun(id), AGENT_BEAT_MS) : null;
+          recordId = id;
+          meter = new StepMeter(id, step.agent, step.writes ?? [], null);
+          meterOpened(meter);
+          return { id, beat };
+        }), (opened) => (mayWrite === undefined
+          ? Effect.succeed(opened)
+          : Effect.map(Effect.promise(async () => {
+            const hashes = await stepFiles.treeHashes();
+            if (opened.id !== null) await stepFiles.snapshotTree(stepFiles.snapshotOf(opened.id), hashes);
+            return hashes;
+          }), (hashes) => {
+            before = hashes;
+            return opened;
+          }))),
+        () => pipe(
+          step.agent ? Effect.andThen(untilAgentSlot(instance, () => recordId), execute) : execute,
+          // What it changed, on its record, and a change it named outside where it may write refuses the step.
+          Effect.tap(() => Effect.suspend(() => {
+            const earlier = before;
+            if (earlier === null || mayWrite === undefined) return Effect.void;
+            return Effect.flatMap(Effect.promise(() => stepFiles.treeHashes()), (after) => {
+              const files = filesChanged(earlier, after, mayWrite, toolInputs);
+              const snapshot = recordId === null ? null : stepFiles.snapshotOf(recordId);
+              if (snapshot !== null) stepFiles.keepWhatItChanged(snapshot, files.attributed);
+              if (recordId !== null) records.recordStepFiles({ id: recordId, files: JSON.stringify({ ...files, snapshot }) });
+              // Refused here means undone here: a change that stayed would make the refusal decorative.
+              if (snapshot !== null) stepFiles.undoFiles(snapshot, files.refused);
+              return files.refused.length === 0 ? Effect.void : Effect.fail(`refused: it changed ${files.refused.join(', ')}, outside ${mayWrite.join(', ') || 'nothing it may write'}` as never);
+            });
+          })),
+          Effect.provideService(CurrentMeter, meter),
+          Effect.provideService(deps.CurrentStepUsage, meter),
+          step.agent ? Effect.provideService(AgentStep, { usage, report, touched: (inputs) => { toolInputs.push(...inputs); }, waiting: (why) => { if (recordId !== null) records.setStepWaiting({ id: recordId, waiting: why }); } }) : (e) => e,
+        ) as Effect.Effect<A, E, Exclude<R2, AgentStep>>,
+        ({ id, beat }, exit) => Effect.sync(() => {
+          if (beat !== null) clearInterval(beat);
+          // Its agent slot is free for its workflow's next run waiting on one.
+          if (step.agent) deps.wakes.wakePicksOf(instance.workflow._tag, 'an agent step ended');
+          // An interrupted step is no move: the run does it again.
+          if (Exit.isSuccess(exit) || !Cause.hasInterrupts(exit.cause)) lastStepRan.set(instance.executionId, { step: step.name, failed: !Exit.isSuccess(exit) });
+          meterClosed(meter);
+          if (id === null) return;
+          const spend = spendNow();
+          const used = meter.used();
+          const named = Exit.isSuccess(exit) ? subjectOf?.(exit.value) ?? null : null;
+          // A batch that started no process and recorded no item had none to do; one that worked outside `eachItem` stays undeclared.
+          const idleBatch = step.perItem === true && Exit.isSuccess(exit) && used.childCpuSeconds === 0 && used.compiles === 0;
+          const scope: StepScope = meter.items > 0 ? 'functions' : step.shared === true ? 'shared' : idleBatch ? 'none due' : subjectOf !== undefined && Exit.isSuccess(exit) && named === null ? 'nothing' : 'undeclared';
+          if (Exit.isSuccess(exit)) records.closeStepRun({ id, outcome: 'success', reason: (reasonOf ?? standardReason)(exit.value), error: null, spend, subject: named, used, scope });
+          else if (Cause.hasInterrupts(exit.cause)) records.closeStepRun({ id, outcome: 'interrupted', reason: 'interrupted', error: null, spend, subject: null, used, scope });
+          else records.closeStepRun({ id, outcome: 'failure', reason: oneLine(describeFailure(Cause.squash(exit.cause))), error: describeFailure(Cause.squash(exit.cause)), spend, subject: null, used, scope });
+        }),
+      );
+    });
+
+  /**
+   * TAKES BACK WHAT THIS RUN'S AGENT STEP CHANGED, from that step's record: the one way a refused change leaves the tree. Run
+   * it as a step of its own, then rebuild, or the tree still holds what was refused.
+   */
+  const undoAgentStep = (stepName: string): Effect.Effect<Undone, never, WorkflowEngine.WorkflowInstance> =>
+    Effect.map(WorkflowEngine.WorkflowInstance, (instance) => {
+      const record = records.stepFilesOf({ run: instance.executionId, step: stepName });
+      if (record === null) return { restored: [], conflicts: [] };
+      const { snapshot, attributed } = JSON.parse(record) as { readonly snapshot: string | null; readonly attributed?: ReadonlyArray<string> };
+      return snapshot === null ? { restored: [], conflicts: [] } : stepFiles.undoFiles(snapshot, attributed ?? []);
+    });
+
+  /** Whether this run's next agent step would stand down (`AgentBudgets`): its workflow has as many runs as its budget, or more. */
+  const noBudgetForAnAgent = Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) =>
+    Effect.map(AgentBudgets, (budgets) => budgets.standsDown(instance.workflow._tag, instance.executionId)));
+
+  /** Before an agent step, inside its activity: fails with `STOOD_DOWN` when this run is surplus. */
+  const standDownIfSurplus = Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) =>
+    Effect.flatMap(AgentBudgets, (budgets) => {
+      if (!budgets.standsDown(instance.workflow._tag, instance.executionId)) return Effect.void;
+      console.log(`[budget] ${instance.workflow._tag} run ${instance.executionId} stood down: its workflow has more runs than its budget`);
+      return Effect.fail(STOOD_DOWN);
+    }));
+
+  /** One run of a workflow picks at a time: its choice is on its step record before the next reads what is taken. */
+  const pickingOneAtATime = <A, E, R2>(workflow: string, pick: Effect.Effect<A, E, R2>): Effect.Effect<A, E, R2> => {
+    const lock = PICKING.get(workflow) ?? Semaphore.makeUnsafe(1);
+    PICKING.set(workflow, lock);
+    return lock.withPermits(1)(pick);
+  };
+
+  /** Why a Pick waits, on its open record: its queued tasks, those that wait for an agent budget of 0, and what wakes it. */
+  const nothingToClaim = (workflow: string): string => {
+    const queued = queueOrder(deps.tasks.taskSummaries({ workflow }));
+    const agents = deps.budgets.limitsOf(workflow)?.agents ?? null;
+    const forAgent = agents === 0 ? queued.filter((t) => t.waitsForAgent).length : 0;
+    const parts = [
+      ...(forAgent > 0 ? [`${forAgent} wait for an agent, and its agents' limit is 0`] : []),
+      ...(queued.length - forAgent > 0 ? [`${queued.length - forAgent} cannot be claimed now`] : []),
+    ];
+    return `no task it can claim (${queued.length} queued${parts.length === 0 ? '' : `: ${parts.join('; ')}`}); it waits for new input, a reopen, a release, a run ending or a budget change`;
+  };
+
+  /**
+   * A PICK THAT FINDS NOTHING IT CAN CLAIM WAITS FOR AN EVENT THAT CAN CHANGE THAT (`pick-wakes.ts`), and never polls: one
+   * open record, its `waiting` saying on what, and no new record while nothing changes. The run keeps its place in its
+   * workflow's count, and its record starts again when it found an item, since the wait was no work. It ends with nothing
+   * only when its run is past the runs its budget keeps (`runsKept`).
+   */
+  const untilPicked = <A, E, R2>(picked: (a: A) => boolean, pick: Effect.Effect<A, E, R2>) => Effect.gen(function* () {
+    const instance = yield* WorkflowEngine.WorkflowInstance;
+    const workflow = instance.workflow._tag;
+    const budgets = yield* AgentBudgets;
+    const meter = yield* CurrentMeter;
+    const record = meter?.record ?? null;
+    let waited = false;
+    for (;;) {
+      const wakes = deps.wakes.pickWakesSoFar(workflow);
+      const began = performance.now();
+      const found = yield* pickingOneAtATime(workflow, pick);
+      if (waited) deps.wakes.countRePick(workflow, performance.now() - began);
+      if (picked(found) || !budgets.waitsForWork(workflow, instance.executionId)) {
+        if (waited && record !== null) {
+          records.setStepWaiting({ id: record, waiting: null });
+          records.restartStepRun(record);
+        }
+        return found;
+      }
+      if (record !== null) records.setStepWaiting({ id: record, waiting: nothingToClaim(workflow) });
+      waited = true;
+      yield* deps.wakes.untilPickWoken({ workflow, after: wakes });
+    }
+  });
+
+  /** A step: its declaration, and `run`, the only way to run it. */
+  const defineStep = <A>(d: {
+    readonly name: string;
+    readonly agent: boolean;
+    readonly description: string;
+    /** `import.meta.path`, for its link. */
+    readonly at: string;
+    /** The agent's prompt file, for its link. */
+    readonly prompt?: SourceRef;
+    readonly success: Schema.Codec<A, unknown>;
+    /** The item this step's result says the run works on; later steps inherit it. */
+    readonly subject?: (a: A) => string | null;
+    /** For an agent step with tools: the paths, from the project's root, it may change (`step-files.ts`). */
+    readonly mayWrite?: ReadonlyArray<string>;
+    /** Marks the no-agent test an item goes through first. Use `defineItemTest` where the step only tests. */
+    readonly test?: true;
+    /** Its work is shared across items (a whole-tree build): no item is charged, and a page says so. */
+    readonly shared?: true;
+    /** A batch: it works on several items, each in `eachItem`. */
+    readonly perItem?: true;
+    /** The paths, from the project's root, it writes: files changed there are counted to it. */
+    readonly writes?: ReadonlyArray<string>;
+    /**
+     * Marks the step that picks the run's work, and says from its result whether it found any. It runs one pick of its
+     * workflow at a time, and with nothing found it waits for an event that can change that (`pick-wakes.ts`), until it finds
+     * some or its run is past those its budget keeps.
+     */
+    readonly picked?: (a: A) => boolean;
+    /** Why it ended as it did, from its result, in a line: what its outcomes are counted by. `standardReason` where absent. */
+    readonly reason?: (a: A) => string | null;
+  }) => {
+    const writes = [...(d.mayWrite ?? []), ...(d.writes ?? [])];
+    const declaration: StepDeclaration = {
+      name: d.name, agent: d.agent, description: d.description, ...(d.test === undefined ? {} : { test: true }), ...(d.shared === undefined ? {} : { shared: true }), ...(d.perItem === undefined ? {} : { perItem: true }), ...(d.picked === undefined ? {} : { picks: true }),
+      ...(writes.length === 0 ? {} : { writes }),
+      source: d.prompt ?? { path: sourcePath(d.at), anchor: `'${d.name}'` },
+    };
+    return {
+      ...declaration,
+      run: <E, R2>(execute: Effect.Effect<A, E, R2>, options?: { readonly call?: number; readonly subject?: string }) =>
+        Activity.make({
+          name: options?.call === undefined ? d.name : `${d.name} ${options.call}`,
+          success: d.success,
+          error: Schema.String,
+          execute: pipe(
+            d.agent ? standDownIfSurplus : Effect.void,
+            Effect.andThen(measured(declaration, options?.call ?? null, options?.subject ?? null, d.subject, d.reason, d.mayWrite, d.picked === undefined ? execute : untilPicked(d.picked, execute))),
+            Effect.retry({ while: deps.isTransientFailure, times: 10, schedule: Schedule.spaced('3 seconds') }),
+            Effect.mapError(describeFailure),
+          ),
+        }),
+    };
+  };
+
+  /**
+   * "CLEARED" MEANS OFF THE LIST, by construction: a pass counts only if the list the workflow shows and Pick takes from no
+   * longer holds the item. One still on it is a fault, recorded and named, and its agent starts, told so.
+   */
+  const heldToItsList = <E, R2>(test: Effect.Effect<ItemTest, E, R2>, subject: string | null) => Effect.gen(function* () {
+    const said = yield* test;
+    if (said.result !== 'passes') return said;
+    const instance = yield* WorkflowEngine.WorkflowInstance;
+    const workflow = instance.workflow._tag;
+    const item = subject ?? records.subjectOfRun(instance.executionId);
+    const pending = DECLARED.get(workflow)?.pending;
+    if (item === null || pending === undefined) return said;
+    // Only a workflow with a list comes here, and those run under what its list reads.
+    const work = yield* Effect.exit(pending() as Effect.Effect<PendingWork, unknown>);
+    if (!Exit.isSuccess(work) || !listOf(work.value).some((i) => i.toLowerCase() === item.toLowerCase())) return said;
+    records.recordClearedButListed({ workflow, run: instance.executionId, item, said: said.detail });
+    return { result: 'cannot' as const, why: `its test passed (${said.detail}), and it is still on this workflow's list, so it has not cleared` };
+  });
+
+  /** The no-agent test step of a workflow, before its first agent step. */
+  const defineItemTest = (d: { readonly description: string; readonly at: string }) => {
+    const step = defineStep({ name: 'Test', agent: false, test: true, description: d.description, at: d.at, prompt: { path: sourcePath(d.at), anchor: 'defineItemTest(' }, success: ItemTest });
+    return { ...step, run: <E, R2>(test: Effect.Effect<ItemTest, E, R2>, options?: { readonly call?: number; readonly subject?: string }) => step.run(heldToItsList(test, options?.subject ?? null), options) };
+  };
+
+  /** Every workflow defined so far, in the order defined. */
+  const declaredWorkflows = (): ReadonlyArray<Declaration> => [...DECLARED.values()];
+
+  /** Calls `listener` shortly after any run ends, when the engine has stored its end. */
+  const onRunEnded = (listener: () => void): void => {
+    RUN_ENDED.add(listener);
+  };
+
+  const runEnded = () => {
+    for (const after of [1000, 5000]) {
+      for (const listener of RUN_ENDED) setTimeout(listener, after);
+    }
+  };
+
+  /** A workflow: what it states about itself, then `Workflow.make`'s own name and options. */
+  const defineWorkflow = <Result = never>(d: {
+    readonly phase: Phase;
+    readonly description: string;
+    /** `import.meta.path`, for its link. */
+    readonly at: string;
+    /** Its steps, in order; a function so they can be defined below it. */
+    readonly steps: () => ReadonlyArray<StepDeclaration>;
+    readonly pending?: () => Effect.Effect<PendingWork, unknown, R>;
+    readonly picksQueueHead?: true;
+    /** Its step graph: which step can follow which, and when. */
+    readonly graph?: () => ReadonlyArray<StepEdge>;
+    /** What it runs on: its trigger starts a run only when they changed (`runIfInputsChanged`). */
+    readonly inputs?: WorkflowInputs<R>;
+  } & WorkflowItem<Result>): typeof Workflow.make =>
+    ((name: string, options: Parameters<typeof Workflow.make>[1]) => {
+      // The one place a workflow's own types do not matter: every workflow passes through here the same way.
+      const workflow: RunnableWorkflow = Workflow.make(name, options) as RunnableWorkflow;
+      DECLARED.set(name, {
+        name, phase: d.phase, description: d.description, steps: d.steps,
+        ...(d.graph === undefined ? {} : { graph: d.graph }),
+        source: { path: sourcePath(d.at), anchor: `'${name}'` },
+        ...(d.pending === undefined ? {} : { pending: d.pending }),
+        ...(d.picksQueueHead === undefined ? {} : { picksQueueHead: d.picksQueueHead }),
+        ...(d.inputs === undefined ? {} : { inputs: d.inputs }),
+        item: d.item,
+        finishedWord: d.item === null ? null : d.finishedWord,
+        gate: d.item === null ? null : (d.gate ?? null),
+        start: (run) => workflow.execute({ run }, { discard: true }),
+        startOn: (payload, options) => Effect.asVoid(options.wait ? workflow.execute(payload) : workflow.execute(payload, { discard: true })),
+        executionIdOf: (payload) => workflow.executionId(payload),
+      });
+      const toLayer = workflow.toLayer.bind(workflow);
+      // Every run of every workflow ends here: its items' outcomes are recorded, and the next run can start at once.
+      return Object.assign(workflow, {
+        toLayer: (execute: WorkflowBody) =>
+          toLayer((payload, executionId) => Effect.onExit(execute(payload, executionId), (exit) => {
+            const interrupted = !Exit.isSuccess(exit) && Cause.hasInterrupts(exit.cause);
+            if (!interrupted && d.item !== null) {
+              if (Exit.isSuccess(exit)) {
+                for (const o of d.outcomes(exit.value as Result)) deps.tasks.appendOutcome({ workflow: name, run: executionId, subject: o.subject ?? null, outcome: o.outcome, finished: o.finished || o.outcome === CLEARED_BY_TEST });
+              } else {
+                // With its cause, as its step's record has it: a bare "failed" sent whoever read it to the records for why.
+                const failure = Cause.squash(exit.cause);
+                const outcome = isStoodDown(failure) ? 'stood down' : `failed: ${startAndEnd(describeFailure(failure), { cap: 1000, end: 400, what: 'the failure' })}`;
+                deps.tasks.appendOutcome({ workflow: name, run: executionId, subject: null, outcome, finished: false });
+              }
+            }
+            // What it ran on gave this result, which stands until its inputs change. Only a run its trigger started on its
+            // inputs has a record to end.
+            if (d.inputs !== undefined) {
+              deps.inputs.recordEnd({
+                run: executionId,
+                outcome: Exit.isSuccess(exit) ? 'success' : Cause.hasInterrupts(exit.cause) ? 'interrupted' : 'failure',
+                result: Exit.isSuccess(exit) ? JSON.stringify(exit.value) ?? null : null,
+              });
+            }
+            lastStepRan.delete(executionId);
+            runEnded();
+            // Its claim and its item are free now for its workflow's other runs, once the engine has stored its end. Only its
+            // own: about 25 short runs end a minute, and waking every Pick on each re-read every task twice each time.
+            setTimeout(() => deps.wakes.wakePicksOf(name, 'one of its runs ended'), 1000);
+            return Effect.void;
+          })),
+      });
+    }) as typeof Workflow.make;
+
+  /**
+   * RUNS A WORKFLOW ON `payload` ONLY WHEN ITS INPUTS CHANGED since its last successful run: it reads their fingerprint, and
+   * when it is that run's, the result that run stored stands and nothing starts. Otherwise the run starts, recorded with the
+   * fingerprint it ran on before it starts, so its end finds the record. A workflow that declares no inputs runs each time.
+   * `wait` waits for the run to end.
+   */
+  const runIfInputsChanged = (r: { readonly workflow: string; readonly payload: object; readonly wait: boolean }): Effect.Effect<'started' | 'unchanged', unknown, R | WorkflowEngine.WorkflowEngine> =>
+    Effect.gen(function* () {
+      const d = DECLARED.get(r.workflow);
+      if (d === undefined) return yield* Effect.fail(`no workflow ${r.workflow} is declared`);
+      if (d.inputs !== undefined) {
+        const inputs = yield* d.inputs.read();
+        const last = deps.inputs.lastSuccess(r.workflow);
+        if (last !== null && last.inputs === inputs) return 'unchanged' as const;
+        const run = yield* d.executionIdOf(r.payload);
+        deps.inputs.recordStart({ workflow: r.workflow, inputs, run });
+      }
+      yield* d.startOn(r.payload, { wait: r.wait });
+      return 'started' as const;
+    });
+
+  /** The items a workflow's other unfinished runs are on, lower case, so a budget above 1 never puts two agents on one. */
+  const itemsOfOtherRuns = (workflow: string, run: string): ReadonlySet<string> =>
+    new Set(runningRunIds(workflow).filter((r) => r !== run).flatMap((r) => {
+      const subject = records.subjectOfRun(r);
+      return subject === null ? [] : [subject.toLowerCase()];
+    }));
+
+  /**
+   * The candidates of this run's Pick in the order it takes them (`tasks.ts` `inPickOrder`), from the tasks now: only queued
+   * ones, another run's left out. `fromItem` builds a candidate for a task another task reopened that the candidates do not hold.
+   */
+  const pickOrder = <C>(input: { readonly workflow: string; readonly run: string; readonly candidates: ReadonlyArray<C>; readonly subjectOf: (c: C) => string; readonly fromItem?: (item: string) => C | null }): ReadonlyArray<C> =>
+    inPickOrder({ candidates: input.candidates, subjectOf: input.subjectOf, tasks: deps.tasks.taskSummaries({ workflow: input.workflow, excludingRun: input.run }), ...(input.fromItem === undefined ? {} : { fromItem: input.fromItem }) });
+
+  /**
+   * A workflow of one code step, run each turn of its trigger: `run` waits for the run to finish (a heavy one, in line with
+   * the other heavy jobs), `start` leaves it to the engine.
+   */
+  const oneStepWorkflow = <A, E, R2>(
+    // One step of the project's code: no agent, and no single item.
+    states: { readonly phase: Phase; readonly description: string; readonly stepDescription: string; readonly at: string; readonly writes?: ReadonlyArray<string>; readonly inputs?: WorkflowInputs<R> },
+    name: string, step: string, success: Schema.Codec<A, unknown>, execute: Effect.Effect<A, E, R2>,
+  ) => {
+    const theStep = defineStep({ name: step, agent: false, shared: true, description: states.stepDescription, at: states.at, success, ...(states.writes === undefined ? {} : { writes: states.writes }) });
+    const workflow = defineWorkflow({ phase: states.phase, description: states.description, at: states.at, steps: () => [theStep], item: null, ...(states.inputs === undefined ? {} : { inputs: states.inputs }),
+      graph: () => [{ from: RUN_STARTS, to: step, when: 'each turn' }, { from: step, to: RUN_ENDS, when: 'always' }] })(name, {
+      payload: { turn: Schema.Number },
+      idempotencyKey: ({ turn }) => String(turn),
+      success,
+      error: Schema.String,
+    });
+    return {
+      name, step, workflow, layer: workflow.toLayer(() => theStep.run(execute)),
+      run: (turn: number) => Effect.asVoid(workflow.execute({ turn })),
+      start: (turn: number) => Effect.asVoid(workflow.execute({ turn }, { discard: true })),
+    };
+  };
+
+  return {
+    defineStep, defineItemTest, defineWorkflow, oneStepWorkflow, declaredWorkflows, onRunEnded,
+    eachItem, undoAgentStep, AgentBudgets, noBudgetForAnAgent, pickingOneAtATime, pickOrder, itemsOfOtherRuns,
+    runsOldestFirst, runningRunIds, runningRuns, sourcePath, runIfInputsChanged,
+  };
+};
+
+export type Steps<Phase extends string, R> = ReturnType<typeof makeSteps<Phase, R>>;

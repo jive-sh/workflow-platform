@@ -1,0 +1,18 @@
+/* The workflow platform's dashboard. Colours come from the host page's variables, with these where it has none. */
+.wp-page { --wp-fg: var(--fg, #e9edf5); --wp-dim: var(--dim, #8b95a9); --wp-line: var(--line, #232a38); --wp-warn: var(--warn, #e2574c); --wp-ok: var(--ok, #49c57f); }
+.wp-line { margin: 6px 0; }
+.wp-mut { color: var(--wp-dim); }
+.wp-bad { color: var(--wp-warn); }
+.wp-r { text-align: right; white-space: nowrap; }
+.wp-phase { margin-top: 28px; }
+.wp-h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; border-bottom: 1px solid var(--wp-line); padding-bottom: 4px; margin: 0 0 6px; }
+.wp-h4 { font-size: 11px; color: var(--wp-dim); margin: 12px 0 2px; font-weight: normal; }
+.wp-workflow { border-bottom: 1px solid var(--wp-line); padding: 4px 0; }
+.wp-workflow > summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
+.wp-workflow > summary a { color: var(--wp-fg); }
+.wp-count { color: var(--wp-ok); }
+.wp-tablewrap { overflow-x: auto; }
+.wp-table { border-collapse: collapse; width: 100%; margin: 4px 0; }
+.wp-table th { color: var(--wp-dim); font-weight: normal; text-align: left; padding: 2px 8px 2px 0; border-bottom: 1px solid var(--wp-line); }
+.wp-table td { padding: 2px 8px 2px 0; vertical-align: top; }
+.wp-total td { border-top: 1px solid var(--wp-line); }
