@@ -13,6 +13,7 @@ import {
 } from './step-records';
 import type { Listed, NewNote, TaskFacts, TaskNote, TaskRef, TaskStore } from './task-store';
 import type { InputRecords, InputRun } from './input-records';
+import { storeCall, storeCalls } from './storage-error';
 
 const STEP_RUNS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS step_runs (
@@ -172,7 +173,10 @@ export const applyStepRecordsSchema = (db: Database): void => {
   db.exec(INPUT_RUNS_SCHEMA);
   db.exec(TASKS_SCHEMA);
   // New input another workflow or step gave a task, stored by hash (`tasks.ts` `giveNewInput`).
-  if (!(db.query('PRAGMA table_info(task_notes)').all() as Array<{ name: string }>).some((c) => c.name === 'input_sha')) db.exec('ALTER TABLE task_notes ADD COLUMN input_sha TEXT');
+  const noteColumns = (db.query('PRAGMA table_info(task_notes)').all() as Array<{ name: string }>).map((c) => c.name);
+  if (!noteColumns.includes('input_sha')) db.exec('ALTER TABLE task_notes ADD COLUMN input_sha TEXT');
+  // On an outcome, the fingerprint of the task's inputs as its run left them (`tasks.ts` `TaskInputs`).
+  if (!noteColumns.includes('inputs')) db.exec('ALTER TABLE task_notes ADD COLUMN inputs TEXT');
   db.exec(RUN_OUTCOMES_VIEW);
   // After the columns it reads.
   db.exec(FUNCTION_COSTS_VIEW);
@@ -238,18 +242,18 @@ interface NoteRow {
   readonly workflow: string; readonly item: string;
   readonly by_workflow: string | null; readonly by_run: string | null; readonly by_step: string | null;
   readonly about_workflow: string | null; readonly about_item: string | null; readonly about_sha: string | null;
-  readonly finished: number | null; readonly input_sha: string | null; readonly before_sha: string | null; readonly after_sha: string | null; readonly flags: string | null; readonly diff: string | null;
+  readonly finished: number | null; readonly input_sha: string | null; readonly inputs: string | null; readonly before_sha: string | null; readonly after_sha: string | null; readonly flags: string | null; readonly diff: string | null;
 }
 
 const NOTE_SELECT = `SELECT n.id, n.task AS task_id, n.at, n.kind, n.why, t.workflow, t.item, n.by_workflow, n.by_run, n.by_step, a.workflow AS about_workflow, a.item AS about_item,
-       n.about_sha, n.finished, n.input_sha, n.before_sha, n.after_sha, n.flags, n.diff
+       n.about_sha, n.finished, n.input_sha, n.inputs, n.before_sha, n.after_sha, n.flags, n.diff
   FROM task_notes n JOIN tasks t ON t.id = n.task LEFT JOIN tasks a ON a.id = n.about`;
 
 const noteOf = (r: NoteRow): TaskNote => ({
   id: r.id, task: { workflow: r.workflow, item: r.item }, at: r.at, kind: r.kind, why: r.why,
   by: { workflow: r.by_workflow, run: r.by_run, step: r.by_step },
   about: r.about_workflow === null || r.about_item === null ? null : { workflow: r.about_workflow, item: r.about_item },
-  aboutSha: r.about_sha, finished: r.finished === null ? null : r.finished === 1, inputSha: r.input_sha,
+  aboutSha: r.about_sha, finished: r.finished === null ? null : r.finished === 1, inputSha: r.input_sha, inputs: r.inputs,
   change: r.before_sha === null || r.after_sha === null ? null : { beforeSha: r.before_sha, afterSha: r.after_sha, flags: r.flags ?? '', diff: r.diff ?? '' },
 });
 
@@ -264,9 +268,9 @@ const appendIn = (db: Database, n: NewNote, now: number): number | null => {
   const task = taskIdIn(db, n.task, now);
   const about = n.about === undefined ? null : taskIdIn(db, n.about, now);
   const r = db.query(
-    `INSERT ${n.kind === 'outcome' ? 'OR IGNORE ' : ''}INTO task_notes (task, at, kind, by_workflow, by_run, by_step, why, about, about_sha, finished, input_sha, before_sha, after_sha, flags, diff)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(task, now, n.kind, n.by.workflow, n.by.run, n.by.step, n.why, about, n.aboutSha ?? null, n.finished === undefined ? null : n.finished ? 1 : 0, n.inputSha ?? null,
+    `INSERT ${n.kind === 'outcome' ? 'OR IGNORE ' : ''}INTO task_notes (task, at, kind, by_workflow, by_run, by_step, why, about, about_sha, finished, input_sha, inputs, before_sha, after_sha, flags, diff)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(task, now, n.kind, n.by.workflow, n.by.run, n.by.step, n.why, about, n.aboutSha ?? null, n.finished === undefined ? null : n.finished ? 1 : 0, n.inputSha ?? null, n.inputs ?? null,
     n.change?.beforeSha ?? null, n.change?.afterSha ?? null, n.change?.flags ?? null, n.change?.diff ?? null);
   return r.changes === 0 ? null : Number(r.lastInsertRowid);
 };
@@ -278,48 +282,80 @@ const appendIn = (db: Database, n: NewNote, now: number): number | null => {
 export const sqliteStore = (options: {
   readonly file: () => string | null;
   readonly processes: { readonly thisProcess: () => ProcessIdentity; readonly isAlive: (p: ProcessIdentity) => boolean };
+  /**
+   * The file the records had of their own before they moved into `file` (`move-store.ts`): read and written until the
+   * move's first copy is recorded in `file`. None once there is nothing to move.
+   */
+  readonly movedFrom?: () => string | null;
+  /**
+   * Whether a missing `file` is made here. The project's own database is made only by its boot, which rebuilds it from
+   * its exported records when it is missing, and would see a file this made as present.
+   */
+  readonly creates?: (file: string) => boolean;
 }): { readonly stepRecords: StepRecords; readonly tasks: TaskStore; readonly inputs: InputRecords } => {
   const writers = new Map<string, Database>();
   const migrated = new Set<string>();
+  const movedInto = new Set<string>();
+  /** When each file was last found not yet moved into: read again only after `NOT_MOVED_READ_AGAIN_MS`. */
+  const notMovedAt = new Map<string, number>();
+  const NOT_MOVED_READ_AGAIN_MS = 10_000;
+
+  /** The file in use now: `file`, once the move into it is recorded there; until then the old one. */
+  const currentFile = (): string | null => {
+    const file = options.file();
+    const from = options.movedFrom?.() ?? null;
+    if (file === null || from === null || movedInto.has(file) || !fs.existsSync(from) || !fs.existsSync(file)) return file;
+    if (Date.now() - (notMovedAt.get(file) ?? 0) < NOT_MOVED_READ_AGAIN_MS) return from;
+    const db = new Database(file, { readonly: true });
+    try {
+      const moved = db.query(`SELECT 1 FROM sqlite_master WHERE name = 'store_moves'`).get() !== null
+        && db.query('SELECT 1 FROM store_moves WHERE from_file = ?').get(from) !== null;
+      if (!moved) {
+        notMovedAt.set(file, Date.now());
+        return from;
+      }
+      movedInto.add(file);
+      return file;
+    } finally {
+      db.close();
+    }
+  };
 
   const writer = (): Database | null => {
-    const file = options.file();
+    const file = currentFile();
     if (file === null) return null;
     const open = writers.get(file);
     if (open !== undefined) return open;
+    if (options.creates !== undefined && !options.creates(file) && !fs.existsSync(file)) throw new Error(`${file} is not there yet: the project's boot makes it`);
     const db = new Database(file, { create: true });
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 1000;');
+    // No wait inside SQLite: a held lock fails the call at once and `storeCall` retries it, yielding, so a transaction
+    // this thread holds on another connection can finish meanwhile (`STORAGE.md`).
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 0;');
     applyStepRecordsSchema(db);
     writers.set(file, db);
     return db;
   };
 
-  /** A record failing to write must never fail the step it measures. */
+  /** A write to the open file; none where no file is named (a test). What it throws is the caller's `StorageError`. */
   const tryWrite = <A>(write: (db: Database) => A): A | null => {
-    try {
-      const db = writer();
-      return db === null ? null : write(db);
-    } catch (e) {
-      console.error(`[step-runs] ${e instanceof Error ? e.message : String(e)}`);
-      return null;
-    }
+    const db = writer();
+    return db === null ? null : write(db);
   };
 
   /** A reader may be first after a new column: it brings the file up to date once, as a writer would. */
   const migrateOnce = (path: string): void => {
     if (migrated.has(path)) return;
-    migrated.add(path);
     const db = new Database(path);
     try {
-      db.exec('PRAGMA busy_timeout = 1000;');
       applyStepRecordsSchema(db);
+      migrated.add(path);
     } finally {
       db.close();
     }
   };
 
   const read = <A>(reader: (db: Database) => A, empty: A): A => {
-    const path = options.file();
+    const path = currentFile();
     if (path === null || !fs.existsSync(path)) return empty;
     migrateOnce(path);
     const db = new Database(path, { readonly: true });
@@ -339,7 +375,7 @@ export const sqliteStore = (options: {
     }
   };
 
-  const stepRecords: StepRecords = {
+  const stepRecords: StepRecords = storeCalls<StepRecords>('step records', {
     openStepRun: (r) => tryWrite((db) => {
       const now = Date.now() / 1000;
       const inherited = r.subject ?? (db.query('SELECT subject FROM step_runs WHERE run = ? AND subject IS NOT NULL ORDER BY id DESC LIMIT 1').get(r.run) as { subject: string } | null)?.subject ?? null;
@@ -411,7 +447,7 @@ export const sqliteStore = (options: {
         return r === null ? null : { step: r.step, failed: r.outcome === 'failure', owner: r.owner_pid === null || r.owner_started_at === null ? null : { pid: r.owner_pid, startedAt: r.owner_started_at } };
       }),
     runsInAgentStep: (workflow) =>
-      read((db) => (db.query('SELECT DISTINCT run FROM step_runs WHERE ended IS NULL AND agent = 1 AND workflow = ?').all(workflow) as ReadonlyArray<{ run: string }>).map((r) => r.run), []),
+      read((db) => (db.query('SELECT DISTINCT run FROM step_runs WHERE ended IS NULL AND agent = 1 AND waiting IS NULL AND workflow = ?').all(workflow) as ReadonlyArray<{ run: string }>).map((r) => r.run), []),
     stepOfRun: (run) =>
       read((db) => db.query('SELECT step, subject, (SELECT MIN(started) FROM step_runs s WHERE s.run = ?1) AS started FROM step_runs WHERE run = ?1 ORDER BY id DESC LIMIT 1').get(run) as { step: string; subject: string | null; started: number } | null, null),
     subjectOfRun: (run) =>
@@ -542,7 +578,7 @@ export const sqliteStore = (options: {
           .all(since) as ReadonlyArray<Omit<LastStepNow, 'failed'> & { failed: number }>).map((l) => ({ ...l, failed: l.failed === 1 }));
         return { edges, lasts };
       }, { edges: [], lasts: [] }),
-  };
+  });
 
   /** The tasks matching `where`, each with its notes. */
   const factsWhere = (where: string, params: ReadonlyArray<string | number>): ReadonlyArray<TaskFacts> =>
@@ -565,13 +601,13 @@ export const sqliteStore = (options: {
   };
 
   const tasks: TaskStore = {
-    append: (notes) => inTransaction((db) => {
+    append: (notes) => storeCall('tasks: append', () => inTransaction((db) => {
       const now = Date.now() / 1000;
       return notes.map((n) => appendIn(db, n, now));
-    }),
-    appendOutcome: (r) => inTransaction((db) => {
+    })),
+    appendOutcome: (r) => storeCall('tasks: appendOutcome', () => inTransaction((db) => {
       const now = Date.now() / 1000;
-      if (appendIn(db, { task: r.task, by: r.by, kind: 'outcome', why: r.why, finished: r.finished }, now) === null) return { appended: false, resumed: [] };
+      if (appendIn(db, { task: r.task, by: r.by, kind: 'outcome', why: r.why, finished: r.finished, ...(r.inputs === null ? {} : { inputs: r.inputs }) }, now) === null) return { appended: false, resumed: [] };
       if (!r.finished) return { appended: true, resumed: [] };
       const id = taskIdIn(db, r.task, now);
       const waiters = db.query(
@@ -585,8 +621,8 @@ export const sqliteStore = (options: {
         appendIn(db, { task: r.task, by: r.by, kind: 'waiter resumed', why: why.waiterResumed, about: w }, now);
       }
       return { appended: true, resumed: waiters };
-    }),
-    recordListing: ({ workflow, listed }) => inTransaction((db) => {
+    })),
+    recordListing: ({ workflow, listed }) => storeCall('tasks: recordListing', () => inTransaction((db) => {
       const now = Date.now() / 1000;
       const wasListed = new Set((db.query('SELECT item_key FROM tasks WHERE workflow = ? AND listed IS NOT NULL').all(workflow) as Array<{ item_key: string }>).map((r) => r.item_key));
       const fresh = listed.some((l) => !wasListed.has(keyOf(l.item)));
@@ -594,27 +630,29 @@ export const sqliteStore = (options: {
       const set = db.query('UPDATE tasks SET listed = ?, listed_at = ? WHERE id = ?');
       for (const l of listed) set.run(JSON.stringify(l.listed), now, taskIdIn(db, { workflow, item: l.item }, now));
       return fresh;
-    }),
-    tasksOf: (workflow) => factsWhere('t.workflow = ?', [workflow]),
-    task: (task) => factsWhere('t.workflow = ? AND t.item_key = ?', [task.workflow, keyOf(task.item)])[0] ?? null,
-    notes: (task) =>
-      read((db) => (db.query(`${NOTE_SELECT} WHERE t.workflow = ? AND t.item_key = ? ORDER BY n.id`).all(task.workflow, keyOf(task.item)) as ReadonlyArray<NoteRow>).map(noteOf), []),
-    taskId: (task) =>
-      read((db) => (db.query('SELECT id FROM tasks WHERE workflow = ? AND item_key = ?').get(task.workflow, keyOf(task.item)) as { id: number } | null)?.id ?? null, null),
+    })),
+    tasksOf: (workflow) => storeCall('tasks: tasksOf', () => factsWhere('t.workflow = ?', [workflow])),
+    task: (task) => storeCall('tasks: task', () => factsWhere('t.workflow = ? AND t.item_key = ?', [task.workflow, keyOf(task.item)])[0] ?? null),
+    notes: (task) => storeCall('tasks: notes', () =>
+      read((db) => (db.query(`${NOTE_SELECT} WHERE t.workflow = ? AND t.item_key = ? ORDER BY n.id`).all(task.workflow, keyOf(task.item)) as ReadonlyArray<NoteRow>).map(noteOf), [])),
+    taskId: (task) => storeCall('tasks: taskId', () =>
+      read((db) => (db.query('SELECT id FROM tasks WHERE workflow = ? AND item_key = ?').get(task.workflow, keyOf(task.item)) as { id: number } | null)?.id ?? null, null)),
     writable: () => options.file() !== null,
   };
 
   const inputs: InputRecords = {
-    recordStart: (r) => {
-      tryWrite((db) => db.query(`INSERT OR REPLACE INTO input_runs (run, workflow, inputs, at, outcome, result) VALUES (?, ?, ?, ?, 'running', NULL)`).run(r.run, r.workflow, r.inputs, Date.now() / 1000));
-    },
-    recordEnd: (r) => {
-      tryWrite((db) => db.query('UPDATE input_runs SET outcome = ?, result = ? WHERE run = ?').run(r.outcome, r.result, r.run));
-    },
-    lastSuccess: (workflow) =>
-      read((db) => db.query(`SELECT workflow, inputs, run, at, outcome, result FROM input_runs WHERE workflow = ? AND outcome = 'success' ORDER BY at DESC LIMIT 1`).get(workflow) as InputRun | null, null),
-    runsSince: (since) =>
-      read((db) => db.query('SELECT workflow, inputs, run, at, outcome, result FROM input_runs WHERE at >= ? ORDER BY at').all(since) as ReadonlyArray<InputRun>, []),
+    recordStart: (r) => storeCall('input runs: recordStart', () => {
+      const db = writer();
+      if (db !== null) db.query(`INSERT OR REPLACE INTO input_runs (run, workflow, inputs, at, outcome, result) VALUES (?, ?, ?, ?, 'running', NULL)`).run(r.run, r.workflow, r.inputs, Date.now() / 1000);
+    }),
+    recordEnd: (r) => storeCall('input runs: recordEnd', () => {
+      const db = writer();
+      if (db !== null) db.query('UPDATE input_runs SET outcome = ?, result = ? WHERE run = ?').run(r.outcome, r.result, r.run);
+    }),
+    lastSuccess: (workflow) => storeCall('input runs: lastSuccess', () =>
+      read((db) => db.query(`SELECT workflow, inputs, run, at, outcome, result FROM input_runs WHERE workflow = ? AND outcome = 'success' ORDER BY at DESC LIMIT 1`).get(workflow) as InputRun | null, null)),
+    runsSince: (since) => storeCall('input runs: runsSince', () =>
+      read((db) => db.query('SELECT workflow, inputs, run, at, outcome, result FROM input_runs WHERE at >= ? ORDER BY at').all(since) as ReadonlyArray<InputRun>, [])),
   };
 
   return { stepRecords, tasks, inputs };

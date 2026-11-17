@@ -15,20 +15,29 @@ items. The platform does the rest the same way for every workflow:
   with no success) and the waits are the platform's.
 - **Waiting is event-driven.** A Pick with nothing to claim waits for an event that can change that (a note, a new item,
   a run ending, a budget change) and never polls.
-- **Two limits per workflow.** A workflow with an agent step and a list of work keeps its run limit's number of runs going,
-  and at most its agents' limit of them are in an agent step at once: a run at an agent step with every agent in use waits
-  for one, its record saying so. Nothing else decides how many run.
+- **Two limits per workflow.** A workflow with an agent step and a list of work keeps its run limit's number of runs going
+  (with none set, its agents' limit), and at most its agents' limit of them are in an agent step at once: a run at an agent
+  step with no agent free waits there, its task kept and its record saying so, until a limit is set. At 0 agents nothing
+  gets past a first agent step. Setting either limit or a pause (`runPlanChanged`) has the run planner plan again at once.
+  Nothing else decides how many run, and a page can set both (`WorkflowsDashboard`'s `setLimit`).
 - **Runs only when their inputs change.** A workflow declares what it runs on (`inputs`); its trigger starts a run only
   when their fingerprint differs from its last successful run's, whose result stands meanwhile. A timer is only the fallback
-  that checks.
+  that checks. A workflow with a list of work can declare what each task runs on (`taskInputs`): each outcome records the
+  task's fingerprint as its run left it, and a task whose inputs and notes have not changed since waits for them to.
 - **A reason with every outcome.** Each step record says why it ended as it did; the dashboard counts endings per step,
   where runs stopped and why, what each workflow yields per run, per million tokens and per compile against the window
   before, and what a run costs, its child processes included.
 - **A declared step graph.** Each workflow names which step can follow which and when; a run that takes another edge fails
   in tests.
-- **One CPU limit.** The project runs it (`CpuLimit`); the platform shows where the project stands against it.
-- **Storage is behind interfaces.** Step records, tasks, budgets and the engine's own records each have an interface and a
-  SQLite implementation, so another database can stand behind any of them.
+- **One CPU limit.** Every heavy process of the project holds a slot of one pool from before it starts until it exits, and
+  running work is paused while what the project uses is over the limit (`makeCpuLimiter`). The project says only what it
+  alone knows: where its pool lives, which commands are light, which processes are its own. The dashboard shows where the
+  project stands against it.
+- **Storage is behind interfaces, in one database.** Step records, tasks, input runs, both limits and the engine's own
+  records each have an interface and a SQLite implementation. Every call is an effect that fails with `StorageError`, so
+  another database (Convex) can stand behind any of them; a step whose record cannot be written goes on and says so. The
+  platform's tables live in the project's own database, beside the schema the project declares (`STORAGE.md`); a held
+  lock is tried again while yielding, never waited on inside SQLite.
 
 It runs today inside the aoe2-in-browser decompilation service, its first project
 (`aoe2-in-browser/decomp-service/src/workflows/platform.ts`).
@@ -84,13 +93,15 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | Module | What it does | Takes | Gives |
 |---|---|---|---|
 | `project.ts` | What a project tells the platform about itself | n/a | `WorkflowProject`, `ProcessIdentity`, `UsageSink`, `TextStore`, `ProjectTree` |
+| `storage/storage-error.ts` | What every store call fails with, and a synchronous store's calls as effects | a store's calls | `StorageError`, `storeCall`, `storeCalls` |
 | `storage/step-records.ts` | The step records' interface: one record per step run, and every read of them | n/a | `StepRecords`, its row types, `noSpend`, `StepScope` |
 | `storage/task-store.ts` | The task store's interface: tasks, their append-only notes, their listing | n/a | `TaskStore`, `TaskNote`, `TaskRef`, `Listed` |
 | `storage/engine-records.ts` | Which runs the engine has not finished, from its `cluster_*` tables | the engine's file | `EngineRecords`, `sqliteEngineRecords`, `ensureEngineIndexes` |
-| `storage/budgets.ts` | Each workflow's two limits: agents and runs | the file with `workflow_budgets` | `LimitStore`, `runLimit`, the limit SQL |
+| `storage/budgets.ts` | Each workflow's two limits: runs going and agents in an agent step | the file with `workflow_budgets` | `LimitStore`, `runLimit`, the limit SQL |
 | `storage/input-records.ts` | What each run ran on and how it ended; the check of re-runs on unchanged inputs | runs a trigger started | `InputRecords`, `rerunsOnUnchangedInputs` |
 | `reasons.ts` | Why a step ended as it did, in a line, read from its result | a step's result | `standardReason`, `oneLine` |
-| `storage/sqlite-store.ts` | Step records and tasks in one SQLite file | its file, the project's processes | `sqliteStore`, `applyStepRecordsSchema` |
+| `storage/sqlite-store.ts` | Step records, tasks and input runs in the project's database | its file, the project's processes, the file they moved from | `sqliteStore`, `applyStepRecordsSchema` |
+| `storage/move-store.ts` | The live move of the step records and tasks from a file of their own into the project's database | both files | `moveRecordsInto`, `catchUpMove` |
 | `pick-wakes.ts` | What wakes a waiting Pick, and a minute's count of wakes by source | n/a | `PickWakes` |
 | `step-meter.ts` | Measures what a step uses: CPU, memory, compiles, files | process usage, files written | `StepMeter` |
 | `step-usage.ts` | Which step a piece of code works for, so its processes' usage reaches it | the step-record variable | `CurrentStepUsage` |
@@ -100,6 +111,8 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `keep-running.ts` | The trigger's plan: how many runs of each budgeted workflow to start | declarations, budgets, pauses, runs going | `planRunStarts`, `oneTurnAtATime` |
 | `budget-states.ts` | Each budget against the runs it has, for a page | budgets, runs | `workflowBudgetStates` |
 | `failure.ts` | A failure as one line of text | any failure | `describeFailure`, `startAndEnd` |
+| `cpu-limit/use.ts` | The CPU limit's arithmetic: room to start, what project work uses, what to pause | `ps` output, the pool's counts | `roomInThreads`, `readUse`, `pauseOrResume` |
+| `cpu-limit/limiter.ts` | The CPU limit: the slot pool, the line, readings of use, holding work to the limit, the one way to start a process | the project's facts (`CpuLimiterFacts`) | `makeCpuLimiter`, `CpuLimiter` |
 | `graph.ts` | A workflow's declared step graph and the check of a move against it; no dependencies, so a page can import it | declared edges, a run's last step | `StepEdge`, `edgeDeclared`, `RUN_STARTS`, `RUN_ENDS` |
 | `views/runs-now.ts` | Where each unfinished run is now: the step it is in or waits after, and what a waiting step waits on | unfinished runs, their newest step records, the phase order | `runsNow`, `PhaseRunsNow` |
 | `views/step-funnel.ts` | For each step, the window's runs that reached it, stopped or finished there, and why most stopped | the window's step records and item outcomes | `stepFunnel` |
@@ -112,24 +125,30 @@ importing anything but React, its own folder, `graph.ts` and other modules' type
 
 ## Limits
 
-- The store interfaces are synchronous, because the SQLite store is. A store on a remote database (Convex) makes them
-  effects; that change is open.
+- The CPU limit's pool (`cpu-limit/limiter.ts`) is not behind a store interface: it is this machine's, read every 250 ms,
+  and opened by a project's setup before anything is installed, `effect` included.
+- A project still writes each workflow's limits with its own statements (`storage/budgets.ts`) and keeps its pauses itself,
+  and the engine's own writes are effect/cluster's `MessageStorage`: a store elsewhere needs its own of each.
 - Some stored names keep the first project's words: the per-item part table is `step_functions`, and a step with per-item
   parts has scope `'functions'`.
-- Wakes reach only the Picks of the process that raised them. A budget changed from another process wakes nothing until
-  that process's next event.
+- Wakes reach only the Picks of the process that raised them, and another process's only through the project's relay
+  (`relayTo`, then `wake` there).
+- A task's inputs changed by anything but a note, a listing or one of its workflow's runs ending (another workflow's write,
+  say) wake no waiting Pick: the next of those events reads them.
+- A run waiting at an agent step keeps its task for as long as it waits; a lease the project keeps on the item itself can
+  run out meanwhile.
 - The scheduler's job ledger (which job turn is due) is still the first project's own.
 
 ## The dashboard
 
-A project serves `{ view, runsNow }` as JSON (`platform.view(...)`, stored on a schedule since it reads a day of records,
+A project serves `{ view, runsNow, cpu, limitsNow }` as JSON (`platform.view(...)`, stored on a schedule since it reads a day of records,
 and `runsNow` read at each request) and renders `WorkflowsDashboard` on a page of its own, which brings React:
 
 ```tsx
 import { usePolledJson, WorkflowsDashboard, type WorkflowsPageData } from '@jive-sh/workflow-platform/dashboard';
 
 const { data, error } = usePolledJson<WorkflowsPageData>('/api/platform/workflows', 10_000);
-<WorkflowsDashboard data={data} error={error} sourceHref={(s) => `/source?path=${s.path}#L${s.line}`} panels={<MyPanels />} />
+<WorkflowsDashboard data={data} error={error} sourceHref={(s) => `/source?path=${s.path}#L${s.line}`} panels={<MyPanels />} setLimit={storeLimit} />
 ```
 
 The dashboard has no React of its own: in a Next.js page, link this package into the app's `node_modules`, add it to

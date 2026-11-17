@@ -21,7 +21,17 @@ export interface WorkflowsPageData {
   readonly runsNow: ReadonlyArray<PhaseRunsNow>;
   /** The one CPU limit and the newest reading of what the project used (`CpuLimit`). */
   readonly cpu: { readonly limit: number; readonly use: { readonly at: number; readonly cores: number; readonly held: number; readonly waiting: number } | null };
+  /** Every limited workflow's two limits now, read at the request (`platform.limitsNow`): what the limit controls show. */
+  readonly limitsNow: Readonly<Record<string, WorkflowLimits>>;
 }
+
+type WorkflowLimits = NonNullable<WorkflowView['limits']>;
+
+/** Which of a workflow's two limits a control sets. */
+export type LimitName = 'runs' | 'agents';
+
+/** Stores one of a workflow's limits: a whole number, or none for the run limit's default (its agents' limit). The project's own route. */
+export type SetLimit = (r: { readonly workflow: string; readonly limit: LimitName; readonly value: number | null }) => Promise<void>;
 
 /** Where the project stands against its one CPU limit, in words. */
 const cpuLine = (cpu: WorkflowsPageData['cpu'], now: number): string =>
@@ -43,6 +53,8 @@ export interface WorkflowsDashboardProps {
   readonly phaseLabel?: (phase: string) => string;
   /** The project's figures for one phase, on its heading line. */
   readonly phaseSummary?: (phase: string) => ReactNode;
+  /** How the page sets a limit; with none the limits show without controls. */
+  readonly setLimit?: SetLimit;
 }
 
 /** Polls a JSON route one request at a time, the next asked for when this one has answered. */
@@ -213,7 +225,42 @@ const queueLine = (w: WorkflowView): string => {
   return Object.entries(w.queue).filter(([, n]) => n > 0).map(([bucket, n]) => `${n.toLocaleString('en-US')} ${bucket}`).join(' · ');
 };
 
-function WorkflowRow({ workflow, runs, now, sourceHref }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number; readonly sourceHref: (s: SourceLink) => string }) {
+/** What each limit sets, said on its control. */
+const LIMIT_WORDS: Readonly<Record<LimitName, { readonly unit: (n: number) => string; readonly says: string }>> = {
+  runs: { unit: (n) => `run${n === 1 ? '' : 's'}`, says: 'Run limit: how many runs of it are kept going at once. With none set it is its agents\' limit.' },
+  agents: { unit: (n) => `agent${n === 1 ? '' : 's'}`, says: 'Agents\' limit: how many of its runs may be in an agent step at once. A run at an agent step with none free waits there; at 0 none goes past its first agent step.' },
+};
+
+/**
+ * ONE LIMIT AND ITS BUTTONS. A click shows at once, as asked, until the page's next reading says the same; a failed one says
+ * why. A run limit set can go back to its default.
+ */
+function LimitControl({ workflow, limit, value, isDefault, setLimit }: { readonly workflow: string; readonly limit: LimitName; readonly value: number; readonly isDefault: boolean; readonly setLimit: SetLimit | undefined }) {
+  const [asked, setAsked] = useState<{ readonly value: number | null } | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  useEffect(() => {
+    if (asked !== null && (asked.value === null ? isDefault : asked.value === value && !isDefault)) setAsked(null);
+  }, [asked, value, isDefault]);
+  const words = LIMIT_WORDS[limit];
+  const shown = asked === null || asked.value === null ? value : asked.value;
+  const set = (next: number | null) => {
+    if (setLimit === undefined) return;
+    setAsked({ value: next });
+    setFailed(null);
+    setLimit({ workflow, limit, value: next }).catch((e: unknown) => { setAsked(null); setFailed(e instanceof Error ? e.message : String(e)); });
+  };
+  return (
+    <span className="wp-limit" title={words.says} onClick={(e) => e.preventDefault()}>
+      {setLimit === undefined ? null : <button type="button" aria-label={`Lower the ${limit === 'runs' ? 'run limit' : 'agents\' limit'} of ${workflow}`} disabled={shown === 0} onClick={() => set(shown - 1)}>−</button>}
+      <span className="wp-mut">{shown} {words.unit(shown)}{limit === 'runs' && isDefault && asked === null ? ' (default)' : ''}</span>
+      {setLimit === undefined ? null : <button type="button" aria-label={`Raise the ${limit === 'runs' ? 'run limit' : 'agents\' limit'} of ${workflow}`} onClick={() => set(shown + 1)}>+</button>}
+      {setLimit === undefined || limit !== 'runs' || isDefault ? null : <button type="button" aria-label={`Put the run limit of ${workflow} back to its default`} onClick={() => set(null)}>default</button>}
+      {failed === null ? null : <span className="wp-bad">not saved: {failed}</span>}
+    </span>
+  );
+}
+
+function WorkflowRow({ workflow, runs, now, sourceHref, limits, setLimit }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number; readonly sourceHref: (s: SourceLink) => string; readonly limits: WorkflowLimits | null; readonly setLimit: SetLimit | undefined }) {
   const going = runs?.runs ?? 0;
   return (
     <details className="wp-workflow">
@@ -221,10 +268,11 @@ function WorkflowRow({ workflow, runs, now, sourceHref }: { readonly workflow: W
         <a href={sourceHref(workflow.source)} title={workflow.description} onClick={(e) => e.stopPropagation()}>{workflow.name}</a>
         {workflow.usesAgents ? <span className="wp-count" title="Runs on an agent now">{runs?.onAgents ?? 0} on agents</span> : null}
         <span className="wp-mut">{going === 0 ? 'no run going' : `${going} run${going === 1 ? '' : 's'} going`}</span>
-        {workflow.limits === null ? null : (
-          <span className="wp-mut" title={`At most ${workflow.limits.runs} runs going${workflow.limits.runsSet ? '' : ' (the default)'}, and at most ${workflow.limits.agents} of them in an agent step at once`}>
-            limits: {workflow.limits.runs} run{workflow.limits.runs === 1 ? '' : 's'}{workflow.limits.runsSet ? '' : ' (default)'}, {workflow.limits.agents} agent{workflow.limits.agents === 1 ? '' : 's'}
-          </span>
+        {limits === null ? null : (
+          <>
+            <LimitControl workflow={workflow.name} limit="runs" value={limits.runs} isDefault={!limits.runsSet} setLimit={setLimit} />
+            <LimitControl workflow={workflow.name} limit="agents" value={limits.agents} isDefault={false} setLimit={setLimit} />
+          </>
         )}
         {workflow.paused === null ? null : <span className="wp-bad" title={workflow.paused}>paused</span>}
         {workflow.queue === null ? null : <span className="wp-mut" title={`Its ${workflow.item ?? 'item'}s by bucket`}>{queueLine(workflow)}</span>}
@@ -240,7 +288,7 @@ function WorkflowRow({ workflow, runs, now, sourceHref }: { readonly workflow: W
   );
 }
 
-export function WorkflowsDashboard({ data, error, sourceHref, header, panels, phaseLabel, phaseSummary }: WorkflowsDashboardProps) {
+export function WorkflowsDashboard({ data, error, sourceHref, header, panels, phaseLabel, phaseSummary, setLimit }: WorkflowsDashboardProps) {
   const now = Date.now() / 1000;
   return (
     <div className="wp-page">
@@ -260,7 +308,7 @@ export function WorkflowsDashboard({ data, error, sourceHref, header, panels, ph
               {phaseSummary === undefined ? null : <span className="wp-mut"> · {phaseSummary(g.phase)}</span>}
             </h2>
             {g.workflows.map((w) => (
-              <WorkflowRow key={w.name} workflow={w} runs={phaseRuns?.workflows.find((r) => r.workflow === w.name)} now={now} sourceHref={sourceHref} />
+              <WorkflowRow key={w.name} workflow={w} runs={phaseRuns?.workflows.find((r) => r.workflow === w.name)} now={now} sourceHref={sourceHref} limits={data.limitsNow[w.name] ?? w.limits} setLimit={setLimit} />
             ))}
           </section>
         );

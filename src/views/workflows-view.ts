@@ -10,6 +10,8 @@ import type { SourceRef, StepDeclaration, WorkflowDeclaration } from '../steps';
 export interface SourceLink extends SourceRef {
   readonly line: number | null;
 }
+import { Effect } from 'effect';
+import type { StorageError } from '../storage/storage-error';
 import type { EngineRecords } from '../storage/engine-records';
 import type { FunnelStepRecord, RunCost, RunOutcomeRow, StepRecords, StepRunRow } from '../storage/step-records';
 import { bucketCounts, type Bucket, type Tasks } from '../tasks';
@@ -198,19 +200,21 @@ export const buildWorkflowsView = (input: {
   readonly locate: (source: SourceRef) => number | null;
   readonly limitsOf: (workflow: string) => WorkflowView['limits'];
   readonly pausedOf: (workflow: string) => string | null;
-}): WorkflowsView => {
+}): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
   const since = input.now - input.hours * 3600;
   const before = since - input.hours * 3600;
-  const rows = input.records.stepRunsSince(since);
+  const rows = yield* input.records.stepRunsSince(since);
   // The window before, for the trend: its records are those since its start, less the window's own.
-  const rowsBoth = input.records.stepRunsSince(before);
-  const funnelRecords = input.records.funnelRecordsSince(since);
-  const funnelBoth = input.records.funnelRecordsSince(before);
-  const finishedNow = input.records.runOutcomesSince(since);
-  const runCosts = input.records.runCostsSince(since);
-  const finishedBoth = input.records.runOutcomesSince(before);
-  const moves = input.records.stepEdgesSince(since);
-  const going = new Set(input.engine.unfinishedRuns().map((u) => u.run));
+  const rowsBoth = yield* input.records.stepRunsSince(before);
+  const funnelRecords = yield* input.records.funnelRecordsSince(since);
+  const funnelBoth = yield* input.records.funnelRecordsSince(before);
+  const finishedNow = yield* input.records.runOutcomesSince(since);
+  const runCosts = yield* input.records.runCostsSince(since);
+  const finishedBoth = yield* input.records.runOutcomesSince(before);
+  const moves = yield* input.records.stepEdgesSince(since);
+  const going = new Set((yield* input.engine.unfinishedRuns()).map((u) => u.run));
+  const queues = new Map(yield* Effect.forEach(input.declared.filter((d) => d.item !== null), (d) =>
+    Effect.map(input.tasks.taskSummaries({ workflow: d.name }), (tasks) => [d.name, bucketCounts(tasks)] as const)));
   const graphs = new Map(workflowGraphs({ declared: input.declared, taken: moves.edges, lasts: moves.lasts, going }).map((g) => [g.workflow, g]));
 
   const link = (s: SourceRef): SourceLink => ({ ...s, line: input.locate(s) });
@@ -252,7 +256,7 @@ export const buildWorkflowsView = (input: {
       paused: input.pausedOf(d.name),
       total: steps.reduce((t, s) => (s.cost === null ? t : addCosts(t, s.cost)), NO_COST),
       graph: graphs.get(d.name)!,
-      queue: d.item === null ? null : bucketCounts(input.tasks.taskSummaries({ workflow: d.name })),
+      queue: queues.get(d.name) ?? null,
     };
   };
 
@@ -261,4 +265,4 @@ export const buildWorkflowsView = (input: {
     at: input.now, hours: input.hours, since,
     groups: phases.map((phase) => ({ phase, workflows: input.declared.filter((d) => d.phase === phase).map(workflowView) })).filter((g) => g.workflows.length > 0),
   };
-};
+});

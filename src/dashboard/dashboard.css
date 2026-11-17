@@ -16,3 +16,6 @@
 .wp-table th { color: var(--wp-dim); font-weight: normal; text-align: left; padding: 2px 8px 2px 0; border-bottom: 1px solid var(--wp-line); }
 .wp-table td { padding: 2px 8px 2px 0; vertical-align: top; }
 .wp-total td { border-top: 1px solid var(--wp-line); }
+.wp-limit { display: inline-flex; gap: 4px; align-items: baseline; }
+.wp-limit button { background: none; color: var(--wp-fg); border: 1px solid var(--wp-line); border-radius: 3px; padding: 0 6px; cursor: pointer; font: inherit; }
+.wp-limit button:disabled { color: var(--wp-dim); cursor: default; }

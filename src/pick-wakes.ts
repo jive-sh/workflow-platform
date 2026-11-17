@@ -1,7 +1,8 @@
 /**
  * WHAT WAKES A PICK THAT FOUND NOTHING IT CAN CLAIM (`steps.ts` `untilPicked`), never a timer. A wake is any event that can
  * change what a Pick can claim: a note on one of its workflow's tasks (new input, a reopen, a release, a hold, an outcome:
- * `tasks.ts`), an item new to its list (`recordListing`), its budget set, or one of its runs ending, which lets that run's
+ * `tasks.ts`), an item new to its list (`recordListing`), its limits or pause set (which also has the run planner plan
+ * again: `runPlanChanged`), or one of its runs ending, which lets that run's
  * claim go. A claim held outside its workflow's runs ending, or a lease running out, wakes nothing: the next of these events
  * re-checks it. Before 2026-11-11 a Pick with nothing picked again each minute, and at budget 0 it ended its run at once:
  * the first project's main workflow then ran Pick and Finish about once a second, 17,844 times in 6 hours.
@@ -24,6 +25,8 @@ interface Waiter {
 export interface Wake {
   readonly workflow: string | null;
   readonly source: string;
+  /** It changed how many runs the planner keeps (`runPlanChanged`). */
+  readonly runPlan?: true;
 }
 
 export interface PickWakes {
@@ -33,6 +36,13 @@ export interface PickWakes {
   readonly wakePicksOf: (workflow: string, source: string) => void;
   /** Something every workflow's Picks can claim may have changed (every budget was set). */
   readonly wakeEveryPick: (source: string) => void;
+  /**
+   * A workflow's limits or its pause were set (every workflow's, when `workflow` is none): its Picks are woken, and the run
+   * planner (`keep-running.ts`), told through `onRunPlanChanged` in the process it runs in, plans its runs again at once.
+   */
+  readonly runPlanChanged: (r: { readonly workflow: string | null; readonly source: string }) => void;
+  /** Calls `listener` on each `runPlanChanged` that reaches this process, raised here or relayed. */
+  readonly onRunPlanChanged: (listener: (workflow: string | null) => void) => void;
   /** Waits until a wake reaches this workflow after `after` wakes; at once when one already has. */
   readonly untilPickWoken: (r: { readonly workflow: string; readonly after: number }) => Effect.Effect<void>;
   /** A waiting Pick picked again after a wake: `ms` is how long that pick took. */
@@ -91,9 +101,11 @@ export const makePickWakes = (): PickWakes => {
   };
 
   let relay: ((wake: Wake) => void) | null = null;
+  const runPlanListeners = new Set<(workflow: string | null) => void>();
   let released = false;
 
   const wakeHere = (w: Wake): void => {
+    if (w.runPlan === true) for (const listener of runPlanListeners) queueMicrotask(() => listener(w.workflow));
     if (w.workflow === null) {
       wakesOfEvery += 1;
       countWake('every workflow', w.source);
@@ -115,6 +127,10 @@ export const makePickWakes = (): PickWakes => {
     pickWakesSoFar,
     wakePicksOf: (workflow, source) => raise({ workflow, source }),
     wakeEveryPick: (source) => raise({ workflow: null, source }),
+    runPlanChanged: ({ workflow, source }) => raise({ workflow, source, runPlan: true }),
+    onRunPlanChanged: (listener) => {
+      runPlanListeners.add(listener);
+    },
     relayTo: (send) => {
       relay = send;
     },

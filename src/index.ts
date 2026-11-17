@@ -5,16 +5,18 @@
  * records live (`storage/`). The platform gives it the one way to define workflows and steps, the task queue, waiting
  * Picks and the trigger's plan.
  */
+import { Effect } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { StorageError } from './storage/storage-error';
 import type { WorkflowProject } from './project';
 import { makePickWakes } from './pick-wakes';
 import { makeStepFiles } from './step-files';
 import { makeStepUsage } from './step-usage';
-import { keptRunningByItsBudget, makeSteps, runsKept } from './steps';
+import { keptRunningByItsBudget, makeSteps } from './steps';
 import { makeTasks, type TaskRules } from './tasks';
-import { buildWorkflowsView, type WorkflowsView } from './views/workflows-view';
-import { sqliteBudgets, type LimitStore } from './storage/budgets';
+import { buildWorkflowsView, type WorkflowsView, type WorkflowView } from './views/workflows-view';
+import { runLimit, sqliteBudgets, type LimitStore } from './storage/budgets';
 import { sqliteEngineRecords, type EngineRecords } from './storage/engine-records';
 import { sqliteStore } from './storage/sqlite-store';
 import type { StepRecords } from './storage/step-records';
@@ -30,11 +32,15 @@ export * from './step-files';
 export * from './step-meter';
 export * from './steps';
 export * from './tasks';
+export * from './cpu-limit/use';
+export * from './cpu-limit/limiter';
 export * from './storage/budgets';
 export * from './storage/engine-records';
 export * from './storage/sqlite-store';
 export * from './storage/step-records';
 export * from './storage/input-records';
+export * from './storage/storage-error';
+export * from './storage/move-store';
 export * from './graph';
 export * from './reasons';
 export * from './views/runs-now';
@@ -52,14 +58,22 @@ export interface WorkflowStorage {
   readonly budgets: LimitStore;
 }
 
-/** The storage as SQLite files: step records and tasks in one, the engine's own, and the file holding the budgets. */
+/**
+ * The storage as SQLite files: the platform's one database (step records, tasks, input runs, the limits, and the schema the
+ * project declares beside them), and the engine's own (`STORAGE.md` says why the engine keeps a file of its own). A test
+ * may name other files for each.
+ */
 export const sqliteStorage = (options: {
   readonly stepRecordsFile: () => string | null;
   readonly engineFile: () => string;
   readonly budgetsFile: () => string;
   readonly processes: WorkflowProject['processes'];
+  /** The file the step records had of their own, read until they have moved (`storage/move-store.ts`). */
+  readonly movedFrom?: () => string | null;
+  /** Whether the store makes a missing file; the project's boot makes its own database (`sqliteStore` `creates`). */
+  readonly creates?: (file: string) => boolean;
 }): WorkflowStorage => {
-  const store = sqliteStore({ file: options.stepRecordsFile, processes: options.processes });
+  const store = sqliteStore({ file: options.stepRecordsFile, processes: options.processes, ...(options.movedFrom === undefined ? {} : { movedFrom: options.movedFrom }), ...(options.creates === undefined ? {} : { creates: options.creates }) });
   return {
     stepRecords: store.stepRecords,
     tasks: store.tasks,
@@ -81,7 +95,7 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
   const { project, storage } = input;
   const wakes = makePickWakes();
   const stepFiles = makeStepFiles({ tree: project.tree, runLightNow: project.runLightNow });
-  const stepUsage = makeStepUsage({ variable: project.stepRecordVariable, addStepCompile: storage.stepRecords.addStepCompile });
+  const stepUsage = makeStepUsage({ variable: project.stepRecordVariable, addStepCompile: (record) => { Effect.runFork(Effect.catchTag(storage.stepRecords.addStepCompile(record), 'StorageError', (e) => Effect.logError(`[step-runs] a compile of step record ${record}: ${e.reason}`))); } });
   const tasks = makeTasks({ store: storage.tasks, engine: storage.engine, stepRecords: storage.stepRecords, wakes, texts: project.texts, rules: input.rules });
   const steps = makeSteps<Phase, R>({
     sourceRoot: project.sourceRoot, stepRecords: storage.stepRecords, engine: storage.engine, tasks, wakes, budgets: storage.budgets, stepFiles,
@@ -91,9 +105,23 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
    * Every workflow as a dashboard shows it, over the `hours` before `now` (`views/workflows-view.ts`). `phases` is the order the
    * project's page shows them in; `pausedOf`, why a workflow is paused, none while it is not.
    */
-  const view = (r: { readonly now: number; readonly hours: number; readonly phases: ReadonlyArray<string>; readonly pausedOf: (workflow: string) => string | null }): WorkflowsView => {
+  /** A workflow's two limits now, as stored: none for one no limit rules (no agent step, or no list of work). */
+  const limitsOf = (name: string): Effect.Effect<WorkflowView['limits'], StorageError> => {
+    const d = steps.declaredWorkflows().find((w) => w.name === name);
+    if (d === undefined || !keptRunningByItsBudget(d)) return Effect.succeed(null);
+    return Effect.map(storage.budgets.limitsOf(name), (limits) => (limits === null ? null : { agents: limits.agents, runs: runLimit(limits), runsSet: limits.runs !== null }));
+  };
+
+  /** Every limited workflow's two limits now, by name: what a page's controls show, read at each request. */
+  const limitsNow = (): Effect.Effect<Readonly<Record<string, NonNullable<WorkflowView['limits']>>>, StorageError> =>
+    Effect.map(
+      Effect.forEach(steps.declaredWorkflows(), (d) => Effect.map(limitsOf(d.name), (limits) => ({ name: d.name, limits }))),
+      (all) => Object.fromEntries(all.flatMap((w) => (w.limits === null ? [] : [[w.name, w.limits] as const]))),
+    );
+
+  const view = (r: { readonly now: number; readonly hours: number; readonly phases: ReadonlyArray<string>; readonly pausedOf: (workflow: string) => string | null }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
+    const limits = yield* limitsNow();
     const declared = steps.declaredWorkflows();
-    const budgeted = new Map(declared.filter(keptRunningByItsBudget).map((d) => [d.name, d]));
     // Each file read once for the whole view.
     const texts = new Map<string, string | null>();
     const textOf = (file: string): string | null => {
@@ -102,7 +130,7 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
       }
       return texts.get(file) ?? null;
     };
-    return buildWorkflowsView({
+    return yield* buildWorkflowsView({
       declared, phases: r.phases, now: r.now, hours: r.hours,
       records: storage.stepRecords, engine: storage.engine, tasks,
       locate: (s) => {
@@ -110,15 +138,11 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
         const at = text === null ? -1 : text.indexOf(s.anchor);
         return text === null || at < 0 ? null : text.slice(0, at).split('\n').length;
       },
-      limitsOf: (name) => {
-        const d = budgeted.get(name);
-        const limits = d === undefined ? null : storage.budgets.limitsOf(name);
-        return d === undefined || limits === null ? null : { agents: limits.agents, runs: runsKept({ declaration: d, limits }), runsSet: limits.runs !== null };
-      },
+      limitsOf: (name) => limits[name] ?? null,
       pausedOf: r.pausedOf,
     });
-  };
-  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view };
+  });
+  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, limitsNow };
 };
 
 export type WorkflowPlatform<Phase extends string, R> = ReturnType<typeof createWorkflowPlatform<Phase, R>>;

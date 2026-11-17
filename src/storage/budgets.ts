@@ -1,16 +1,21 @@
 /**
  * EACH WORKFLOW'S TWO LIMITS, for a workflow with an agent step and a list of work (`steps.ts` `keptRunningByItsBudget`):
  *
- *   agents  how many of its runs may be in an agent step at once: its budget, as its owner sets it. 0 is his decision and
- *           no fault: a run then does its no-agent work and stands down before any agent step.
- *   runs    how many runs it keeps going. None stored means the default: the agents' limit, or one for a workflow whose
- *           Pick takes its queue's head, which then tests new input with no agent at budget 0.
+ *   runs    how many runs it keeps going, and nothing else does. None stored means the default: its agents' limit.
+ *   agents  how many of its runs may be in an agent step at once: its budget, as its owner sets it. A run at an agent step
+ *           with none free waits there for one (`steps.ts` `agentSlot`), its task kept and no CPU used, until a limit is set.
+ *           0 is the owner's decision and no fault: nothing gets past a first agent step.
  *
- * One number did both until 2026-11-12, when its owner approved separating them. `LimitStore` is what the platform reads;
+ * Alex, 2026-11-14: "there was supposed to be a number of runs concurrently allowed setting per workflow and also a number
+ * of concurrent agents allowed per workflow setting". One number did both until 2026-11-12; until 2026-11-14 the default
+ * run limit was one at 0 agents for a workflow whose Pick takes its queue's head, which tested and gave back a task each run. `LimitStore` is what the platform reads;
  * `sqliteBudgets` reads the `workflow_budgets` table of the project's file, which the project writes through the
  * statements below.
  */
 import { Database } from 'bun:sqlite';
+import type { Effect } from 'effect';
+import fs from 'node:fs';
+import { storeCall, type StorageError } from './storage-error';
 
 export const WORKFLOW_BUDGETS_SQL = 'SELECT workflow, budget, runs, changed_at FROM workflow_budgets';
 export const WORKFLOW_BUDGET_SQL = 'SELECT budget, runs FROM workflow_budgets WHERE workflow = ?';
@@ -38,25 +43,26 @@ export interface WorkflowLimits {
 
 export interface LimitStore {
   /** A workflow's limits: 0 agents with none stored, and none where there is no store to read (a test). */
-  readonly limitsOf: (workflow: string) => WorkflowLimits | null;
+  readonly limitsOf: (workflow: string) => Effect.Effect<WorkflowLimits | null, StorageError>;
 }
 
-/** The run limit in force: the one stored, or the default. Pure. */
-export const runLimit = (input: { readonly limits: WorkflowLimits; readonly picksQueueHead: boolean }): number =>
-  input.limits.runs !== null ? input.limits.runs : input.picksQueueHead ? Math.max(input.limits.agents, 1) : input.limits.agents;
+/**
+ * HOW MANY RUNS OF A WORKFLOW ARE KEPT GOING: its run limit, or with none stored its agents' limit. The run limit alone says
+ * how many runs exist; the agents' limit alone says how many of them may be in an agent step (`steps.ts` `agentSlot`). Pure.
+ */
+export const runLimit = (limits: WorkflowLimits): number => (limits.runs !== null ? limits.runs : limits.agents);
 
 export const sqliteBudgets = (options: { readonly file: () => string }): LimitStore => ({
-  limitsOf: (workflow) => {
+  limitsOf: (workflow) => storeCall('limits: limitsOf', () => {
+    const file = options.file();
+    if (!fs.existsSync(file)) return null;
+    const db = new Database(file, { readonly: true });
     try {
-      const db = new Database(options.file(), { readonly: true });
-      try {
-        const row = db.query(WORKFLOW_BUDGET_SQL).get(workflow) as { budget: number; runs: number | null } | null;
-        return row === null ? { agents: 0, runs: null } : { agents: row.budget, runs: row.runs };
-      } finally {
-        db.close();
-      }
-    } catch {
-      return null;
+      if (db.query(`SELECT 1 FROM sqlite_master WHERE name = 'workflow_budgets'`).get() === null) return null;
+      const row = db.query(WORKFLOW_BUDGET_SQL).get(workflow) as { budget: number; runs: number | null } | null;
+      return row === null ? { agents: 0, runs: null } : { agents: row.budget, runs: row.runs };
+    } finally {
+      db.close();
     }
-  },
+  }),
 });

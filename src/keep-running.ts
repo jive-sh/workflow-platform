@@ -4,13 +4,13 @@
  * Alex, 2026-11-06: "We simply have desire concurrent run rate per phase", then "move the concurrent run controls on the
  * workflow level rather than on the phase level, then you can eliminate any logic that goes into decideing which workflows
  * get the available runs". A workflow with an agent step and a list of work (`keptRunningByItsBudget`) is kept running by
- * one trigger, with no code of its own: each turn it starts as many runs as the workflow's run limit keeps (`runsKept`) above
+ * one trigger, with no code of its own: each turn it starts as many runs as the workflow's run limit keeps (`runLimit`) above
  * the runs going, as soon as a run ends and otherwise on a fallback timer. There is no sharing between workflows, no order,
  * no cap per item and no check of usage: a run with nothing to pick waits for an item (`steps.ts` `untilPicked`), and the
  * stuck bucket and the queue's order keep a run off what it cannot finish. A pause holds one workflow.
  */
-import { keptRunningByItsBudget, runsKept, type WorkflowDeclaration } from './steps';
-import type { WorkflowLimits } from './storage/budgets';
+import { keptRunningByItsBudget, type WorkflowDeclaration } from './steps';
+import { runLimit, type WorkflowLimits } from './storage/budgets';
 
 /** With no run ending to wake it, how often the trigger looks. */
 export const KEEP_RUNNING_EVERY_SECONDS = 60;
@@ -24,15 +24,14 @@ export const budgetedWorkflows = <D extends Pick<WorkflowDeclaration<string, unk
   declared.filter(keptRunningByItsBudget);
 
 /**
- * How many runs of one workflow to start now: the runs its budget keeps above the runs going, and none while it is paused.
- * THE BUDGET LIMITS AGENT CALLS, NOT NO-AGENT WORK: a workflow whose Pick takes its queue's head keeps one run at budget 0,
- * waiting at Pick, so new input is tested at once. Pure.
+ * How many runs of one workflow to start now: the runs its run limit keeps above the runs going, and none while it is
+ * paused. Its agents' limit plays no part: at 0 agents its runs wait at their first agent step. Pure.
  */
 export const runsToStart = (w: { readonly kept: number; readonly running: number; readonly paused: boolean }): number =>
   w.paused ? 0 : Math.max(w.kept - w.running, 0);
 
 /** One turn's plan: for each budgeted workflow, the runs going and how many to start. Pure but for the reads it is given. */
-export const planRunStarts = <D extends Pick<WorkflowDeclaration<string, unknown>, 'name' | 'pending' | 'steps' | 'picksQueueHead'>>(input: {
+export const planRunStarts = <D extends Pick<WorkflowDeclaration<string, unknown>, 'name' | 'pending' | 'steps'>>(input: {
   readonly declared: ReadonlyArray<D>;
   readonly limitsOf: (workflow: string) => WorkflowLimits;
   readonly paused: (workflow: string) => boolean;
@@ -40,7 +39,7 @@ export const planRunStarts = <D extends Pick<WorkflowDeclaration<string, unknown
 }): ReadonlyArray<{ readonly declaration: D; readonly running: number; readonly start: number }> =>
   budgetedWorkflows(input.declared).map((d) => {
     const running = input.runningRuns(d.name);
-    return { declaration: d, running, start: runsToStart({ kept: runsKept({ declaration: d, limits: input.limitsOf(d.name) }), running, paused: input.paused(d.name) }) };
+    return { declaration: d, running, start: runsToStart({ kept: runLimit(input.limitsOf(d.name)), running, paused: input.paused(d.name) }) };
   });
 
 /**

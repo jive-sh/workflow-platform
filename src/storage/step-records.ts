@@ -3,11 +3,13 @@
  * when it started and ended, how it ended, what it spent and used, and, while an agent step runs, its heartbeat. Every
  * figure about a workflow's cost and progress is a query of these.
  *
- * An interface, so where the records live is the store's business: `sqlite-store.ts` keeps them in a SQLite file. Its
- * methods are synchronous because that store is; a store on a remote database would make them effects.
+ * An interface, so where the records live is the store's business: `sqlite-store.ts` keeps them in a SQLite file. Every
+ * method is an effect, so a store on a remote database answers the same calls.
  */
+import type { Effect } from 'effect';
 import { startAndEnd } from '../failure';
 import type { ProcessIdentity } from '../project';
+import type { StorageError } from './storage-error';
 
 /** What a step spent: input tokens by the kind the weekly limit weights differently, output tokens, compiles. */
 export interface StepSpend {
@@ -216,75 +218,75 @@ export interface LastStepNow {
 export interface StepRecords {
   // ------------------------------------------------------------------ written by the step definer
   /** Opens a step's record. It works on what `subject` names, else on what the run last worked on. Null where nothing is written. */
-  readonly openStepRun: (r: { readonly workflow: string; readonly run: string; readonly step: string; readonly call: number | null; readonly agent: boolean; readonly subject: string | null }) => number | null;
-  readonly beatStepRun: (id: number) => void;
+  readonly openStepRun: (r: { readonly workflow: string; readonly run: string; readonly step: string; readonly call: number | null; readonly agent: boolean; readonly subject: string | null }) => Effect.Effect<number | null, StorageError>;
+  readonly beatStepRun: (id: number) => Effect.Effect<void, StorageError>;
   /** What an agent step has spent so far, on its open record, as each usage arrives. */
-  readonly updateStepSpend: (r: { readonly id: number; readonly spend: StepSpend; readonly model: string | null }) => void;
-  readonly closeStepRun: (r: { readonly id: number; readonly outcome: StepOutcome; readonly reason: string | null; readonly error: string | null; readonly spend: StepSpend; readonly subject: string | null; readonly used: StepUsed; readonly scope: StepScope }) => void;
+  readonly updateStepSpend: (r: { readonly id: number; readonly spend: StepSpend; readonly model: string | null }) => Effect.Effect<void, StorageError>;
+  readonly closeStepRun: (r: { readonly id: number; readonly outcome: StepOutcome; readonly reason: string | null; readonly error: string | null; readonly spend: StepSpend; readonly subject: string | null; readonly used: StepUsed; readonly scope: StepScope }) => Effect.Effect<void, StorageError>;
   /** What an open step waits on now, or null once it no longer waits. */
-  readonly setStepWaiting: (r: { readonly id: number; readonly waiting: string | null }) => void;
+  readonly setStepWaiting: (r: { readonly id: number; readonly waiting: string | null }) => Effect.Effect<void, StorageError>;
   /** A pick that waited for work starts its record when it found some: the wait was not work on that item. */
-  readonly restartStepRun: (id: number) => void;
+  readonly restartStepRun: (id: number) => Effect.Effect<void, StorageError>;
   /** A compile a process of the step's own ran: that process cannot reach the step's meter. */
-  readonly addStepCompile: (id: number) => void;
+  readonly addStepCompile: (id: number) => Effect.Effect<void, StorageError>;
   /** Opens one item's part of a batch step. */
-  readonly openStepItem: (r: { readonly stepRun: number; readonly subject: string }) => number | null;
-  readonly closeStepItem: (r: { readonly id: number; readonly outcome: StepOutcome; readonly used: Pick<StepUsed, 'childCpuSeconds' | 'ownCpuSeconds' | 'peakMemoryMb' | 'compiles'> }) => void;
+  readonly openStepItem: (r: { readonly stepRun: number; readonly subject: string }) => Effect.Effect<number | null, StorageError>;
+  readonly closeStepItem: (r: { readonly id: number; readonly outcome: StepOutcome; readonly used: Pick<StepUsed, 'childCpuSeconds' | 'ownCpuSeconds' | 'peakMemoryMb' | 'compiles'> }) => Effect.Effect<void, StorageError>;
   /** The files an agent step changed (`step-files.ts`), on its one record. */
-  readonly recordStepFiles: (r: { readonly id: number; readonly files: string }) => void;
+  readonly recordStepFiles: (r: { readonly id: number; readonly files: string }) => Effect.Effect<void, StorageError>;
   /** A test said an item passes while the workflow's list still holds it: a fault in that test or that list. */
-  readonly recordClearedButListed: (r: { readonly workflow: string; readonly run: string; readonly item: string; readonly said: string }) => void;
+  readonly recordClearedButListed: (r: { readonly workflow: string; readonly run: string; readonly item: string; readonly said: string }) => Effect.Effect<void, StorageError>;
   /** Adds files written in each folder to the hour starting at `hour`. */
-  readonly recordUndeclaredWrites: (r: { readonly hour: number; readonly counts: ReadonlyMap<string, number> }) => void;
+  readonly recordUndeclaredWrites: (r: { readonly hour: number; readonly counts: ReadonlyMap<string, number> }) => Effect.Effect<void, StorageError>;
   /**
    * Closes every record left open by a process that has ended, `interrupted`, at its last heartbeat. A record from before
    * owners were kept is closed only if it was opened before `serviceStartedAt`. Returns how many it closed.
    */
-  readonly closeStepRunsLeftOpen: (serviceStartedAt: number) => number;
+  readonly closeStepRunsLeftOpen: (serviceStartedAt: number) => Effect.Effect<number, StorageError>;
 
   // ------------------------------------------------------------------ read
   /** The file record of a run's newest try at a step. */
-  readonly stepFilesOf: (r: { readonly run: string; readonly step: string }) => string | null;
+  readonly stepFilesOf: (r: { readonly run: string; readonly step: string }) => Effect.Effect<string | null, StorageError>;
   /** The step a run did last, and whether it failed; none before its first. A step a restart interrupted is not one. */
-  readonly lastStepOf: (run: string) => { readonly step: string; readonly failed: boolean; readonly owner: ProcessIdentity | null } | null;
+  readonly lastStepOf: (run: string) => Effect.Effect<{ readonly step: string; readonly failed: boolean; readonly owner: ProcessIdentity | null } | null, StorageError>;
   /** The runs of a workflow with an agent step's record open now: the agents it has in use. */
-  readonly runsInAgentStep: (workflow: string) => ReadonlyArray<string>;
+  readonly runsInAgentStep: (workflow: string) => Effect.Effect<ReadonlyArray<string>, StorageError>;
   /** The step a run is on now, and what it works on. */
-  readonly stepOfRun: (run: string) => { readonly step: string; readonly subject: string | null; readonly started: number } | null;
+  readonly stepOfRun: (run: string) => Effect.Effect<{ readonly step: string; readonly subject: string | null; readonly started: number } | null, StorageError>;
   /** The run's newest named item. */
-  readonly subjectOfRun: (run: string) => string | null;
-  readonly clearedButListedSince: (since: number) => ReadonlyArray<{ readonly workflow: string; readonly item: string; readonly said: string; readonly times: number }>;
+  readonly subjectOfRun: (run: string) => Effect.Effect<string | null, StorageError>;
+  readonly clearedButListedSince: (since: number) => Effect.Effect<ReadonlyArray<{ readonly workflow: string; readonly item: string; readonly said: string; readonly times: number }>, StorageError>;
   /** Each workflow's newest finished step. */
-  readonly newestStepOutcomes: () => ReadonlyMap<string, { readonly step: string; readonly outcome: string; readonly error: string | null }>;
+  readonly newestStepOutcomes: () => Effect.Effect<ReadonlyMap<string, { readonly step: string; readonly outcome: string; readonly error: string | null }>, StorageError>;
   /** The newest run of a workflow: when its last step ended, and whether it spent anything. */
-  readonly newestRun: (workflow: string) => { readonly endedAt: number; readonly spent: boolean } | null;
+  readonly newestRun: (workflow: string) => Effect.Effect<{ readonly endedAt: number; readonly spent: boolean } | null, StorageError>;
   /** A workflow's newest step activity (a start, heartbeat or end) and newest step end. */
-  readonly newestStepActivity: (workflow: string) => { readonly activeAt: number | null; readonly endedAt: number | null };
-  readonly stepRunsSince: (since: number) => ReadonlyArray<StepRunRow>;
+  readonly newestStepActivity: (workflow: string) => Effect.Effect<{ readonly activeAt: number | null; readonly endedAt: number | null }, StorageError>;
+  readonly stepRunsSince: (since: number) => Effect.Effect<ReadonlyArray<StepRunRow>, StorageError>;
   /** What each run that began since `since` cost, all its steps added up, its processes' CPU included. */
-  readonly runCostsSince: (since: number) => ReadonlyArray<RunCost>;
-  readonly agentModelsSince: (since: number) => ReadonlyArray<{ readonly model: string; readonly steps: number }>;
+  readonly runCostsSince: (since: number) => Effect.Effect<ReadonlyArray<RunCost>, StorageError>;
+  readonly agentModelsSince: (since: number) => Effect.Effect<ReadonlyArray<{ readonly model: string; readonly steps: number }>, StorageError>;
   /** When records begin; none before the first. */
-  readonly stepRunsBegin: () => number | null;
+  readonly stepRunsBegin: () => Effect.Effect<number | null, StorageError>;
   /** Every run with an agent step, all time: when it started and what its agent steps spent. */
-  readonly agentRunsEver: () => ReadonlyArray<{ readonly workflow: string; readonly run: string; readonly started: number; readonly fresh: number; readonly cacheWrite: number; readonly cacheRead: number; readonly output: number; readonly requests: number }>;
-  readonly runOutcomesSince: (since: number) => ReadonlyArray<RunOutcomeRow>;
-  readonly undeclaredWritesSince: (since: number) => ReadonlyArray<UndeclaredWrites>;
-  readonly itemCosts: (r: { readonly workflow: string; readonly step: string | null; readonly since: number; readonly rank?: ItemRank }) => ReadonlyArray<ItemCost>;
+  readonly agentRunsEver: () => Effect.Effect<ReadonlyArray<{ readonly workflow: string; readonly run: string; readonly started: number; readonly fresh: number; readonly cacheWrite: number; readonly cacheRead: number; readonly output: number; readonly requests: number }>, StorageError>;
+  readonly runOutcomesSince: (since: number) => Effect.Effect<ReadonlyArray<RunOutcomeRow>, StorageError>;
+  readonly undeclaredWritesSince: (since: number) => Effect.Effect<ReadonlyArray<UndeclaredWrites>, StorageError>;
+  readonly itemCosts: (r: { readonly workflow: string; readonly step: string | null; readonly since: number; readonly rank?: ItemRank }) => Effect.Effect<ReadonlyArray<ItemCost>, StorageError>;
   /** What a workflow's steps declared as shared cost since `since`: charged to no item. */
-  readonly sharedCosts: (r: { readonly workflow: string; readonly since: number }) => { readonly cpuSeconds: number; readonly seconds: number; readonly compiles: number };
-  readonly stepFileCountsSince: (since: number) => ReadonlyArray<StepFileCount>;
-  readonly itemHistory: (subject: string) => ReadonlyArray<ItemHistoryRow>;
+  readonly sharedCosts: (r: { readonly workflow: string; readonly since: number }) => Effect.Effect<{ readonly cpuSeconds: number; readonly seconds: number; readonly compiles: number }, StorageError>;
+  readonly stepFileCountsSince: (since: number) => Effect.Effect<ReadonlyArray<StepFileCount>, StorageError>;
+  readonly itemHistory: (subject: string) => Effect.Effect<ReadonlyArray<ItemHistoryRow>, StorageError>;
   /** Each piece of work's step, in order; null where it is not recorded. */
-  readonly stepsOfWork: (work: ReadonlyArray<{ readonly subject: string; readonly at: number; readonly stepRun: number | null }>) => ReadonlyArray<WorkStep | null>;
+  readonly stepsOfWork: (work: ReadonlyArray<{ readonly subject: string; readonly at: number; readonly stepRun: number | null }>) => Effect.Effect<ReadonlyArray<WorkStep | null>, StorageError>;
   /** When subjects begin. */
-  readonly subjectsBegin: () => number | null;
+  readonly subjectsBegin: () => Effect.Effect<number | null, StorageError>;
   /** The newest record of each run named. */
-  readonly newestStepRecords: (runs: ReadonlyArray<string>) => ReadonlyArray<NewestStepRecord>;
+  readonly newestStepRecords: (runs: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<NewestStepRecord>, StorageError>;
   /** Every record of every run whose first step started at or after `since`, and those runs' item outcomes. */
-  readonly funnelRecordsSince: (since: number) => { readonly records: ReadonlyArray<FunnelStepRecord>; readonly outcomes: ReadonlyArray<RunOutcomeRow> };
+  readonly funnelRecordsSince: (since: number) => Effect.Effect<{ readonly records: ReadonlyArray<FunnelStepRecord>; readonly outcomes: ReadonlyArray<RunOutcomeRow> }, StorageError>;
   /** Each item's newest successful call of these steps of a workflow, newest first. */
-  readonly newestCallsByItem: (r: { readonly workflow: string; readonly steps: ReadonlyArray<string> }) => ReadonlyArray<{ readonly subject: string; readonly run: string; readonly activity: string; readonly ended: number }>;
+  readonly newestCallsByItem: (r: { readonly workflow: string; readonly steps: ReadonlyArray<string> }) => Effect.Effect<ReadonlyArray<{ readonly subject: string; readonly run: string; readonly activity: string; readonly ended: number }>, StorageError>;
   /** Every step-to-step move in the window, by workflow, and each run's last step. Interrupted records are not moves. */
-  readonly stepEdgesSince: (since: number) => { readonly edges: ReadonlyArray<StepEdgeTaken>; readonly lasts: ReadonlyArray<LastStepNow> };
+  readonly stepEdgesSince: (since: number) => Effect.Effect<{ readonly edges: ReadonlyArray<StepEdgeTaken>; readonly lasts: ReadonlyArray<LastStepNow> }, StorageError>;
 }

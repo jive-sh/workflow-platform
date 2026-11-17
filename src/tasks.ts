@@ -13,20 +13,22 @@
  *   running  a run of its workflow is on it;
  *   done     its workflow's list no longer holds it and no reopen is open;
  *   waiting  its list names it as waiting on something, or it waits on another task not yet done (`reopen`);
- *   held     `hold` held it, or its text went back to an earlier one `HOLD_AFTER_RETURNS` times, since its last release;
+ *   held   `hold` held it, or its text went back to an earlier one `HOLD_AFTER_RETURNS` times, since its last release;
  *   stuck    run over `STUCK_AFTER_RUNS` times with no success since its last success, release or reopen;
- *   queued   the rest, picked in `queueRank`'s order: a task the project marks urgent first, then one reopened or given new
+ *   waiting  its last run, not a stand-down, left it with the inputs it has now (`TaskInputs`), and no note opened it since;
+ *   queued  the rest, picked in `queueRank`'s order: a task the project marks urgent first, then one reopened or given new
  *            input by another workflow or step, until a run has tried it with that input.
  *
  * NOTES ARE APPEND-ONLY. The engine appends every run's outcome, with its run, step and time ('outcome'), and its own kinds
  * below; a step or an agent appends its own through `appendTaskNote`. A run's agent is given its task's notes
  * (`notesForAgent`). Where tasks live is the task store's business (`storage/task-store.ts`).
  */
-import { Data, Effect } from 'effect';
+import { Data, Effect, pipe } from 'effect';
 import type { TextStore } from './project';
 import type { PickWakes } from './pick-wakes';
 import type { EngineRecords } from './storage/engine-records';
 import type { StepRecords } from './storage/step-records';
+import type { StorageError } from './storage/storage-error';
 import type { Listed, NewNote, NoteBy, TaskFacts, TaskNote, TaskRef, TaskStore } from './storage/task-store';
 
 export type { Listed, NoteBy, TaskFacts, TaskNote, TaskRef } from './storage/task-store';
@@ -58,6 +60,16 @@ export const STUCK_LINE = `stuck: no success in over ${STUCK_AFTER_RUNS} runs`;
 export const HELD_LINE = 'held: undone and redone, or held by a step';
 export const REOPENED_LINE = 'reopened by another task, outside this phase\'s gap';
 export const WAITING_ON_A_TASK = { on: 'another task', label: 'waiting on another task' } as const;
+export const WAITING_ON_INPUTS = { on: 'its inputs', label: 'waits for its inputs to change' } as const;
+
+/**
+ * WHAT A TASK RUNS ON NOW, as its workflow reads it (`WorkflowDeclaration.taskInputs`). Each outcome records the fingerprint
+ * its run left the task with, so a task is not run again until its inputs or its notes change.
+ */
+export interface TaskInputs {
+  /** Of everything a run reads for the task: its text, its stored result, the versions of the checks it must pass. */
+  readonly fingerprint: string;
+}
 
 /** The outcome of a run that stood down for its workflow's budget: no agent was called, so it is no try. */
 export const STOOD_DOWN_OUTCOME = 'stood down';
@@ -100,11 +112,8 @@ export interface TaskSummary {
   readonly front: boolean;
   /** Whether the project's rule marks it urgent (`TaskRules.urgent`): first in the queue. */
   readonly urgent: boolean;
-  /**
-   * Whether its last run stood down for want of budget, with no new input since: its no-agent test has run on what it has,
-   * and only a run that may call an agent does more. Last in the queue, and no run without budget takes it.
-   */
-  readonly waitsForAgent: boolean;
+  /** Whether its last run, not a stand-down, left it with the inputs it has now, and no note opened it since: it waits for them to change. */
+  readonly unchanged: boolean;
   readonly listed: Listed | null;
 }
 
@@ -189,15 +198,23 @@ const atFront = (notes: ReadonlyArray<TaskNote>): boolean => {
   return opened > tried;
 };
 
-/** Whether a task's newest outcome is a stand-down with no reopen or new input after it (`TaskSummary.waitsForAgent`). Pure. */
-const waitsForAgent = (notes: ReadonlyArray<TaskNote>): boolean => {
+/** A task's newest outcome, and whether a note opened it again after it, by the notes' order. Pure. */
+const newestOutcome = (notes: ReadonlyArray<TaskNote>): { readonly outcome: TaskNote | null; readonly openedSince: boolean } => {
+  let openedSince = false;
   for (let k = notes.length - 1; k >= 0; k -= 1) {
     const n = notes[k]!;
-    if (OPENING_KINDS.includes(n.kind)) return false;
-    if (n.kind === 'outcome') return n.why === STOOD_DOWN_OUTCOME;
+    if (OPENING_KINDS.includes(n.kind)) openedSince = true;
+    if (n.kind === 'outcome') return { outcome: n, openedSince };
   }
-  return false;
+  return { outcome: null, openedSince };
 };
+
+/**
+ * Whether its newest outcome left the task as it found it: no note opened it since, and its inputs now are those its run took
+ * it with. Never for a workflow that declares no task inputs. Pure.
+ */
+const inputsUnchanged = (newest: ReturnType<typeof newestOutcome>, inputs: TaskInputs | undefined): boolean =>
+  inputs !== undefined && newest.outcome !== null && !newest.openedSince && newest.outcome.inputs === inputs.fingerprint;
 
 /** Done: off its workflow's list, no run on it and no reopen open. Pure. */
 export const isDone = (facts: Pick<TaskFacts, 'listed' | 'notes'>, running: boolean): boolean =>
@@ -218,7 +235,7 @@ export const openWaits = (notes: ReadonlyArray<TaskNote>): ReadonlyArray<TaskRef
 };
 
 /** A task's bucket and why, from its facts, whether a run is on it, and whether each task it waits on is done. Pure. */
-export const summarize = (input: { readonly facts: TaskFacts; readonly running: boolean; readonly done: (task: TaskRef) => boolean; readonly rules: TaskRules }): TaskSummary => {
+export const summarize = (input: { readonly facts: TaskFacts; readonly running: boolean; readonly done: (task: TaskRef) => boolean; readonly rules: TaskRules; readonly inputs?: TaskInputs }): TaskSummary => {
   const { facts, running } = input;
   const notes = facts.notes;
   const reset = Math.max(
@@ -229,7 +246,10 @@ export const summarize = (input: { readonly facts: TaskFacts; readonly running: 
   const newest = tried[tried.length - 1];
   const reopened = openReopen(notes);
   const front = atFront(notes);
-  const base = { id: facts.id, ref: facts.ref, tries: tried.length, lastTryAt: newest?.at ?? null, lastOutcome: newest?.why ?? null, reopened, front, urgent: input.rules.urgent(notes), waitsForAgent: waitsForAgent(notes), listed: facts.listed };
+  const latest = newestOutcome(notes);
+  // A stand-down is no try, and a finished task is done: neither waits on its inputs here.
+  const unchanged = inputsUnchanged(latest, input.inputs) && latest.outcome!.why !== STOOD_DOWN_OUTCOME && latest.outcome!.finished !== true;
+  const base = { id: facts.id, ref: facts.ref, tries: tried.length, lastTryAt: newest?.at ?? null, lastOutcome: newest?.why ?? null, reopened, front, urgent: input.rules.urgent(notes), unchanged, listed: facts.listed };
   if (running) return { ...base, bucket: 'running', why: 'a run is on it now' };
   if (isDone(facts, false)) return { ...base, bucket: 'done', why: 'its workflow\'s list no longer holds it' };
   if (facts.listed?.kind === 'wait') return { ...base, bucket: 'waiting', why: `waits on ${facts.listed.on}: ${facts.listed.label}` };
@@ -240,6 +260,7 @@ export const summarize = (input: { readonly facts: TaskFacts; readonly running: 
   const returns = returnsToEarlierText(notes);
   if (returns >= HOLD_AFTER_RETURNS) return { ...base, bucket: 'held', why: `its text went back to an earlier one ${returns} times (A→B→A); nothing changes it until it is released` };
   if (tried.length > STUCK_AFTER_RUNS) return { ...base, bucket: 'stuck', why: `${tried.length} runs with no success since its last` };
+  if (unchanged) return { ...base, bucket: 'waiting', why: `${WAITING_ON_INPUTS.label}: its last run (${latest.outcome!.why}) left it with the inputs it has now` };
   const opening = [...notes].reverse().find((n) => OPENING_KINDS.includes(n.kind));
   return { ...base, bucket: 'queued', why: front && opening !== undefined ? `front of the queue, ${opening.kind}: ${opening.why}` : reopened ? 'reopened by another task' : tried.length === 0 ? 'not tried yet' : `tried ${tried.length} times` };
 };
@@ -247,9 +268,8 @@ export const summarize = (input: { readonly facts: TaskFacts; readonly running: 
 /**
  * THE ONE ORDER OF A QUEUE, before the workflow's own: an urgent task; then a task reopened or given new input and not tried
  * since; then every other, one its workflow lists last (`Listed.last`) after every one it does not, and within each, one not
- * tried since its last success before one tried, the oldest try first. A task whose test left it for an agent
- * (`waitsForAgent`) goes after every one that is not, in that same order, so a run with no budget for an agent tests every
- * other first. Negative when `a` goes first; a task with no summary is one never tried. Pure.
+ * tried since its last success before one tried, the oldest try first. Negative when `a` goes first; a task with no summary
+ * is one never tried. Pure.
  */
 export const queueRank = (a: TaskSummary | undefined, b: TaskSummary | undefined): number => {
   const group = (t: TaskSummary | undefined) => {
@@ -259,8 +279,7 @@ export const queueRank = (a: TaskSummary | undefined, b: TaskSummary | undefined
     return 2 + last + ((t?.tries ?? 0) === 0 ? 0 : 1);
   };
   const tried = (g: number) => g === 3 || g === 5;
-  const waits = (t: TaskSummary | undefined) => (t?.waitsForAgent === true ? 1 : 0);
-  return waits(a) - waits(b) || group(a) - group(b) || (tried(group(a)) ? (a!.lastTryAt ?? 0) - (b!.lastTryAt ?? 0) : 0);
+  return group(a) - group(b) || (tried(group(a)) ? (a!.lastTryAt ?? 0) - (b!.lastTryAt ?? 0) : 0);
 };
 
 /**
@@ -310,6 +329,7 @@ export const queueOrder = (tasks: ReadonlyArray<TaskSummary>): ReadonlyArray<Tas
 export const bucketView = (work: PendingWork, tasks: ReadonlyArray<TaskSummary>): PendingWork => {
   const byItem = new Map(tasks.map((t) => [keyOf(t.ref.item), t]));
   const bucketOfItem = (item: string) => byItem.get(keyOf(item))?.bucket ?? 'queued';
+  const unchangedItem = (item: string) => byItem.get(keyOf(item))?.unchanged === true;
   const listed = work.lines.flatMap((l) => l.items);
   const moved = (bucket: Bucket) => listed.filter((i) => bucketOfItem(i) === bucket);
   const onList = new Set([...listed, ...work.waits.flatMap((w) => w.items)].map(keyOf));
@@ -321,7 +341,10 @@ export const bucketView = (work: PendingWork, tasks: ReadonlyArray<TaskSummary>)
       ...work.lines.map((l) => ({ ...l, items: l.items.filter(stays) })),
       ...line(STUCK_LINE, moved('stuck')), ...line(HELD_LINE, moved('held')), ...line(REOPENED_LINE, reopened, true),
     ],
-    waits: [...work.waits, ...(moved('waiting').length === 0 ? [] : [{ ...WAITING_ON_A_TASK, items: moved('waiting') }])],
+    waits: [
+      ...work.waits,
+      ...[{ ...WAITING_ON_A_TASK, items: moved('waiting').filter((i) => !unchangedItem(i)) }, { ...WAITING_ON_INPUTS, items: moved('waiting').filter(unchangedItem) }].filter((w) => w.items.length > 0),
+    ],
   };
 };
 
@@ -363,22 +386,16 @@ export const makeTasks = (deps: {
   /** A write a step asks for: it fails, typed, rather than going missing. */
   const inStore = (notes: ReadonlyArray<NewNote>): Effect.Effect<ReadonlyArray<number | null>, TaskStoreError> => Effect.suspend(() => {
     if (!store.writable()) return Effect.fail(new TaskStoreError({ reason: 'no task store is open: a test names one' }));
-    return Effect.map(
-      Effect.try({ try: () => store.append(notes), catch: (e) => new TaskStoreError({ reason: e instanceof Error ? e.message : String(e) }) }),
-      (ids) => { appended(notes, ids); return ids; },
+    return pipe(
+      store.append(notes),
+      Effect.mapError((e) => new TaskStoreError({ reason: e.reason })),
+      Effect.tap((ids) => Effect.sync(() => appended(notes, ids))),
     );
   });
 
   /** A write the engine makes as a run ends or a list is read: it never fails what it records, and says when it could not. */
-  const engineWrite = <A>(what: string, write: () => A): A | null => {
-    if (!store.writable()) return null;
-    try {
-      return write();
-    } catch (e) {
-      console.error(`[tasks] ${what}: ${e instanceof Error ? e.message : String(e)}`);
-      return null;
-    }
-  };
+  const engineWrite = <A>(what: string, write: Effect.Effect<A, StorageError>): Effect.Effect<A | null> =>
+    !store.writable() ? Effect.succeed(null) : Effect.catchTag(write, 'StorageError', (e) => Effect.as(Effect.logError(`[tasks] ${what}: ${e.reason}`), null));
 
   const storeText = (text: string, what: string): Effect.Effect<string, TaskStoreError> =>
     Effect.try({ try: () => deps.texts.write(text), catch: (e) => new TaskStoreError({ reason: `${what} could not be stored: ${e instanceof Error ? e.message : String(e)}` }) });
@@ -401,7 +418,7 @@ export const makeTasks = (deps: {
     const note: NewNote = { task: input.task, by: input.by, kind: input.kind, why: input.why, ...(input.about === undefined ? {} : { about: input.about }), ...(input.aboutSha === undefined ? {} : { aboutSha: input.aboutSha }), ...(change === undefined ? {} : { change }) };
     const [id] = yield* inStore([note]);
     return {
-      id: id ?? 0, task: input.task, at: now, kind: input.kind, by: input.by, why: input.why, about: input.about ?? null, aboutSha: input.aboutSha ?? null, finished: null, inputSha: null, change: change ?? null,
+      id: id ?? 0, task: input.task, at: now, kind: input.kind, by: input.by, why: input.why, about: input.about ?? null, aboutSha: input.aboutSha ?? null, finished: null, inputSha: null, inputs: null, change: change ?? null,
     };
   });
 
@@ -434,34 +451,35 @@ export const makeTasks = (deps: {
     Effect.asVoid(inStore([{ task: input.task, by: input.by, kind: 'held', why: input.why }]));
 
   /** Takes a task out of the stuck or held bucket: its count of runs starts again from now. False where nothing could be written. */
-  const releaseTask = (input: { readonly task: TaskRef; readonly why: string }): boolean => {
+  const releaseTask = (input: { readonly task: TaskRef; readonly why: string }): Effect.Effect<boolean> => {
     const note: NewNote = { task: input.task, by: { workflow: null, run: null, step: null }, kind: 'released', why: input.why };
-    const ids = engineWrite(`release ${input.task.workflow} ${input.task.item}`, () => store.append([note]));
-    if (ids === null) return false;
-    appended([note], ids);
-    return true;
+    return Effect.map(engineWrite(`release ${input.task.workflow} ${input.task.item}`, store.append([note])), (ids) => {
+      if (ids === null) return false;
+      appended([note], ids);
+      return true;
+    });
   };
 
   /**
    * WHAT BECAME OF ONE ITEM WHEN ITS RUN ENDED, on its task, with the run and the step it ended on. One that finished the task
    * resumes every task waiting on it, with a note on both. Run again on a resume, it keeps the first.
    */
-  const appendOutcome = (r: { readonly workflow: string; readonly run: string; readonly subject: string | null; readonly outcome: string; readonly finished: boolean }): void => {
-    const item = r.subject ?? deps.stepRecords.subjectOfRun(r.run);
+  const appendOutcome = (r: { readonly workflow: string; readonly run: string; readonly subject: string | null; readonly outcome: string; readonly finished: boolean; readonly inputs: string | null }): Effect.Effect<void> => Effect.gen(function* () {
+    const item = r.subject ?? (yield* engineWrite(`the item of run ${r.run}`, deps.stepRecords.subjectOfRun(r.run)));
     if (item === null) return;
     const task = { workflow: r.workflow, item };
-    const by = { workflow: r.workflow, run: r.run, step: deps.stepRecords.stepOfRun(r.run)?.step ?? null };
-    const done = engineWrite(`outcome of run ${r.run}`, () => store.appendOutcome({
-      task, by, why: r.outcome, finished: r.finished,
+    const by = { workflow: r.workflow, run: r.run, step: (yield* engineWrite(`the step of run ${r.run}`, deps.stepRecords.stepOfRun(r.run)))?.step ?? null };
+    const done = yield* engineWrite(`outcome of run ${r.run}`, store.appendOutcome({
+      task, by, why: r.outcome, finished: r.finished, inputs: r.inputs,
       resumedWhy: (w) => ({ resumed: `${r.workflow} ${item} finished (${r.outcome}), so this goes back to queued`, waiterResumed: `${w.workflow} ${w.item} waited on this, and goes back to queued` }),
     }));
     if (done === null || !done.appended) return;
     wakes.wakePicksOf(r.workflow, 'a note on one of its tasks: outcome');
     for (const w of done.resumed) wakes.wakePicksOf(w.workflow, 'a note on one of its tasks: resumed');
-  };
+  });
 
   /** Where a workflow's list puts each of its items now: the engine's one reading of it, which makes its tasks. */
-  const recordListing = (workflow: string, work: PendingWork): void => {
+  const recordListing = (workflow: string, work: PendingWork): Effect.Effect<void> => Effect.gen(function* () {
     const at = new Map<string, { readonly item: string; readonly listed: Listed }>();
     const last = new Set((work.last ?? []).map(keyOf));
     let position = 0;
@@ -469,50 +487,68 @@ export const makeTasks = (deps: {
       for (const item of l.items) at.set(keyOf(item), { item, listed: { kind: 'line', label: l.label, position: position++, ...(last.has(keyOf(item)) ? { last: true as const } : {}) } });
     }
     for (const w of work.waits) for (const item of w.items) at.set(keyOf(item), { item, listed: { kind: 'wait', label: w.label, on: w.on } });
-    const fresh = engineWrite(`the list of ${workflow}`, () => store.recordListing({ workflow, listed: [...at.values()] }));
+    const fresh = yield* engineWrite(`the list of ${workflow}`, store.recordListing({ workflow, listed: [...at.values()] }));
     // An item new to the list is work its Pick may claim; the list read again with the same items wakes nothing.
     if (fresh === true) wakes.wakePicksOf(workflow, 'an item new to its list');
-  };
+  });
 
   /** The items each workflow's unfinished runs are on now, lower case; a run named in `excludingRun` is left out. */
-  const itemsRunningNow = (excludingRun?: string): ReadonlyMap<string, ReadonlySet<string>> => {
-    const out = new Map<string, Set<string>>();
-    for (const r of deps.engine.unfinishedRuns()) {
-      if (r.run === excludingRun) continue;
-      const subject = deps.stepRecords.subjectOfRun(r.run);
-      if (subject === null) continue;
-      out.set(r.workflow, (out.get(r.workflow) ?? new Set()).add(keyOf(subject)));
-    }
-    return out;
-  };
+  const itemsRunningNow = (excludingRun?: string): Effect.Effect<ReadonlyMap<string, ReadonlySet<string>>, StorageError> =>
+    Effect.gen(function* () {
+      const out = new Map<string, Set<string>>();
+      for (const r of yield* deps.engine.unfinishedRuns()) {
+        if (r.run === excludingRun) continue;
+        const subject = yield* deps.stepRecords.subjectOfRun(r.run);
+        if (subject === null) continue;
+        out.set(r.workflow, (out.get(r.workflow) ?? new Set()).add(keyOf(subject)));
+      }
+      return out;
+    });
 
-  const summarizeAll = (facts: ReadonlyArray<TaskFacts>, running: ReadonlyMap<string, ReadonlySet<string>>): ReadonlyArray<TaskSummary> => {
+  const summarizeAll = (facts: ReadonlyArray<TaskFacts>, running: ReadonlyMap<string, ReadonlySet<string>>, inputs?: ReadonlyMap<string, TaskInputs>): Effect.Effect<ReadonlyArray<TaskSummary>, StorageError> => Effect.gen(function* () {
     const waitedOn = [...new Map(facts.flatMap((f) => openWaits(f.notes)).map((t) => [`${t.workflow}\0${keyOf(t.item)}`, t])).values()];
-    const others = waitedOn.flatMap((t) => { const f = store.task(t); return f === null ? [] : [f]; });
+    const others = (yield* Effect.forEach(waitedOn, (t) => store.task(t))).flatMap((f) => (f === null ? [] : [f]));
     const isRunning = (ref: TaskRef) => running.get(ref.workflow)?.has(keyOf(ref.item)) === true;
     const done = (t: TaskRef) => {
       const f = others.find((o) => sameTask(o.ref, t));
       return f === undefined || isDone(f, isRunning(t));
     };
-    return facts.map((f) => summarize({ facts: f, running: isRunning(f.ref), done, rules: deps.rules }));
-  };
+    return facts.map((f) => {
+      const own = inputs?.get(keyOf(f.ref.item));
+      return summarize({ facts: f, running: isRunning(f.ref), done, rules: deps.rules, ...(own === undefined ? {} : { inputs: own }) });
+    });
+  });
 
-  /** Every task of a workflow and the bucket it is in now. `running` is for a test. */
-  const taskSummaries = (input: { readonly workflow: string; readonly excludingRun?: string; readonly running?: ReadonlyMap<string, ReadonlySet<string>> }): ReadonlyArray<TaskSummary> =>
-    summarizeAll(store.tasksOf(input.workflow), input.running ?? itemsRunningNow(input.excludingRun));
+  /**
+   * EACH TASK'S INPUTS AS ITS WORKFLOW LAST READ THEM (`steps.ts` `queueNow`, at each Pick and each reading of its list), by
+   * item in lower case: what every summary of its tasks is made with, so a page and a Pick put a task in one bucket.
+   */
+  const inputsRead = new Map<string, ReadonlyMap<string, TaskInputs>>();
+  const recordTaskInputs = (workflow: string, inputs: ReadonlyMap<string, TaskInputs>): void => { inputsRead.set(workflow, inputs); };
+
+  /**
+   * Every task of a workflow and the bucket it is in now, with its inputs as last read (`recordTaskInputs`). `running` is for
+   * a test.
+   */
+  const taskSummaries = (input: { readonly workflow: string; readonly excludingRun?: string; readonly running?: ReadonlyMap<string, ReadonlySet<string>> }): Effect.Effect<ReadonlyArray<TaskSummary>, StorageError> => Effect.gen(function* () {
+    const facts = yield* store.tasksOf(input.workflow);
+    const running = input.running ?? (yield* itemsRunningNow(input.excludingRun));
+    return yield* summarizeAll(facts, running, inputsRead.get(input.workflow));
+  });
 
   /** One task's bucket now, and why; a task no workflow has named yet is queued. */
-  const bucketOf = (task: TaskRef): TaskSummary => {
-    const facts = store.task(task);
-    return (facts === null ? undefined : summarizeAll([facts], itemsRunningNow())[0])
-      ?? { id: 0, ref: task, bucket: 'queued', why: 'no workflow has named it yet', tries: 0, lastTryAt: null, lastOutcome: null, reopened: false, front: false, urgent: false, waitsForAgent: false, listed: null };
-  };
+  const bucketOf = (task: TaskRef): Effect.Effect<TaskSummary, StorageError> => Effect.gen(function* () {
+    const facts = yield* store.task(task);
+    const summary = facts === null ? undefined : (yield* summarizeAll([facts], yield* itemsRunningNow(), inputsRead.get(task.workflow)))[0];
+    return summary
+      ?? { id: 0, ref: task, bucket: 'queued', why: 'no workflow has named it yet', tries: 0, lastTryAt: null, lastOutcome: null, reopened: false, front: false, urgent: false, unchanged: false, listed: null };
+  });
 
   /** What a run's agent is told of its own task: its notes, as `notesText` words them; empty with none, or with no store. */
-  const notesForAgent = (task: TaskRef): string => (store.writable() ? notesText(store.notes(task)) : '');
+  const notesForAgent = (task: TaskRef): Effect.Effect<string, StorageError> => (store.writable() ? Effect.map(store.notes(task), (notes) => notesText(notes)) : Effect.succeed(''));
 
   return {
-    appendTaskNote, noteText, reopen, giveNewInput, hold, releaseTask, appendOutcome, recordListing,
+    appendTaskNote, noteText, reopen, giveNewInput, hold, releaseTask, appendOutcome, recordListing, recordTaskInputs,
     taskNotes: store.notes, taskIdOf: store.taskId, itemsRunningNow, taskSummaries, bucketOf, notesForAgent,
   };
 };

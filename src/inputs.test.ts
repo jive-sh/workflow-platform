@@ -45,11 +45,11 @@ test('it runs on new inputs, not again on the same, and again when they change; 
   expect(await trigger(1)).toBe('started');
   expect(await trigger(2)).toBe('unchanged');
   expect(worked).toBe(1);
-  expect(platform.storage.inputs.lastSuccess('Inputs test')).toMatchObject({ inputs: 'version 1', outcome: 'success', result: '1' });
+  expect(await Effect.runPromise(platform.storage.inputs.lastSuccess('Inputs test'))).toMatchObject({ inputs: 'version 1', outcome: 'success', result: '1' });
   source = 'version 2';
   expect(await trigger(3)).toBe('started');
   expect(worked).toBe(2);
-  expect(rerunsOnUnchangedInputs(platform.storage.inputs.runsSince(0))).toEqual([]);
+  expect(rerunsOnUnchangedInputs(await Effect.runPromise(platform.storage.inputs.runsSince(0)))).toEqual([]);
 });
 
 test('a run that succeeded on its last success inputs is work done twice', () => {

@@ -1,8 +1,10 @@
 /**
  * THE TASK STORE: one row per task (a workflow and its item), its append-only notes, and where its workflow's list last
  * put it. The queue's rules (`tasks.ts`) read and write only through this, so where tasks live is the store's business:
- * `sqlite-store.ts` keeps them beside the step records. Synchronous because that store is.
+ * `sqlite-store.ts` keeps them beside the step records. Every call is an effect, so a remote store can answer it.
  */
+import type { Effect } from 'effect';
+import type { StorageError } from './storage-error';
 
 /** A task, by its workflow and its item; the item matches in any case. */
 export interface TaskRef {
@@ -41,6 +43,8 @@ export interface TaskNote {
   readonly finished: boolean | null;
   /** New input another workflow or step gave the task, stored by hash; none on any other note. */
   readonly inputSha: string | null;
+  /** On an outcome: the fingerprint of the task's inputs as its run left them (`tasks.ts` `TaskInputs`); none where unknown. */
+  readonly inputs: string | null;
   readonly change: TextChange | null;
 }
 
@@ -54,6 +58,7 @@ export interface NewNote {
   readonly aboutSha?: string;
   readonly finished?: boolean;
   readonly inputSha?: string;
+  readonly inputs?: string;
   readonly change?: TextChange;
 }
 
@@ -74,27 +79,27 @@ export interface TaskFacts {
 export interface TaskStore {
   /**
    * Appends notes in one transaction, in order; each one's id, or null for an outcome a run already has (a resumed run ends
-   * again, and keeps its first). Throws when the store cannot write.
+   * again, and keeps its first). Fails when the store cannot write.
    */
-  readonly append: (notes: ReadonlyArray<NewNote>) => ReadonlyArray<number | null>;
+  readonly append: (notes: ReadonlyArray<NewNote>) => Effect.Effect<ReadonlyArray<number | null>, StorageError>;
   /**
    * In one transaction: appends a run's outcome on its task and, when it is new and finished, a 'resumed' note on every task
    * waiting on it and a 'waiter resumed' note on it for each. Returns whether the outcome was new and the tasks resumed.
    */
-  readonly appendOutcome: (r: { readonly task: TaskRef; readonly by: NoteBy; readonly why: string; readonly finished: boolean; readonly resumedWhy: (waiter: TaskRef) => { readonly resumed: string; readonly waiterResumed: string } }) => { readonly appended: boolean; readonly resumed: ReadonlyArray<TaskRef> };
+  readonly appendOutcome: (r: { readonly task: TaskRef; readonly by: NoteBy; readonly why: string; readonly finished: boolean; readonly inputs: string | null; readonly resumedWhy: (waiter: TaskRef) => { readonly resumed: string; readonly waiterResumed: string } }) => Effect.Effect<{ readonly appended: boolean; readonly resumed: ReadonlyArray<TaskRef> }, StorageError>;
   /**
    * Where a workflow's list puts each of its items now, replacing the last listing in one transaction. Returns whether any
    * item was not listed before, which is new work for its Pick.
    */
-  readonly recordListing: (r: { readonly workflow: string; readonly listed: ReadonlyArray<{ readonly item: string; readonly listed: Listed }> }) => boolean;
+  readonly recordListing: (r: { readonly workflow: string; readonly listed: ReadonlyArray<{ readonly item: string; readonly listed: Listed }> }) => Effect.Effect<boolean, StorageError>;
   /** A workflow's tasks, each with its notes; none before the store has any. */
-  readonly tasksOf: (workflow: string) => ReadonlyArray<TaskFacts>;
+  readonly tasksOf: (workflow: string) => Effect.Effect<ReadonlyArray<TaskFacts>, StorageError>;
   /** One task with its notes; none for a task no workflow has named. */
-  readonly task: (task: TaskRef) => TaskFacts | null;
+  readonly task: (task: TaskRef) => Effect.Effect<TaskFacts | null, StorageError>;
   /** A task's notes, oldest first. */
-  readonly notes: (task: TaskRef) => ReadonlyArray<TaskNote>;
+  readonly notes: (task: TaskRef) => Effect.Effect<ReadonlyArray<TaskNote>, StorageError>;
   /** A task's stable id; null for one no workflow has named yet. */
-  readonly taskId: (task: TaskRef) => number | null;
+  readonly taskId: (task: TaskRef) => Effect.Effect<number | null, StorageError>;
   /** Whether the store can be written: false in a test that named no store. */
   readonly writable: () => boolean;
 }

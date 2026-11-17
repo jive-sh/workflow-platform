@@ -7,7 +7,9 @@
  * `EngineRecords` is what the platform asks of them; `sqliteEngineRecords` reads them from the engine's SQLite file.
  */
 import { Database } from 'bun:sqlite';
+import type { Effect } from 'effect';
 import fs from 'node:fs';
+import { storeCall, type StorageError } from './storage-error';
 
 /** A run the engine has not finished: asked for, with no reply yet. */
 export interface UnfinishedRun {
@@ -17,11 +19,11 @@ export interface UnfinishedRun {
 
 export interface EngineRecords {
   /** Every unfinished run of every workflow, oldest first: what "going now" means. */
-  readonly unfinishedRuns: () => ReadonlyArray<UnfinishedRun>;
+  readonly unfinishedRuns: () => Effect.Effect<ReadonlyArray<UnfinishedRun>, StorageError>;
   /** The unfinished runs of these workflows, oldest first. */
-  readonly runsOldestFirst: (workflows: ReadonlyArray<string>) => ReadonlyArray<string>;
+  readonly runsOldestFirst: (workflows: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<string>, StorageError>;
   /** How many runs of a workflow are not finished now. */
-  readonly runningRuns: (workflow: string) => number;
+  readonly runningRuns: (workflow: string) => Effect.Effect<number, StorageError>;
 }
 
 /** The engine's entity type for a workflow, as it names its messages. */
@@ -81,20 +83,20 @@ const UNFINISHED = `m.tag = 'run' AND m.processed = 0
 
 /** The engine's records in its SQLite file, at the file `file` names when each call is made. */
 export const sqliteEngineRecords = (options: { readonly file: () => string }): EngineRecords => ({
-  unfinishedRuns: () =>
+  unfinishedRuns: () => storeCall('engine records: unfinishedRuns', () =>
     readEngineFile(options.file(), (db) => db.query(
       `SELECT substr(m.entity_type, ${entityTypeOf('').length + 1}) AS workflow, m.entity_id AS run FROM cluster_messages m
         WHERE m.entity_type GLOB '${entityTypeOf('')}*' AND ${UNFINISHED}
         ORDER BY m.request_id`,
-    ).all() as Array<UnfinishedRun>) ?? [],
-  runsOldestFirst: (workflows) =>
+    ).all() as Array<UnfinishedRun>) ?? []),
+  runsOldestFirst: (workflows) => storeCall('engine records: runsOldestFirst', () =>
     readEngineFile(options.file(), (db) => (db.query(
       `SELECT m.entity_id AS id FROM cluster_messages m
         WHERE m.entity_type IN (SELECT value FROM json_each(?)) AND ${UNFINISHED}
         ORDER BY m.request_id`,
-    ).all(JSON.stringify(workflows.map(entityTypeOf))) as Array<{ id: string }>).map((r) => r.id)) ?? [],
-  runningRuns: (workflow) =>
+    ).all(JSON.stringify(workflows.map(entityTypeOf))) as Array<{ id: string }>).map((r) => r.id)) ?? []),
+  runningRuns: (workflow) => storeCall('engine records: runningRuns', () =>
     readEngineFile(options.file(), (db) => Number((db.query(
       `SELECT COUNT(*) AS n FROM cluster_messages m WHERE m.entity_type = ? AND ${UNFINISHED}`,
-    ).get(entityTypeOf(workflow)) as { n: number }).n)) ?? 0,
+    ).get(entityTypeOf(workflow)) as { n: number }).n)) ?? 0),
 });
