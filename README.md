@@ -22,9 +22,11 @@ items. The platform does the rest the same way for every workflow:
   limit of them are in an agent step at once: a run at an agent step with no agent free waits there, its task kept and its
   record saying so, until a limit is set. At 0 agents nothing gets past a first agent step. Setting either limit
   (`runPlanChanged`) has the run planner plan again at once. The run limit is the one way to stop a workflow: at 0 no run
-  of it starts, and a run already going ends before it takes on more work, at its next Pick, before an agent step, or at
-  its first step when the engine resumes it after a restart (`steps.ts` `standDownIfSurplus`). A step between those still
-  runs, so what an agent step just made is checked and recorded. There is no pause beside it.
+  of it starts, and a run already going ends before it takes on more work (`steps.ts` `standDownIfSurplus`). In a workflow
+  its budget keeps going that is before an agent step: the run still picks and tests with no agent, and ends at a Pick
+  that finds nothing. In any other it is before a Pick, before an agent step, or at its first step when the engine
+  resumes it after a restart. A step between those still runs, so what an agent step just made is checked and recorded.
+  There is no pause beside it.
 - **Where work flows between workflows, from declarations and records.** A workflow names the ones whose results it works
   on (`fedBy`); new input one gives another (`giveNewInput`) and the waits its list names are recorded. The view turns them
   into a DAG's edges (`views/workflow-flows.ts`): feeds, sends back (to one upstream), gives input, waits on.

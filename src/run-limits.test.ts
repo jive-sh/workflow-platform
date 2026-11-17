@@ -2,7 +2,8 @@
  * EVERY WORKFLOW'S RUN LIMIT HOLDS HOWEVER ITS RUNS START (`steps.ts` `gatedExecute`): a timer's or a request's as much as a
  * queue's. None set is no limit; at 0 nothing starts; at 1 a second run does not start while one is going, and a start of the
  * run already going joins it. A run already going when its limit drops ends before it takes on more work
- * (`standDownIfSurplus`): at its next Pick, or at its first step when the engine resumes it.
+ * (`standDownIfSurplus`): in a workflow no budget keeps going, as these are, at its next Pick, or at its first step when
+ * the engine resumes it.
  */
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';

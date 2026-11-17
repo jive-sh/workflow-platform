@@ -533,13 +533,21 @@ export const makeSteps = <Phase extends string, R>(deps: {
     }));
 
   /**
-   * A RUN PAST ITS WORKFLOW'S RUN LIMIT ENDS BEFORE IT TAKES ON MORE WORK, inside the step's activity: before a Pick, before
-   * an agent step, and before the first step this process runs of it (a run the engine resumed after a restart). It fails
-   * with `STOOD_DOWN`. A step between those goes on, so what an agent step just made is still checked and recorded. At a run
-   * limit of 0 every run is past it, so each run already going ends at the next of those.
+   * A RUN PAST ITS WORKFLOW'S RUN LIMIT ENDS BEFORE IT TAKES ON MORE WORK, inside the step's activity. It fails with
+   * `STOOD_DOWN`. At a run limit of 0 every run is past it, so each run already going ends this way.
+   *
+   *   A workflow its budget keeps going   before an agent step, and nowhere else: a run past its limit still picks and
+   *   (`keptRunningByItsBudget`)           tests with no agent, so an item its test clears is finished at no cost, and its
+   *                                        Pick ends its run where it finds nothing (`untilPicked`).
+   *   Any other workflow                  before a Pick, before an agent step, and before the first step this process runs
+   *                                        of it (a run the engine resumed after a restart): nothing else would end its run.
+   *
+   * A step between those goes on, so what an agent step just made is still checked and recorded.
    */
   const standDownIfSurplus = (step: { readonly agent: boolean; readonly picks: boolean }) => Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) => {
-    if (!step.agent && !step.picks && lastStepRan.has(instance.executionId)) return Effect.void;
+    const declared = DECLARED.get(instance.workflow._tag);
+    const budgetKeepsIt = declared !== undefined && keptRunningByItsBudget(declared);
+    if (!step.agent && (budgetKeepsIt || (!step.picks && lastStepRan.has(instance.executionId)))) return Effect.void;
     return Effect.flatMap(AgentBudgets, (budgets) => Effect.flatMap(budgets.standsDown(instance.workflow._tag, instance.executionId), (surplus) => {
       if (!surplus) return Effect.void;
       console.log(`[run limit] ${instance.workflow._tag} run ${instance.executionId} stood down: its workflow has more runs going than its run limit`);
