@@ -43,14 +43,18 @@ const retryHeldLockAtStart = <A, E, R>(effect: Effect.Effect<A, E, R>, triesLeft
     return Effect.failCause(exit.cause);
   });
 
-/** A storage whose every call, an effect or a function returning one, is tried again while it meets a held lock. */
-const retrying = <S extends object>(storage: S): S =>
+/**
+ * A storage whose every call, an effect or a function returning one, is tried again while it meets a held lock: each call a
+ * span (`<storage>.<call>`) over all its tries, so a trace shows how long a call waited on the lock.
+ */
+const retrying = <S extends object>(storage: S, spanPrefix: string): S =>
   Object.fromEntries(Object.entries(storage).map(([name, member]) => {
-    if (Effect.isEffect(member)) return [name, retryHeldLock(member)];
+    const traced = <A, E, R>(call: Effect.Effect<A, E, R>) => Effect.withSpan(retryHeldLock(call), `${spanPrefix}.${name}`);
+    if (Effect.isEffect(member)) return [name, traced(member)];
     if (typeof member === 'function') {
       return [name, (...args: Array<unknown>) => {
         const out = (member as (...a: Array<unknown>) => unknown).apply(storage, args);
-        return Effect.isEffect(out) ? retryHeldLock(out) : out;
+        return Effect.isEffect(out) ? traced(out) : out;
       }];
     }
     return [name, member];
@@ -59,13 +63,13 @@ const retrying = <S extends object>(storage: S): S =>
 /** The message storage: effect/cluster's SQL one, its migrations included, with every call retried on a held lock. */
 export const lockRetryingMessageStorage = Layer.effect(
   MessageStorage.MessageStorage,
-  Effect.flatMap(retryHeldLockAtStart(SqlMessageStorage.makeEncoded()), (encoded) => MessageStorage.makeEncoded(retrying(encoded))),
+  Effect.flatMap(retryHeldLockAtStart(SqlMessageStorage.makeEncoded()), (encoded) => MessageStorage.makeEncoded(retrying(encoded, 'MessageStorage'))),
 ).pipe(Layer.provide(Snowflake.layerGenerator));
 
 /** The runner storage, the same way. */
 export const lockRetryingRunnerStorage = Layer.effect(
   RunnerStorage.RunnerStorage,
-  Effect.map(retryHeldLockAtStart(SqlRunnerStorage.make({})), (storage) => RunnerStorage.RunnerStorage.of(retrying(storage))),
+  Effect.map(retryHeldLockAtStart(SqlRunnerStorage.make({})), (storage) => RunnerStorage.RunnerStorage.of(retrying(storage, 'RunnerStorage'))),
 );
 
 /** One process's runner on these two storages: `SingleRunner.layer` with `runnerStorage: 'sql'`, but never waiting. */

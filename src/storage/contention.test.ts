@@ -7,12 +7,16 @@
  * and not the retrying. (A writer that takes the lock again the moment it lets go starves every retrying writer, inside
  * SQLite as outside it; this test's first draft did, holding it 95% of the time, which no project connection does.) On
  * 2026-11-01 a connection waiting inside SQLite held the thread whose transaction it waited on, and every writer failed for
- * twelve minutes. Here none waits inside SQLite: every write must succeed, and none wait 1 s.
+ * twelve minutes. Here none waits inside SQLite: every write must succeed, and none wait 1 s: each write of the step writer,
+ * the slot line and the project, and each of the engine's storage calls, its tries on a held lock included. The engine's
+ * whole run (a workflow of four activities) is its own round trip besides, through its message delivery and its reply polls
+ * (effect/cluster's `entityReplyPollInterval`, 200 ms): it took 2,077 ms once on a GitHub runner (2026-11-17), and only a
+ * stall is held against it, `ENGINE_RUN_STALL_MS`, far under the 30 s a storage call keeps trying.
  */
 import { SqliteClient } from '@effect/sql-sqlite-bun';
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
-import { Crypto, Duration, Effect, Layer, ManagedRuntime, Option, pipe, Schema } from 'effect';
+import { Crypto, Duration, Effect, Exit, Layer, ManagedRuntime, Option, pipe, Schema, Tracer } from 'effect';
 import { ClusterWorkflowEngine, RunnerAddress } from 'effect/cluster';
 import { Activity, Workflow } from 'effect/workflow';
 import fs from 'node:fs';
@@ -26,8 +30,9 @@ fs.mkdirSync(scratch, { recursive: true });
 const file = path.join(scratch, 'one.db');
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
-const RUN_FOR_MS = 60_000;
+const RUN_FOR_MS = Number(process.env.CONTENTION_RUN_FOR_MS ?? 60_000);
 const LONGEST_WAIT_MS = 1_000;
+const ENGINE_RUN_STALL_MS = 5_000;
 
 /** Each writer's operations: how many, how many failed, and the longest one. */
 const tally = () => ({ ops: 0, failed: 0, longest: 0, firstFailure: '' });
@@ -55,9 +60,31 @@ const ContendedLive = Contended.toLayer(({ n }) => Effect.gen(function* () {
   return sum;
 }));
 
+/**
+ * WHERE THE SLOWEST ENGINE OPERATION'S TIME WENT, printed every run so a failure on a runner explains itself: the engine opens
+ * a span for each run and each activity, on the client's side and the entity's, and a tracer of the test's own keeps them.
+ * Each span that began inside the operation, by when it began and how long it took.
+ */
+const recordedSpans: Array<Tracer.NativeSpan> = [];
+const RecordingTracer = Layer.succeed(Tracer.Tracer, Tracer.make({
+  span: (options) => {
+    const span = new Tracer.NativeSpan(options);
+    recordedSpans.push(span);
+    return span;
+  },
+}));
+const breakdownOf = (window: { readonly began: number; readonly ended: number }) => {
+  const ms = (nanos: bigint) => Number(nanos / 1_000_000n);
+  return recordedSpans
+    .filter((s) => s.status._tag === 'Ended' && ms(s.startTime) >= window.began - 5 && ms(s.startTime) <= window.ended)
+    .map((s) => ({ span: s.name.replace(/\([0-9a-f]{32}\)/, ''), at: ms(s.startTime) - window.began, ms: ms((s.status as { readonly endTime: bigint }).endTime) - ms(s.startTime) }))
+    .sort((a, b) => b.ms - a.ms)
+    .slice(0, 12);
+};
+
 const isLocked = (e: unknown) => /database is locked|SQLITE_BUSY/i.test(e instanceof Error ? e.message : String(e));
 
-test('the engine, a step writer, the slot line and a yielding transaction share one file for a minute, none failing or waiting 1 s', async () => {
+test('the engine, a step writer, the slot line and a yielding transaction share one file for a minute, none failing, no write or storage call waiting 1 s', async () => {
   new Database(file, { create: true }).exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS project (id INTEGER PRIMARY KEY, at REAL)');
   const until = Date.now() + RUN_FOR_MS;
   // Each writer paced as a real one is, each pause a timer: a loop of synchronous writes never yields to the timer queue,
@@ -66,16 +93,22 @@ test('the engine, a step writer, the slot line and a yielding transaction share 
 
   // The engine: one workflow after another, four activities each.
   const engine = tally();
+  let slowestEngineOp = { began: 0, ended: 0 };
   const runtime = pipe(
     ContendedLive,
     Layer.provideMerge(ClusterWorkflowEngine.layer),
     Layer.provideMerge(lockRetryingSingleRunner({ runnerAddress: Option.some(RunnerAddress.make('contention', process.pid)) })),
     Layer.provideMerge(SqliteClient.layer({ filename: file, busyTimeout: Duration.zero })),
     Layer.provideMerge(CryptoLive),
+    Layer.provideMerge(RecordingTracer),
   );
   const managed = ManagedRuntime.make(runtime);
   const engineLoop = (async () => {
-    for (let n = 0; Date.now() < until; n += 1) await timed(engine, () => managed.runPromise(Contended.execute({ n })));
+    for (let n = 0; Date.now() < until; n += 1) {
+      const began = Date.now();
+      await timed(engine, () => managed.runPromise(Contended.execute({ n })));
+      if (Date.now() - began > slowestEngineOp.ended - slowestEngineOp.began) slowestEngineOp = { began, ended: Date.now() };
+    }
   })();
 
   // A step writer, through the platform's store.
@@ -135,10 +168,18 @@ test('the engine, a step writer, the slot line and a yielding transaction share 
   await managed.dispose();
   db.close();
   const all = { engine, steps, slots, project };
+  // The engine's storage calls, each over all its tries (`engine-storage.ts`).
+  const storageCalls = recordedSpans.filter((s) => /^(Message|Runner)Storage\./.test(s.name) && s.status._tag === 'Ended')
+    .map((s) => ({ call: s.name, ms: Number(((s.status as { readonly endTime: bigint }).endTime - s.startTime) / 1_000_000n) }));
+  const longestStorageCall = storageCalls.reduce((a, c) => (c.ms > a.ms ? c : a), { call: '(none)', ms: 0 });
   console.log(`[contention] ${JSON.stringify(Object.fromEntries(Object.entries(all).map(([k, t]) => [k, { ops: t.ops, failed: t.failed, longestMs: Math.round(t.longest), firstFailure: t.firstFailure.slice(0, 160) }])))}`);
+  console.log(`[contention] the engine's storage calls: ${storageCalls.length}, the longest ${JSON.stringify(longestStorageCall)}`);
+  console.log(`[contention] the slowest engine operation, ${slowestEngineOp.ended - slowestEngineOp.began} ms: ${JSON.stringify(breakdownOf(slowestEngineOp))}`);
   for (const [name, t] of Object.entries(all)) {
     expect({ name, failed: t.failed, firstFailure: t.firstFailure }).toEqual({ name, failed: 0, firstFailure: '' });
     expect(t.ops, name).toBeGreaterThan(10);
-    expect(t.longest, name).toBeLessThan(LONGEST_WAIT_MS);
+    expect(t.longest, name).toBeLessThan(name === 'engine' ? ENGINE_RUN_STALL_MS : LONGEST_WAIT_MS);
   }
+  expect(storageCalls.length).toBeGreaterThan(1_000);
+  expect(longestStorageCall.ms, longestStorageCall.call).toBeLessThan(LONGEST_WAIT_MS);
 }, RUN_FOR_MS + 60_000);
