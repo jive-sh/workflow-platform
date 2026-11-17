@@ -405,10 +405,11 @@ export const sqliteStore = (options: {
    * The runs whose first step started at or after `?1`, one workflow's (`?2`) where it is named: those with a record in the
    * window and none before it, read by the records' start (`step_runs_by_start`, `step_runs_by_workflow`) and each run's
    * own (`step_runs_by_run`). Grouping every record by run to find each one's first read the whole table: 0.5 s at 166,000
-   * records, in each of the five readings that used it (2026-11-17).
+   * records, in each of the five readings that used it (2026-11-17). No DISTINCT, here or in `stepEdgesSince`: a list for
+   * IN needs none, and with it the planner walked every record by run instead of the window's by start (446 ms against 73).
    */
   const runsBegunSince = (workflow: string | undefined): string =>
-    `SELECT DISTINCT b.run FROM step_runs b WHERE b.started >= ?1 ${workflow === undefined ? '' : 'AND b.workflow = ?2'}
+    `SELECT b.run FROM step_runs b WHERE b.started >= ?1 ${workflow === undefined ? '' : 'AND b.workflow = ?2'}
         AND NOT EXISTS (SELECT 1 FROM step_runs e WHERE e.run = b.run AND e.started < ?1)`;
   /** The parameters of a reading over a window, one workflow's where it is named. */
   const windowOf = (since: number, workflow: string | undefined): ReadonlyArray<number | string> => (workflow === undefined ? [since] : [since, workflow]);
@@ -529,11 +530,11 @@ export const sqliteStore = (options: {
       read((db) => db.query('SELECT model, COUNT(*) AS steps FROM step_runs WHERE started >= ? AND model IS NOT NULL GROUP BY model').all(since) as ReadonlyArray<{ model: string; steps: number }>, []),
     stepRunsBegin: () =>
       read((db) => (db.query('SELECT MIN(started) AS at FROM step_runs').get() as { at: number | null }).at, null),
-    agentRunsEver: () =>
+    agentRunsEver: (workflow) =>
       read((db) => db.query(
         `SELECT workflow, run, MIN(started) AS started, SUM(fresh) AS fresh, SUM(cache_write) AS cacheWrite, SUM(cache_read) AS cacheRead, SUM(output) AS output, SUM(requests) AS requests
-           FROM step_runs WHERE agent = 1 GROUP BY workflow, run`,
-      ).all() as ReadonlyArray<{ workflow: string; run: string; started: number; fresh: number; cacheWrite: number; cacheRead: number; output: number; requests: number }>, []),
+           FROM step_runs WHERE agent = 1 ${workflow === undefined ? '' : 'AND workflow = ?1'} GROUP BY workflow, run`,
+      ).all(...(workflow === undefined ? [] : [workflow])) as ReadonlyArray<{ workflow: string; run: string; started: number; fresh: number; cacheWrite: number; cacheRead: number; output: number; requests: number }>, []),
     runOutcomesSince: (since, workflow) =>
       read((db) => db.query(`SELECT workflow, run, subject, outcome, finished, at FROM run_outcomes WHERE at >= ?1 ${workflow === undefined ? '' : 'AND workflow = ?2'}`).all(...windowOf(since, workflow)) as ReadonlyArray<RunOutcomeRow>, []),
     undeclaredWritesSince: (since) =>
@@ -605,7 +606,7 @@ export const sqliteStore = (options: {
       read((db) => {
         const moves = `WITH r AS (
             SELECT id, workflow, run, step, started, outcome FROM step_runs
-             WHERE run IN (SELECT DISTINCT run FROM step_runs WHERE started >= ?1 ${workflow === undefined ? '' : 'AND workflow = ?2'}) AND COALESCE(outcome, '') != 'interrupted'),
+             WHERE run IN (SELECT run FROM step_runs WHERE started >= ?1 ${workflow === undefined ? '' : 'AND workflow = ?2'}) AND COALESCE(outcome, '') != 'interrupted'),
           t AS (SELECT workflow, run, step, started, outcome,
                        LAG(step) OVER w AS prev, LAG(outcome) OVER w AS prev_outcome, LEAD(step) OVER w AS next
                   FROM r WINDOW w AS (PARTITION BY run ORDER BY id))`;
