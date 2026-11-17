@@ -1,2 +1,5 @@
 node_modules
 .scratch
+dist/
+.build-temp/
+package.schema.json

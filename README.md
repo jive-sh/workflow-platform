@@ -77,10 +77,22 @@ export const CountFilesLive = CountFiles.toLayer(() => COUNT.run(Effect.succeed(
 
 The step's record (start, end, outcome, CPU) is written by `COUNT.run`; the workflow body has no measuring code.
 
+## Installing it
+
+```sh
+bun add @jive-sh/workflow-platform effect
+```
+
+It runs on Bun (its stores are `bun:sqlite`) and shares its consumer's `effect` 4, a peer dependency. Each push to `main`
+with a new version publishes it to npm through Jive's pipeline (`.github/workflows/pipeline.yml`, the six `jive:cicd:*`
+scripts of `jive-abstract-library`); a push without a version bump publishes nothing.
+
 ## Using it from a checkout
 
-The package runs inside its consumer's processes and must share their one copy of `effect`, so it has no packages of its
-own: `node_modules` here is a link to the consumer's (`aoe2-in-browser/install/setup.ts` makes it). The consumer imports
+The package runs inside its consumer's processes and must share their one copy of `effect`, so a checkout beside its
+consumer has no packages of its own: `node_modules` here is a link to the consumer's (`aoe2-in-browser/install/setup.ts`
+makes it). Never run `bun install` in such a checkout: it would write through the link into the consumer's packages. The
+pipeline installs the package's own devDependencies from `bun.lock`, on a clean runner. The consumer imports
 it by path, through its tsconfig (`"@jive-sh/workflow-platform": ["../../workflow-platform/src/index.ts"]`).
 
 ```sh
@@ -121,10 +133,11 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `views/step-funnel.ts` | For each step, the window's runs that reached it, stopped or finished there, and why most stopped | the window's step records and item outcomes | `stepFunnel` |
 | `views/step-graph.ts` | The declared graph with the window's runs on each edge, and the moves it does not declare | declarations, the window's moves | `workflowGraphs` |
 | `views/workflows-view.ts` | Every workflow as the dashboard shows it: steps with their cost, graph, funnel, queue, budget | every store | `buildWorkflowsView`, `WorkflowsView` (also `platform.view`) |
-| `dashboard/` | React components for a project's page: `WorkflowsDashboard`, which a project gives its own header, panels and phase names; `dashboard.css` | the view and runs now, as JSON | `-sh/workflow-platform/dashboard` |
+| `dashboard/` | React components for a project's page: `WorkflowsDashboard`, which a project gives its own header, panels and phase names; `dashboard.css` | the view and runs now, as JSON | `@jive-sh/workflow-platform/dashboard`, from a linked checkout |
 
-`src/imports.test.ts` fails on any import from outside this package other than effect, Bun and Node, and on a dashboard file
-importing anything but React, its own folder, `graph.ts` and other modules' types.
+`src/imports.test.ts` fails on any import from outside this package other than effect, Bun and Node (and, in a test, the
+SQL client it runs the engine on), and on a dashboard file importing anything but React, its own folder, `graph.ts`,
+`views/format.ts` and other modules' types.
 
 ## Limits
 
@@ -154,5 +167,7 @@ const { data, error } = usePolledJson<WorkflowsPageData>('/api/platform/workflow
 <WorkflowsDashboard data={data} error={error} sourceHref={(s) => `/source?path=${s.path}#L${s.line}`} panels={<MyPanels />} setLimit={storeLimit} />
 ```
 
-The dashboard has no React of its own: in a Next.js page, link this package into the app's `node_modules`, add it to
-`turbopackAdditionalRoots`, and alias `react` to the app's copy (`aoe2-in-browser/decomp-dashboard/next.config.ts`).
+The dashboard has no React of its own: in a Next.js page, link this package's checkout into the app's `node_modules`, add
+it to `turbopackAdditionalRoots`, and alias `react` to the app's copy (`aoe2-in-browser/decomp-dashboard/next.config.ts`).
+It is not in the npm release: it lives in `dashboard/`, beside `src/`, because the release ships `src/` alone and its build
+(`jive-abstract-library`) compiles `src/` with no JSX and exports the main entry only.

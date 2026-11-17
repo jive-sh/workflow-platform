@@ -8,12 +8,12 @@
  * host page brings.
  */
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
-import { RUN_ENDS, RUN_STARTS } from '../graph';
-import type { PhaseRunsNow, StepRunsNow, WorkflowRunsNow } from '../views/runs-now';
-import type { StepFunnel } from '../views/step-funnel';
-import type { WorkflowGraph } from '../views/step-graph';
-import type { SourceLink, StepCost, WorkflowView, WorkflowsView } from '../views/workflows-view';
-import { compact, duration, localTime, whenAgo } from './format';
+import { RUN_ENDS, RUN_STARTS } from '../src/graph';
+import type { PhaseRunsNow, StepRunsNow, WorkflowRunsNow } from '../src/views/runs-now';
+import type { StepFunnel } from '../src/views/step-funnel';
+import type { WorkflowGraph } from '../src/views/step-graph';
+import type { SourceLink, StepCost, WorkflowView, WorkflowsView } from '../src/views/workflows-view';
+import { compact, duration, localTime, whenAgo } from '../src/views/format';
 
 /** What the page is given: the stored view, and where runs are now. */
 export interface WorkflowsPageData {

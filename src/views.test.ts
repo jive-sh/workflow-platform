@@ -1,6 +1,6 @@
 /** The dashboard's figures: how a step's records become its cost, how a workflow's costs add up, and how times read. */
 import { expect, test } from 'bun:test';
-import { compact, duration, localTime } from './dashboard/format';
+import { compact, duration, localTime } from './views/format';
 import type { StepRunRow } from './storage/step-records';
 import { costOf, endingsOf, runCostsOf, yieldOf } from './views/workflows-view';
 import { standardReason } from './reasons';

@@ -11,6 +11,5 @@
     "types": ["bun-types"]
   },
   "include": ["src/**/*.ts"],
-  "//": "src/dashboard is React for a host page, typechecked with the host's React (tsconfig.dashboard.json, run from the host).",
-  "exclude": ["src/dashboard"]
+  "exclude": ["dist", "node_modules"]
 }

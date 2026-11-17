@@ -10,11 +10,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const SRC = import.meta.dir;
-const DASHBOARD = path.join(SRC, 'dashboard') + path.sep;
+const PACKAGE = path.dirname(SRC);
+// Beside `src/`, not in it: the npm release ships `src/` alone, and its build compiles `src/` with no JSX.
+const DASHBOARD = path.join(PACKAGE, 'dashboard') + path.sep;
 const ALLOWED = /^(effect(\/.*)?|bun:.+|node:.+)$/;
 const ALLOWED_IN_DASHBOARD = /^react(\/.*)?$/;
+/** A test may also run the engine on a real SQL client, a devDependency only (`storage/contention.test.ts`). */
+const ALLOWED_IN_TESTS = /^@effect\/sql-sqlite-bun$/;
 /** What a dashboard file may import for its values, beside its own folder. */
-const DASHBOARD_MAY_RUN = [path.join(SRC, 'graph')];
+const DASHBOARD_MAY_RUN = [path.join(SRC, 'graph'), path.join(SRC, 'views', 'format')];
 
 const sourceFiles = (dir: string): ReadonlyArray<string> =>
   fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? sourceFiles(path.join(dir, e.name)) : /\.tsx?$/.test(e.name) ? [path.join(dir, e.name)] : []));
@@ -25,29 +29,29 @@ const imports = (text: string): ReadonlyArray<{ readonly spec: string; readonly 
 
 /** What is wrong with one import of one file; none when it is allowed. */
 const fault = (file: string, i: { readonly spec: string; readonly typeOnly: boolean }): string | null => {
-  const at = `${path.relative(SRC, file)}: ${i.spec}`;
+  const at = `${path.relative(PACKAGE, file)}: ${i.spec}`;
   const inDashboard = file.startsWith(DASHBOARD);
   if (!i.spec.startsWith('.')) {
     if (inDashboard) return ALLOWED_IN_DASHBOARD.test(i.spec) ? null : at;
-    return ALLOWED.test(i.spec) ? null : at;
+    return ALLOWED.test(i.spec) || (file.endsWith('.test.ts') && ALLOWED_IN_TESTS.test(i.spec)) ? null : at;
   }
   const target = path.resolve(path.dirname(file), i.spec);
-  if (!target.startsWith(SRC + path.sep)) return at;
+  if (!target.startsWith(SRC + path.sep) && !target.startsWith(DASHBOARD)) return at;
   if (!inDashboard || i.typeOnly || target.startsWith(DASHBOARD) || DASHBOARD_MAY_RUN.includes(target)) return null;
   return `${at} (a dashboard file imports it for its values)`;
 };
 
 test("every import is the package's own file, effect, Bun or Node; the dashboard's, React, its own files and types", () => {
   // This file names outside imports on purpose, in the checks of the check.
-  const faults = sourceFiles(SRC).filter((file) => file !== import.meta.path).flatMap((file) =>
+  const faults = [...sourceFiles(SRC), ...sourceFiles(DASHBOARD)].filter((file) => file !== import.meta.path).flatMap((file) =>
     imports(fs.readFileSync(file, 'utf8')).flatMap((i) => { const f = fault(file, i); return f === null ? [] : [f]; }));
   expect(faults).toEqual([]);
 });
 
 test('the check finds an import from outside the package, and a dashboard file running a store', () => {
   const service = `import { x } from '../../aoe2-in-browser/decomp-service/src/modules';`;
-  expect(imports(service).map((i) => fault(path.join(SRC, 'steps.ts'), i))).toEqual(['steps.ts: ../../aoe2-in-browser/decomp-service/src/modules']);
-  const store = `import { sqliteStore } from '../storage/sqlite-store';`;
-  expect(imports(store).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual(['dashboard/x.tsx: ../storage/sqlite-store (a dashboard file imports it for its values)']);
-  expect(imports(`import type { StepRecords } from '../storage/step-records';`).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual([null]);
+  expect(imports(service).map((i) => fault(path.join(SRC, 'steps.ts'), i))).toEqual(['src/steps.ts: ../../aoe2-in-browser/decomp-service/src/modules']);
+  const store = `import { sqliteStore } from '../src/storage/sqlite-store';`;
+  expect(imports(store).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual(['dashboard/x.tsx: ../src/storage/sqlite-store (a dashboard file imports it for its values)']);
+  expect(imports(`import type { StepRecords } from '../src/storage/step-records';`).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual([null]);
 });
