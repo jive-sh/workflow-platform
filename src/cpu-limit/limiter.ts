@@ -182,7 +182,25 @@ const SHORTEST_WINDOW_SECONDS = 2;
 const LONGEST_WINDOW_SECONDS = 120;
 /** How old a reading of project work may be for the line to go by it. */
 const READ_USE_EVERY_SECONDS = 5;
+/** How long one reading may take (`readLight`'s cap): a process waits this long before it starts one beside another's. */
+const READING_TAKES_AT_MOST_SECONDS = 30;
 const PS_USE = ['ps', '-Ao', 'pid=,pgid=,%cpu=,time=,command='];
+
+/** Whether `folder` is `root` or below it. Pure. */
+const runsUnder = (folder: string, root: string): boolean => folder === root || folder.startsWith(`${root}/`);
+
+/**
+ * Which of `pids` have their working directory in `root` or below it, from the link Linux serves for each (`<proc>/<pid>/cwd`).
+ * A process that ended since it was listed, or another user's, has no link this process can read, and is not counted.
+ */
+export const pidsRunningUnder = (pids: ReadonlyArray<number>, root: string, proc = '/proc'): ReadonlySet<number> =>
+  new Set(pids.filter((pid) => {
+    try {
+      return runsUnder(fs.readlinkSync(path.join(proc, String(pid), 'cwd')), root);
+    } catch {
+      return false;
+    }
+  }));
 
 const alive = (pid: number): boolean => {
   try {
@@ -414,7 +432,7 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     let pid = 0;
     for (const line of lsof.split('\n')) {
       if (line.startsWith('p')) pid = Number(line.slice(1));
-      if (line.startsWith('n') && (line.slice(1) === facts.projectRoot || line.startsWith(`n${facts.projectRoot}/`))) found.add(pid);
+      if (line.startsWith('n') && runsUnder(line.slice(1), facts.projectRoot)) found.add(pid);
     }
     return found;
   };
@@ -465,24 +483,56 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     return { ps: measured.lines, busy };
   };
 
+  /**
+   * WHICH OF THE BUSY PIDS RUN IN THE PROJECT'S FOLDERS, by how this system tells where a process runs. Linux serves each
+   * process's working directory as a link, read in this process with nothing started (`pidsRunningUnder`). macOS has no such
+   * link, so `lsof` is asked there. Asking `lsof` on Linux was the machine's whole load at 16:24-16:27 UTC on 2026-11-17:
+   * 0.35 s for one pid on a quiet machine and 10 to 20 s on a busy one, 14 going at once (one per process waiting for a
+   * slot), each a busy pid the next reading asked about; load 12.4 on 4 threads, 65-72% of it in the kernel.
+   */
+  const projectPids: {
+    readonly now: (busy: ReadonlyArray<number>) => ReadonlySet<number>;
+    readonly later: (busy: ReadonlyArray<number>) => Promise<ReadonlySet<number>>;
+  } = process.platform === 'linux'
+    ? { now: (busy) => pidsRunningUnder(busy, facts.projectRoot), later: async (busy) => pidsRunningUnder(busy, facts.projectRoot) }
+    : {
+        now: (busy) => (busy.length === 0 ? new Set<number>() : inProjectFrom(runLightNow(cwdOf(busy)).stdout)),
+        later: async (busy) => (busy.length === 0 ? new Set<number>() : inProjectFrom(await readLight(cwdOf(busy)))),
+      };
+
   /** What the machine, the service's group and project work are using now: over the time since this process last read it. */
   const useNow = (serviceGroup: number): ProjectUse => {
     const { ps, busy } = measure(runLightNow(PS_USE).stdout);
-    const inProject = busy.length === 0 ? new Set<number>() : inProjectFrom(runLightNow(cwdOf(busy)).stdout);
+    const inProject = projectPids.now(busy);
     return readUse(ps, serviceGroup, (pid) => inProject.has(pid), facts.kinds);
   };
 
   /** `useNow`, read without holding this thread (`readLight`). */
   const useLater = async (serviceGroup: number): Promise<ProjectUse> => {
     const { ps, busy } = measure(await readLight(PS_USE));
-    const inProject = busy.length === 0 ? new Set<number>() : inProjectFrom(await readLight(cwdOf(busy)));
+    const inProject = await projectPids.later(busy);
     return readUse(ps, serviceGroup, (pid) => inProject.has(pid), facts.kinds);
   };
 
   /**
-   * What project work uses now, in threads, for the line: read at most every 5 seconds, by whichever process is waiting, and
-   * shared through the pool. The service's group is the one its newest stored reading named. Only the live pool reads the
-   * system: a test's pool goes by what its test stored, or by the count alone. None when it cannot be read.
+   * Reads what project work uses and stores it for the line, without holding this thread (`useLater`): one reading at a
+   * time across every process of the pool, claimed in the pool before it starts.
+   */
+  const storeProjectUse = async (serviceGroup: number): Promise<ProjectUse> => {
+    setSetting('project_use_reading', String(Date.now() / 1000));
+    const use = await useLater(serviceGroup);
+    setSetting('project_use', JSON.stringify({ at: Date.now() / 1000, cores: use.project }));
+    return use;
+  };
+
+  /**
+   * What project work uses, in threads, for the line: THE STORED READING, NEVER A READ OF THE SYSTEM HERE. The line's look
+   * runs on the thread of whichever process waits, the one answering requests included, and `ps` plus `lsof` on a busy
+   * machine take 10 s and more: read here, they held the API worker 10 to 14 s at a time whenever anything waited
+   * (2026-11-17). The service stores a reading every tick (`holdToTheLimit`); with that one older than 5 seconds a waiting
+   * process starts one of its own off the thread, unless another process started one in the last 30 seconds, and goes by
+   * the last reading meanwhile. Only the live pool reads the system: a test's pool goes by what its test stored, or by the
+   * count alone. None when there is none yet.
    */
   const projectUseNow = (): { readonly at: number; readonly cores: number } | null => {
     try {
@@ -490,9 +540,10 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
       const last = stored === null ? null : (JSON.parse(stored) as { at: number; cores: number });
       const now = Date.now() / 1000;
       if (facts.poolFile() !== facts.livePool || (last !== null && now - last.at < READ_USE_EVERY_SECONDS)) return last;
-      const reading = { at: now, cores: useNow(Number(setting('service_group') ?? -1)).project };
-      setSetting('project_use', JSON.stringify(reading));
-      return reading;
+      if (now - Number(setting('project_use_reading') ?? 0) >= READING_TAKES_AT_MOST_SECONDS) {
+        void storeProjectUse(Number(setting('service_group') ?? -1)).catch((e) => console.error(`[cpu slots] could not read project work's use: ${e instanceof Error ? e.message : String(e)}`));
+      }
+      return last;
     } catch (e) {
       console.error(`[cpu slots] could not read project work's use: ${e instanceof Error ? e.message : String(e)}`);
       return null;
@@ -822,8 +873,7 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     async function tick(): Promise<void> {
       try {
         if (facts.stopped()) return resumeAll();
-        const using = (await useLater(serviceGroup)).project;
-        setSetting('project_use', JSON.stringify({ at: Date.now() / 1000, cores: using }));
+        const using = (await storeProjectUse(serviceGroup)).project;
         // Each slot's own use, from the CPU time its processes used since the tick before.
         const ps = await readLight(['ps', '-Ao', 'pid=,ppid=,time=']);
         const db = pool();

@@ -11,10 +11,11 @@ import path from 'node:path';
 
 const SRC = import.meta.dir;
 const PACKAGE = path.dirname(SRC);
-// Beside `src/`, not in it: the npm release ships `src/` alone, and its build compiles `src/` with no JSX.
-const DASHBOARD = path.join(PACKAGE, 'dashboard') + path.sep;
+// In `src/`, which the npm release ships whole. Every file of it is a `.tsx` or a stylesheet, so the build, which compiles
+// `src/**/*.ts` with no JSX, leaves it as source for the host page's bundler.
+const DASHBOARD = path.join(SRC, 'dashboard') + path.sep;
 const ALLOWED = /^(effect(\/.*)?|bun:.+|node:.+)$/;
-/** React, and ELK, which lays out the workflows' map (`dashboard/workflow-dag.tsx`): both the host page brings. */
+/** React, and ELK, which lays out the workflows' map (`src/dashboard/workflow-dag.tsx`): both the host page brings. */
 const ALLOWED_IN_DASHBOARD = /^(react(\/.*)?|elkjs\/lib\/elk\.bundled\.js)$/;
 /** A test may also run the engine on a real SQL client, a devDependency only (`storage/contention.test.ts`). */
 const ALLOWED_IN_TESTS = /^@effect\/sql-sqlite-bun$/;
@@ -37,14 +38,14 @@ const fault = (file: string, i: { readonly spec: string; readonly typeOnly: bool
     return ALLOWED.test(i.spec) || (file.endsWith('.test.ts') && ALLOWED_IN_TESTS.test(i.spec)) ? null : at;
   }
   const target = path.resolve(path.dirname(file), i.spec);
-  if (!target.startsWith(SRC + path.sep) && !target.startsWith(DASHBOARD)) return at;
+  if (!target.startsWith(SRC + path.sep)) return at;
   if (!inDashboard || i.typeOnly || target.startsWith(DASHBOARD) || DASHBOARD_MAY_RUN.includes(target)) return null;
   return `${at} (a dashboard file imports it for its values)`;
 };
 
 test("every import is the package's own file, effect, Bun or Node; the dashboard's, React, its own files and types", () => {
   // This file names outside imports on purpose, in the checks of the check.
-  const faults = [...sourceFiles(SRC), ...sourceFiles(DASHBOARD)].filter((file) => file !== import.meta.path).flatMap((file) =>
+  const faults = sourceFiles(SRC).filter((file) => file !== import.meta.path).flatMap((file) =>
     imports(fs.readFileSync(file, 'utf8')).flatMap((i) => { const f = fault(file, i); return f === null ? [] : [f]; }));
   expect(faults).toEqual([]);
 });
@@ -52,7 +53,9 @@ test("every import is the package's own file, effect, Bun or Node; the dashboard
 test('the check finds an import from outside the package, and a dashboard file running a store', () => {
   const service = `import { x } from '../../aoe2-in-browser/decomp-service/src/modules';`;
   expect(imports(service).map((i) => fault(path.join(SRC, 'steps.ts'), i))).toEqual(['src/steps.ts: ../../aoe2-in-browser/decomp-service/src/modules']);
-  const store = `import { sqliteStore } from '../src/storage/sqlite-store';`;
-  expect(imports(store).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual(['dashboard/x.tsx: ../src/storage/sqlite-store (a dashboard file imports it for its values)']);
-  expect(imports(`import type { StepRecords } from '../src/storage/step-records';`).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual([null]);
+  const store = `import { sqliteStore } from '../storage/sqlite-store';`;
+  expect(imports(store).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual(['src/dashboard/x.tsx: ../storage/sqlite-store (a dashboard file imports it for its values)']);
+  expect(imports(`import type { StepRecords } from '../storage/step-records';`).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual([null]);
+  // The build compiles every `.ts` under `src/` with no JSX: a dashboard file that is one would fail it.
+  expect(sourceFiles(DASHBOARD).filter((file) => !file.endsWith('.tsx'))).toEqual([]);
 });

@@ -7,7 +7,7 @@
  * one trigger, with no code of its own: each turn it starts as many runs as the workflow's run limit keeps (`runLimit`) above
  * the runs going, as soon as a run ends and otherwise on a fallback timer. There is no sharing between workflows, no order,
  * no cap per item and no check of usage: a run with nothing to pick waits for an item (`steps.ts` `untilPicked`), and the
- * stuck bucket and the queue's order keep a run off what it cannot finish. A pause holds one workflow.
+ * stuck bucket and the queue's order keep a run off what it cannot finish. A run limit of 0 holds one workflow.
  */
 import { keptRunningByItsBudget, type WorkflowDeclaration } from './steps';
 import { runLimit, type WorkflowLimits } from './storage/budgets';
@@ -24,22 +24,20 @@ export const budgetedWorkflows = <D extends Pick<WorkflowDeclaration<string, unk
   declared.filter(keptRunningByItsBudget);
 
 /**
- * How many runs of one workflow to start now: the runs its run limit keeps above the runs going, and none while it is
- * paused. Its agents' limit plays no part: at 0 agents its runs wait at their first agent step. Pure.
+ * How many runs of one workflow to start now: the runs its run limit keeps above the runs going. Its agents' limit plays
+ * no part: at 0 agents its runs wait at their first agent step. Pure.
  */
-export const runsToStart = (w: { readonly kept: number; readonly running: number; readonly paused: boolean }): number =>
-  w.paused ? 0 : Math.max(w.kept - w.running, 0);
+export const runsToStart = (w: { readonly kept: number; readonly running: number }): number => Math.max(w.kept - w.running, 0);
 
 /** One turn's plan: for each budgeted workflow, the runs going and how many to start. Pure but for the reads it is given. */
 export const planRunStarts = <D extends Pick<WorkflowDeclaration<string, unknown>, 'name' | 'pending' | 'steps'>>(input: {
   readonly declared: ReadonlyArray<D>;
   readonly limitsOf: (workflow: string) => WorkflowLimits;
-  readonly paused: (workflow: string) => boolean;
   readonly runningRuns: (workflow: string) => number;
 }): ReadonlyArray<{ readonly declaration: D; readonly running: number; readonly start: number }> =>
   budgetedWorkflows(input.declared).map((d) => {
     const running = input.runningRuns(d.name);
-    return { declaration: d, running, start: runsToStart({ kept: runLimit(input.limitsOf(d.name)), running, paused: input.paused(d.name) }) };
+    return { declaration: d, running, start: runsToStart({ kept: runLimit(input.limitsOf(d.name)), running }) };
   });
 
 /**

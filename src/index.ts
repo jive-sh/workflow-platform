@@ -15,7 +15,8 @@ import { makeStepFiles } from './step-files';
 import { makeStepUsage } from './step-usage';
 import { keptRunningByItsBudget, makeSteps, runLimitOf } from './steps';
 import { makeTasks, type TaskRules } from './tasks';
-import { buildWorkflowsView, type WorkflowsView, type WorkflowView } from './views/workflows-view';
+import { buildWorkflowFigures, buildWorkflowsView, type WorkflowFigures, type WorkflowsView, type WorkflowView } from './views/workflows-view';
+import { makeQueueCounts } from './queue-counts';
 import { sqliteBudgets, type LimitStore } from './storage/budgets';
 import { sqliteEngineRecords, type EngineRecords } from './storage/engine-records';
 import { sqliteStore } from './storage/sqlite-store';
@@ -28,6 +29,7 @@ export * from './project';
 export * from './budget-states';
 export * from './keep-running';
 export * from './pick-wakes';
+export * from './queue-counts';
 export * from './step-files';
 export * from './step-meter';
 export * from './steps';
@@ -102,60 +104,53 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
   const steps = makeSteps<Phase, R>({
     sourceRoot: project.sourceRoot, stepRecords: storage.stepRecords, engine: storage.engine, tasks, wakes, budgets: storage.budgets, stepFiles,
     CurrentStepUsage: stepUsage.CurrentStepUsage, isTransientFailure: project.isTransientFailure, thisProcess: project.processes.thisProcess, inputs: storage.inputs,
+    queueChanged: (workflow) => queueCounts.changed(workflow),
+  });
+  const queueCounts = makeQueueCounts<R>({
+    store: storage.tasks, tasks, wakes, readTaskInputs: steps.readTaskInputs,
+    withQueues: () => steps.declaredWorkflows().filter((d) => d.item !== null).map((d) => d.name),
   });
   /**
-   * Every workflow as a dashboard shows it, over the `hours` before `now` (`views/workflows-view.ts`). `phases` is the order the
-   * project's page shows them in; `pausedOf`, why a workflow is paused, none while it is not.
+   * Every workflow's limits now, by name, in one read: what a page's controls show. Every workflow has a run limit
+   * (`steps.ts` `runLimitOf`), none meaning no limit; only one its budget keeps going has an agents' limit. Empty where no
+   * store is read (a test).
    */
-  /**
-   * A workflow's limits now, as stored. Every workflow has a run limit (`steps.ts` `runLimitOf`), none meaning no limit;
-   * only one its budget keeps going has an agents' limit. None where no store is read (a test).
-   */
-  const limitsOf = (name: string): Effect.Effect<WorkflowView['limits'], StorageError> => {
-    const d = steps.declaredWorkflows().find((w) => w.name === name);
-    if (d === undefined) return Effect.succeed(null);
-    return Effect.map(storage.budgets.limitsOf(name), (limits) => (limits === null ? null : {
-      agents: keptRunningByItsBudget(d) ? limits.agents : null, runs: runLimitOf(d, limits), runsSet: limits.runs !== null,
-    }));
+  const limitsNow = (): Effect.Effect<Readonly<Record<string, NonNullable<WorkflowView['limits']>>>, StorageError> =>
+    Effect.map(storage.budgets.storedLimits(), (stored) => (stored === null ? {} : Object.fromEntries(steps.declaredWorkflows().map((d) => {
+      const limits = stored.get(d.name) ?? { agents: 0, runs: null };
+      return [d.name, { agents: keptRunningByItsBudget(d) ? limits.agents : null, runs: runLimitOf(d, limits), runsSet: limits.runs !== null }] as const;
+    }))));
+
+  /** Each source file's text, read again only when the file changed: a page's links name the line a definition is on now. */
+  const texts = new Map<string, { readonly changed: number; readonly text: string } | null>();
+  const locate = (s: { readonly path: string; readonly anchor: string }): number | null => {
+    const file = path.join(project.sourceRoot, s.path);
+    try {
+      const changed = fs.statSync(file).mtimeMs;
+      if (texts.get(s.path)?.changed !== changed) texts.set(s.path, { changed, text: fs.readFileSync(file, 'utf8') });
+    } catch {
+      texts.set(s.path, null);
+    }
+    const text = texts.get(s.path)?.text;
+    const at = text === undefined ? -1 : text.indexOf(s.anchor);
+    return text === undefined || at < 0 ? null : text.slice(0, at).split('\n').length;
   };
 
-  /** Every limited workflow's two limits now, by name: what a page's controls show, read at each request. */
-  const limitsNow = (): Effect.Effect<Readonly<Record<string, NonNullable<WorkflowView['limits']>>>, StorageError> =>
-    Effect.map(
-      Effect.forEach(steps.declaredWorkflows(), (d) => Effect.map(limitsOf(d.name), (limits) => ({ name: d.name, limits }))),
-      (all) => Object.fromEntries(all.flatMap((w) => (w.limits === null ? [] : [[w.name, w.limits] as const]))),
-    );
-
-  const view = (r: { readonly now: number; readonly hours: number; readonly phases: ReadonlyArray<string>; readonly pausedOf: (workflow: string) => string | null }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
+  /**
+   * Every workflow as a dashboard shows it before one is opened, read now (`views/workflows-view.ts` `buildWorkflowsView`).
+   * `phases` is the order the project's page shows them in.
+   */
+  const view = (r: { readonly now: number; readonly phases: ReadonlyArray<string> }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
     const limits = yield* limitsNow();
-    const declared = steps.declaredWorkflows();
-    // Each file read once for the whole view.
-    const texts = new Map<string, string | null>();
-    const textOf = (file: string): string | null => {
-      if (!texts.has(file)) {
-        try { texts.set(file, fs.readFileSync(path.join(project.sourceRoot, file), 'utf8')); } catch { texts.set(file, null); }
-      }
-      return texts.get(file) ?? null;
-    };
-    const built = yield* buildWorkflowsView({
-      declared, phases: r.phases, now: r.now, hours: r.hours,
-      records: storage.stepRecords, engine: storage.engine, tasks, taskStore: storage.tasks,
-      locate: (s) => {
-        const text = textOf(s.path);
-        const at = text === null ? -1 : text.indexOf(s.anchor);
-        return text === null || at < 0 ? null : text.slice(0, at).split('\n').length;
-      },
-      limitsOf: (name) => limits[name] ?? null,
-      pausedOf: r.pausedOf,
-    });
-    // EACH QUEUE'S HISTORY, recorded here since the view counts every queue anyway: a row only where a count moved.
-    yield* storage.tasks.recordQueueCounts({
-      at: r.now,
-      counts: built.groups.flatMap((g) => g.workflows.flatMap((w) => (w.queue === null ? [] : Object.entries(w.queue).map(([bucket, n]) => ({ workflow: w.name, bucket, tasks: n }))))),
-    });
-    return built;
+    return yield* buildWorkflowsView({ declared: steps.declaredWorkflows(), phases: r.phases, now: r.now, taskStore: storage.tasks, locate, limitsOf: (name) => limits[name] ?? null });
   });
-  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, limitsNow };
+
+  /** One workflow's figures over the `hours` before `now`, read from its own records (`buildWorkflowFigures`); none for one not declared. */
+  const figures = (r: { readonly workflow: string; readonly now: number; readonly hours: number }): Effect.Effect<WorkflowFigures | null, StorageError> => {
+    const declaration = steps.declaredWorkflows().find((d) => d.name === r.workflow);
+    return declaration === undefined ? Effect.succeed(null) : buildWorkflowFigures({ declaration, now: r.now, hours: r.hours, records: storage.stepRecords, engine: storage.engine, locate });
+  };
+  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts };
 };
 
 export type WorkflowPlatform<Phase extends string, R> = ReturnType<typeof createWorkflowPlatform<Phase, R>>;

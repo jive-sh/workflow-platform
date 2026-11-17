@@ -7,8 +7,8 @@
  * the right, so it crosses no step.
  */
 import { useLayoutEffect, useRef, useState } from 'react';
-import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS } from '../src/graph';
-import type { WorkflowGraph } from '../src/views/step-graph';
+import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS } from '../graph';
+import type { WorkflowGraph } from '../views/step-graph';
 
 /**
  * Each step's row, in the order the workflow declares its steps, which is the order a run takes them: the run's start (and

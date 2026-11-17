@@ -262,15 +262,16 @@ export interface StepRecords {
   readonly newestRun: (workflow: string) => Effect.Effect<{ readonly endedAt: number; readonly spent: boolean } | null, StorageError>;
   /** A workflow's newest step activity (a start, heartbeat or end) and newest step end. */
   readonly newestStepActivity: (workflow: string) => Effect.Effect<{ readonly activeAt: number | null; readonly endedAt: number | null }, StorageError>;
-  readonly stepRunsSince: (since: number) => Effect.Effect<ReadonlyArray<StepRunRow>, StorageError>;
+  /** Each run's records since `since`, added up by step and subject. With `workflow`, here and below, only that workflow's. */
+  readonly stepRunsSince: (since: number, workflow?: string) => Effect.Effect<ReadonlyArray<StepRunRow>, StorageError>;
   /** What each run that began since `since` cost, all its steps added up, its processes' CPU included. */
-  readonly runCostsSince: (since: number) => Effect.Effect<ReadonlyArray<RunCost>, StorageError>;
+  readonly runCostsSince: (since: number, workflow?: string) => Effect.Effect<ReadonlyArray<RunCost>, StorageError>;
   readonly agentModelsSince: (since: number) => Effect.Effect<ReadonlyArray<{ readonly model: string; readonly steps: number }>, StorageError>;
   /** When records begin; none before the first. */
   readonly stepRunsBegin: () => Effect.Effect<number | null, StorageError>;
   /** Every run with an agent step, all time: when it started and what its agent steps spent. */
   readonly agentRunsEver: () => Effect.Effect<ReadonlyArray<{ readonly workflow: string; readonly run: string; readonly started: number; readonly fresh: number; readonly cacheWrite: number; readonly cacheRead: number; readonly output: number; readonly requests: number }>, StorageError>;
-  readonly runOutcomesSince: (since: number) => Effect.Effect<ReadonlyArray<RunOutcomeRow>, StorageError>;
+  readonly runOutcomesSince: (since: number, workflow?: string) => Effect.Effect<ReadonlyArray<RunOutcomeRow>, StorageError>;
   readonly undeclaredWritesSince: (since: number) => Effect.Effect<ReadonlyArray<UndeclaredWrites>, StorageError>;
   readonly itemCosts: (r: { readonly workflow: string; readonly step: string | null; readonly since: number; readonly rank?: ItemRank }) => Effect.Effect<ReadonlyArray<ItemCost>, StorageError>;
   /** What a workflow's steps declared as shared cost since `since`: charged to no item. */
@@ -284,9 +285,9 @@ export interface StepRecords {
   /** The newest record of each run named. */
   readonly newestStepRecords: (runs: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<NewestStepRecord>, StorageError>;
   /** Every record of every run whose first step started at or after `since`, and those runs' item outcomes. */
-  readonly funnelRecordsSince: (since: number) => Effect.Effect<{ readonly records: ReadonlyArray<FunnelStepRecord>; readonly outcomes: ReadonlyArray<RunOutcomeRow> }, StorageError>;
+  readonly funnelRecordsSince: (since: number, workflow?: string) => Effect.Effect<{ readonly records: ReadonlyArray<FunnelStepRecord>; readonly outcomes: ReadonlyArray<RunOutcomeRow> }, StorageError>;
   /** Each item's newest successful call of these steps of a workflow, newest first. */
   readonly newestCallsByItem: (r: { readonly workflow: string; readonly steps: ReadonlyArray<string> }) => Effect.Effect<ReadonlyArray<{ readonly subject: string; readonly run: string; readonly activity: string; readonly ended: number }>, StorageError>;
   /** Every step-to-step move in the window, by workflow, and each run's last step. Interrupted records are not moves. */
-  readonly stepEdgesSince: (since: number) => Effect.Effect<{ readonly edges: ReadonlyArray<StepEdgeTaken>; readonly lasts: ReadonlyArray<LastStepNow> }, StorageError>;
+  readonly stepEdgesSince: (since: number, workflow?: string) => Effect.Effect<{ readonly edges: ReadonlyArray<StepEdgeTaken>; readonly lasts: ReadonlyArray<LastStepNow> }, StorageError>;
 }

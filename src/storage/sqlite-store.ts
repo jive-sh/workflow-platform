@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS cleared_but_listed (
 );
 CREATE INDEX IF NOT EXISTS step_runs_by_start ON step_runs (started);
 CREATE INDEX IF NOT EXISTS step_runs_open ON step_runs (beat) WHERE ended IS NULL AND agent = 1;
-CREATE INDEX IF NOT EXISTS step_runs_by_run ON step_runs (run, id);`;
+CREATE INDEX IF NOT EXISTS step_runs_by_run ON step_runs (run, id);
+CREATE INDEX IF NOT EXISTS step_runs_by_workflow ON step_runs (workflow, started);`;
 
 /**
  * TASKS AND THEIR NOTES (`tasks.ts`): one row per task, a workflow and its item, and its notes, which nothing updates or
@@ -147,7 +148,7 @@ CREATE INDEX IF NOT EXISTS input_runs_by_workflow ON input_runs (workflow, at);`
 
 /**
  * EACH QUEUE'S COUNTS OVER TIME: a row where a workflow's tasks in one bucket changed, so a dashboard draws its history.
- * Written as the platform's view is built (`index.ts` `view`), only where a count moved.
+ * Written when a queue may have changed (`queue-counts.ts`), only where a count moved.
  */
 const QUEUE_COUNTS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS queue_counts (
@@ -158,6 +159,16 @@ CREATE TABLE IF NOT EXISTS queue_counts (
   PRIMARY KEY (workflow, bucket, at)
 );
 CREATE INDEX IF NOT EXISTS queue_counts_by_at ON queue_counts (at);`;
+
+/**
+ * Whether a records file has the schema this code reads: every table and index the newest change to it added. A project
+ * that applies the schema only when it must (a write takes the lock) asks this first.
+ */
+export const stepRecordsSchemaApplied = (db: Database): boolean => {
+  const newest = ['step_runs', 'queue_counts', 'step_runs_by_workflow'];
+  const present = new Set((db.query('SELECT name FROM sqlite_master').all() as Array<{ name: string }>).map((r) => r.name));
+  return newest.every((name) => present.has(name));
+};
 
 /** Brings a records file up to the schema this code reads, as a writer or a first reader finds it. */
 export const applyStepRecordsSchema = (db: Database): void => {
@@ -390,6 +401,18 @@ export const sqliteStore = (options: {
     }
   };
 
+  /**
+   * The runs whose first step started at or after `?1`, one workflow's (`?2`) where it is named: those with a record in the
+   * window and none before it, read by the records' start (`step_runs_by_start`, `step_runs_by_workflow`) and each run's
+   * own (`step_runs_by_run`). Grouping every record by run to find each one's first read the whole table: 0.5 s at 166,000
+   * records, in each of the five readings that used it (2026-11-17).
+   */
+  const runsBegunSince = (workflow: string | undefined): string =>
+    `SELECT DISTINCT b.run FROM step_runs b WHERE b.started >= ?1 ${workflow === undefined ? '' : 'AND b.workflow = ?2'}
+        AND NOT EXISTS (SELECT 1 FROM step_runs e WHERE e.run = b.run AND e.started < ?1)`;
+  /** The parameters of a reading over a window, one workflow's where it is named. */
+  const windowOf = (since: number, workflow: string | undefined): ReadonlyArray<number | string> => (workflow === undefined ? [since] : [since, workflow]);
+
   const stepRecords: StepRecords = storeCalls<StepRecords>('step records', {
     openStepRun: (r) => tryWrite((db) => {
       const now = Date.now() / 1000;
@@ -484,24 +507,24 @@ export const sqliteStore = (options: {
         const r = db.query('SELECT MAX(MAX(started, beat, COALESCE(ended, 0))) AS active, MAX(ended) AS ended FROM step_runs WHERE workflow = ?').get(workflow) as { active: number | null; ended: number | null };
         return { activeAt: r.active, endedAt: r.ended };
       }, { activeAt: null, endedAt: null }),
-    runCostsSince: (since) =>
+    runCostsSince: (since, workflow) =>
       read((db) => (db.query(
         `SELECT workflow, run, MIN(started) AS started, MAX(COALESCE(ended, beat)) - MIN(started) AS seconds,
                 SUM(fresh + cache_write + cache_read + output) AS tokens, COALESCE(SUM(cpu_seconds), 0) AS cpuSeconds,
                 COALESCE(SUM(child_cpu_seconds), 0) AS childCpuSeconds, SUM(compiles) AS compiles, COALESCE(MAX(peak_memory_mb), 0) AS peakMemoryMb,
                 SUM(ended IS NULL) > 0 AS going
-           FROM step_runs WHERE run IN (SELECT run FROM step_runs GROUP BY run HAVING MIN(started) >= ?1)
+           FROM step_runs WHERE run IN (${runsBegunSince(workflow)})
           GROUP BY workflow, run ORDER BY started`,
-      ).all(since) as ReadonlyArray<Omit<RunCost, 'going'> & { going: number }>).map((r) => ({ ...r, going: r.going === 1 })), []),
-    stepRunsSince: (since) =>
+      ).all(...windowOf(since, workflow)) as ReadonlyArray<Omit<RunCost, 'going'> & { going: number }>).map((r) => ({ ...r, going: r.going === 1 })), []),
+    stepRunsSince: (since, workflow) =>
       read((db) => db.query(
         `SELECT workflow, run, step, MAX(agent) AS agent, COUNT(*) AS calls, COALESCE(SUM(ended IS NULL), 0) AS open,
                 COALESCE(SUM(outcome = 'failure'), 0) AS failed, COALESCE(SUM((ended - started) * 1000), 0) AS ms,
                 SUM(fresh) AS fresh, SUM(cache_write) AS cache_write, SUM(cache_read) AS cache_read, SUM(output) AS output, SUM(compiles) AS compiles, subject, SUM(requests) AS requests,
                 COALESCE(SUM(cpu_seconds), 0) AS cpu_seconds, COALESCE(SUM(files_written), 0) AS files_written, COALESCE(MAX(peak_memory_mb), 0) AS peak_memory_mb,
                 MIN(CASE WHEN ended IS NULL AND agent = 1 AND requests = 0 AND fresh + cache_write + cache_read = 0 AND beat >= ?2 AND waiting IS NULL THEN started END) AS no_usage_since
-           FROM step_runs WHERE started >= ?1 GROUP BY workflow, run, step, subject`,
-      ).all(since, Date.now() / 1000 - AGENT_LIVE_SECONDS) as ReadonlyArray<StepRunRow>, []),
+           FROM step_runs WHERE started >= ?1 ${workflow === undefined ? '' : 'AND workflow = ?3'} GROUP BY workflow, run, step, subject`,
+      ).all(since, Date.now() / 1000 - AGENT_LIVE_SECONDS, ...(workflow === undefined ? [] : [workflow])) as ReadonlyArray<StepRunRow>, []),
     agentModelsSince: (since) =>
       read((db) => db.query('SELECT model, COUNT(*) AS steps FROM step_runs WHERE started >= ? AND model IS NOT NULL GROUP BY model').all(since) as ReadonlyArray<{ model: string; steps: number }>, []),
     stepRunsBegin: () =>
@@ -511,8 +534,8 @@ export const sqliteStore = (options: {
         `SELECT workflow, run, MIN(started) AS started, SUM(fresh) AS fresh, SUM(cache_write) AS cacheWrite, SUM(cache_read) AS cacheRead, SUM(output) AS output, SUM(requests) AS requests
            FROM step_runs WHERE agent = 1 GROUP BY workflow, run`,
       ).all() as ReadonlyArray<{ workflow: string; run: string; started: number; fresh: number; cacheWrite: number; cacheRead: number; output: number; requests: number }>, []),
-    runOutcomesSince: (since) =>
-      read((db) => db.query('SELECT workflow, run, subject, outcome, finished, at FROM run_outcomes WHERE at >= ?').all(since) as ReadonlyArray<RunOutcomeRow>, []),
+    runOutcomesSince: (since, workflow) =>
+      read((db) => db.query(`SELECT workflow, run, subject, outcome, finished, at FROM run_outcomes WHERE at >= ?1 ${workflow === undefined ? '' : 'AND workflow = ?2'}`).all(...windowOf(since, workflow)) as ReadonlyArray<RunOutcomeRow>, []),
     undeclaredWritesSince: (since) =>
       read((db) => db.query('SELECT hour, folder, files FROM undeclared_writes WHERE hour >= ? ORDER BY hour').all(since) as ReadonlyArray<UndeclaredWrites>, []),
     itemCosts: ({ workflow, step, since, rank = 'tokens' }) =>
@@ -563,12 +586,12 @@ export const sqliteStore = (options: {
            FROM step_runs s JOIN (SELECT value AS run FROM json_each(?1)) w ON w.run = s.run
           WHERE s.id = (SELECT MAX(id) FROM step_runs n WHERE n.run = s.run)`,
       ).all(JSON.stringify(runs)) as ReadonlyArray<NewestStepRecord>, []),
-    funnelRecordsSince: (since) =>
+    funnelRecordsSince: (since, workflow) =>
       read((db) => {
-        const inWindow = 'SELECT run FROM step_runs GROUP BY run HAVING MIN(started) >= ?1';
+        const inWindow = runsBegunSince(workflow);
         return {
-          records: db.query(`SELECT workflow, run, step, agent, started, ended, outcome, reason, error, scope FROM step_runs WHERE run IN (${inWindow}) ORDER BY id`).all(since) as ReadonlyArray<FunnelStepRecord>,
-          outcomes: db.query(`SELECT workflow, run, subject, outcome, finished, at FROM run_outcomes WHERE run IN (${inWindow})`).all(since) as ReadonlyArray<RunOutcomeRow>,
+          records: db.query(`SELECT workflow, run, step, agent, started, ended, outcome, reason, error, scope FROM step_runs WHERE run IN (${inWindow}) ORDER BY id`).all(...windowOf(since, workflow)) as ReadonlyArray<FunnelStepRecord>,
+          outcomes: db.query(`SELECT workflow, run, subject, outcome, finished, at FROM run_outcomes WHERE run IN (${inWindow})`).all(...windowOf(since, workflow)) as ReadonlyArray<RunOutcomeRow>,
         };
       }, { records: [], outcomes: [] }),
     newestCallsByItem: (r) =>
@@ -578,19 +601,19 @@ export const sqliteStore = (options: {
             AND id = (SELECT MAX(t.id) FROM step_runs t WHERE t.workflow = ?1 AND lower(t.subject) = lower(s.subject) AND t.step IN (SELECT value FROM json_each(?2)) AND t.outcome = 'success')
           ORDER BY ended DESC`,
       ).all(r.workflow, JSON.stringify(r.steps)) as ReadonlyArray<{ subject: string; run: string; activity: string; ended: number }>, []),
-    stepEdgesSince: (since) =>
+    stepEdgesSince: (since, workflow) =>
       read((db) => {
         const moves = `WITH r AS (
             SELECT id, workflow, run, step, started, outcome FROM step_runs
-             WHERE run IN (SELECT DISTINCT run FROM step_runs WHERE started >= ?1) AND COALESCE(outcome, '') != 'interrupted'),
+             WHERE run IN (SELECT DISTINCT run FROM step_runs WHERE started >= ?1 ${workflow === undefined ? '' : 'AND workflow = ?2'}) AND COALESCE(outcome, '') != 'interrupted'),
           t AS (SELECT workflow, run, step, started, outcome,
                        LAG(step) OVER w AS prev, LAG(outcome) OVER w AS prev_outcome, LEAD(step) OVER w AS next
                   FROM r WINDOW w AS (PARTITION BY run ORDER BY id))`;
         const edges = (db.query(`${moves} SELECT workflow, prev AS "from", COALESCE(prev_outcome = 'failure', 0) AS fromFailed, step AS "to", COUNT(*) AS runs
-            FROM t WHERE started >= ?1 GROUP BY 1, 2, 3, 4`).all(since) as ReadonlyArray<Omit<StepEdgeTaken, 'fromFailed'> & { fromFailed: number }>)
+            FROM t WHERE started >= ?1 GROUP BY 1, 2, 3, 4`).all(...windowOf(since, workflow)) as ReadonlyArray<Omit<StepEdgeTaken, 'fromFailed'> & { fromFailed: number }>)
           .map((e) => ({ ...e, fromFailed: e.fromFailed === 1 }));
         const lasts = (db.query(`${moves} SELECT workflow, run, step, COALESCE(outcome = 'failure', 0) AS failed FROM t WHERE next IS NULL`)
-          .all(since) as ReadonlyArray<Omit<LastStepNow, 'failed'> & { failed: number }>).map((l) => ({ ...l, failed: l.failed === 1 }));
+          .all(...windowOf(since, workflow)) as ReadonlyArray<Omit<LastStepNow, 'failed'> & { failed: number }>).map((l) => ({ ...l, failed: l.failed === 1 }));
         return { edges, lasts };
       }, { edges: [], lasts: [] }),
   });

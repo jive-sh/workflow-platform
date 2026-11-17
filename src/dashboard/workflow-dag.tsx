@@ -13,8 +13,8 @@
  */
 import ELK, { type ElkNode } from 'elkjs/lib/elk.bundled.js';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import type { WorkflowFlow } from '../src/views/workflow-flows';
-import type { WorkflowView, WorkflowsView } from '../src/views/workflows-view';
+import type { WorkflowFlow } from '../views/workflow-flows';
+import type { WorkflowView, WorkflowsView } from '../views/workflows-view';
 
 /** What starts a workflow's runs, in words. */
 const startsLine = (w: WorkflowView): string =>

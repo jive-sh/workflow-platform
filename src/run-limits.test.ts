@@ -1,7 +1,8 @@
 /**
  * EVERY WORKFLOW'S RUN LIMIT HOLDS HOWEVER ITS RUNS START (`steps.ts` `gatedExecute`): a timer's or a request's as much as a
  * queue's. None set is no limit; at 0 nothing starts; at 1 a second run does not start while one is going, and a start of the
- * run already going joins it.
+ * run already going joins it. A run already going when its limit drops ends before it takes on more work
+ * (`standDownIfSurplus`): at its next Pick, or at its first step when the engine resumes it.
  */
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
@@ -9,7 +10,7 @@ import { Cause, Effect, Exit, Layer, ManagedRuntime, pipe, Schema } from 'effect
 import { WorkflowEngine } from 'effect/workflow';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createWorkflowPlatform, RUN_ENDS, RUN_STARTS, RunLimitReached, sqliteStorage } from './index';
+import { createWorkflowPlatform, RUN_ENDS, RUN_STARTS, RunLimitReached, sqliteStorage, STOOD_DOWN } from './index';
 import { SET_WORKFLOW_RUNS_SQL } from './storage/budgets';
 
 const scratch = path.join(import.meta.dir, '..', '.scratch', `run-limits-${process.pid}`);
@@ -76,4 +77,51 @@ test('at 1 a second run does not start while one is going, the one going is join
   setRuns(null);
   await runtime.runPromise(Timer.execute({ run: 'f' }));
   expect(ran).toEqual(['a', 'd', 'f']);
+});
+
+test('a run the engine resumes while its run limit is 0 ends before its first step', async () => {
+  setRuns(0);
+  await going('g', 2);
+  const resumed = await runtime.runPromiseExit(Timer.execute({ run: 'g' }));
+  expect(ran).toEqual(['a', 'd', 'f']);
+  expect(Exit.isFailure(resumed) && Cause.squash(resumed.cause)).toBe(STOOD_DOWN);
+  setRuns(null);
+});
+
+// A workflow that takes item after item: Pick, Work, Record, and Pick again.
+const LOOP = 'Loop test';
+const queue = ['x', 'y', 'z'];
+const worked: string[] = [];
+const recorded: string[] = [];
+const PICK = defineStep({ name: 'Pick', agent: false, description: 'The next item.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null });
+const WORK = defineStep({ name: 'Work', agent: false, shared: true, description: 'Works on it.', at: import.meta.path, success: Schema.String });
+const RECORD = defineStep({ name: 'Record', agent: false, shared: true, description: 'Records it.', at: import.meta.path, success: Schema.String });
+const Loop = defineWorkflow({
+  phase: 'upkeep', item: null, at: import.meta.path, description: 'Test.', steps: () => [PICK, WORK, RECORD],
+  graph: () => [
+    { from: RUN_STARTS, to: PICK.name, when: 'each run' }, { from: PICK.name, to: WORK.name, when: 'it found an item' }, { from: WORK.name, to: RECORD.name, when: 'always' },
+    { from: RECORD.name, to: PICK.name, when: 'always' }, { from: PICK.name, to: RUN_ENDS, when: 'it found none' },
+  ],
+})(LOOP, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Number, error: Schema.String });
+const loopRuntime = ManagedRuntime.make(pipe(
+  Loop.toLayer(() => Effect.gen(function* () {
+    for (let turn = 1; ; turn += 1) {
+      const item = yield* PICK.run(Effect.sync(() => queue.shift() ?? null), { call: turn });
+      if (item === null) return worked.length;
+      // The run limit goes to 0 while the run works on its first item.
+      yield* WORK.run(Effect.sync(() => { worked.push(item); budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run(LOOP, 0, Date.now() / 1000); return item; }), { call: turn });
+      yield* RECORD.run(Effect.sync(() => { recorded.push(item); return item; }), { call: turn });
+    }
+  })) as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>,
+  Layer.provideMerge(WorkflowEngine.layerMemory),
+));
+afterAll(() => loopRuntime.dispose());
+
+test('a run limit set to 0 ends a run already going at its next Pick: the item it is on is finished, and it takes no other', async () => {
+  engineDb.query("INSERT INTO cluster_messages VALUES (?, ?, ?, 'run', 0)").run(3, `Workflow/${LOOP}`, await Effect.runPromise(Loop.executionId({ run: 'h' })));
+  const ended = await loopRuntime.runPromiseExit(Loop.execute({ run: 'h' }));
+  expect(worked).toEqual(['x']);
+  expect(recorded).toEqual(['x']);
+  expect(queue).toEqual(['y', 'z']);
+  expect(Exit.isFailure(ended) && Cause.squash(ended.cause)).toBe(STOOD_DOWN);
 });

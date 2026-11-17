@@ -265,6 +265,8 @@ export const makeSteps = <Phase extends string, R>(deps: {
   /** This process, to tell its own records from another's. */
   readonly thisProcess: () => ProcessIdentity;
   readonly inputs: InputRecords;
+  /** A workflow's queue changed with no wake of its Picks: one of them claimed an item (`queue-counts.ts`). */
+  readonly queueChanged: (workflow: string) => void;
 }) => {
   const { stepRecords: records, stepFiles } = deps;
   type Declaration = WorkflowDeclaration<Phase, R>;
@@ -333,12 +335,21 @@ export const makeSteps = <Phase extends string, R>(deps: {
    * Whether this run should stand down before its next agent call, and whether its Pick, finding nothing it can claim, waits
    * for work rather than ending its run. A test supplies others.
    */
-  /** A budgeted workflow's limits; none for one no budget rules, or with no store to read. */
-  const limitsOf = (workflow: string): Effect.Effect<{ readonly declaration: Declaration; readonly limits: WorkflowLimits } | null, StorageError> => {
+  /**
+   * A declared workflow's limits: its run limit (`runLimitOf`, none for no limit), and its agents' limit where its budget
+   * keeps it going (none for any other). None for one not declared, or with no store to read.
+   */
+  const limitsOf = (workflow: string): Effect.Effect<{ readonly runs: number | null; readonly agents: number | null } | null, StorageError> => {
     const d = DECLARED.get(workflow);
-    if (d === undefined || !keptRunningByItsBudget(d)) return Effect.succeed(null);
-    return Effect.map(deps.budgets.limitsOf(workflow), (limits) => (limits === null ? null : { declaration: d, limits }));
+    if (d === undefined) return Effect.succeed(null);
+    return Effect.map(deps.budgets.limitsOf(workflow), (limits) => (limits === null ? null : { runs: runLimitOf(d, limits), agents: keptRunningByItsBudget(d) ? limits.agents : null }));
   };
+  /** Whether a run is past the runs its workflow's run limit keeps, oldest first; never where it has no run limit. */
+  const pastItsRunLimit = (workflow: string, run: string): Effect.Effect<boolean, StorageError> =>
+    Effect.flatMap(limitsOf(workflow), (w) => {
+      const runs = w === null ? null : w.runs;
+      return runs === null ? Effect.succeed(false) : Effect.map(runsOldestFirst([workflow]), (going) => surplusRun(going, run, runs));
+    });
 
   /**
    * LIMITS THAT CANNOT BE READ HOLD THE RUN WHERE IT IS: it does not stand down, its Pick waits, and its agent step waits for a
@@ -351,27 +362,20 @@ export const makeSteps = <Phase extends string, R>(deps: {
     defaultValue: () => ({
       // Among its workflow's unfinished runs, oldest first, the run is past those its run limit keeps (`runLimit`). A run not
       // listed is not counted.
-      standsDown: (workflow, run) => pipe(
-        limitsOf(workflow),
-        Effect.flatMap((w) => (w === null ? Effect.succeed(false) : Effect.map(runsOldestFirst([workflow]), (going) => surplusRun(going, run, runLimit(w.limits))))),
-        Effect.catchTag('StorageError', unreadLimits(workflow, () => false)),
-      ),
-      waitsForWork: (workflow, run) => pipe(
-        limitsOf(workflow),
-        Effect.flatMap((w) => (w === null ? Effect.succeed(true) : Effect.map(runsOldestFirst([workflow]), (going) => !surplusRun(going, run, runLimit(w.limits))))),
-        Effect.catchTag('StorageError', unreadLimits(workflow, () => true)),
-      ),
+      standsDown: (workflow, run) => pipe(pastItsRunLimit(workflow, run), Effect.catchTag('StorageError', unreadLimits(workflow, () => false))),
+      waitsForWork: (workflow, run) => pipe(pastItsRunLimit(workflow, run), Effect.map((past) => !past), Effect.catchTag('StorageError', unreadLimits(workflow, () => true))),
       // Its other runs in an agent step, a waiting one not counted, against its agents' limit: at 0 none is ever free, and its
       // runs wait at their first agent step until the limit is raised.
       agentSlot: (workflow, run) => pipe(
         limitsOf(workflow),
         Effect.flatMap((w): Effect.Effect<{ readonly free: true } | { readonly free: false; readonly why: string }, StorageError> => {
-          if (w === null) return Effect.succeed({ free: true });
-          if (w.limits.agents === 0) return Effect.succeed({ free: false, why: 'waits for an agent: its agents\x27 limit is 0' });
+          const agents = w === null ? null : w.agents;
+          if (agents === null) return Effect.succeed({ free: true });
+          if (agents === 0) return Effect.succeed({ free: false, why: 'waits for an agent: its agents\x27 limit is 0' });
           return Effect.map(Effect.all({ runs: runsOldestFirst([workflow]), inAgentStep: records.runsInAgentStep(workflow) }), ({ runs, inAgentStep }) => {
             const going = new Set(runs);
             const busy = inAgentStep.filter((r) => r !== run && going.has(r)).length;
-            return busy < w.limits.agents ? { free: true } : { free: false, why: `waits for an agent: ${busy} of its ${w.limits.agents} in use` };
+            return busy < agents ? { free: true } : { free: false, why: `waits for an agent: ${busy} of its ${agents} in use` };
           });
         }),
         Effect.catchTag('StorageError', unreadLimits(workflow, (why) => ({ free: false as const, why: `waits for an agent: its limits could not be read (${why})` }))),
@@ -528,13 +532,20 @@ export const makeSteps = <Phase extends string, R>(deps: {
       return snapshot === null ? { restored: [], conflicts: [] } : stepFiles.undoFiles(snapshot, attributed ?? []);
     }));
 
-  /** Before an agent step, inside its activity: fails with `STOOD_DOWN` when this run is surplus. */
-  const standDownIfSurplus = Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) =>
-    Effect.flatMap(AgentBudgets, (budgets) => Effect.flatMap(budgets.standsDown(instance.workflow._tag, instance.executionId), (surplus) => {
+  /**
+   * A RUN PAST ITS WORKFLOW'S RUN LIMIT ENDS BEFORE IT TAKES ON MORE WORK, inside the step's activity: before a Pick, before
+   * an agent step, and before the first step this process runs of it (a run the engine resumed after a restart). It fails
+   * with `STOOD_DOWN`. A step between those goes on, so what an agent step just made is still checked and recorded. At a run
+   * limit of 0 every run is past it, so each run already going ends at the next of those.
+   */
+  const standDownIfSurplus = (step: { readonly agent: boolean; readonly picks: boolean }) => Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) => {
+    if (!step.agent && !step.picks && lastStepRan.has(instance.executionId)) return Effect.void;
+    return Effect.flatMap(AgentBudgets, (budgets) => Effect.flatMap(budgets.standsDown(instance.workflow._tag, instance.executionId), (surplus) => {
       if (!surplus) return Effect.void;
-      console.log(`[budget] ${instance.workflow._tag} run ${instance.executionId} stood down: its workflow has more runs than its budget`);
+      console.log(`[run limit] ${instance.workflow._tag} run ${instance.executionId} stood down: its workflow has more runs going than its run limit`);
       return Effect.fail(STOOD_DOWN);
-    })));
+    }));
+  });
 
   /** One run of a workflow picks at a time: its choice is on its step record before the next reads what is taken. */
   const pickingOneAtATime = <A, E, R2>(workflow: string, pick: Effect.Effect<A, E, R2>): Effect.Effect<A, E, R2> => {
@@ -570,6 +581,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
       const found = yield* pickingOneAtATime(workflow, pick);
       if (waited) deps.wakes.countRePick(workflow, performance.now() - began);
       if (picked(found) || !(yield* budgets.waitsForWork(workflow, instance.executionId))) {
+        if (picked(found)) deps.queueChanged(workflow);
         if (waited && record !== null) {
           yield* recorded('end its wait', records.setStepWaiting({ id: record, waiting: null }));
           yield* recorded('start its record again', records.restartStepRun(record));
@@ -627,7 +639,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
           success: d.success,
           error: Schema.String,
           execute: pipe(
-            d.agent ? standDownIfSurplus : Effect.void,
+            standDownIfSurplus({ agent: d.agent, picks: d.picked !== undefined }),
             Effect.andThen(measured(declaration, options?.call ?? null, options?.subject ?? null, d.subject, d.reason, d.mayWrite, d.picked === undefined ? execute : untilPicked(d.picked, execute))),
             Effect.retry({ while: deps.isTransientFailure, times: 10, schedule: Schedule.spaced('3 seconds') }),
             Effect.mapError(describeFailure),

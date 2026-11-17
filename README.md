@@ -20,13 +20,21 @@ items. The platform does the rest the same way for every workflow:
   starts only while fewer are going, 0 starts none, and none set is no limit, or for a workflow with an agent step and a list
   of work its agents' limit. That kind of workflow also keeps its run limit's number of runs going, and at most its agents'
   limit of them are in an agent step at once: a run at an agent step with no agent free waits there, its task kept and its
-  record saying so, until a limit is set. At 0 agents nothing gets past a first agent step. Setting either limit or a pause
-  (`runPlanChanged`) has the run planner plan again at once.
+  record saying so, until a limit is set. At 0 agents nothing gets past a first agent step. Setting either limit
+  (`runPlanChanged`) has the run planner plan again at once. The run limit is the one way to stop a workflow: at 0 no run
+  of it starts, and a run already going ends before it takes on more work, at its next Pick, before an agent step, or at
+  its first step when the engine resumes it after a restart (`steps.ts` `standDownIfSurplus`). A step between those still
+  runs, so what an agent step just made is checked and recorded. There is no pause beside it.
 - **Where work flows between workflows, from declarations and records.** A workflow names the ones whose results it works
   on (`fedBy`); new input one gives another (`giveNewInput`) and the waits its list names are recorded. The view turns them
   into a DAG's edges (`views/workflow-flows.ts`): feeds, sends back (to one upstream), gives input, waits on.
-- **Each queue's history.** As the view is built, each workflow's counts per bucket are stored where they changed
-  (`queue_counts`), and the dashboard draws them.
+- **Each queue's counts, kept current.** When a queue may have changed (a wake of its Picks, or a Pick claiming an item),
+  the process that runs the workflows counts it within 5 seconds and stores each bucket's count where it moved
+  (`queue-counts.ts`, `queue_counts`). A page reads the newest rows and their history and never counts.
+- **A page read from the records at each request.** Every workflow with its limits, its queue and where work goes between
+  them is a few small readings (`platform.view`, under 100 ms for 52 workflows and 166,000 step records); one workflow's
+  steps, costs, graph and funnel are read from its own records when a page opens it (`platform.figures`). Nothing is built
+  on a schedule or stored for a page.
   Nothing else decides how many run, and a page can set both (`WorkflowsDashboard`'s `setLimit`).
 - **Runs only when their inputs change.** A workflow declares what it runs on (`inputs`); its trigger starts a run only
   when their fingerprint differs from its last successful run's, whose result stands meanwhile. A timer is only the fallback
@@ -131,7 +139,7 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `step-files.ts` | What an agent step changed in the tree, and taking it back | the project's tree | `StepFiles`, `filesChanged` |
 | `tasks.ts` | The queue's rules (buckets, order, list view) and the task writes | task store, engine records, step records, wakes, texts, rules | `Tasks`, `queueOrder`, `bucketView`, `PendingWork` |
 | `steps.ts` | `defineWorkflow`, `defineStep`, `defineItemTest`: running and recording every step | every store above | `Steps` |
-| `keep-running.ts` | The trigger's plan: how many runs of each budgeted workflow to start | declarations, budgets, pauses, runs going | `planRunStarts`, `oneTurnAtATime` |
+| `keep-running.ts` | The trigger's plan: how many runs of each budgeted workflow to start | declarations, budgets, runs going | `planRunStarts`, `oneTurnAtATime` |
 | `budget-states.ts` | Each budget against the runs it has, for a page | budgets, runs | `workflowBudgetStates` |
 | `failure.ts` | A failure as one line of text | any failure | `describeFailure`, `startAndEnd` |
 | `cpu-limit/use.ts` | The CPU limit's arithmetic: room to start, what project work uses, what to pause | `ps` output, the pool's counts | `roomInThreads`, `readUse`, `pauseOrResume` |
@@ -140,8 +148,9 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `views/runs-now.ts` | Where each unfinished run is now: the step it is in or waits after, and what a waiting step waits on | unfinished runs, their newest step records, the phase order | `runsNow`, `PhaseRunsNow` |
 | `views/step-funnel.ts` | For each step, the window's runs that reached it, stopped or finished there, and why most stopped | the window's step records and item outcomes | `stepFunnel` |
 | `views/step-graph.ts` | The declared graph with the window's runs on each edge, and the moves it does not declare | declarations, the window's moves | `workflowGraphs` |
-| `views/workflows-view.ts` | Every workflow as the dashboard shows it: steps with their cost, graph, funnel, queue, budget | every store | `buildWorkflowsView`, `WorkflowsView` (also `platform.view`) |
-| `dashboard/` | React components for a project's page: `WorkflowsDashboard`, which a project gives its own header, panels and phase names; `dashboard.css` | the view and runs now, as JSON | `@jive-sh/workflow-platform/dashboard`, from a linked checkout |
+| `queue-counts.ts` | Each queue counted when it may have changed, and stored where a count moved | tasks, task store, wakes | `makeQueueCounts` (also `platform.queueCounts`) |
+| `views/workflows-view.ts` | The dashboard's two readings: every workflow (limits, queue, flows), and one workflow's figures (steps with their cost, graph, funnel) | task store, limits; step records, engine records | `buildWorkflowsView`, `buildWorkflowFigures` (also `platform.view`, `platform.figures`) |
+| `dashboard/` | React components for a project's page: `WorkflowsDashboard`, which a project gives its own header, panels and phase names; `dashboard.css` | the two readings and runs now, as JSON | `src/dashboard/index.tsx`, named by path from the host page |
 
 `src/imports.test.ts` fails on any import from outside this package other than effect, Bun and Node (and, in a test, the
 SQL client it runs the engine on), and on a dashboard file importing anything but React, its own folder, `graph.ts`,
@@ -151,7 +160,7 @@ SQL client it runs the engine on), and on a dashboard file importing anything bu
 
 - The CPU limit's pool (`cpu-limit/limiter.ts`) is not behind a store interface: it is this machine's, read every 250 ms,
   and opened by a project's setup before anything is installed, `effect` included.
-- A project still writes each workflow's limits with its own statements (`storage/budgets.ts`) and keeps its pauses itself,
+- A project still writes each workflow's limits with its own statements (`storage/budgets.ts`),
   and the engine's own writes are effect/cluster's `MessageStorage`: a store elsewhere needs its own of each.
 - Some stored names keep the first project's words: the per-item part table is `step_functions`, and a step with per-item
   parts has scope `'functions'`.
@@ -165,21 +174,26 @@ SQL client it runs the engine on), and on a dashboard file importing anything bu
 
 ## The dashboard
 
-A project serves `{ view, runsNow, cpu, limitsNow }` as JSON (`platform.view(...)`, stored on a schedule since it reads a day of records,
-and `runsNow` read at each request) and renders `WorkflowsDashboard` on a page of its own, which brings React. It draws:
+A project serves `{ view, runsNow, cpu }` as JSON, all read at the request (`platform.view(...)` and `runsNow`), and one
+workflow's figures at a route of their own (`platform.figures(...)`), which the page reads while that workflow is open. In
+the process that runs its workflows it starts the queue counts once: `platform.queueCounts.record((count) => runtime.runPromise(count))`.
+It renders `WorkflowsDashboard` on a page of its own, which brings React. It draws:
 
-- each queue over time, small, the lines the reader chooses kept in the browser (`dashboard/queue-chart.tsx`);
+- each queue over time, small, the lines the reader chooses kept in the browser (`src/dashboard/queue-chart.tsx`);
 - the workflows as a DAG, a node per workflow in its stage's row, its queue's progress, what starts it, its runs and limits,
-  and its steps when opened (`dashboard/workflow-dag.tsx`).
+  and its steps when opened (`src/dashboard/workflow-dag.tsx`).
 
 ```tsx
 import { usePolledJson, WorkflowsDashboard, type WorkflowsPageData } from '@jive-sh/workflow-platform/dashboard';
 
 const { data, error } = usePolledJson<WorkflowsPageData>('/api/platform/workflows', 10_000);
-<WorkflowsDashboard data={data} error={error} sourceHref={(s) => `/source?path=${s.path}#L${s.line}`} panels={<MyPanels />} setLimit={storeLimit} />
+<WorkflowsDashboard data={data} error={error} figuresUrl={(workflow) => `/api/platform/workflows/${encodeURIComponent(workflow)}`} sourceHref={(s) => `/source?path=${s.path}#L${s.line}`} panels={<MyPanels />} setLimit={storeLimit} />
 ```
 
-The dashboard has no React of its own: in a Next.js page, link this package's checkout into the app's `node_modules`, add
-it to `turbopackAdditionalRoots`, and alias `react` to the app's copy (`aoe2-in-browser/decomp-dashboard/next.config.ts`).
-It is not in the npm release: it lives in `dashboard/`, beside `src/`, because the release ships `src/` alone and its build
-(`jive-abstract-library`) compiles `src/` with no JSX and exports the main entry only.
+The dashboard ships in the npm release as source, in `src/dashboard`: every file of it is a `.tsx` or a stylesheet, which
+the package's build (`jive-abstract-library`, compiling `src/**/*.ts` with no JSX) leaves for the host page's bundler. The
+release exports the main entry only, so a host names the dashboard's two files by path: alias
+`@jive-sh/workflow-platform/dashboard` to `node_modules/@jive-sh/workflow-platform/src/dashboard/index.tsx` and
+`@jive-sh/workflow-platform/dashboard/dashboard.css` to `.../src/dashboard/dashboard.css`, in the bundler and in
+`tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` and
+`elkjs/lib/elk.bundled.js` to the app's copies (`aoe2-in-browser/decomp-dashboard/next.config.ts` does all of this).

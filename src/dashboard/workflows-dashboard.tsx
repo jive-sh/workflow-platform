@@ -1,30 +1,29 @@
 'use client';
 
 /**
- * THE GENERIC VIEW OF A PROJECT'S WORKFLOWS: by phase, each workflow a row that opens to its steps (what each cost and where
- * its runs are now, what a waiting one waits on), its step graph with the window's runs on each edge, and where its runs
- * stopped and why. It reads only the platform's view (`views/workflows-view.ts`) and runs now (`views/runs-now.ts`); a
- * project plugs its own panels in around it (`header`, `panels`, `phaseSummary`). Uses React and nothing else, which the
- * host page brings.
+ * THE GENERIC VIEW OF A PROJECT'S WORKFLOWS: each queue over time, and every workflow a box on one map, with its queue, its
+ * runs now and its limits. An opened workflow shows its steps (what each cost and where its runs are now, what a waiting
+ * one waits on), its step graph with the window's runs on each edge, and where its runs stopped and why. It reads the
+ * platform's two readings (`views/workflows-view.ts`: every workflow at each poll, one workflow's figures when it is
+ * opened) and runs now (`views/runs-now.ts`); a project plugs its own panels in around it (`header`, `panels`,
+ * `phaseSummary`). Uses React and the layout library the map names, which the host page brings.
  */
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
-import type { PhaseRunsNow, StepRunsNow, WorkflowRunsNow } from '../src/views/runs-now';
-import type { StepFunnel } from '../src/views/step-funnel';
-import type { WorkflowGraph } from '../src/views/step-graph';
-import type { SourceLink, StepCost, WorkflowView, WorkflowsView } from '../src/views/workflows-view';
-import { compact, duration, localTime, whenAgo } from '../src/views/format';
+import type { PhaseRunsNow, StepRunsNow, WorkflowRunsNow } from '../views/runs-now';
+import type { StepFunnel } from '../views/step-funnel';
+import type { WorkflowGraph } from '../views/step-graph';
+import type { SourceLink, StepCost, WorkflowFigures, WorkflowView, WorkflowsView } from '../views/workflows-view';
+import { compact, duration, localTime, whenAgo } from '../views/format';
 import { QueueChart } from './queue-chart';
 import { StepGraph } from './step-graph';
 import { WorkflowDag } from './workflow-dag';
 
-/** What the page is given: the stored view, and where runs are now. */
+/** What the page is given at each poll, all of it read at the request: every workflow, and where runs are now. */
 export interface WorkflowsPageData {
   readonly view: WorkflowsView;
   readonly runsNow: ReadonlyArray<PhaseRunsNow>;
   /** The one CPU limit and the newest reading of what the project used (`CpuLimit`). */
   readonly cpu: { readonly limit: number; readonly use: { readonly at: number; readonly cores: number; readonly held: number; readonly waiting: number } | null };
-  /** Every limited workflow's two limits now, read at the request (`platform.limitsNow`): what the limit controls show. */
-  readonly limitsNow: Readonly<Record<string, WorkflowLimits>>;
 }
 
 type WorkflowLimits = NonNullable<WorkflowView['limits']>;
@@ -45,6 +44,8 @@ export interface WorkflowsDashboardProps {
   readonly data: WorkflowsPageData | null;
   /** Why the data could not be read, if it could not; the last data read stays shown. */
   readonly error: string | null;
+  /** Where one workflow's figures are read from when it is opened (`WorkflowFigures`): the project's route for them. */
+  readonly figuresUrl: (workflow: string) => string;
   /** Where a definition's link goes: the project's source viewer. */
   readonly sourceHref: (source: SourceLink) => string;
   /** The project's own lines above everything: its title, its status. */
@@ -104,7 +105,7 @@ const nowCell = (s: StepRunsNow | undefined, now: number): string => {
   return parts.join(', ');
 };
 
-function StepsTable({ workflow, runs, now }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number }) {
+function StepsTable({ workflow, usesAgents, runs, now }: { readonly workflow: WorkflowFigures; readonly usesAgents: boolean; readonly runs: WorkflowRunsNow | undefined; readonly now: number }) {
   const runsOf = (step: string) => runs?.steps.find((s) => s.step === step);
   return (
     <div className="wp-tablewrap"><table className="wp-table">
@@ -137,7 +138,7 @@ function StepsTable({ workflow, runs, now }: { readonly workflow: WorkflowView; 
         })}
         <tr className="wp-total">
           <td>total</td><td /><td className="wp-mut">{runs === undefined || runs.runs === 0 ? '' : `${runs.runs} run${runs.runs === 1 ? '' : 's'}`}</td>
-          {costCells(workflow.total, workflow.usesAgents)}
+          {costCells(workflow.total, usesAgents)}
           <td />
         </tr>
       </tbody>
@@ -181,16 +182,16 @@ function FunnelTable({ funnel }: { readonly funnel: StepFunnel }) {
 const per = (n: number | null): string => (n === null ? 'none' : n === 0 ? '0' : n < 0.01 ? n.toPrecision(2) : n.toFixed(n >= 10 ? 0 : 2));
 
 /** What its runs finished over the window, per run, per million tokens and per compile, with the window before beside it. */
-const yieldLine = (w: WorkflowView): string => {
+const yieldLine = (w: WorkflowFigures, finishedWord: string | null): string => {
   const { now, before } = w.yields;
-  const word = w.finishedWord ?? 'finished';
+  const word = finishedWord ?? 'finished';
   const trend = now.finished === before.finished ? 'the same as' : now.finished > before.finished ? 'up from' : 'down from';
   return `${now.finished.toLocaleString('en-US')} ${word} in ${now.runs.toLocaleString('en-US')} runs, ${trend} ${before.finished.toLocaleString('en-US')} in the ${before.runs.toLocaleString('en-US')} before: `
     + `${per(now.perRun)} a run, ${per(now.perMillionTokens)} per million tokens, ${per(now.perCompile)} a compile (before: ${per(before.perRun)}, ${per(before.perMillionTokens)}, ${per(before.perCompile)}).`;
 };
 
 /** What a run of it costs: the median run's time, tokens, CPU (its processes' part) and compiles, and its costliest run. */
-const runCostLine = (w: WorkflowView): string => {
+const runCostLine = (w: WorkflowFigures): string => {
   const c = w.runCosts;
   if (c.median === null) return 'No run ended in the window.';
   const tokens = c.median.tokens === 0 ? '' : `, ${compact(c.median.tokens)} tokens`;
@@ -247,39 +248,51 @@ function WorkflowStatus({ workflow, runs, limits, setLimit }: { readonly workflo
           {limits.agents === null ? null : <LimitControl workflow={workflow.name} limit="agents" value={limits.agents} isDefault={false} setLimit={setLimit} />}
         </>
       )}
-      {workflow.paused === null ? null : <span className="wp-bad" title={workflow.paused}>paused</span>}
     </>
   );
 }
 
-/** An open workflow: what it gave and cost, its steps, its step graph and where its runs stopped. */
-function WorkflowDetail({ workflow, runs, now }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number }) {
+/** How often an open workflow's figures are read again. */
+const FIGURES_EVERY_MS = 15_000;
+
+/**
+ * An open workflow: what it gave and cost, its steps, its step graph and where its runs stopped, read from its own records
+ * while it is open. The figures of the workflow opened before it are never shown under this one's name.
+ */
+function WorkflowDetail({ workflow, runs, now, figuresUrl }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number; readonly figuresUrl: (workflow: string) => string }) {
+  const read = usePolledJson<WorkflowFigures>(figuresUrl(workflow.name), FIGURES_EVERY_MS);
+  const figures = read.data !== null && read.data.workflow === workflow.name ? read.data : null;
   return (
     <>
       <h3 className="wp-h3">{workflow.name}: its steps</h3>
-      {workflow.item === null ? null : <p className="wp-line">{yieldLine(workflow)}</p>}
-      <p className="wp-line">{runCostLine(workflow)}</p>
-      <StepsTable workflow={workflow} runs={runs} now={now} />
-      <h4 className="wp-h4">Step graph</h4>
-      <StepGraph graph={workflow.graph} />
-      <h4 className="wp-h4">Where runs stopped</h4>
-      <FunnelTable funnel={workflow.funnel} />
+      {figures === null ? <p className={read.error === null ? 'wp-line wp-mut' : 'wp-line wp-bad'}>{read.error === null ? 'Reading its figures…' : `Its figures could not be read: ${read.error}`}</p> : (
+        <>
+          <p className="wp-line wp-mut">Its figures over the last {figures.hours} h, read {whenAgo(figures.at, now)}.</p>
+          {workflow.item === null ? null : <p className="wp-line">{yieldLine(figures, workflow.finishedWord)}</p>}
+          <p className="wp-line">{runCostLine(figures)}</p>
+          <StepsTable workflow={figures} usesAgents={workflow.usesAgents} runs={runs} now={now} />
+          <h4 className="wp-h4">Step graph</h4>
+          <StepGraph graph={figures.graph} />
+          <h4 className="wp-h4">Where runs stopped</h4>
+          <FunnelTable funnel={figures.funnel} />
+        </>
+      )}
     </>
   );
 }
 
-export function WorkflowsDashboard({ data, error, sourceHref, header, panels, phaseLabel, phaseSummary, setLimit }: WorkflowsDashboardProps) {
+export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header, panels, phaseLabel, phaseSummary, setLimit }: WorkflowsDashboardProps) {
   const now = Date.now() / 1000;
   return (
     <div className="wp-page">
       {header}
       <p className={error === null ? 'wp-line wp-mut' : 'wp-line wp-bad'}>
-        {error !== null ? `The workflows could not be read: ${error}` : data === null ? 'Reading the workflows…' : `Figures over the last ${data.view.hours} h, built ${whenAgo(data.view.at, now)}.`}
+        {error !== null ? `The workflows could not be read: ${error}` : data === null ? 'Reading the workflows…' : `Read from the records ${whenAgo(data.view.at, now)}.`}
       </p>
       {data === null ? null : <p className={data.cpu.use !== null && data.cpu.use.cores > data.cpu.limit ? 'wp-line wp-bad' : 'wp-line'}>{cpuLine(data.cpu, now)}</p>}
       {panels}
-      {data === null || data.view.queueHistory === undefined ? null : <QueueChart view={data.view} />}
-      {data === null ? null : data.view.flows === undefined ? <p className="wp-line wp-mut">The workflows' map appears once the figures are next built, within 5 minutes.</p> : (() => {
+      {data === null ? null : <QueueChart view={data.view} />}
+      {data === null ? null : (() => {
         const runsOf = (w: WorkflowView) => data.runsNow.find((p) => p.phase === w.phase)?.workflows.find((r) => r.workflow === w.name);
         return (
           <WorkflowDag
@@ -289,9 +302,9 @@ export function WorkflowsDashboard({ data, error, sourceHref, header, panels, ph
               const p = data.runsNow.find((r) => r.phase === phase);
               return <>{p === undefined ? 0 : p.runs} running, {p === undefined ? 0 : p.onAgents} on agents{phaseSummary === undefined ? null : <> · {phaseSummary(phase)}</>}</>;
             }}
-            nodeStatus={(w) => <WorkflowStatus workflow={w} runs={runsOf(w)} limits={data.limitsNow[w.name] ?? w.limits} setLimit={setLimit} />}
+            nodeStatus={(w) => <WorkflowStatus workflow={w} runs={runsOf(w)} limits={w.limits} setLimit={setLimit} />}
             nodeHref={(w) => sourceHref(w.source)}
-            detail={(w) => <WorkflowDetail workflow={w} runs={runsOf(w)} now={now} />}
+            detail={(w) => <WorkflowDetail workflow={w} runs={runsOf(w)} now={now} figuresUrl={figuresUrl} />}
           />
         );
       })()}

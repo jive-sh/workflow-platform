@@ -1,8 +1,15 @@
 /**
- * EVERY WORKFLOW OF A PROJECT AS ITS DASHBOARD SHOWS IT: by phase, each workflow with its steps and their cost over a window,
- * its step graph with the window's runs on it, where its runs stopped and why (its step funnel), its queue's buckets and
- * its limits. Built from the declarations and the stores alone, so any project's workflows read the same; a project adds
- * its own panels beside it. Where its runs are now (`runs-now.ts`) is read at each request, since it changes by the second.
+ * A PROJECT'S WORKFLOWS AS ITS DASHBOARD SHOWS THEM, READ FROM THE RECORDS AT EACH REQUEST, in two readings:
+ *
+ *   every workflow   what it is, its limits, its queue's buckets and their history, and where work goes between workflows
+ *                    (`buildWorkflowsView`): what a page shows before a workflow is opened, a few small readings.
+ *   one workflow     its steps and their cost over a window, its step graph with the window's runs on it, and where its
+ *                    runs stopped and why (`buildWorkflowFigures`): read from its own records when a page opens it.
+ *
+ * Built whole and stored by a job every 5 minutes, the two were one view: 5.7 s of reading on a busy machine, 4.4 s of it
+ * three scans of every step record for figures only an opened workflow shows, and a page up to 5 minutes old (2026-11-17).
+ * Built from the declarations and the stores alone, so any project's workflows read the same; a project adds its own
+ * panels beside it. Where its runs are now (`runs-now.ts`) is read at each request too.
  */
 import type { SourceRef, StepDeclaration, WorkflowDeclaration } from '../steps';
 
@@ -14,7 +21,7 @@ import { Effect } from 'effect';
 import type { StorageError } from '../storage/storage-error';
 import type { EngineRecords } from '../storage/engine-records';
 import type { FunnelStepRecord, RunCost, RunOutcomeRow, StepRecords, StepRunRow } from '../storage/step-records';
-import { bucketCounts, type Bucket, type Tasks } from '../tasks';
+import { BUCKETS, type Bucket } from '../tasks';
 import type { QueueCount, TaskStore } from '../storage/task-store';
 import { stepFunnel, type StepFunnel } from './step-funnel';
 import { workflowGraphs, type WorkflowGraph } from './step-graph';
@@ -137,6 +144,7 @@ export const yieldOf = (r: { readonly runs: number; readonly finished: number; r
   perCompile: r.compiles === 0 ? null : r.finished / r.compiles,
 });
 
+/** A workflow as a page shows it before it is opened: what it is, its limits, its queue, and its place among the others. */
 export interface WorkflowView {
   readonly name: string;
   readonly phase: string;
@@ -152,18 +160,7 @@ export interface WorkflowView {
    * any other). None where no store is read.
    */
   readonly limits: { readonly agents: number | null; readonly runs: number | null; readonly runsSet: boolean } | null;
-  /** Why it is paused; none while it is not. */
-  readonly paused: string | null;
-  readonly steps: ReadonlyArray<StepView>;
-  /** Its steps' costs added up. */
-  readonly total: StepCost;
-  readonly graph: WorkflowGraph;
-  readonly funnel: StepFunnel;
-  /** What a run of it costs, its processes included. */
-  readonly runCosts: RunCosts;
-  /** What its runs gave in the window, and in the window before it: the trend. */
-  readonly yields: { readonly now: Yield; readonly before: Yield };
-  /** Its tasks by bucket; none for a workflow with no item. */
+  /** Its tasks by bucket, as last counted (`queue-counts.ts`); none for a workflow with no item. */
   readonly queue: Readonly<Record<Bucket, number>> | null;
   /** What starts its runs. */
   readonly startsOn: StartsOn;
@@ -173,16 +170,33 @@ export interface WorkflowView {
   readonly place: PipelinePlace;
 }
 
+/** Every workflow, read at the request: nothing here is stored for the page. */
 export interface WorkflowsView {
-  /** When it was built, unix seconds. */
+  /** When it was read, unix seconds. */
   readonly at: number;
-  readonly hours: number;
-  readonly since: number;
   readonly groups: ReadonlyArray<{ readonly phase: string; readonly workflows: ReadonlyArray<WorkflowView> }>;
   /** Where work goes between workflows: the DAG's edges (`workflow-flows.ts`). */
   readonly flows: ReadonlyArray<WorkflowFlow>;
   /** Each queue's counts over the last `QUEUE_HISTORY_DAYS`, a row where one changed, oldest first. */
   readonly queueHistory: ReadonlyArray<QueueCount>;
+}
+
+/** One workflow's figures over a window, read from its own records when it is opened. */
+export interface WorkflowFigures {
+  readonly workflow: string;
+  /** When it was read, unix seconds, and the window: the `hours` before it. */
+  readonly at: number;
+  readonly hours: number;
+  readonly since: number;
+  readonly steps: ReadonlyArray<StepView>;
+  /** Its steps' costs added up. */
+  readonly total: StepCost;
+  readonly graph: WorkflowGraph;
+  readonly funnel: StepFunnel;
+  /** What a run of it costs, its processes included. */
+  readonly runCosts: RunCosts;
+  /** What its runs gave in the window, and in the window before it: the trend. */
+  readonly yields: { readonly now: Yield; readonly before: Yield };
 }
 
 const NO_COST: StepCost = { calls: 0, failed: 0, open: 0, seconds: 0, inputTokens: 0, outputTokens: 0, cpuSeconds: 0, compiles: 0, items: 0 };
@@ -211,93 +225,110 @@ type Declared = Pick<WorkflowDeclaration<string, unknown>, 'name' | 'phase' | 'd
   readonly steps: () => ReadonlyArray<StepDeclaration>;
 };
 
-/** The view over the `hours` before `now`, from the stores. `limitsOf` is none for a workflow no budget rules. */
+const noTasks = (): Record<Bucket, number> => Object.fromEntries(BUCKETS.map((b) => [b, 0])) as Record<Bucket, number>;
+
+/** Each queue's newest count from its history (`queueCountsSince`, oldest first), a bucket never counted at 0. Pure. */
+export const queuesNow = (history: ReadonlyArray<QueueCount>): ReadonlyMap<string, Readonly<Record<Bucket, number>>> => {
+  const queues = new Map<string, Record<Bucket, number>>();
+  for (const row of history) {
+    const queue = queues.get(row.workflow) ?? noTasks();
+    if ((BUCKETS as ReadonlyArray<string>).includes(row.bucket)) queue[row.bucket as Bucket] = row.tasks;
+    queues.set(row.workflow, queue);
+  }
+  return queues;
+};
+
+/**
+ * EVERY WORKFLOW AS A PAGE SHOWS IT BEFORE ONE IS OPENED, READ AT THE REQUEST: the declarations, the limits, each queue's
+ * counts as last counted and their history, and where work goes between workflows. Four small readings of the store, so a
+ * page load needs no stored copy of it. `limitsOf` is none where no store is read.
+ */
 export const buildWorkflowsView = (input: {
   readonly declared: ReadonlyArray<Declared>;
   /** The project's phases, in the order its page shows them; a workflow of another phase follows them. */
   readonly phases: ReadonlyArray<string>;
   readonly now: number;
-  readonly hours: number;
-  readonly records: StepRecords;
-  readonly engine: EngineRecords;
-  readonly tasks: Pick<Tasks, 'taskSummaries'>;
   /** The queues' history and the new input between workflows, from the task store. */
   readonly taskStore: Pick<TaskStore, 'queueCountsSince' | 'newInputFlows' | 'listedWaits'>;
   /** The line a definition's text is on now. */
   readonly locate: (source: SourceRef) => number | null;
   readonly limitsOf: (workflow: string) => WorkflowView['limits'];
-  readonly pausedOf: (workflow: string) => string | null;
 }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
-  const since = input.now - input.hours * 3600;
-  const before = since - input.hours * 3600;
-  const rows = yield* input.records.stepRunsSince(since);
-  // The window before, for the trend: its records are those since its start, less the window's own.
-  const rowsBoth = yield* input.records.stepRunsSince(before);
-  const funnelRecords = yield* input.records.funnelRecordsSince(since);
-  const funnelBoth = yield* input.records.funnelRecordsSince(before);
-  const finishedNow = yield* input.records.runOutcomesSince(since);
-  const runCosts = yield* input.records.runCostsSince(since);
-  const finishedBoth = yield* input.records.runOutcomesSince(before);
-  const moves = yield* input.records.stepEdgesSince(since);
-  const going = new Set((yield* input.engine.unfinishedRuns()).map((u) => u.run));
-  const queues = new Map(yield* Effect.forEach(input.declared.filter((d) => d.item !== null), (d) =>
-    Effect.map(input.tasks.taskSummaries({ workflow: d.name }), (tasks) => [d.name, bucketCounts(tasks)] as const)));
-  const graphs = new Map(workflowGraphs({ declared: input.declared, taken: moves.edges, lasts: moves.lasts, going }).map((g) => [g.workflow, g]));
   const flows = workflowFlows({ declared: input.declared, newInputs: yield* input.taskStore.newInputFlows(), waits: yield* input.taskStore.listedWaits() });
   const phases = [...input.phases, ...[...new Set(input.declared.map((d) => d.phase))].filter((p) => !input.phases.includes(p))];
   const places = new Map(pipelinePlaces({ workflows: input.declared.map((d) => ({ name: d.name, stage: d.phase })), stages: phases, flows }).map((p) => [p.workflow, p]));
   const queueHistory = yield* input.taskStore.queueCountsSince(input.now - QUEUE_HISTORY_DAYS * 86_400);
-
-  const link = (s: SourceRef): SourceLink => ({ ...s, line: input.locate(s) });
-
-  const workflowView = (d: Declared): WorkflowView => {
-    const own = rows.filter((r) => r.workflow === d.name);
-    const ownRecords = funnelRecords.records.filter((r) => r.workflow === d.name);
-    const declaredSteps = d.steps();
-    const onlyInRecords = [...new Set(own.map((r) => r.step))].filter((s) => !declaredSteps.some((x) => x.name === s));
-    const steps: ReadonlyArray<StepView> = [
-      ...declaredSteps.map((s) => ({ name: s.name, agent: s.agent, description: s.description, source: link(s.source), declared: true, cost: costOf(own.filter((r) => r.step === s.name)), endings: endingsOf(ownRecords.filter((r) => r.step === s.name)) })),
-      ...onlyInRecords.map((name) => ({ name, agent: own.some((r) => r.step === name && r.agent === 1), description: 'no longer declared', source: link(d.source), declared: false, cost: costOf(own.filter((r) => r.step === name)), endings: endingsOf(ownRecords.filter((r) => r.step === name)) })),
-    ];
-    const funnel = stepFunnel({
-      declaration: d, records: ownRecords, outcomes: funnelRecords.outcomes.filter((o) => o.workflow === d.name),
-      unfinished: going, hours: input.hours, since, now: input.now,
-    });
-    const funnelBefore = stepFunnel({
-      declaration: d, records: funnelBoth.records.filter((r) => r.workflow === d.name), outcomes: funnelBoth.outcomes.filter((o) => o.workflow === d.name),
-      unfinished: going, hours: input.hours, since: before, now: since,
-    });
-    const costNow = costOf(own) ?? NO_COST;
-    const costBoth = costOf(rowsBoth.filter((r) => r.workflow === d.name)) ?? NO_COST;
-    const finished = (outcomes: ReadonlyArray<RunOutcomeRow>) => outcomes.filter((o) => o.workflow === d.name && o.finished === 1).length;
-    return {
-      steps,
-      funnel,
-      runCosts: runCostsOf(runCosts.filter((c) => c.workflow === d.name)),
-      yields: {
-        now: yieldOf({ runs: funnel.runs, finished: finished(finishedNow), tokens: costNow.inputTokens + costNow.outputTokens, compiles: costNow.compiles }),
-        before: yieldOf({
-          runs: funnelBefore.runs, finished: finished(finishedBoth) - finished(finishedNow),
-          tokens: costBoth.inputTokens + costBoth.outputTokens - (costNow.inputTokens + costNow.outputTokens), compiles: costBoth.compiles - costNow.compiles,
-        }),
-      },
-      name: d.name, phase: d.phase, description: d.description, source: link(d.source), item: d.item, finishedWord: d.finishedWord,
-      usesAgents: declaredSteps.some((s) => s.agent),
-      limits: input.limitsOf(d.name),
-      paused: input.pausedOf(d.name),
-      total: steps.reduce((t, s) => (s.cost === null ? t : addCosts(t, s.cost)), NO_COST),
-      graph: graphs.get(d.name)!,
-      queue: queues.get(d.name) ?? null,
-      startsOn: d.pending !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
-      fedBy: d.fedBy ?? [],
-      place: places.get(d.name)!,
-    };
-  };
-
+  const queues = queuesNow(queueHistory);
+  const workflowView = (d: Declared): WorkflowView => ({
+    name: d.name, phase: d.phase, description: d.description, source: { ...d.source, line: input.locate(d.source) }, item: d.item, finishedWord: d.finishedWord,
+    usesAgents: d.steps().some((s) => s.agent),
+    limits: input.limitsOf(d.name),
+    queue: d.item === null ? null : queues.get(d.name) ?? noTasks(),
+    startsOn: d.pending !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
+    fedBy: d.fedBy ?? [],
+    place: places.get(d.name)!,
+  });
   return {
-    at: input.now, hours: input.hours, since,
+    at: input.now,
     groups: phases.map((phase) => ({ phase, workflows: input.declared.filter((d) => d.phase === phase).map(workflowView) })).filter((g) => g.workflows.length > 0),
     flows,
     queueHistory,
+  };
+});
+
+/**
+ * ONE WORKFLOW'S FIGURES OVER THE `hours` BEFORE `now`, READ FROM ITS OWN RECORDS when a page opens it: each step's cost and
+ * endings, its step graph with the runs on each edge, where its runs stopped, what a run costs, and what its runs gave
+ * against the window before.
+ */
+export const buildWorkflowFigures = (input: {
+  readonly declaration: Declared;
+  readonly now: number;
+  readonly hours: number;
+  readonly records: StepRecords;
+  readonly engine: EngineRecords;
+  /** The line a definition's text is on now. */
+  readonly locate: (source: SourceRef) => number | null;
+}): Effect.Effect<WorkflowFigures, StorageError> => Effect.gen(function* () {
+  const d = input.declaration;
+  const since = input.now - input.hours * 3600;
+  const before = since - input.hours * 3600;
+  const own = yield* input.records.stepRunsSince(since, d.name);
+  // The window before, for the trend: its records are those since its start, less the window's own.
+  const ownBoth = yield* input.records.stepRunsSince(before, d.name);
+  const funnelRecords = yield* input.records.funnelRecordsSince(since, d.name);
+  const funnelBoth = yield* input.records.funnelRecordsSince(before, d.name);
+  const finishedNow = yield* input.records.runOutcomesSince(since, d.name);
+  const finishedBoth = yield* input.records.runOutcomesSince(before, d.name);
+  const runCosts = yield* input.records.runCostsSince(since, d.name);
+  const moves = yield* input.records.stepEdgesSince(since, d.name);
+  const going = new Set((yield* input.engine.unfinishedRuns()).map((u) => u.run));
+  const link = (s: SourceRef): SourceLink => ({ ...s, line: input.locate(s) });
+
+  const declaredSteps = d.steps();
+  const onlyInRecords = [...new Set(own.map((r) => r.step))].filter((s) => !declaredSteps.some((x) => x.name === s));
+  const steps: ReadonlyArray<StepView> = [
+    ...declaredSteps.map((s) => ({ name: s.name, agent: s.agent, description: s.description, source: link(s.source), declared: true, cost: costOf(own.filter((r) => r.step === s.name)), endings: endingsOf(funnelRecords.records.filter((r) => r.step === s.name)) })),
+    ...onlyInRecords.map((name) => ({ name, agent: own.some((r) => r.step === name && r.agent === 1), description: 'no longer declared', source: link(d.source), declared: false, cost: costOf(own.filter((r) => r.step === name)), endings: endingsOf(funnelRecords.records.filter((r) => r.step === name)) })),
+  ];
+  const funnel = stepFunnel({ declaration: d, records: funnelRecords.records, outcomes: funnelRecords.outcomes, unfinished: going, hours: input.hours, since, now: input.now });
+  const funnelBefore = stepFunnel({ declaration: d, records: funnelBoth.records, outcomes: funnelBoth.outcomes, unfinished: going, hours: input.hours, since: before, now: since });
+  const costNow = costOf(own) ?? NO_COST;
+  const costBoth = costOf(ownBoth) ?? NO_COST;
+  const finished = (outcomes: ReadonlyArray<RunOutcomeRow>) => outcomes.filter((o) => o.finished === 1).length;
+  return {
+    workflow: d.name, at: input.now, hours: input.hours, since,
+    steps,
+    total: steps.reduce((t, s) => (s.cost === null ? t : addCosts(t, s.cost)), NO_COST),
+    graph: workflowGraphs({ declared: [d], taken: moves.edges, lasts: moves.lasts, going })[0]!,
+    funnel,
+    runCosts: runCostsOf(runCosts),
+    yields: {
+      now: yieldOf({ runs: funnel.runs, finished: finished(finishedNow), tokens: costNow.inputTokens + costNow.outputTokens, compiles: costNow.compiles }),
+      before: yieldOf({
+        runs: funnelBefore.runs, finished: finished(finishedBoth) - finished(finishedNow),
+        tokens: costBoth.inputTokens + costBoth.outputTokens - (costNow.inputTokens + costNow.outputTokens), compiles: costBoth.compiles - costNow.compiles,
+      }),
+    },
   };
 });

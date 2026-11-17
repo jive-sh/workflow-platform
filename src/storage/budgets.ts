@@ -44,6 +44,8 @@ export interface WorkflowLimits {
 export interface LimitStore {
   /** A workflow's limits: 0 agents with none stored, and none where there is no store to read (a test). */
   readonly limitsOf: (workflow: string) => Effect.Effect<WorkflowLimits | null, StorageError>;
+  /** Every stored workflow's limits, by name, in one read: one with none stored is absent. None where there is no store. */
+  readonly storedLimits: () => Effect.Effect<ReadonlyMap<string, WorkflowLimits> | null, StorageError>;
 }
 
 /**
@@ -61,6 +63,17 @@ export const sqliteBudgets = (options: { readonly file: () => string }): LimitSt
       if (db.query(`SELECT 1 FROM sqlite_master WHERE name = 'workflow_budgets'`).get() === null) return null;
       const row = db.query(WORKFLOW_BUDGET_SQL).get(workflow) as { budget: number; runs: number | null } | null;
       return row === null ? { agents: 0, runs: null } : { agents: row.budget, runs: row.runs };
+    } finally {
+      db.close();
+    }
+  }),
+  storedLimits: () => storeCall('limits: storedLimits', () => {
+    const file = options.file();
+    if (!fs.existsSync(file)) return null;
+    const db = new Database(file, { readonly: true });
+    try {
+      if (db.query(`SELECT 1 FROM sqlite_master WHERE name = 'workflow_budgets'`).get() === null) return null;
+      return new Map((db.query(WORKFLOW_BUDGETS_SQL).all() as ReadonlyArray<WorkflowBudgetRow>).map((r) => [r.workflow, { agents: r.budget, runs: r.runs }]));
     } finally {
       db.close();
     }

@@ -7,9 +7,9 @@
  * and each workflow's queue now.
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { QueueCount } from '../src/storage/task-store';
-import type { WorkflowsView } from '../src/views/workflows-view';
-import { localTime } from '../src/views/format';
+import type { QueueCount } from '../storage/task-store';
+import type { WorkflowsView } from '../views/workflows-view';
+import { localTime } from '../views/format';
 
 /** A line: one workflow's tasks in one bucket. */
 interface Series {
