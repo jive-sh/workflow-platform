@@ -15,8 +15,22 @@ import type { StorageError } from '../storage/storage-error';
 import type { EngineRecords } from '../storage/engine-records';
 import type { FunnelStepRecord, RunCost, RunOutcomeRow, StepRecords, StepRunRow } from '../storage/step-records';
 import { bucketCounts, type Bucket, type Tasks } from '../tasks';
+import type { QueueCount, TaskStore } from '../storage/task-store';
 import { stepFunnel, type StepFunnel } from './step-funnel';
 import { workflowGraphs, type WorkflowGraph } from './step-graph';
+import { pipelinePlaces, workflowFlows, type PipelinePlace, type WorkflowFlow } from './workflow-flows';
+
+/**
+ * WHAT STARTS ITS RUNS, from its declaration: its queue (a list of work, its runs kept going while it has some), its inputs
+ * changing (`inputs`, in its own words), or neither, a timer or a request.
+ */
+export type StartsOn =
+  | { readonly kind: 'queue' }
+  | { readonly kind: 'inputs'; readonly says: string }
+  | { readonly kind: 'timer or request' };
+
+/** How long the queues' history reaches back. */
+export const QUEUE_HISTORY_DAYS = 7;
 
 /** What one step of a workflow cost over the window, from its records: none for a step with no record in it. */
 export interface StepCost {
@@ -133,10 +147,11 @@ export interface WorkflowView {
   readonly finishedWord: string | null;
   readonly usesAgents: boolean;
   /**
-   * Its limits: how many of its runs may be in an agent step at once, and how many runs it keeps going, `runsSet` false
-   * where that is the default. None for a workflow no budget rules.
+   * Its limits: how many runs of it may go at once (`runs`, none for no limit; `runsSet` false where that is the default),
+   * and, for a workflow its budget keeps going, how many of its runs may be in an agent step at once (`agents`, none for
+   * any other). None where no store is read.
    */
-  readonly limits: { readonly agents: number; readonly runs: number; readonly runsSet: boolean } | null;
+  readonly limits: { readonly agents: number | null; readonly runs: number | null; readonly runsSet: boolean } | null;
   /** Why it is paused; none while it is not. */
   readonly paused: string | null;
   readonly steps: ReadonlyArray<StepView>;
@@ -150,6 +165,12 @@ export interface WorkflowView {
   readonly yields: { readonly now: Yield; readonly before: Yield };
   /** Its tasks by bucket; none for a workflow with no item. */
   readonly queue: Readonly<Record<Bucket, number>> | null;
+  /** What starts its runs. */
+  readonly startsOn: StartsOn;
+  /** The workflows whose results become its tasks, as declared (`fedBy`). */
+  readonly fedBy: ReadonlyArray<string>;
+  /** Its place in the pipeline: what the DAG lays it out by. */
+  readonly place: PipelinePlace;
 }
 
 export interface WorkflowsView {
@@ -158,6 +179,10 @@ export interface WorkflowsView {
   readonly hours: number;
   readonly since: number;
   readonly groups: ReadonlyArray<{ readonly phase: string; readonly workflows: ReadonlyArray<WorkflowView> }>;
+  /** Where work goes between workflows: the DAG's edges (`workflow-flows.ts`). */
+  readonly flows: ReadonlyArray<WorkflowFlow>;
+  /** Each queue's counts over the last `QUEUE_HISTORY_DAYS`, a row where one changed, oldest first. */
+  readonly queueHistory: ReadonlyArray<QueueCount>;
 }
 
 const NO_COST: StepCost = { calls: 0, failed: 0, open: 0, seconds: 0, inputTokens: 0, outputTokens: 0, cpuSeconds: 0, compiles: 0, items: 0 };
@@ -182,7 +207,7 @@ export const costOf = (rows: ReadonlyArray<StepRunRow>): StepCost | null =>
     items: new Set(rows.flatMap((r) => (r.subject === null ? [] : [r.subject.toLowerCase()]))).size,
   };
 
-type Declared = Pick<WorkflowDeclaration<string, unknown>, 'name' | 'phase' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph'> & {
+type Declared = Pick<WorkflowDeclaration<string, unknown>, 'name' | 'phase' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'inputs'> & {
   readonly steps: () => ReadonlyArray<StepDeclaration>;
 };
 
@@ -196,6 +221,8 @@ export const buildWorkflowsView = (input: {
   readonly records: StepRecords;
   readonly engine: EngineRecords;
   readonly tasks: Pick<Tasks, 'taskSummaries'>;
+  /** The queues' history and the new input between workflows, from the task store. */
+  readonly taskStore: Pick<TaskStore, 'queueCountsSince' | 'newInputFlows' | 'listedWaits'>;
   /** The line a definition's text is on now. */
   readonly locate: (source: SourceRef) => number | null;
   readonly limitsOf: (workflow: string) => WorkflowView['limits'];
@@ -216,6 +243,10 @@ export const buildWorkflowsView = (input: {
   const queues = new Map(yield* Effect.forEach(input.declared.filter((d) => d.item !== null), (d) =>
     Effect.map(input.tasks.taskSummaries({ workflow: d.name }), (tasks) => [d.name, bucketCounts(tasks)] as const)));
   const graphs = new Map(workflowGraphs({ declared: input.declared, taken: moves.edges, lasts: moves.lasts, going }).map((g) => [g.workflow, g]));
+  const flows = workflowFlows({ declared: input.declared, newInputs: yield* input.taskStore.newInputFlows(), waits: yield* input.taskStore.listedWaits() });
+  const phases = [...input.phases, ...[...new Set(input.declared.map((d) => d.phase))].filter((p) => !input.phases.includes(p))];
+  const places = new Map(pipelinePlaces({ workflows: input.declared.map((d) => ({ name: d.name, stage: d.phase })), stages: phases, flows }).map((p) => [p.workflow, p]));
+  const queueHistory = yield* input.taskStore.queueCountsSince(input.now - QUEUE_HISTORY_DAYS * 86_400);
 
   const link = (s: SourceRef): SourceLink => ({ ...s, line: input.locate(s) });
 
@@ -257,12 +288,16 @@ export const buildWorkflowsView = (input: {
       total: steps.reduce((t, s) => (s.cost === null ? t : addCosts(t, s.cost)), NO_COST),
       graph: graphs.get(d.name)!,
       queue: queues.get(d.name) ?? null,
+      startsOn: d.pending !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
+      fedBy: d.fedBy ?? [],
+      place: places.get(d.name)!,
     };
   };
 
-  const phases = [...input.phases, ...[...new Set(input.declared.map((d) => d.phase))].filter((p) => !input.phases.includes(p))];
   return {
     at: input.now, hours: input.hours, since,
     groups: phases.map((phase) => ({ phase, workflows: input.declared.filter((d) => d.phase === phase).map(workflowView) })).filter((g) => g.workflows.length > 0),
+    flows,
+    queueHistory,
   };
 });

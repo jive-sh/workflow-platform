@@ -40,7 +40,7 @@
  * step one record per item, and a step whose work no one item owns declares `shared` rather than dividing it up.
  */
 import path from 'node:path';
-import { Cause, Context, Effect, Exit, pipe, Result, Schedule, Schema, Semaphore } from 'effect';
+import { Cause, Context, Data, Effect, Exit, pipe, Result, Schedule, Schema, Semaphore } from 'effect';
 import { Activity, Workflow, WorkflowEngine } from 'effect/workflow';
 import { describeFailure, startAndEnd } from './failure';
 import { oneLine, standardReason } from './reasons';
@@ -180,6 +180,12 @@ export interface WorkflowDeclaration<Phase extends string = string, R = never> {
   readonly pending?: () => Effect.Effect<PendingWork, unknown, R>;
   /** Its Pick takes the first task of its queue it can claim (`tasks.ts` `queueOrder`), so a dashboard lists that queue. */
   readonly picksQueueHead?: true;
+  /**
+   * The workflows whose results it works on: what its list of work (`pending`) is made from, or what its inputs (`inputs`)
+   * read. The dashboard draws each as an edge into it, and a workflow that gives one upstream of it new input
+   * (`giveNewInput`) is sending work back. None where it works on no other workflow's results.
+   */
+  readonly fedBy?: ReadonlyArray<string>;
   /** Its step graph (`StepEdge`); none until it declares one. */
   readonly graph?: () => ReadonlyArray<StepEdge>;
   /** What it runs on (`WorkflowInputs`); none until it declares them, and it runs whenever its trigger says. */
@@ -194,6 +200,19 @@ export interface WorkflowDeclaration<Phase extends string = string, R = never> {
   /** The engine's id for the run on `payload`: what its step records and its end carry. */
   readonly executionIdOf: (payload: object) => Effect.Effect<string>;
 }
+
+/** A run not started: its workflow's run limit was reached. What a start that waits for its result fails with. */
+export class RunLimitReached extends Data.TaggedError('RunLimitReached')<{ readonly workflow: string; readonly limit: number }> {}
+
+/** How often a workflow's refused starts are said, at most: a timer at 0 would say it every turn. */
+const REFUSED_SAID_EVERY_MS = 10 * 60 * 1000;
+
+/**
+ * A WORKFLOW'S RUN LIMIT, whatever starts it: for one its budget keeps going, its run limit or its agents' limit
+ * (`runLimit`); for any other its run limit, none meaning no limit. 0 starts nothing new. Pure.
+ */
+export const runLimitOf = (d: Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'steps'>, limits: WorkflowLimits): number | null =>
+  keptRunningByItsBudget(d) ? runLimit(limits) : limits.runs;
 
 /** Whether a workflow's budget rules it: an agent step and a declared list of work. Pure. */
 export const keptRunningByItsBudget = (d: Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'steps'>): boolean =>
@@ -682,6 +701,8 @@ export const makeSteps = <Phase extends string, R>(deps: {
     readonly steps: () => ReadonlyArray<StepDeclaration>;
     readonly pending?: () => Effect.Effect<PendingWork, unknown, R>;
     readonly picksQueueHead?: true;
+    /** The workflows whose results it works on (`WorkflowDeclaration.fedBy`). */
+    readonly fedBy?: ReadonlyArray<string>;
     /** Its step graph: which step can follow which, and when. */
     readonly graph?: () => ReadonlyArray<StepEdge>;
     /** What it runs on: its trigger starts a run only when they changed (`runIfInputsChanged`). */
@@ -692,22 +713,46 @@ export const makeSteps = <Phase extends string, R>(deps: {
     ((name: string, options: Parameters<typeof Workflow.make>[1]) => {
       // The one place a workflow's own types do not matter: every workflow passes through here the same way.
       const workflow: RunnableWorkflow = Workflow.make(name, options) as RunnableWorkflow;
+      /**
+       * EVERY START OF IT, WHATEVER CALLS IT (a timer, its inputs changing, its queue, a request), PASSES ITS RUN LIMIT: a new
+       * run starts only while fewer of its runs are going than its limit. One already going, by the same execution id, is
+       * joined as before. A start refused for the limit starts nothing: one that discards its run gets its id back, one that
+       * waits for its result fails with `RunLimitReached`. Where the limit cannot be read, the run starts, and that is said.
+       */
+      const execute = workflow.execute.bind(workflow);
+      let refusedSaidAt = 0;
+      const startAllowed = (payload: object): Effect.Effect<{ readonly allowed: true } | { readonly allowed: false; readonly limit: number }> => Effect.gen(function* () {
+        const limits = yield* deps.budgets.limitsOf(name);
+        const limit = limits === null ? null : runLimitOf({ pending: d.pending, steps: d.steps }, limits);
+        if (limit === null) return { allowed: true } as const;
+        const going = (yield* deps.engine.unfinishedRuns()).filter((u) => u.workflow === name).map((u) => u.run);
+        if (going.length < limit) return { allowed: true } as const;
+        const id = yield* workflow.executionId(payload);
+        return going.includes(id) ? { allowed: true } as const : { allowed: false, limit } as const;
+      }).pipe(Effect.catchTag('StorageError', (e) => Effect.as(Effect.logError(`[run limit] ${name}: its limit could not be read, so the run starts: ${e.reason}`), { allowed: true } as const)));
+      const gatedExecute: RunnableWorkflow['execute'] = (payload, startOptions) => Effect.flatMap(startAllowed(payload), (gate) => {
+        if (gate.allowed) return startOptions === undefined ? execute(payload) : execute(payload, startOptions);
+        const say = Date.now() - refusedSaidAt < REFUSED_SAID_EVERY_MS ? Effect.void : Effect.sync(() => { refusedSaidAt = Date.now(); console.log(`[run limit] ${name}: not started, its run limit of ${gate.limit} is reached`); });
+        return Effect.andThen(say, startOptions?.discard === true ? workflow.executionId(payload) : Effect.fail(new RunLimitReached({ workflow: name, limit: gate.limit })));
+      });
       DECLARED.set(name, {
         name, phase: d.phase, description: d.description, steps: d.steps,
         ...(d.graph === undefined ? {} : { graph: d.graph }),
         source: { path: sourcePath(d.at), anchor: `'${name}'` },
         ...(d.pending === undefined ? {} : { pending: d.pending }),
         ...(d.picksQueueHead === undefined ? {} : { picksQueueHead: d.picksQueueHead }),
+        ...(d.fedBy === undefined ? {} : { fedBy: d.fedBy }),
         ...(d.inputs === undefined ? {} : { inputs: d.inputs }),
         ...(d.taskInputs === undefined ? {} : { taskInputs: d.taskInputs }),
         item: d.item,
         finishedWord: d.item === null ? null : d.finishedWord,
         gate: d.item === null ? null : (d.gate ?? null),
-        start: (run) => workflow.execute({ run }, { discard: true }),
-        startOn: (payload, options) => Effect.asVoid(options.wait ? workflow.execute(payload) : workflow.execute(payload, { discard: true })),
+        start: (run) => gatedExecute({ run }, { discard: true }),
+        startOn: (payload, options) => Effect.asVoid(options.wait ? gatedExecute(payload) : gatedExecute(payload, { discard: true })),
         executionIdOf: (payload) => workflow.executionId(payload),
       });
       const toLayer = workflow.toLayer.bind(workflow);
+      Object.assign(workflow, { execute: gatedExecute });
       // Every run of every workflow ends here: its items' outcomes are recorded, and the next run can start at once.
       return Object.assign(workflow, {
         toLayer: (execute: WorkflowBody) =>

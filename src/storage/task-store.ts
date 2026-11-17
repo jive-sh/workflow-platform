@@ -76,6 +76,30 @@ export interface TaskFacts {
   readonly notes: ReadonlyArray<TaskNote>;
 }
 
+/** How many of a workflow's tasks stood in one bucket from `at` on, unix seconds. */
+export interface QueueCount {
+  readonly at: number;
+  readonly workflow: string;
+  readonly bucket: string;
+  readonly tasks: number;
+}
+
+/** New input one workflow's runs gave another workflow's tasks (`tasks.ts` `giveNewInput`): how many notes, the last when. */
+export interface NewInputFlow {
+  readonly from: string;
+  readonly to: string;
+  readonly notes: number;
+  readonly last: number;
+}
+
+/** A workflow's tasks its list last put on one wait, by what they wait on and the list's words for it. */
+export interface ListedWait {
+  readonly workflow: string;
+  readonly on: string;
+  readonly label: string;
+  readonly tasks: number;
+}
+
 export interface TaskStore {
   /**
    * Appends notes in one transaction, in order; each one's id, or null for an outcome a run already has (a resumed run ends
@@ -100,6 +124,14 @@ export interface TaskStore {
   readonly notes: (task: TaskRef) => Effect.Effect<ReadonlyArray<TaskNote>, StorageError>;
   /** A task's stable id; null for one no workflow has named yet. */
   readonly taskId: (task: TaskRef) => Effect.Effect<number | null, StorageError>;
+  /** Records each queue's counts as they are `at`, a count only where it differs from the last recorded for it. */
+  readonly recordQueueCounts: (r: { readonly at: number; readonly counts: ReadonlyArray<Omit<QueueCount, 'at'>> }) => Effect.Effect<void, StorageError>;
+  /** Each count recorded since `since`, and for each queue and bucket the last recorded before it, oldest first. */
+  readonly queueCountsSince: (since: number) => Effect.Effect<ReadonlyArray<QueueCount>, StorageError>;
+  /** Every workflow that gave another's tasks new input, by the two. */
+  readonly newInputFlows: () => Effect.Effect<ReadonlyArray<NewInputFlow>, StorageError>;
+  /** Every wait a workflow's list puts its tasks on now, with how many. */
+  readonly listedWaits: () => Effect.Effect<ReadonlyArray<ListedWait>, StorageError>;
   /** Whether the store can be written: false in a test that named no store. */
   readonly writable: () => boolean;
 }

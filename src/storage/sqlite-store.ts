@@ -11,7 +11,7 @@ import {
   stepErrorKept, type FunnelStepRecord, type ItemCost, type ItemHistoryRow, type LastStepNow, type NewestStepRecord, type RunCost, type RunOutcomeRow, type StepEdgeTaken,
   type StepFileCount, type StepRecords, type StepRunRow, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
 } from './step-records';
-import type { Listed, NewNote, TaskFacts, TaskNote, TaskRef, TaskStore } from './task-store';
+import type { Listed, ListedWait, NewInputFlow, NewNote, QueueCount, TaskFacts, TaskNote, TaskRef, TaskStore } from './task-store';
 import type { InputRecords, InputRun } from './input-records';
 import { storeCall, storeCalls } from './storage-error';
 
@@ -145,6 +145,20 @@ CREATE TABLE IF NOT EXISTS input_runs (
 );
 CREATE INDEX IF NOT EXISTS input_runs_by_workflow ON input_runs (workflow, at);`;
 
+/**
+ * EACH QUEUE'S COUNTS OVER TIME: a row where a workflow's tasks in one bucket changed, so a dashboard draws its history.
+ * Written as the platform's view is built (`index.ts` `view`), only where a count moved.
+ */
+const QUEUE_COUNTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS queue_counts (
+  at       REAL NOT NULL,
+  workflow TEXT NOT NULL,
+  bucket   TEXT NOT NULL,
+  tasks    INTEGER NOT NULL,
+  PRIMARY KEY (workflow, bucket, at)
+);
+CREATE INDEX IF NOT EXISTS queue_counts_by_at ON queue_counts (at);`;
+
 /** Brings a records file up to the schema this code reads, as a writer or a first reader finds it. */
 export const applyStepRecordsSchema = (db: Database): void => {
   db.exec(STEP_RUNS_SCHEMA);
@@ -177,6 +191,7 @@ export const applyStepRecordsSchema = (db: Database): void => {
   if (!noteColumns.includes('input_sha')) db.exec('ALTER TABLE task_notes ADD COLUMN input_sha TEXT');
   // On an outcome, the fingerprint of the task's inputs as its run left them (`tasks.ts` `TaskInputs`).
   if (!noteColumns.includes('inputs')) db.exec('ALTER TABLE task_notes ADD COLUMN inputs TEXT');
+  db.exec(QUEUE_COUNTS_SCHEMA);
   db.exec(RUN_OUTCOMES_VIEW);
   // After the columns it reads.
   db.exec(FUNCTION_COSTS_VIEW);
@@ -637,6 +652,32 @@ export const sqliteStore = (options: {
       read((db) => (db.query(`${NOTE_SELECT} WHERE t.workflow = ? AND t.item_key = ? ORDER BY n.id`).all(task.workflow, keyOf(task.item)) as ReadonlyArray<NoteRow>).map(noteOf), [])),
     taskId: (task) => storeCall('tasks: taskId', () =>
       read((db) => (db.query('SELECT id FROM tasks WHERE workflow = ? AND item_key = ?').get(task.workflow, keyOf(task.item)) as { id: number } | null)?.id ?? null, null)),
+    recordQueueCounts: ({ at, counts }) => storeCall('tasks: recordQueueCounts', () => {
+      if (counts.length === 0) return;
+      tryWrite((db) => db.transaction(() => {
+        const last = db.query('SELECT tasks FROM queue_counts WHERE workflow = ? AND bucket = ? ORDER BY at DESC LIMIT 1');
+        const insert = db.query('INSERT OR REPLACE INTO queue_counts (at, workflow, bucket, tasks) VALUES (?, ?, ?, ?)');
+        for (const c of counts) {
+          if ((last.get(c.workflow, c.bucket) as { tasks: number } | null)?.tasks !== c.tasks) insert.run(at, c.workflow, c.bucket, c.tasks);
+        }
+      }).immediate());
+    }),
+    queueCountsSince: (since) => storeCall('tasks: queueCountsSince', () =>
+      read((db) => db.query(
+        `SELECT at, workflow, bucket, tasks FROM queue_counts q
+          WHERE at >= ?1 OR at = (SELECT MAX(p.at) FROM queue_counts p WHERE p.workflow = q.workflow AND p.bucket = q.bucket AND p.at < ?1)
+          ORDER BY at`,
+      ).all(since) as ReadonlyArray<QueueCount>, [])),
+    newInputFlows: () => storeCall('tasks: newInputFlows', () =>
+      read((db) => db.query(
+        `SELECT n.by_workflow AS "from", t.workflow AS "to", COUNT(*) AS notes, MAX(n.at) AS last FROM task_notes n JOIN tasks t ON t.id = n.task
+          WHERE n.kind = 'new input' AND n.by_workflow IS NOT NULL AND n.by_workflow <> t.workflow GROUP BY 1, 2 ORDER BY 1, 2`,
+      ).all() as ReadonlyArray<NewInputFlow>, [])),
+    listedWaits: () => storeCall('tasks: listedWaits', () =>
+      read((db) => db.query(
+        `SELECT workflow, json_extract(listed, '$.on') AS "on", json_extract(listed, '$.label') AS label, COUNT(*) AS tasks FROM tasks
+          WHERE listed IS NOT NULL AND json_extract(listed, '$.kind') = 'wait' GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`,
+      ).all() as ReadonlyArray<ListedWait>, [])),
     writable: () => options.file() !== null,
   };
 

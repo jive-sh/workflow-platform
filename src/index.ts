@@ -13,10 +13,10 @@ import type { WorkflowProject } from './project';
 import { makePickWakes } from './pick-wakes';
 import { makeStepFiles } from './step-files';
 import { makeStepUsage } from './step-usage';
-import { keptRunningByItsBudget, makeSteps } from './steps';
+import { keptRunningByItsBudget, makeSteps, runLimitOf } from './steps';
 import { makeTasks, type TaskRules } from './tasks';
 import { buildWorkflowsView, type WorkflowsView, type WorkflowView } from './views/workflows-view';
-import { runLimit, sqliteBudgets, type LimitStore } from './storage/budgets';
+import { sqliteBudgets, type LimitStore } from './storage/budgets';
 import { sqliteEngineRecords, type EngineRecords } from './storage/engine-records';
 import { sqliteStore } from './storage/sqlite-store';
 import type { StepRecords } from './storage/step-records';
@@ -48,6 +48,7 @@ export * from './views/runs-now';
 export * from './views/step-funnel';
 export * from './views/step-graph';
 export * from './views/workflows-view';
+export * from './views/workflow-flows';
 export type { NewNote, TaskStore, TextChange } from './storage/task-store';
 
 /** Where a project's records live: each store an interface, so another database can stand behind any of them. */
@@ -106,11 +107,16 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
    * Every workflow as a dashboard shows it, over the `hours` before `now` (`views/workflows-view.ts`). `phases` is the order the
    * project's page shows them in; `pausedOf`, why a workflow is paused, none while it is not.
    */
-  /** A workflow's two limits now, as stored: none for one no limit rules (no agent step, or no list of work). */
+  /**
+   * A workflow's limits now, as stored. Every workflow has a run limit (`steps.ts` `runLimitOf`), none meaning no limit;
+   * only one its budget keeps going has an agents' limit. None where no store is read (a test).
+   */
   const limitsOf = (name: string): Effect.Effect<WorkflowView['limits'], StorageError> => {
     const d = steps.declaredWorkflows().find((w) => w.name === name);
-    if (d === undefined || !keptRunningByItsBudget(d)) return Effect.succeed(null);
-    return Effect.map(storage.budgets.limitsOf(name), (limits) => (limits === null ? null : { agents: limits.agents, runs: runLimit(limits), runsSet: limits.runs !== null }));
+    if (d === undefined) return Effect.succeed(null);
+    return Effect.map(storage.budgets.limitsOf(name), (limits) => (limits === null ? null : {
+      agents: keptRunningByItsBudget(d) ? limits.agents : null, runs: runLimitOf(d, limits), runsSet: limits.runs !== null,
+    }));
   };
 
   /** Every limited workflow's two limits now, by name: what a page's controls show, read at each request. */
@@ -131,9 +137,9 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
       }
       return texts.get(file) ?? null;
     };
-    return yield* buildWorkflowsView({
+    const built = yield* buildWorkflowsView({
       declared, phases: r.phases, now: r.now, hours: r.hours,
-      records: storage.stepRecords, engine: storage.engine, tasks,
+      records: storage.stepRecords, engine: storage.engine, tasks, taskStore: storage.tasks,
       locate: (s) => {
         const text = textOf(s.path);
         const at = text === null ? -1 : text.indexOf(s.anchor);
@@ -142,6 +148,12 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
       limitsOf: (name) => limits[name] ?? null,
       pausedOf: r.pausedOf,
     });
+    // EACH QUEUE'S HISTORY, recorded here since the view counts every queue anyway: a row only where a count moved.
+    yield* storage.tasks.recordQueueCounts({
+      at: r.now,
+      counts: built.groups.flatMap((g) => g.workflows.flatMap((w) => (w.queue === null ? [] : Object.entries(w.queue).map(([bucket, n]) => ({ workflow: w.name, bucket, tasks: n }))))),
+    });
+    return built;
   });
   return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, limitsNow };
 };

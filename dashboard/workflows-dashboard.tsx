@@ -8,12 +8,14 @@
  * host page brings.
  */
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
-import { RUN_ENDS, RUN_STARTS } from '../src/graph';
 import type { PhaseRunsNow, StepRunsNow, WorkflowRunsNow } from '../src/views/runs-now';
 import type { StepFunnel } from '../src/views/step-funnel';
 import type { WorkflowGraph } from '../src/views/step-graph';
 import type { SourceLink, StepCost, WorkflowView, WorkflowsView } from '../src/views/workflows-view';
 import { compact, duration, localTime, whenAgo } from '../src/views/format';
+import { QueueChart } from './queue-chart';
+import { StepGraph } from './step-graph';
+import { WorkflowDag } from './workflow-dag';
 
 /** What the page is given: the stored view, and where runs are now. */
 export interface WorkflowsPageData {
@@ -143,29 +145,6 @@ function StepsTable({ workflow, runs, now }: { readonly workflow: WorkflowView; 
   );
 }
 
-function GraphTable({ graph }: { readonly graph: WorkflowGraph }) {
-  if (!graph.declared) return <p className="wp-line wp-bad">No step graph declared yet.</p>;
-  const end = (name: string) => (name === RUN_STARTS || name === RUN_ENDS ? <span className="wp-mut">{name}</span> : name);
-  return (
-    <div className="wp-tablewrap"><table className="wp-table">
-      <thead><tr><th>from</th><th>to</th><th>when</th><th className="wp-r">runs</th></tr></thead>
-      <tbody>
-        {graph.edges.map((e) => (
-          <tr key={`${e.from}\u0000${e.to}`}>
-            <td>{end(e.from)}</td><td>{end(e.to)}</td><td className="wp-mut">{e.when}</td>
-            <td className="wp-r">{e.runs === 0 ? '' : e.runs.toLocaleString('en-US')}</td>
-          </tr>
-        ))}
-        {graph.undeclared.map((e) => (
-          <tr key={`undeclared\u0000${e.from}\u0000${e.to}`} className="wp-bad">
-            <td>{end(e.from)}</td><td>{end(e.to)}</td><td>not declared</td><td className="wp-r">{e.runs.toLocaleString('en-US')}</td>
-          </tr>
-        ))}
-      </tbody>
-    </table></div>
-  );
-}
-
 function FunnelTable({ funnel }: { readonly funnel: StepFunnel }) {
   if (funnel.runs === 0) return <p className="wp-line wp-mut">No run began since {localTime(funnel.since)}.</p>;
   return (
@@ -220,14 +199,9 @@ const runCostLine = (w: WorkflowView): string => {
   return `A run costs ${duration(c.median.seconds)}${tokens}, ${duration(c.median.cpuSeconds)} of CPU (${duration(c.median.childCpuSeconds)} in its processes)${compiles}, the median of ${c.runs.toLocaleString('en-US')} runs${costliest}.`;
 };
 
-const queueLine = (w: WorkflowView): string => {
-  if (w.queue === null) return '';
-  return Object.entries(w.queue).filter(([, n]) => n > 0).map(([bucket, n]) => `${n.toLocaleString('en-US')} ${bucket}`).join(' · ');
-};
-
 /** What each limit sets, said on its control. */
 const LIMIT_WORDS: Readonly<Record<LimitName, { readonly unit: (n: number) => string; readonly says: string }>> = {
-  runs: { unit: (n) => `run${n === 1 ? '' : 's'}`, says: 'Run limit: how many runs of it are kept going at once. With none set it is its agents\' limit.' },
+  runs: { unit: (n) => `run${n === 1 ? '' : 's'}`, says: 'Run limit: how many runs of it may go at once, however they start; at 0 none starts. With none set: its agents\' limit where it has one, else no limit.' },
   agents: { unit: (n) => `agent${n === 1 ? '' : 's'}`, says: 'Agents\' limit: how many of its runs may be in an agent step at once. A run at an agent step with none free waits there; at 0 none goes past its first agent step.' },
 };
 
@@ -235,7 +209,7 @@ const LIMIT_WORDS: Readonly<Record<LimitName, { readonly unit: (n: number) => st
  * ONE LIMIT AND ITS BUTTONS. A click shows at once, as asked, until the page's next reading says the same; a failed one says
  * why. A run limit set can go back to its default.
  */
-function LimitControl({ workflow, limit, value, isDefault, setLimit }: { readonly workflow: string; readonly limit: LimitName; readonly value: number; readonly isDefault: boolean; readonly setLimit: SetLimit | undefined }) {
+function LimitControl({ workflow, limit, value, isDefault, setLimit }: { readonly workflow: string; readonly limit: LimitName; readonly value: number | null; readonly isDefault: boolean; readonly setLimit: SetLimit | undefined }) {
   const [asked, setAsked] = useState<{ readonly value: number | null } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   useEffect(() => {
@@ -251,40 +225,46 @@ function LimitControl({ workflow, limit, value, isDefault, setLimit }: { readonl
   };
   return (
     <span className="wp-limit" title={words.says} onClick={(e) => e.preventDefault()}>
-      {setLimit === undefined ? null : <button type="button" aria-label={`Lower the ${limit === 'runs' ? 'run limit' : 'agents\' limit'} of ${workflow}`} disabled={shown === 0} onClick={() => set(shown - 1)}>−</button>}
-      <span className="wp-mut">{shown} {words.unit(shown)}{limit === 'runs' && isDefault && asked === null ? ' (default)' : ''}</span>
-      {setLimit === undefined ? null : <button type="button" aria-label={`Raise the ${limit === 'runs' ? 'run limit' : 'agents\' limit'} of ${workflow}`} onClick={() => set(shown + 1)}>+</button>}
+      {setLimit === undefined ? null : <button type="button" aria-label={`Lower the ${limit === 'runs' ? 'run limit' : 'agents\' limit'} of ${workflow}`} disabled={shown === 0} onClick={() => set(shown === null ? 0 : shown - 1)}>−</button>}
+      <span className={shown === 0 ? 'wp-bad' : 'wp-mut'}>{shown === null ? 'runs: no limit' : `${shown} ${words.unit(shown)}`}{limit === 'runs' && isDefault && shown !== null && asked === null ? ' (default)' : ''}</span>
+      {setLimit === undefined ? null : <button type="button" aria-label={`Raise the ${limit === 'runs' ? 'run limit' : 'agents\' limit'} of ${workflow}`} onClick={() => set(shown === null ? 1 : shown + 1)}>+</button>}
       {setLimit === undefined || limit !== 'runs' || isDefault ? null : <button type="button" aria-label={`Put the run limit of ${workflow} back to its default`} onClick={() => set(null)}>default</button>}
       {failed === null ? null : <span className="wp-bad">not saved: {failed}</span>}
     </span>
   );
 }
 
-function WorkflowRow({ workflow, runs, now, sourceHref, limits, setLimit }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number; readonly sourceHref: (s: SourceLink) => string; readonly limits: WorkflowLimits | null; readonly setLimit: SetLimit | undefined }) {
+/** A workflow's runs and agents now, and its limits with their controls: what its node shows below its queue. */
+function WorkflowStatus({ workflow, runs, limits, setLimit }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly limits: WorkflowLimits | null; readonly setLimit: SetLimit | undefined }) {
   const going = runs?.runs ?? 0;
   return (
-    <details className="wp-workflow">
-      <summary>
-        <a href={sourceHref(workflow.source)} title={workflow.description} onClick={(e) => e.stopPropagation()}>{workflow.name}</a>
-        {workflow.usesAgents ? <span className="wp-count" title="Runs on an agent now">{runs?.onAgents ?? 0} on agents</span> : null}
-        <span className="wp-mut">{going === 0 ? 'no run going' : `${going} run${going === 1 ? '' : 's'} going`}</span>
-        {limits === null ? null : (
-          <>
-            <LimitControl workflow={workflow.name} limit="runs" value={limits.runs} isDefault={!limits.runsSet} setLimit={setLimit} />
-            <LimitControl workflow={workflow.name} limit="agents" value={limits.agents} isDefault={false} setLimit={setLimit} />
-          </>
-        )}
-        {workflow.paused === null ? null : <span className="wp-bad" title={workflow.paused}>paused</span>}
-        {workflow.queue === null ? null : <span className="wp-mut" title={`Its ${workflow.item ?? 'item'}s by bucket`}>{queueLine(workflow)}</span>}
-      </summary>
+    <>
+      <span className={going === 0 ? 'wp-mut' : ''}>{going === 0 ? 'no run going' : `${going} run${going === 1 ? '' : 's'} going`}</span>
+      {workflow.usesAgents ? <span className="wp-count" title="Its runs in an agent step now">{runs?.onAgents ?? 0} on agents</span> : null}
+      {limits === null ? null : (
+        <>
+          <LimitControl workflow={workflow.name} limit="runs" value={limits.runs} isDefault={!limits.runsSet} setLimit={setLimit} />
+          {limits.agents === null ? null : <LimitControl workflow={workflow.name} limit="agents" value={limits.agents} isDefault={false} setLimit={setLimit} />}
+        </>
+      )}
+      {workflow.paused === null ? null : <span className="wp-bad" title={workflow.paused}>paused</span>}
+    </>
+  );
+}
+
+/** An open workflow: what it gave and cost, its steps, its step graph and where its runs stopped. */
+function WorkflowDetail({ workflow, runs, now }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number }) {
+  return (
+    <>
+      <h3 className="wp-h3">{workflow.name}: its steps</h3>
       {workflow.item === null ? null : <p className="wp-line">{yieldLine(workflow)}</p>}
       <p className="wp-line">{runCostLine(workflow)}</p>
       <StepsTable workflow={workflow} runs={runs} now={now} />
       <h4 className="wp-h4">Step graph</h4>
-      <GraphTable graph={workflow.graph} />
+      <StepGraph graph={workflow.graph} />
       <h4 className="wp-h4">Where runs stopped</h4>
       <FunnelTable funnel={workflow.funnel} />
-    </details>
+    </>
   );
 }
 
@@ -298,21 +278,23 @@ export function WorkflowsDashboard({ data, error, sourceHref, header, panels, ph
       </p>
       {data === null ? null : <p className={data.cpu.use !== null && data.cpu.use.cores > data.cpu.limit ? 'wp-line wp-bad' : 'wp-line'}>{cpuLine(data.cpu, now)}</p>}
       {panels}
-      {data === null ? null : data.view.groups.map((g) => {
-        const phaseRuns = data.runsNow.find((p) => p.phase === g.phase);
+      {data === null || data.view.queueHistory === undefined ? null : <QueueChart view={data.view} />}
+      {data === null ? null : data.view.flows === undefined ? <p className="wp-line wp-mut">The workflows' map appears once the figures are next built, within 5 minutes.</p> : (() => {
+        const runsOf = (w: WorkflowView) => data.runsNow.find((p) => p.phase === w.phase)?.workflows.find((r) => r.workflow === w.name);
         return (
-          <section key={g.phase} className="wp-phase">
-            <h2 className="wp-h2">
-              {phaseLabel === undefined ? g.phase : phaseLabel(g.phase)}
-              <span className="wp-mut"> · {phaseRuns === undefined ? 0 : phaseRuns.runs} running, {phaseRuns === undefined ? 0 : phaseRuns.onAgents} on agents</span>
-              {phaseSummary === undefined ? null : <span className="wp-mut"> · {phaseSummary(g.phase)}</span>}
-            </h2>
-            {g.workflows.map((w) => (
-              <WorkflowRow key={w.name} workflow={w} runs={phaseRuns?.workflows.find((r) => r.workflow === w.name)} now={now} sourceHref={sourceHref} limits={data.limitsNow[w.name] ?? w.limits} setLimit={setLimit} />
-            ))}
-          </section>
+          <WorkflowDag
+            view={data.view}
+            phaseLabel={(phase) => (phaseLabel === undefined ? phase : phaseLabel(phase))}
+            phaseLine={(phase) => {
+              const p = data.runsNow.find((r) => r.phase === phase);
+              return <>{p === undefined ? 0 : p.runs} running, {p === undefined ? 0 : p.onAgents} on agents{phaseSummary === undefined ? null : <> · {phaseSummary(phase)}</>}</>;
+            }}
+            nodeStatus={(w) => <WorkflowStatus workflow={w} runs={runsOf(w)} limits={data.limitsNow[w.name] ?? w.limits} setLimit={setLimit} />}
+            nodeHref={(w) => sourceHref(w.source)}
+            detail={(w) => <WorkflowDetail workflow={w} runs={runsOf(w)} now={now} />}
+          />
         );
-      })}
+      })()}
     </div>
   );
 }

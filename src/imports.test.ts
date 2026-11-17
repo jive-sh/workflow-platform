@@ -14,7 +14,8 @@ const PACKAGE = path.dirname(SRC);
 // Beside `src/`, not in it: the npm release ships `src/` alone, and its build compiles `src/` with no JSX.
 const DASHBOARD = path.join(PACKAGE, 'dashboard') + path.sep;
 const ALLOWED = /^(effect(\/.*)?|bun:.+|node:.+)$/;
-const ALLOWED_IN_DASHBOARD = /^react(\/.*)?$/;
+/** React, and ELK, which lays out the workflows' map (`dashboard/workflow-dag.tsx`): both the host page brings. */
+const ALLOWED_IN_DASHBOARD = /^(react(\/.*)?|elkjs\/lib\/elk\.bundled\.js)$/;
 /** A test may also run the engine on a real SQL client, a devDependency only (`storage/contention.test.ts`). */
 const ALLOWED_IN_TESTS = /^@effect\/sql-sqlite-bun$/;
 /** What a dashboard file may import for its values, beside its own folder. */

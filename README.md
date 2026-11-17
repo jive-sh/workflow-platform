@@ -15,10 +15,18 @@ items. The platform does the rest the same way for every workflow:
   with no success) and the waits are the platform's.
 - **Waiting is event-driven.** A Pick with nothing to claim waits for an event that can change that (a note, a new item,
   a run ending, a budget change) and never polls.
-- **Two limits per workflow.** A workflow with an agent step and a list of work keeps its run limit's number of runs going
-  (with none set, its agents' limit), and at most its agents' limit of them are in an agent step at once: a run at an agent
-  step with no agent free waits there, its task kept and its record saying so, until a limit is set. At 0 agents nothing
-  gets past a first agent step. Setting either limit or a pause (`runPlanChanged`) has the run planner plan again at once.
+- **A run limit on every workflow, and an agents' limit where it has agent steps.** Every start of every workflow, however it
+  starts (a timer, its inputs changing, its queue, a request), passes its run limit (`steps.ts` `gatedExecute`): a new run
+  starts only while fewer are going, 0 starts none, and none set is no limit, or for a workflow with an agent step and a list
+  of work its agents' limit. That kind of workflow also keeps its run limit's number of runs going, and at most its agents'
+  limit of them are in an agent step at once: a run at an agent step with no agent free waits there, its task kept and its
+  record saying so, until a limit is set. At 0 agents nothing gets past a first agent step. Setting either limit or a pause
+  (`runPlanChanged`) has the run planner plan again at once.
+- **Where work flows between workflows, from declarations and records.** A workflow names the ones whose results it works
+  on (`fedBy`); new input one gives another (`giveNewInput`) and the waits its list names are recorded. The view turns them
+  into a DAG's edges (`views/workflow-flows.ts`): feeds, sends back (to one upstream), gives input, waits on.
+- **Each queue's history.** As the view is built, each workflow's counts per bucket are stored where they changed
+  (`queue_counts`), and the dashboard draws them.
   Nothing else decides how many run, and a page can set both (`WorkflowsDashboard`'s `setLimit`).
 - **Runs only when their inputs change.** A workflow declares what it runs on (`inputs`); its trigger starts a run only
   when their fingerprint differs from its last successful run's, whose result stands meanwhile. A timer is only the fallback
@@ -158,7 +166,11 @@ SQL client it runs the engine on), and on a dashboard file importing anything bu
 ## The dashboard
 
 A project serves `{ view, runsNow, cpu, limitsNow }` as JSON (`platform.view(...)`, stored on a schedule since it reads a day of records,
-and `runsNow` read at each request) and renders `WorkflowsDashboard` on a page of its own, which brings React:
+and `runsNow` read at each request) and renders `WorkflowsDashboard` on a page of its own, which brings React. It draws:
+
+- each queue over time, small, the lines the reader chooses kept in the browser (`dashboard/queue-chart.tsx`);
+- the workflows as a DAG, a node per workflow in its stage's row, its queue's progress, what starts it, its runs and limits,
+  and its steps when opened (`dashboard/workflow-dag.tsx`).
 
 ```tsx
 import { usePolledJson, WorkflowsDashboard, type WorkflowsPageData } from '@jive-sh/workflow-platform/dashboard';

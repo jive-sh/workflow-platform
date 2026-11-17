@@ -1,5 +1,15 @@
 /* The workflow platform's dashboard. Colours come from the host page's variables, with these where it has none. */
-.wp-page { --wp-fg: var(--fg, #e9edf5); --wp-dim: var(--dim, #8b95a9); --wp-line: var(--line, #232a38); --wp-warn: var(--warn, #e2574c); --wp-ok: var(--ok, #49c57f); }
+/*
+ * The host page's colours, light or dark as it is, with these where it has none. Muted text, edges and node borders are mixed
+ * from its foreground toward its background, so they keep strong contrast in either theme.
+ */
+.wp-page {
+  --wp-fg: var(--fg, #e9edf5); --wp-bg: var(--bg, #0f1218); --wp-node: var(--panel, #151a23);
+  --wp-dim: color-mix(in srgb, var(--wp-fg) 74%, var(--wp-bg)); --wp-line: color-mix(in srgb, var(--wp-fg) 18%, var(--wp-bg));
+  --wp-edge: color-mix(in srgb, var(--wp-fg) 78%, var(--wp-bg)); --wp-node-line: color-mix(in srgb, var(--wp-fg) 40%, var(--wp-bg));
+  --wp-warn: var(--warn, #e2574c); --wp-ok: var(--ok, #49c57f);
+  --wp-band: color-mix(in srgb, var(--wp-fg) 5%, var(--wp-bg));
+}
 .wp-line { margin: 6px 0; }
 .wp-mut { color: var(--wp-dim); }
 .wp-bad { color: var(--wp-warn); }
@@ -19,3 +29,50 @@
 .wp-limit { display: inline-flex; gap: 4px; align-items: baseline; }
 .wp-limit button { background: none; color: var(--wp-fg); border: 1px solid var(--wp-line); border-radius: 3px; padding: 0 6px; cursor: pointer; font: inherit; }
 .wp-limit button:disabled { color: var(--wp-dim); cursor: default; }
+
+.wp-h3 { font-size: 13px; margin: 4px 0; }
+/* The queues' chart: small type, thin lines. */
+.wp-chart { margin: 14px 0 6px; }
+.wp-chart-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; font-size: 12px; }
+.wp-chart-choose summary { cursor: pointer; color: var(--wp-dim); }
+.wp-chart-options { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 6px 0; font-size: 12px; }
+.wp-chart-options > div { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.wp-chart-options > div > span { color: var(--wp-fg); }
+.wp-chart-options label { color: var(--wp-dim); white-space: nowrap; }
+.wp-chart-box { width: 100%; overflow: hidden; }
+/* The DAG: one node per workflow, rows by stage, edges drawn under the nodes. */
+/* The map: laid out by ELK, its nodes placed where it says, scrolled sideways where it is wider than the page. */
+.wp-dag-scroll { overflow-x: auto; overflow-y: hidden; }
+.wp-dag { position: relative; min-height: 40px; }
+.wp-band-name { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--wp-fg); line-height: 1.35; }
+.wp-dag-edges { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 0; }
+.wp-stage { position: relative; margin-top: 18px; }
+.wp-nodes { display: flex; flex-wrap: wrap; gap: 26px 22px; padding: 6px 0 30px; }
+.wp-node { position: relative; z-index: 1; background: var(--wp-node); border: 1px solid var(--wp-node-line); border-radius: 6px; padding: 7px 9px; width: 250px; font-size: 12px; color: var(--wp-fg); }
+.wp-node-open { border-color: var(--wp-fg); }
+.wp-node-head { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+.wp-node-name { background: none; border: none; color: var(--wp-fg); font: inherit; font-size: 13px; font-weight: 600; padding: 0; cursor: pointer; text-align: left; }
+/* What it does in two lines and what starts it in one; the whole of each in its hover. */
+.wp-node-what { margin: 3px 0; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.wp-node-starts { font-size: 11px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wp-node-flows { font-size: 11px; line-height: 1.3; }
+.wp-node-flows { display: flex; flex-direction: column; }
+.wp-node-status { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; margin-top: 4px; font-size: 11px; }
+.wp-node-detail { position: relative; z-index: 1; background: var(--wp-bg); border: 1px solid var(--wp-node-line); border-radius: 6px; padding: 8px 10px; margin: 0 0 24px; }
+/* A queue's bar: segments told apart by lightness, and every count also in words below it. */
+.wp-queue { margin-top: 5px; }
+.wp-bar { display: flex; height: 7px; border-radius: 2px; overflow: hidden; background: var(--wp-line); }
+.wp-seg-done { background: var(--wp-ok); }
+.wp-seg-running { background: var(--wp-fg); }
+.wp-seg-queued { background: color-mix(in srgb, var(--wp-fg) 50%, var(--wp-bg)); }
+.wp-seg-rest { background: color-mix(in srgb, var(--wp-fg) 28%, var(--wp-bg)); }
+.wp-queue-words { font-size: 11px; margin-top: 2px; }
+
+/* One workflow's step graph, small: rows of steps, numbered arrows, the numbers' conditions below. */
+.wp-steps-box { position: relative; display: inline-block; min-width: 260px; padding: 4px 0; margin-right: 240px; }
+.wp-steps-edges { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+.wp-steps-row { position: relative; display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 0 0 14px; }
+.wp-step { position: relative; z-index: 1; background: var(--wp-node); border: 1px solid var(--wp-node-line); border-radius: 4px; padding: 2px 7px; font-size: 11px; color: var(--wp-fg); }
+.wp-step em { font-style: normal; color: var(--wp-ok); }
+.wp-step-end { border-style: dashed; color: var(--wp-dim); }
+.wp-steps-when { margin: 0 0 6px 18px; padding: 0; font-size: 11px; color: var(--wp-dim); }
