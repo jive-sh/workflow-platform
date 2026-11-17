@@ -15,13 +15,21 @@ Two requirements, both Alex's:
 Status, 2026-11-17: built, as approved, but for the parts named here. The interface is built (every store call an
 effect). The platform's tables are in the project's one database (`decomp.db` in the first project): the step records,
 tasks and input runs moved there live on 2026-11-17 at 01:12 UTC (`src/storage/move-store.ts`), Disk use's readings on
-its first measuring after (`decomp-service/src/workflows/disk-use.ts`), and the project's schema is applied beside them. The git export, its files for large text and its day files are built
+its first measuring after (`decomp-service/src/workflows/disk-use.ts`), the CPU limit's pool at 03:38 UTC (`cpu-limit/limiter.ts`),
+and the engine's records at 04:01 UTC, 602,165 rows in 28 s (`decomp-service/src/workflows/move-engine-records.ts`,
+`src/storage/move-store.ts` `moveEngineInto`); the project's schema is applied beside them. Each old file is kept, renamed
+`.moved`. Two failures on the way, each now covered:
+
+- Renaming the old pool made every read of it fail with "disk I/O error" from 03:38 to 03:56 UTC in the one process that
+  had opened it with code a hot reload never replaces (threads, a timer set once per process): the records export, the
+  status figures, and the line every reload's typecheck waits in, so no version went live. A restart of that process
+  ended it. A file is renamed only where no process can still hold it from older code; the engine's move waits for the
+  old runner, the only process that writes it.
+- The engine's first copy stepped rowids from 0 by 20,000, and its ids are snowflakes near 2.5e17: it would never have
+  ended. The copy now takes each chunk after the last rowid copied, inside SQLite, and its test uses snowflake ids. The git export, its files for large text and its day files are built
 (`decomp-service/src/modules/db/records.ts`), and so are the prune of the logs and the listings
 (`decomp-service/src/workflows/prune-logs.ts`) and the Fresh clone check's `Restored` step. Not built:
 
-- **The engine keeps its own file**, `workflows.db`. effect/cluster's SQLite client waits inside SQLite for a held lock,
-  and a wait there holds the thread, which a transaction this thread holds on the project's file could not then finish:
-  the failure of 2026-11-01 (above). The project's file is reached only by connections that never wait inside SQLite.
 - **Two large values are still columns of the working database**, written as files only in the export:
   `rejected_entries.evidence` and `design_review_runs.figures`. Trial sources (by hash, `source_text_sha`) and park
   text (by address, `park-files.ts`) are files in the working database too since 2026-11-17 02:14 UTC, the rows keeping
@@ -36,11 +44,11 @@ Each part below is marked **decided**, **proposed** or **replaced**.
 
 | Data | Where (first project) | Written by |
 |---|---|---|
-| The engine's runs, activities and replies (`cluster_*`) | `local/db/workflows.db`, 325 MB | effect/cluster's `SqlMessageStorage`, in the job runner |
+| The engine's runs, activities and replies (`cluster_*`) | `local/db/decomp.db` (`workflows.db` until 2026-11-17), 325 MB | effect/cluster's `SqlMessageStorage`, in the job runner |
 | Step records, per-item parts, undeclared writes, step files | `local/db/step-runs.db`, 64 MB | every process that runs a step, and the processes those start (`DECOMP_STEP_RECORD`) |
 | Tasks and their notes | `local/db/step-runs.db` | the job runner and the API worker's routes |
 | Input runs (feature 3) | `local/db/step-runs.db` | the trigger |
-| The CPU limit's pool: slots, line, use samples, settings, work outside a step | `local/db/cpu-slots.db`, 0.4 MB | every process of the project, tests and an agent's shell commands included, from before anything is installed |
+| The CPU limit's pool: slots, line, use samples, settings, work outside a step | `local/db/decomp.db` (`cpu-slots.db` until 2026-11-17), 0.4 MB | every process of the project, tests and an agent's shell commands included, from before anything is installed |
 | Each workflow's two limits (`workflow_budgets`) and its pause (`workflow_pauses`) | inside `decomp.db` | the API worker's routes, the stop button |
 | The storage view's sizes | `local/db/disk-use.db`, 3 MB | the Disk use workflow |
 
@@ -72,13 +80,19 @@ From the code's comments and the commits that made each file:
 So the lock contention that made the splits is not there today: it came from unindexed engine transactions and a
 connection that fails on a held lock. One file brings it back only if either returns. **Decided**, to keep it away:
 
-1. Every connection to the platform's file waits on a held lock, never fails at once: 5 s for the stores and the pool, and
-   the engine's client raised from 1 s to 5 s (`workflows/runtime.ts`).
+1. **Replaced (2026-11-17):** no connection to the one file waits inside SQLite (`busy_timeout = 0`), since a wait there
+   holds the thread, and a transaction that thread holds on another connection then never finishes (2026-11-01). Each
+   call that meets a held lock is tried again every 20 ms from a timer, yielding meanwhile: the stores (`storeCall`, 10 s),
+   the pool (`soon` in `cpu-limit/limiter.ts`), and the engine, through a message and runner storage of the platform's own
+   (`src/storage/engine-storage.ts`: effect/cluster's SQL ones, every call and their migrations retried, 30 s).
 2. **Replaced (2026-11-16):** `decomp.db` is not merged, its fail-at-once connection staying on the project's own data.
    A workflow's data declared through the platform puts it in the platform's database; that connection's failing at
    once is then the thing to change.
-3. A test of contention: the engine, a step writer and the slot line writing one file at once for a minute, every wait
-   under 1 s (proposed bound, from the 35 ms seen today).
+3. A test of contention (`src/storage/contention.test.ts`, built): the engine, a step writer, the slot line and a project
+   connection holding write transactions (5 ms every 100 ms, 800 ms every 10 s) on one file for a minute. On 2026-11-17:
+   4,139 workflows, 3,024 step writes, 954 slots and 495 project transactions, none failed, the longest wait 841 ms (the
+   800 ms hold). Its first draft had the project take the lock again the moment it let go, 95% of the time held, and
+   starved every retrying writer; no project connection does that.
 4. The engine's indexes stay (`ensureEngineIndexes`), and a test fails if an engine query scans its messages.
 5. The pool still opens from Bun alone: the file and its tables need nothing installed.
 
@@ -322,11 +336,13 @@ Two of the sizes the Command Thread named are not large values:
   the rebuild, and each regenerated table is filled by its job after the first start. Records commits owns the check's
   clone step; its assertions are agreed with it then.
 
-## One file (decided: the engine's file; proposed: its name)
+## One file (replaced: the project's database)
 
-The platform's database is the engine's file, `workflows.db`: the engine's 325 MB stay where they are, and the other
-tables move into it. Renaming the file is left for a quiet moment, since a WAL file open in several processes cannot be
-renamed safely.
+**Replaced (2026-11-17, Alex: "the workflow platform should only have 1"):** the one file is the project's database,
+`decomp.db` in the first project, and the engine's records move into it rather than the rest into the engine's file. The
+engine's move waits for the old job runner to hand its shards over in the old file (`engineFileFree`: no other runner's
+lock refreshed in the last 60 s), then copies every `cluster_*` table by rowid, its locks and runners left to start clean,
+and renames `workflows.db` `.moved`; only then does the new runner's engine start, on `decomp.db`.
 
 ## Moving the rows, live (proposed)
 

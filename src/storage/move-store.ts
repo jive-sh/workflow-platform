@@ -190,3 +190,76 @@ export const moveRecordsInto = (r: { readonly file: string; readonly from: strin
     db.close();
   }
 };
+
+/**
+ * WHETHER THE ENGINE'S OLD FILE IS FREE TO MOVE: no runner but `self` holds a shard lock there refreshed in the last
+ * minute. A runner refreshes its locks every few seconds while its engine lives and releases them when it hands its work
+ * over, so the old runner's engine has stopped writing once this is true.
+ */
+export const engineFileFree = (r: { readonly from: string; readonly self: string }): boolean => {
+  if (!fs.existsSync(r.from)) return true;
+  const db = new Database(r.from, { readonly: true });
+  try {
+    if (db.query(`SELECT 1 FROM sqlite_master WHERE name = 'cluster_locks'`).get() === null) return true;
+    const held = db.query(`SELECT COUNT(*) AS n FROM cluster_locks WHERE address <> ? AND acquired_at > datetime('now', '-60 seconds')`).get(r.self) as { n: number };
+    return held.n === 0;
+  } finally {
+    db.close();
+  }
+};
+
+/** The engine's tables, every row; its locks and runners are this moment's only, and start clean. */
+const ENGINE_RUNTIME_TABLES = new Set(['cluster_locks', 'cluster_runners']);
+
+/**
+ * THE ENGINE'S RECORDS MOVE INTO THE PROJECT'S ONE DATABASE, once its old file is free (\`engineFileFree\`): its tables
+ * made from the old file's own definitions, every row copied by rowid in chunks, so no writer waits on the copy for long,
+ * its indexes, and the move recorded; then the old file is renamed \`.moved\`, never deleted. A held lock throws, for the
+ * caller to retry; copying again changes nothing. What it copied.
+ */
+export const moveEngineInto = (r: { readonly file: string; readonly from: string; readonly now: number }): { readonly tables: number; readonly rows: number } | null => {
+  if (!fs.existsSync(r.from) || !fs.existsSync(r.file)) return null;
+  const db = new Database(r.file);
+  let rows = 0;
+  let tables = 0;
+  try {
+    db.exec('PRAGMA busy_timeout = 0');
+    db.exec(MOVES_SCHEMA);
+    if (recorded(db, r.from) !== null) return null;
+    withOld(db, r.from, () => {
+      const objects = db.query(`SELECT type, name, sql FROM old.sqlite_master WHERE name LIKE 'cluster_%' AND sql IS NOT NULL ORDER BY type DESC`).all() as Array<{ type: string; name: string; sql: string }>;
+      for (const o of objects.filter((x) => x.type === 'table')) {
+        db.exec(o.sql.replace(/^CREATE TABLE\s+(?:IF NOT EXISTS\s+)?/i, 'CREATE TABLE IF NOT EXISTS '));
+        tables += 1;
+        if (ENGINE_RUNTIME_TABLES.has(o.name)) continue;
+        // Each chunk the rows after the last rowid already copied, the ids never leaving SQLite: the engine's are snowflakes
+        // (2.5e17 on 2026-11-17), sparse and past a JavaScript number's exact range. A try again after a held lock starts
+        // where the last stopped.
+        const copy = db.query(`INSERT OR IGNORE INTO main."${o.name}" SELECT * FROM old."${o.name}"
+          WHERE (SELECT MAX(rowid) FROM main."${o.name}") IS NULL OR rowid > (SELECT MAX(rowid) FROM main."${o.name}") ORDER BY rowid LIMIT ${CHUNK}`);
+        for (;;) {
+          const copied = db.transaction(() => copy.run().changes)();
+          if (copied === 0) break;
+          rows += copied;
+        }
+      }
+      for (const o of objects.filter((x) => x.type === 'index')) db.exec(o.sql.replace(/^CREATE (UNIQUE )?INDEX\s+(?:IF NOT EXISTS\s+)?/i, 'CREATE $1INDEX IF NOT EXISTS '));
+    });
+    db.query('INSERT OR IGNORE INTO store_moves (from_file, copied_at, step_runs_max, step_items_max, tasks_max, notes_max, renamed_at) VALUES (?, ?, 0, 0, 0, 0, ?)').run(r.from, r.now, r.now);
+  } finally {
+    db.close();
+  }
+  for (const f of [r.from, `${r.from}-wal`, `${r.from}-shm`]) if (fs.existsSync(f)) fs.renameSync(f, `${f}.moved`);
+  return { tables, rows };
+};
+
+/** Whether a file's records moved into \`file\`: its move is recorded there. */
+export const movedInto = (r: { readonly file: string; readonly from: string }): boolean => {
+  if (!fs.existsSync(r.file)) return false;
+  const db = new Database(r.file, { readonly: true });
+  try {
+    return db.query(`SELECT 1 FROM sqlite_master WHERE name = 'store_moves'`).get() !== null && db.query('SELECT 1 FROM store_moves WHERE from_file = ?').get(r.from) !== null;
+  } finally {
+    db.close();
+  }
+};

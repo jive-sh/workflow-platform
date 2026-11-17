@@ -36,8 +36,10 @@ items. The platform does the rest the same way for every workflow:
 - **Storage is behind interfaces, in one database.** Step records, tasks, input runs, both limits and the engine's own
   records each have an interface and a SQLite implementation. Every call is an effect that fails with `StorageError`, so
   another database (Convex) can stand behind any of them; a step whose record cannot be written goes on and says so. The
-  platform's tables live in the project's own database, beside the schema the project declares (`STORAGE.md`); a held
-  lock is tried again while yielding, never waited on inside SQLite.
+  platform's tables, the CPU limit's pool and the engine's records live in the project's own database, beside the schema
+  the project declares (`STORAGE.md`); a held lock is tried again while yielding, never waited on inside SQLite. The
+  engine gets that from `lockRetryingSingleRunner`, effect/cluster's single runner on SQL storage whose every call is
+  retried this way, with a client set to wait 0 ms (`busyTimeout: Duration.zero`).
 
 It runs today inside the aoe2-in-browser decompilation service, its first project
 (`aoe2-in-browser/decomp-service/src/workflows/platform.ts`).
@@ -58,7 +60,7 @@ const platform = createWorkflowPlatform<'main', never>({
     stepRecordVariable: 'MY_STEP_RECORD',
     isTransientFailure: (e) => String(e).includes('database is locked'),
   },
-  storage: sqliteStorage({ stepRecordsFile: () => `${ROOT}/local/step-runs.db`, engineFile: () => `${ROOT}/local/workflows.db`, budgetsFile: () => `${ROOT}/local/app.db`, processes: { thisProcess, isAlive } }),
+  storage: sqliteStorage({ stepRecordsFile: () => `${ROOT}/local/app.db`, engineFile: () => `${ROOT}/local/app.db`, budgetsFile: () => `${ROOT}/local/app.db`, processes: { thisProcess, isAlive } }),
   rules: { urgent: () => false },
 });
 const { defineStep, defineWorkflow } = platform.steps;
@@ -101,7 +103,8 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `storage/input-records.ts` | What each run ran on and how it ended; the check of re-runs on unchanged inputs | runs a trigger started | `InputRecords`, `rerunsOnUnchangedInputs` |
 | `reasons.ts` | Why a step ended as it did, in a line, read from its result | a step's result | `standardReason`, `oneLine` |
 | `storage/sqlite-store.ts` | Step records, tasks and input runs in the project's database | its file, the project's processes, the file they moved from | `sqliteStore`, `applyStepRecordsSchema` |
-| `storage/move-store.ts` | The live move of the step records and tasks from a file of their own into the project's database | both files | `moveRecordsInto`, `catchUpMove` |
+| `storage/move-store.ts` | The live move of the step records and tasks, and of the engine's records, from files of their own into the project's database | both files | `moveRecordsInto`, `catchUpMove`, `engineFileFree`, `moveEngineInto`, `movedInto` |
+| `storage/engine-storage.ts` | The engine's message and runner storage in the project's database, every call tried again while yielding on a held lock | a SQL client that waits 0 ms | `lockRetryingSingleRunner`, `lockRetryingMessageStorage`, `lockRetryingRunnerStorage`, `retryHeldLock`, `isHeldLock` |
 | `pick-wakes.ts` | What wakes a waiting Pick, and a minute's count of wakes by source | n/a | `PickWakes` |
 | `step-meter.ts` | Measures what a step uses: CPU, memory, compiles, files | process usage, files written | `StepMeter` |
 | `step-usage.ts` | Which step a piece of code works for, so its processes' usage reaches it | the step-record variable | `CurrentStepUsage` |

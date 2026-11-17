@@ -51,6 +51,11 @@ export interface CpuLimiterFacts {
   readonly livePool: string;
   /** The pool in force at each call: the live one, or a test's own. Only the live pool reads the system and pauses work. */
   readonly poolFile: () => string;
+  /**
+   * The file the pool had of its own before it moved into the project's database: its settings are taken on the first
+   * open, its live slots count toward the limit, and once none is left it is renamed `.moved`. None once moved, or in a test.
+   */
+  readonly movedFrom?: () => string | null;
   /** The limit while none is set. */
   readonly defaultLimit: number;
   /** The variables its processes pass on: one holding a slot already, batch work, and the step a process works for. */
@@ -139,6 +144,29 @@ CREATE TABLE IF NOT EXISTS outside_steps (
   PRIMARY KEY (hour, label, source)
 );`;
 
+/**
+ * THE POOL'S TABLES, as every process opens them and as a database rebuilt from a project's records gets them, with the
+ * columns added since. Needs nothing but Bun: a project's setup opens the pool before anything is installed.
+ */
+export const applyPoolSchema = (db: Database): void => {
+  db.exec(SCHEMA);
+  // Project work, which the limit is for: the service and every command run in the project's folders.
+  const columns = (db.query('PRAGMA table_info(use_samples)').all() as ReadonlyArray<{ name: string }>).map((c) => c.name);
+  if (!columns.includes('project_cores')) db.exec('ALTER TABLE use_samples ADD COLUMN project_cores REAL');
+  // What the line held and kept waiting at each reading, so a reading over the limit shows whether work was let through.
+  if (!columns.includes('held')) db.exec('ALTER TABLE use_samples ADD COLUMN held INTEGER');
+  if (!columns.includes('waiting')) db.exec('ALTER TABLE use_samples ADD COLUMN waiting INTEGER');
+  // A slot paused while project work is over the limit (`holdToTheLimit`): since when, the pids stopped, and what it used.
+  const slotColumns = (db.query('PRAGMA table_info(slots)').all() as ReadonlyArray<{ name: string }>).map((c) => c.name);
+  if (!slotColumns.includes('paused')) db.exec('ALTER TABLE slots ADD COLUMN paused REAL; ALTER TABLE slots ADD COLUMN paused_pids TEXT; ALTER TABLE slots ADD COLUMN paused_use REAL');
+  // Batch work waits while anything else waits (`env.batch`).
+  const lineColumns = (db.query('PRAGMA table_info(slot_line)').all() as ReadonlyArray<{ name: string }>).map((c) => c.name);
+  if (!lineColumns.includes('batch')) db.exec('ALTER TABLE slot_line ADD COLUMN batch INTEGER NOT NULL DEFAULT 0');
+  // Urgent work starts at once and is never paused.
+  if (!lineColumns.includes('urgent')) db.exec('ALTER TABLE slot_line ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0');
+  if (!slotColumns.includes('urgent')) db.exec('ALTER TABLE slots ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0');
+};
+
 const RECLAIM_EVERY_MS = 5_000;
 /** A slot taken this recently may not show in the reading yet, so it counts as a whole thread on top of it. */
 const JUST_TAKEN_SECONDS = 15;
@@ -179,6 +207,9 @@ const signal = (pids: ReadonlyArray<number>, sig: 'SIGSTOP' | 'SIGCONT'): void =
   }
 };
 
+/** A held lock: what a connection that never waits inside SQLite throws when another holds it. */
+const isHeldLock = (e: unknown): boolean => /database is locked|SQLITE_BUSY/i.test(e instanceof Error ? e.message : String(e));
+
 /** A project's CPU limit on its facts. Make one per project and process: its state is the pool's and its process's. */
 export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
   const connections = new Map<string, Database>();
@@ -194,36 +225,98 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     try {
       db.exec('PRAGMA busy_timeout = 5000;');
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
-      db.exec(SCHEMA);
+      applyPoolSchema(db);
+      takeOldSettings(db);
     } catch (e) {
       db.close();
       throw e;
     }
-    // Project work, which the limit is for: the service and every command run in the project's folders.
-    const columns = (db.query('PRAGMA table_info(use_samples)').all() as ReadonlyArray<{ name: string }>).map((c) => c.name);
-    if (!columns.includes('project_cores')) db.exec('ALTER TABLE use_samples ADD COLUMN project_cores REAL');
-    // What the line held and kept waiting at each reading, so a reading over the limit shows whether work was let through.
-    if (!columns.includes('held')) db.exec('ALTER TABLE use_samples ADD COLUMN held INTEGER');
-    if (!columns.includes('waiting')) db.exec('ALTER TABLE use_samples ADD COLUMN waiting INTEGER');
-    // A slot paused while project work is over the limit (`holdToTheLimit`): since when, the pids stopped, and what it used.
-    const slotColumns = (db.query('PRAGMA table_info(slots)').all() as ReadonlyArray<{ name: string }>).map((c) => c.name);
-    if (!slotColumns.includes('paused')) db.exec('ALTER TABLE slots ADD COLUMN paused REAL; ALTER TABLE slots ADD COLUMN paused_pids TEXT; ALTER TABLE slots ADD COLUMN paused_use REAL');
-    // Batch work waits while anything else waits (`env.batch`).
-    const lineColumns = (db.query('PRAGMA table_info(slot_line)').all() as ReadonlyArray<{ name: string }>).map((c) => c.name);
-    if (!lineColumns.includes('batch')) db.exec('ALTER TABLE slot_line ADD COLUMN batch INTEGER NOT NULL DEFAULT 0');
-    // Urgent work starts at once and is never paused.
-    if (!lineColumns.includes('urgent')) db.exec('ALTER TABLE slot_line ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0');
-    if (!slotColumns.includes('urgent')) db.exec('ALTER TABLE slots ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0');
+    // NO WAIT INSIDE SQLITE after the open: the pool shares the project's one database, and a wait there holds this thread,
+    // which may hold a transaction on another connection of the file (2026-11-01, `STORAGE.md`). A write that meets the
+    // lock is tried again from a timer (`soon`), a look in the line skips a tick, and taking a slot tries again.
+    db.exec('PRAGMA busy_timeout = 0;');
     connections.set(file, db);
     return db;
   };
 
+  /** The old pool's settings (the limit, what a stop set aside), taken where this pool has none yet. */
+  const takeOldSettings = (db: Database): void => {
+    const from = facts.movedFrom?.() ?? null;
+    if (from === null || !fs.existsSync(from)) return;
+    const old = new Database(from, { readonly: true });
+    try {
+      if (old.query(`SELECT 1 FROM sqlite_master WHERE name = 'settings'`).get() === null) return;
+      const insert = db.query('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+      for (const s of old.query('SELECT key, value FROM settings').all() as Array<{ key: string; value: string }>) insert.run(s.key, s.value);
+    } finally {
+      old.close();
+    }
+  };
+
+  /** The old pool's slots whose holders are alive, read at most once a second: they count toward the limit until gone. */
+  let oldHeld = { at: 0, n: 0, waiting: 0 };
+  const heldInOldPool = (): { readonly n: number; readonly waiting: number } => {
+    const from = facts.movedFrom?.() ?? null;
+    if (from === null || !fs.existsSync(from)) return { n: 0, waiting: 0 };
+    if (Date.now() - oldHeld.at < 1_000) return oldHeld;
+    const old = new Database(from, { readonly: true });
+    try {
+      const slots = old.query(`SELECT 1 FROM sqlite_master WHERE name = 'slots'`).get() === null ? [] : old.query('SELECT holder, child FROM slots').all() as Array<{ holder: number; child: number | null }>;
+      const line = old.query(`SELECT 1 FROM sqlite_master WHERE name = 'slot_line'`).get() === null ? [] : old.query('SELECT holder FROM slot_line').all() as Array<{ holder: number }>;
+      oldHeld = { at: Date.now(), n: slots.filter((s) => alive(s.child ?? s.holder)).length, waiting: line.filter((w) => alive(w.holder)).length };
+      return oldHeld;
+    } finally {
+      old.close();
+    }
+  };
+
+  /**
+   * THE OLD POOL RETIRES once no live process holds a slot or waits there: its history copied (`INSERT OR IGNORE`), then
+   * the file renamed `.moved`, never deleted. Run from the reclaim; a held lock leaves it for the next.
+   */
+  const retireOldPool = (db: Database): void => {
+    const from = facts.movedFrom?.() ?? null;
+    if (from === null || !fs.existsSync(from)) return;
+    const held = heldInOldPool();
+    if (held.n > 0 || held.waiting > 0) return;
+    const old = new Database(from, { readonly: true });
+    try {
+      const samples = old.query(`SELECT 1 FROM sqlite_master WHERE name = 'use_samples'`).get() === null ? [] : old.query('SELECT at, machine_cores, service_cores, project_cores, cpu_limit, top, held, waiting FROM use_samples').all() as Array<Record<string, number | string | null>>;
+      const outside = old.query(`SELECT 1 FROM sqlite_master WHERE name = 'outside_steps'`).get() === null ? [] : old.query('SELECT hour, label, source, starts, last FROM outside_steps').all() as Array<Record<string, number | string | null>>;
+      db.transaction(() => {
+        const s = db.query('INSERT OR IGNORE INTO use_samples (at, machine_cores, service_cores, project_cores, cpu_limit, top, held, waiting) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+        for (const r of samples) s.run(r.at!, r.machine_cores!, r.service_cores!, r.project_cores ?? null, r.cpu_limit!, r.top ?? '', r.held ?? null, r.waiting ?? null);
+        const o = db.query('INSERT OR IGNORE INTO outside_steps (hour, label, source, starts, last) VALUES (?, ?, ?, ?, ?)');
+        for (const r of outside) o.run(r.hour!, r.label!, r.source!, r.starts!, r.last!);
+      }).immediate();
+    } finally {
+      old.close();
+    }
+    for (const f of [from, `${from}-wal`, `${from}-shm`]) if (fs.existsSync(f)) fs.renameSync(f, `${f}.moved`);
+    console.log(`[cpu slots] the pool moved into ${facts.poolFile()}; ${from} renamed .moved`);
+  };
+
+  /** A write nothing waits on: now, or on a held lock again from a timer every 20 ms, never waiting inside SQLite. */
+  const soon = (what: string, write: () => void, triesLeft = 500): void => {
+    try {
+      write();
+    } catch (e) {
+      if (!isHeldLock(e)) throw e;
+      if (triesLeft <= 0) {
+        console.error(`[cpu slots] ${what}: the pool stayed locked for 10 s; not written`);
+        return;
+      }
+      setTimeout(() => soon(what, write, triesLeft - 1), 20).unref?.();
+    }
+  };
+
+
   /** A setting stored in the pool, the project's own included (what its stop set aside). */
   const setting = (key: string): string | null => (pool().query('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | null)?.value ?? null;
-  const setSetting = (key: string, value: string | null): void => {
+  const setSetting = (key: string, value: string | null): void => soon(`the setting ${key}`, () => {
     if (value === null) pool().query('DELETE FROM settings WHERE key = ?').run(key);
     else pool().query('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(key, value);
-  };
+  });
 
   /** The processor threads this machine has. */
   const machineThreads = (): number => os.cpus().length;
@@ -250,14 +343,20 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     reclaimedAt = now;
     const db = pool();
     let freed = 0;
-    for (const s of db.query('SELECT id, holder, holder_started, child FROM slots').all() as ReadonlyArray<{ id: number; holder: number; holder_started: string | null; child: number | null }>) {
-      const running = s.child !== null ? alive(s.child) : alive(s.holder) && (s.holder === process.pid || processStarted(s.holder) === s.holder_started);
-      if (running) continue;
-      db.query('DELETE FROM slots WHERE id = ?').run(s.id);
-      freed += 1;
-    }
-    for (const w of db.query('SELECT id, holder FROM slot_line').all() as ReadonlyArray<{ id: number; holder: number }>) {
-      if (!alive(w.holder)) db.query('DELETE FROM slot_line WHERE id = ?').run(w.id);
+    try {
+      for (const s of db.query('SELECT id, holder, holder_started, child FROM slots').all() as ReadonlyArray<{ id: number; holder: number; holder_started: string | null; child: number | null }>) {
+        const running = s.child !== null ? alive(s.child) : alive(s.holder) && (s.holder === process.pid || processStarted(s.holder) === s.holder_started);
+        if (running) continue;
+        db.query('DELETE FROM slots WHERE id = ?').run(s.id);
+        freed += 1;
+      }
+      for (const w of db.query('SELECT id, holder FROM slot_line').all() as ReadonlyArray<{ id: number; holder: number }>) {
+        if (!alive(w.holder)) db.query('DELETE FROM slot_line WHERE id = ?').run(w.id);
+      }
+      retireOldPool(db);
+    } catch (e) {
+      // A held lock leaves the rest for the next reclaim, a second away.
+      if (!isHeldLock(e)) throw e;
     }
     return freed;
   };
@@ -298,12 +397,12 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
 
   /** Bound to the pool it came from: a test run's slot is in the live pool while its tests use their own. */
   const slotOf = (id: number, db: Database = pool()): Slot => ({
-    heldBy: (child) => {
+    heldBy: (child) => soon('a slot\'s process', () => {
       db.query('UPDATE slots SET child = ? WHERE id = ?').run(child, id);
-    },
-    release: () => {
+    }),
+    release: () => soon('a slot given back', () => {
       db.query('DELETE FROM slots WHERE id = ?').run(id);
-    },
+    }),
   });
 
   /** Asks `lsof` for the working directories of `pids`. */
@@ -407,7 +506,8 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     const stopped = facts.stopped();
     const using = waiting.size > 0 ? projectUseNow() : null;
     const granted = db.transaction(() => {
-      const held = (db.query('SELECT COUNT(*) AS n FROM slots').get() as { n: number }).n;
+      // The old pool's live slots count too, until it retires (`retireOldPool`).
+      const held = (db.query('SELECT COUNT(*) AS n FROM slots').get() as { n: number }).n + heldInOldPool().n;
       const justTaken = using === null ? 0 : (db.query('SELECT COUNT(*) AS n FROM slots WHERE taken > ?').get(Math.min(using.at, Date.now() / 1000 - JUST_TAKEN_SECONDS)) as { n: number }).n;
       // Nothing starts while a slot is paused for the limit: it resumes first, or it would wait behind newer work for good.
       const paused = (db.query('SELECT COUNT(*) AS n FROM slots WHERE paused IS NOT NULL').get() as { n: number }).n;
@@ -455,8 +555,8 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     try {
       lookInLine();
     } catch (e) {
-      // Busy past its timeout: the next look tries again. A slot must never fail the work waiting for it.
-      console.error(`[cpu slots] ${e instanceof Error ? e.message : String(e)}`);
+      // A held lock: the next look, 250 ms on, tries again. A slot must never fail the work waiting for it.
+      if (!isHeldLock(e)) console.error(`[cpu slots] ${e instanceof Error ? e.message : String(e)}`);
     }
   };
   shared.look = look;
@@ -477,11 +577,23 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     }
     thisProcessStarted ??= processStarted(process.pid);
     return new Promise((resolve, reject) => {
-      const line = Number(pool().query('INSERT INTO slot_line (holder, label, since, even_when_stopped, batch, urgent) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(process.pid, label, Date.now() / 1000, options?.evenWhenStopped === true ? 1 : 0, isBatchWork() ? 1 : 0, options?.urgent === true ? 1 : 0).lastInsertRowid);
+      // Into the line; a held lock tries again from a timer, never waiting inside SQLite.
+      const enter = (triesLeft: number): void => {
+        let line: number;
+        try {
+          line = Number(pool().query('INSERT INTO slot_line (holder, label, since, even_when_stopped, batch, urgent) VALUES (?, ?, ?, ?, ?, ?)')
+            .run(process.pid, label, Date.now() / 1000, options?.evenWhenStopped === true ? 1 : 0, isBatchWork() ? 1 : 0, options?.urgent === true ? 1 : 0).lastInsertRowid);
+        } catch (e) {
+          if (!isHeldLock(e) || triesLeft <= 0) return reject(e);
+          setTimeout(() => enter(triesLeft - 1), 20);
+          return;
+        }
+        waitInLine(line);
+      };
+      const waitInLine = (line: number): void => {
       const giveUp = () => {
         if (!waiting.delete(line)) return;
-        pool().query('DELETE FROM slot_line WHERE id = ?').run(line);
+        soon('a waiter leaving the line', () => pool().query('DELETE FROM slot_line WHERE id = ?').run(line));
         reject(options?.signal?.reason instanceof Error ? options.signal.reason : new Error(`${label}: stopped while waiting for a CPU slot`));
       };
       waiting.set(line, {
@@ -496,6 +608,8 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
       look();
       // The ticker looks with the newest copy of this module.
       if (waiting.size > 0 && shared.ticker === null) shared.ticker = setInterval(() => shared.look(), 250);
+      };
+      enter(500);
     });
   };
 
@@ -523,7 +637,7 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
   };
 
   /** Stores the project's reading, which is also the line's newest one, and the service's group, which the line reads by. */
-  const recordUseSample = (s: Omit<UseSample, 'cpu_limit' | 'held' | 'waiting'>, serviceGroup: number): void => {
+  const recordUseSample = (s: Omit<UseSample, 'cpu_limit' | 'held' | 'waiting'>, serviceGroup: number): void => soon('a use sample', () => {
     const db = pool();
     const held = (db.query('SELECT COUNT(*) AS n FROM slots').get() as { n: number }).n;
     const waitingNow = (db.query('SELECT COUNT(*) AS n FROM slot_line').get() as { n: number }).n;
@@ -532,7 +646,7 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     db.query('DELETE FROM use_samples WHERE at < ?').run(s.at - KEEP_SAMPLES_SECONDS);
     setSetting('service_group', String(serviceGroup));
     setSetting('project_use', JSON.stringify({ at: s.at, cores: s.project_cores }));
-  };
+  });
 
   const useSamplesSince = (since: number): ReadonlyArray<UseSample> =>
     pool().query('SELECT at, machine_cores, service_cores, COALESCE(project_cores, service_cores) AS project_cores, cpu_limit, top, held, waiting FROM use_samples WHERE at >= ? ORDER BY at').all(since) as ReadonlyArray<UseSample>;
@@ -568,11 +682,13 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
    */
   const recordOutsideStep = (label: string, source: string, at: number = Date.now() / 1000): void => {
     try {
-      const db = pool();
-      db.query(`INSERT INTO outside_steps (hour, label, source, starts, last) VALUES (?, ?, ?, 1, ?)
-                ON CONFLICT(hour, label, source) DO UPDATE SET starts = starts + 1, last = excluded.last`)
-        .run(Math.floor(at / 3600) * 3600, label, source, at);
-      db.query('DELETE FROM outside_steps WHERE hour < ?').run(at - KEEP_OUTSIDE_SECONDS);
+      soon(`${label} outside a step`, () => {
+        const db = pool();
+        db.query(`INSERT INTO outside_steps (hour, label, source, starts, last) VALUES (?, ?, ?, 1, ?)
+                  ON CONFLICT(hour, label, source) DO UPDATE SET starts = starts + 1, last = excluded.last`)
+          .run(Math.floor(at / 3600) * 3600, label, source, at);
+        db.query('DELETE FROM outside_steps WHERE hour < ?').run(at - KEEP_OUTSIDE_SECONDS);
+      });
     } catch (e) {
       // The record never stops the work it records.
       console.error(`[cpu slots] could not record ${label} outside a step: ${e instanceof Error ? e.message : String(e)}`);
@@ -666,7 +782,7 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     const db = pool();
     for (const s of db.query('SELECT id, paused_pids AS pids FROM slots WHERE paused IS NOT NULL').all() as ReadonlyArray<{ id: number; pids: string | null }>) {
       signal([...(JSON.parse(s.pids ?? '[]') as number[])].reverse(), 'SIGCONT');
-      db.query('UPDATE slots SET paused = NULL, paused_pids = NULL, paused_use = NULL WHERE id = ?').run(s.id);
+      soon('a slot resumed', () => db.query('UPDATE slots SET paused = NULL, paused_pids = NULL, paused_use = NULL WHERE id = ?').run(s.id));
     }
   };
 
@@ -734,15 +850,21 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
         const limit = cpuLimit();
         const { pause, resume } = pauseOrResume(limit, using, slots, now);
         for (const slot of slots.filter((s) => pause.includes(s.id))) {
+          // Recorded before it is stopped: a held lock leaves it running for the next tick, never stopped with no record.
+          try {
+            db.query('UPDATE slots SET paused = ?, paused_pids = ?, paused_use = ? WHERE id = ?').run(now, JSON.stringify(slot.pids), slot.use, slot.id);
+          } catch (e) {
+            if (isHeldLock(e)) continue;
+            throw e;
+          }
           signal(slot.pids, 'SIGSTOP');
-          db.query('UPDATE slots SET paused = ?, paused_pids = ?, paused_use = ? WHERE id = ?').run(now, JSON.stringify(slot.pids), slot.use, slot.id);
           console.error(`[cpu limit] paused ${slot.label} (${slot.pids.length} processes, ${slot.use.toFixed(1)} threads): project work ${using.toFixed(1)} of a limit of ${limit}`);
         }
         const slot = slots.find((s) => s.id === resume);
         if (slot === undefined) return;
         const row = db.query('SELECT paused_pids AS pids FROM slots WHERE id = ?').get(slot.id) as { pids: string | null };
         signal([...(JSON.parse(row.pids ?? '[]') as number[])].reverse(), 'SIGCONT');
-        db.query('UPDATE slots SET paused = NULL, paused_pids = NULL, paused_use = NULL WHERE id = ?').run(slot.id);
+        soon('a slot resumed', () => db.query('UPDATE slots SET paused = NULL, paused_pids = NULL, paused_use = NULL WHERE id = ?').run(slot.id));
         console.error(`[cpu limit] resumed ${slot.label} (used ${(slot.pausedUse ?? 0).toFixed(1)} threads): project work ${using.toFixed(1)} of a limit of ${limit}`);
       } catch (e) {
         console.error(`[cpu limit] could not hold work to the limit: ${e instanceof Error ? e.message : String(e)}`);

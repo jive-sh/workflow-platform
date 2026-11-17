@@ -41,6 +41,7 @@ export * from './storage/step-records';
 export * from './storage/input-records';
 export * from './storage/storage-error';
 export * from './storage/move-store';
+export * from './storage/engine-storage';
 export * from './graph';
 export * from './reasons';
 export * from './views/runs-now';
