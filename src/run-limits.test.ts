@@ -126,3 +126,44 @@ test('a run limit set to 0 ends a run already going at its next Pick: the item i
   expect(queue).toEqual(['y', 'z']);
   expect(Exit.isFailure(ended) && Cause.squash(ended.cause)).toBe(STOOD_DOWN);
 });
+
+// A workflow its budget keeps going: an agent step and a list of work.
+const KEPT = 'Kept test';
+const keptQueue = ['x', 'y'];
+const kept = { picked: [] as string[], checked: [] as string[], written: [] as string[] };
+const KEPT_PICK = defineStep({ name: 'Pick', agent: false, description: 'The next item.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null });
+const KEPT_CHECK = defineStep({ name: 'Check', agent: false, shared: true, description: 'Checks it with no agent.', at: import.meta.path, success: Schema.String });
+const KEPT_WRITE = defineStep({ name: 'Write', agent: true, shared: true, description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+const Kept = defineWorkflow({
+  phase: 'upkeep', item: null, at: import.meta.path, description: 'Test.', steps: () => [KEPT_PICK, KEPT_CHECK, KEPT_WRITE],
+  pending: () => Effect.succeed({ lines: [{ label: 'to do', items: keptQueue }], waits: [] }),
+  graph: () => [
+    { from: RUN_STARTS, to: KEPT_PICK.name, when: 'each run' }, { from: KEPT_PICK.name, to: KEPT_CHECK.name, when: 'it found an item' },
+    { from: KEPT_CHECK.name, to: KEPT_WRITE.name, when: 'its check did not finish it' }, { from: KEPT_WRITE.name, to: RUN_ENDS, when: 'always' },
+    { from: KEPT_PICK.name, to: RUN_ENDS, when: 'it found none' },
+  ],
+})(KEPT, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.String, error: Schema.String });
+const keptRuntime = ManagedRuntime.make(pipe(
+  Kept.toLayer(() => Effect.gen(function* () {
+    const item = yield* KEPT_PICK.run(Effect.sync(() => { const next = keptQueue.shift() ?? null; if (next !== null) kept.picked.push(next); return next; }));
+    if (item === null) return 'nothing';
+    yield* KEPT_CHECK.run(Effect.sync(() => { kept.checked.push(item); return item; }));
+    return yield* KEPT_WRITE.run(Effect.sync(() => { kept.written.push(item); return item; }));
+  })) as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>,
+  Layer.provideMerge(WorkflowEngine.layerMemory),
+));
+afterAll(() => keptRuntime.dispose());
+
+/**
+ * THE OTHER HALF OF THE RULE, FOR A WORKFLOW ITS BUDGET KEEPS GOING. 0.3.0 ended such a run before its Pick like any other,
+ * so it no longer cleared an item by a check that needs no agent; only another package's tests said so (2026-11-17).
+ */
+test('in a workflow its budget keeps going, a run past its limit still picks and checks with no agent, and stands down before its agent step', async () => {
+  budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run(KEPT, 0, Date.now() / 1000);
+  engineDb.query("INSERT INTO cluster_messages VALUES (?, ?, ?, 'run', 0)").run(4, `Workflow/${KEPT}`, await Effect.runPromise(Kept.executionId({ run: 'k' })));
+  const ended = await keptRuntime.runPromiseExit(Kept.execute({ run: 'k' }));
+  expect(kept.picked).toEqual(['x']);
+  expect(kept.checked).toEqual(['x']);
+  expect(kept.written).toEqual([]);
+  expect(Exit.isFailure(ended) && Cause.squash(ended.cause)).toBe(STOOD_DOWN);
+});
