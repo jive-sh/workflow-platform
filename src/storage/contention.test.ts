@@ -2,10 +2,12 @@
  * ONE DATABASE, FOUR WRITERS AT ONCE, FOR A MINUTE (`STORAGE.md`): the engine on its lock-retrying storage
  * (`engine-storage.ts`), a step writer through the platform's store (`sqlite-store.ts`), the CPU limit's slot line
  * (`cpu-limit/limiter.ts`), and a project connection holding a write transaction while it yields, as the first project's
- * database module does: 5 ms every 100 ms, and every 10 s one of 800 ms. (A writer that takes the lock again the moment it
- * lets go starves every retrying writer, inside SQLite as outside it; this test's first draft did, holding it 95% of the
- * time, which no project connection does.) On 2026-11-01 a connection waiting inside SQLite held the thread whose transaction it waited on, and
- * every writer failed for twelve minutes. Here none waits inside SQLite: every write must succeed, and none wait 1 s.
+ * database module does: 5 ms every 100 ms, and every 10 s one of 500 ms, 14 times the longest the live database held (35 ms,
+ * 2026-11-14). With 800 ms a writer arriving at its start waited 1,087 ms on a GitHub runner (2026-11-17), the hold itself
+ * and not the retrying. (A writer that takes the lock again the moment it lets go starves every retrying writer, inside
+ * SQLite as outside it; this test's first draft did, holding it 95% of the time, which no project connection does.) On
+ * 2026-11-01 a connection waiting inside SQLite held the thread whose transaction it waited on, and every writer failed for
+ * twelve minutes. Here none waits inside SQLite: every write must succeed, and none wait 1 s.
  */
 import { SqliteClient } from '@effect/sql-sqlite-bun';
 import { Database } from 'bun:sqlite';
@@ -111,7 +113,7 @@ test('the engine, a step writer, the slot line and a yielding transaction share 
   const projectLoop = (async () => {
     for (let n = 1; Date.now() < until; n += 1) {
       await yieldFor(100);
-      const holdMs = n % 100 === 0 ? 800 : 5;
+      const holdMs = n % 100 === 0 ? 500 : 5;
       await timed(project, async () => {
         for (;;) {
           try {

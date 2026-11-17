@@ -89,10 +89,11 @@ connection that fails on a held lock. One file brings it back only if either ret
    A workflow's data declared through the platform puts it in the platform's database; that connection's failing at
    once is then the thing to change.
 3. A test of contention (`src/storage/contention.test.ts`, built): the engine, a step writer, the slot line and a project
-   connection holding write transactions (5 ms every 100 ms, 800 ms every 10 s) on one file for a minute. On 2026-11-17:
-   4,139 workflows, 3,024 step writes, 954 slots and 495 project transactions, none failed, the longest wait 841 ms (the
-   800 ms hold). Its first draft had the project take the lock again the moment it let go, 95% of the time held, and
-   starved every retrying writer; no project connection does that.
+   connection holding write transactions (5 ms every 100 ms, 500 ms every 10 s) on one file for a minute. On 2026-11-17:
+   4,271 workflows, 3,055 step writes, 977 slots and 503 project transactions, none failed, the longest wait 530 ms (the
+   500 ms hold). Its long hold was 800 ms until a GitHub runner waited 1,087 ms behind it, the hold and not the retrying;
+   500 ms is still 14 times the live database's longest (35 ms). Its first draft had the project take the lock again the
+   moment it let go, 95% of the time held, and starved every retrying writer; no project connection does that.
 4. The engine's indexes stay (`ensureEngineIndexes`), and a test fails if an engine query scans its messages.
 5. The pool still opens from Bun alone: the file and its tables need nothing installed.
 
