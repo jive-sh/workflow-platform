@@ -126,6 +126,8 @@ type SpawnOptions<In extends Bun.SpawnOptions.Writable, Out extends Bun.SpawnOpt
   readonly inLine?: (waiting: boolean) => void;
   /** Starts at once and is never paused (`takeSlot`). */
   readonly urgent?: boolean;
+  /** Batch work for this one start, as `env.batch` makes a whole process: it waits while anything else waits. */
+  readonly batch?: boolean;
 };
 
 const SCHEMA = `
@@ -389,7 +391,8 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
 
   /**
    * BATCH WORK GOES TO THE BACK OF THE LINE: a process started with `env.batch` set to `1` (and what it starts) waits while
-   * anything else waits. The first project's full byte check recompiles every function, thousands of compiles over hours; in
+   * anything else waits, and so does one start a caller marks `batch` (a re-check's compiles, started by a process whose
+   * other work is not batch). The first project's full byte check recompiles every function, thousands of compiles over hours; in
    * the same first-come line its other compiles waited behind them.
    */
   const isBatchWork = (): boolean => process.env[facts.env.batch] === '1';
@@ -618,7 +621,7 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
    * the typecheck that gates a version waited in the same line as two slow steps, and no fix could go live. A caller says so
    * with `urgent`, and nothing inherits it.
    */
-  const takeSlot = (label: string, options?: { readonly signal?: AbortSignal; readonly evenWhenStopped?: boolean; readonly urgent?: boolean }): Promise<Slot> => {
+  const takeSlot = (label: string, options?: { readonly signal?: AbortSignal; readonly evenWhenStopped?: boolean; readonly urgent?: boolean; readonly batch?: boolean }): Promise<Slot> => {
     if (alreadyUnderASlot()) return Promise.resolve(NO_SLOT);
     // A pool that cannot be read is a refusal the caller can handle, never a throw past it.
     try {
@@ -633,7 +636,7 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
         let line: number;
         try {
           line = Number(pool().query('INSERT INTO slot_line (holder, label, since, even_when_stopped, batch, urgent) VALUES (?, ?, ?, ?, ?, ?)')
-            .run(process.pid, label, Date.now() / 1000, options?.evenWhenStopped === true ? 1 : 0, isBatchWork() ? 1 : 0, options?.urgent === true ? 1 : 0).lastInsertRowid);
+            .run(process.pid, label, Date.now() / 1000, options?.evenWhenStopped === true ? 1 : 0, isBatchWork() || options?.batch === true ? 1 : 0, options?.urgent === true ? 1 : 0).lastInsertRowid);
         } catch (e) {
           if (!isHeldLock(e) || triesLeft <= 0) return reject(e);
           setTimeout(() => enter(triesLeft - 1), 20);
@@ -763,13 +766,13 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
     cmd: ReadonlyArray<string>,
     options: SpawnOptions<In, Out, Err>,
   ): Promise<Bun.Subprocess<In, Out, Err>> => {
-    const { usage, signal: abort, evenWhenStopped, inLine, urgent, ...spawn } = options;
+    const { usage, signal: abort, evenWhenStopped, inLine, urgent, batch, ...spawn } = options;
     if ((usage === null || usage === undefined) && !startedByAStep()) recordOutsideStep(label, startedFrom(new Error().stack ?? ''));
     const light = facts.isLight(cmd);
     const waitForSlot = async () => {
       inLine?.(true);
       try {
-        return await takeSlot(label, { ...(abort === undefined ? {} : { signal: abort }), ...(evenWhenStopped === undefined ? {} : { evenWhenStopped }), ...(urgent === undefined ? {} : { urgent }) });
+        return await takeSlot(label, { ...(abort === undefined ? {} : { signal: abort }), ...(evenWhenStopped === undefined ? {} : { evenWhenStopped }), ...(urgent === undefined ? {} : { urgent }), ...(batch === undefined ? {} : { batch }) });
       } finally {
         inLine?.(false);
       }
