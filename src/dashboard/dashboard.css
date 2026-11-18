@@ -66,7 +66,6 @@
 .wp-seg-running { background: var(--wp-fg); }
 .wp-seg-queued { background: color-mix(in srgb, var(--wp-fg) 50%, var(--wp-bg)); }
 .wp-seg-rest { background: color-mix(in srgb, var(--wp-fg) 28%, var(--wp-bg)); }
-.wp-queue-words { font-size: 11px; margin-top: 2px; }
 
 /* One workflow's step graph, small: rows of steps, numbered arrows, the numbers' conditions below. */
 .wp-steps-box { position: relative; display: inline-block; min-width: 260px; padding: 4px 0; margin-right: 240px; }
@@ -76,3 +75,14 @@
 .wp-step em { font-style: normal; color: var(--wp-ok); }
 .wp-step-end { border-style: dashed; color: var(--wp-dim); }
 .wp-steps-when { margin: 0 0 6px 18px; padding: 0; font-size: 11px; color: var(--wp-dim); }
+
+/* A queue's tasks as a column addition: each category's count right-aligned in one column of tabular figures, one plus
+   sign beside the last addend, a rule under the addends, and the total beneath in the same column. */
+/* Its own width and no line of its own but the one rule, whatever the host page gives its tables. */
+.wp-sum { width: auto; border-collapse: collapse; margin-top: 5px; font-size: 11.5px; line-height: 1.4; font-variant-numeric: tabular-nums; color: var(--wp-fg); }
+.wp-sum td { padding: 0; border: 0; white-space: nowrap; background: none; }
+.wp-sum .wp-sum-plus { width: 1ch; font-weight: 600; }
+.wp-sum .wp-sum-n { text-align: right; min-width: 5ch; padding-left: 3ch; }
+.wp-sum .wp-sum-label { padding-left: 3ch; }
+.wp-sum-total .wp-sum-plus, .wp-sum-total .wp-sum-n { border-top: 2px solid var(--wp-fg); }
+.wp-sum-total td { font-weight: 600; padding-top: 1px; }

@@ -182,7 +182,8 @@ the process that runs its workflows it starts the queue counts once: `platform.q
 It renders `WorkflowsDashboard` on a page of its own, which brings React. It draws:
 
 - each queue over time, small, the lines the reader chooses kept in the browser (`src/dashboard/queue-chart.tsx`);
-- the workflows as a DAG, a node per workflow in its stage's row, its queue's progress, what starts it, its runs and limits,
+- the workflows as a DAG, a node per workflow in its stage's row, its queue's progress and its tasks by category as a column
+  addition with their total (`src/dashboard/queue-table.ts`), what starts it, its runs and limits,
   and its steps when opened (`src/dashboard/workflow-dag.tsx`).
 
 ```tsx

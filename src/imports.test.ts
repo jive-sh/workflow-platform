@@ -11,8 +11,8 @@ import path from 'node:path';
 
 const SRC = import.meta.dir;
 const PACKAGE = path.dirname(SRC);
-// In `src/`, which the npm release ships whole. Every file of it is a `.tsx` or a stylesheet, so the build, which compiles
-// `src/**/*.ts` with no JSX, leaves it as source for the host page's bundler.
+// In `src/`, which the npm release ships whole. Its components are `.tsx` files and a stylesheet, which the build, compiling
+// `src/**/*.ts` with no JSX, leaves as source for the host page's bundler; its `.ts` files hold no JSX and name no `.tsx`.
 const DASHBOARD = path.join(SRC, 'dashboard') + path.sep;
 const ALLOWED = /^(effect(\/.*)?|bun:.+|node:.+)$/;
 /** React, and ELK, which lays out the workflows' map (`src/dashboard/workflow-dag.tsx`): both the host page brings. */
@@ -56,6 +56,9 @@ test('the check finds an import from outside the package, and a dashboard file r
   const store = `import { sqliteStore } from '../storage/sqlite-store';`;
   expect(imports(store).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual(['src/dashboard/x.tsx: ../storage/sqlite-store (a dashboard file imports it for its values)']);
   expect(imports(`import type { StepRecords } from '../storage/step-records';`).map((i) => fault(path.join(DASHBOARD, 'x.tsx'), i))).toEqual([null]);
-  // The build compiles every `.ts` under `src/` with no JSX: a dashboard file that is one would fail it.
-  expect(sourceFiles(DASHBOARD).filter((file) => !file.endsWith('.tsx'))).toEqual([]);
+  // The build compiles every `.ts` under `src/` with no JSX, so a dashboard `.ts` file (`queue-table.ts`, the logic a test
+  // reads without a page) names no `.tsx`: one that did would fail the build, as it fails the typecheck.
+  const namesATsx = sourceFiles(DASHBOARD).filter((file) => file.endsWith('.ts')).flatMap((file) =>
+    imports(fs.readFileSync(file, 'utf8')).filter((i) => i.spec.startsWith('.') && fs.existsSync(`${path.resolve(path.dirname(file), i.spec)}.tsx`)).map((i) => `${path.relative(PACKAGE, file)}: ${i.spec}`));
+  expect(namesATsx).toEqual([]);
 });
