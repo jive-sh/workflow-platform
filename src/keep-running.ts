@@ -7,7 +7,7 @@
  * one trigger, with no code of its own: each turn it starts as many runs as the workflow's run limit keeps (`runLimit`) above
  * the runs going, as soon as a run ends and otherwise on a fallback timer. There is no sharing between workflows, no order,
  * no cap per item and no check of usage: a run with nothing to pick waits for an item (`steps.ts` `untilPicked`), and the
- * stuck bucket and the queue's order keep a run off what it cannot finish. A run limit of 0 holds one workflow.
+ * blocking a Pick runs and the queue's order keep a run off what it cannot finish. A run limit of 0 holds one workflow.
  */
 import { keptRunningByItsBudget, type WorkflowDeclaration } from './steps';
 import { runLimit, type WorkflowLimits } from './storage/budgets';
@@ -20,7 +20,7 @@ export const TURN_LIMIT_MS = 50_000;
 export const START_LIMIT_SECONDS = 20;
 
 /** The workflows this trigger keeps running, each with a budget. Pure. */
-export const budgetedWorkflows = <D extends Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'steps'>>(declared: ReadonlyArray<D>): ReadonlyArray<D> =>
+export const budgetedWorkflows = <D extends Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'items' | 'steps'>>(declared: ReadonlyArray<D>): ReadonlyArray<D> =>
   declared.filter(keptRunningByItsBudget);
 
 /**
@@ -30,7 +30,7 @@ export const budgetedWorkflows = <D extends Pick<WorkflowDeclaration<string, unk
 export const runsToStart = (w: { readonly kept: number; readonly running: number }): number => Math.max(w.kept - w.running, 0);
 
 /** One turn's plan: for each budgeted workflow, the runs going and how many to start. Pure but for the reads it is given. */
-export const planRunStarts = <D extends Pick<WorkflowDeclaration<string, unknown>, 'name' | 'pending' | 'steps'>>(input: {
+export const planRunStarts = <D extends Pick<WorkflowDeclaration<string, unknown>, 'name' | 'pending' | 'items' | 'steps'>>(input: {
   readonly declared: ReadonlyArray<D>;
   readonly limitsOf: (workflow: string) => WorkflowLimits;
   readonly runningRuns: (workflow: string) => number;

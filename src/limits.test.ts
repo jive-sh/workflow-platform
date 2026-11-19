@@ -5,12 +5,12 @@
  */
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
-import { Deferred, Effect, Fiber, Layer, ManagedRuntime, pipe, Schema } from 'effect';
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, pipe, Schema } from 'effect';
 import { WorkflowEngine } from 'effect/workflow';
 import fs from 'node:fs';
 import path from 'node:path';
 import { belowBudget, startedAboveBudget, workflowBudgetStates } from './budget-states';
-import { createWorkflowPlatform, RUN_ENDS, RUN_STARTS, sqliteStorage } from './index';
+import { createWorkflowPlatform, HANDED_OVER, isStoodDown, RUN_ENDS, RUN_STARTS, sqliteStorage } from './index';
 import { planRunStarts } from './keep-running';
 import { runLimit, SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL } from './storage/budgets';
 
@@ -68,7 +68,6 @@ const platform = createWorkflowPlatform<'main', never>({
     processes, stepRecordVariable: 'TEST_STEP_RECORD', isTransientFailure: () => false, cpu: { limit: () => 1, newestUse: () => null },
   },
   storage: sqliteStorage({ stepRecordsFile: () => path.join(scratch, 'records.db'), engineFile: () => path.join(scratch, 'engine.db'), budgetsFile: () => budgetsFile, processes }),
-  rules: { urgent: () => false },
 });
 const { defineStep, defineWorkflow } = platform.steps;
 
@@ -152,4 +151,26 @@ test('at 0 agents and a run limit of 3, 3 runs go, all wait at their agent step,
   await Promise.all(runs.slice(0, 3).map((f) => Effect.runPromise(Fiber.await(f))));
   expect(ended.length).toBe(3);
   expect(agentBegun.length).toBe(3);
+}, 20_000);
+
+// Last in this file: once a process hands its runs over, none of its steps waits again.
+test('a run waiting for an agent when its process hands its runs over stands down untried: no agent starts, and it is no failed step of the engine', async () => {
+  budgetsDb.query(SET_WORKFLOW_BUDGET_SQL).run(NAME, 0, Date.now() / 1000);
+  const run = 'run-handed-over';
+  const id = await Effect.runPromise(Flow.executionId({ run }));
+  engineDb.query('INSERT INTO cluster_messages VALUES (?, ?, ?, \x27run\x27, 0)').run(99, `Workflow/${NAME}`, id);
+  const begunBefore = agentBegun.length;
+  const fiber = runtime.runFork(Flow.execute({ run }));
+  await settle();
+  expect(agentRecords().map((r) => r.waiting)).toEqual(["waits for an agent: its agents' limit is 0"]);
+
+  platform.wakes.releaseWaiting();
+  const exit = await Effect.runPromise(Fiber.await(fiber));
+  expect(Exit.isFailure(exit) && isStoodDown(Cause.squash(exit.cause))).toBe(true);
+  expect(agentBegun.length).toBe(begunBefore);
+  // Its step's record says why it ended, in the platform's own words, and no record is left open.
+  const db = new Database(path.join(scratch, 'records.db'), { readonly: true });
+  const records = db.query('SELECT outcome, error FROM step_runs WHERE workflow = ? AND run = ? AND step = ?').all(NAME, id, AGENT.name) as ReadonlyArray<{ outcome: string; error: string | null }>;
+  db.close();
+  expect(records).toEqual([{ outcome: 'failure', error: HANDED_OVER }]);
 }, 20_000);

@@ -14,7 +14,7 @@ import { makePickWakes } from './pick-wakes';
 import { makeStepFiles } from './step-files';
 import { makeStepUsage } from './step-usage';
 import { keptRunningByItsBudget, makeSteps, runLimitOf } from './steps';
-import { makeTasks, type TaskRules } from './tasks';
+import { blockedReasons, makeTasks } from './tasks';
 import { buildWorkflowFigures, buildWorkflowsView, type WorkflowFigures, type WorkflowsView, type WorkflowView } from './views/workflows-view';
 import { makeQueueCounts } from './queue-counts';
 import { sqliteBudgets, type LimitStore } from './storage/budgets';
@@ -50,8 +50,8 @@ export * from './views/runs-now';
 export * from './views/step-funnel';
 export * from './views/step-graph';
 export * from './views/workflows-view';
-export * from './views/workflow-flows';
 export type { NewNote, TaskStore, TextChange } from './storage/task-store';
+export type { AgentUsage, UsageLimit } from './dashboard/agent-usage';
 
 /** Where a project's records live: each store an interface, so another database can stand behind any of them. */
 export interface WorkflowStorage {
@@ -89,25 +89,23 @@ export const sqliteStorage = (options: {
 
 /**
  * ONE PROJECT'S PLATFORM. `Phase` is where the project shows a workflow; `R` what its workflows' lists of work run under.
- * `rules` adds the project's own queue rules (`TaskRules`).
  */
 export const createWorkflowPlatform = <Phase extends string, R>(input: {
   readonly project: WorkflowProject;
   readonly storage: WorkflowStorage;
-  readonly rules: TaskRules;
 }) => {
   const { project, storage } = input;
   const wakes = makePickWakes();
   const stepFiles = makeStepFiles({ tree: project.tree, runLightNow: project.runLightNow });
   const stepUsage = makeStepUsage({ variable: project.stepRecordVariable, addStepCompile: (record) => { Effect.runFork(Effect.catchTag(storage.stepRecords.addStepCompile(record), 'StorageError', (e) => Effect.logError(`[step-runs] a compile of step record ${record}: ${e.reason}`))); } });
-  const tasks = makeTasks({ store: storage.tasks, engine: storage.engine, stepRecords: storage.stepRecords, wakes, texts: project.texts, rules: input.rules });
+  const tasks = makeTasks({ store: storage.tasks, engine: storage.engine, stepRecords: storage.stepRecords, wakes, texts: project.texts });
   const steps = makeSteps<Phase, R>({
     sourceRoot: project.sourceRoot, stepRecords: storage.stepRecords, engine: storage.engine, tasks, wakes, budgets: storage.budgets, stepFiles,
     CurrentStepUsage: stepUsage.CurrentStepUsage, isTransientFailure: project.isTransientFailure, thisProcess: project.processes.thisProcess, inputs: storage.inputs,
     queueChanged: (workflow) => queueCounts.changed(workflow),
   });
-  const queueCounts = makeQueueCounts<R>({
-    store: storage.tasks, tasks, wakes, readTaskInputs: steps.readTaskInputs,
+  const queueCounts = makeQueueCounts({
+    store: storage.tasks, tasks, wakes,
     withQueues: () => steps.declaredWorkflows().filter((d) => d.item !== null).map((d) => d.name),
   });
   /**
@@ -148,7 +146,10 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
   /** One workflow's figures over the `hours` before `now`, read from its own records (`buildWorkflowFigures`); none for one not declared. */
   const figures = (r: { readonly workflow: string; readonly now: number; readonly hours: number }): Effect.Effect<WorkflowFigures | null, StorageError> => {
     const declaration = steps.declaredWorkflows().find((d) => d.name === r.workflow);
-    return declaration === undefined ? Effect.succeed(null) : buildWorkflowFigures({ declaration, now: r.now, hours: r.hours, records: storage.stepRecords, engine: storage.engine, locate });
+    return declaration === undefined ? Effect.succeed(null) : buildWorkflowFigures({
+      declaration, now: r.now, hours: r.hours, records: storage.stepRecords, engine: storage.engine, locate,
+      blocked: declaration.item === null ? Effect.succeed([]) : Effect.map(tasks.taskSummaries({ workflow: r.workflow }), blockedReasons),
+    });
   };
   return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts };
 };

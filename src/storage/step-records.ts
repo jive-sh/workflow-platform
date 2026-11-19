@@ -217,8 +217,16 @@ export interface LastStepNow {
 
 export interface StepRecords {
   // ------------------------------------------------------------------ written by the step definer
-  /** Opens a step's record. It works on what `subject` names, else on what the run last worked on. Null where nothing is written. */
-  readonly openStepRun: (r: { readonly workflow: string; readonly run: string; readonly step: string; readonly call: number | null; readonly agent: boolean; readonly subject: string | null }) => Effect.Effect<number | null, StorageError>;
+  /**
+   * Opens a step's record. It works on what `subject` names, else on what the run last worked on, else on what the run
+   * that started it as a sub-workflow works on. `resume`: the run's open record of this step and call is taken up again
+   * where there is one (a sub-workflow step, run again when its workflow has ended). Null where nothing is written.
+   */
+  readonly openStepRun: (r: { readonly workflow: string; readonly run: string; readonly step: string; readonly call: number | null; readonly agent: boolean; readonly subject: string | null; readonly resume?: true }) => Effect.Effect<number | null, StorageError>;
+  /** The run a sub-workflow step started, on that step's open record: what ties a run to the run above it. */
+  readonly setStepChild: (r: { readonly id: number; readonly childRun: string }) => Effect.Effect<void, StorageError>;
+  /** The run at the top of the runs that started this one as a sub-workflow, with its workflow; none for a run nothing started so. */
+  readonly rootOfRun: (run: string) => Effect.Effect<{ readonly run: string; readonly workflow: string } | null, StorageError>;
   readonly beatStepRun: (id: number) => Effect.Effect<void, StorageError>;
   /** What an agent step has spent so far, on its open record, as each usage arrives. */
   readonly updateStepSpend: (r: { readonly id: number; readonly spend: StepSpend; readonly model: string | null }) => Effect.Effect<void, StorageError>;
@@ -249,7 +257,10 @@ export interface StepRecords {
   readonly stepFilesOf: (r: { readonly run: string; readonly step: string }) => Effect.Effect<string | null, StorageError>;
   /** The step a run did last, and whether it failed; none before its first. A step a restart interrupted is not one. */
   readonly lastStepOf: (run: string) => Effect.Effect<{ readonly step: string; readonly failed: boolean; readonly owner: ProcessIdentity | null } | null, StorageError>;
-  /** The runs of a workflow with an agent step's record open now: the agents it has in use. */
+  /**
+   * The runs of a workflow an agent works for now: each with an agent step's record open and not waiting, its own or that
+   * of a run under it (one a sub-workflow step of it started, at any depth). The agents it has in use.
+   */
   readonly runsInAgentStep: (workflow: string) => Effect.Effect<ReadonlyArray<string>, StorageError>;
   /** The step a run is on now, and what it works on. */
   readonly stepOfRun: (run: string) => Effect.Effect<{ readonly step: string; readonly subject: string | null; readonly started: number } | null, StorageError>;

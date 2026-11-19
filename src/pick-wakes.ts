@@ -45,8 +45,11 @@ export interface PickWakes {
   readonly onRunPlanChanged: (listener: (workflow: string | null) => void) => void;
   /** Calls `listener` on each wake that reaches this process, raised here or relayed: what else follows a queue's changes (`queue-counts.ts`). */
   readonly onWake: (listener: (wake: Wake) => void) => void;
-  /** Waits until a wake reaches this workflow after `after` wakes; at once when one already has. */
-  readonly untilPickWoken: (r: { readonly workflow: string; readonly after: number }) => Effect.Effect<void>;
+  /**
+   * Waits until a wake reaches this workflow after `after` wakes, at once when one already has: `woken`. `released`
+   * where its process is handing its runs to another (`releaseWaiting`), which a step answers by standing down.
+   */
+  readonly untilPickWoken: (r: { readonly workflow: string; readonly after: number }) => Effect.Effect<'woken' | 'released'>;
   /** A waiting Pick picked again after a wake: `ms` is how long that pick took. */
   readonly countRePick: (workflow: string, ms: number) => void;
   /**
@@ -57,8 +60,10 @@ export interface PickWakes {
   /** Applies a wake another process relayed, without relaying it again. */
   readonly wake: (wake: Wake) => void;
   /**
-   * LETS EVERY WAITING PICK GO, now and from now on, for a process handing its runs to another: each wait ends interrupted,
-   * so its run stops where it waited and the next process runs that Pick again. A waiting Pick has done no work, and kept
+   * LETS EVERY WAITING STEP GO, now and from now on, for a process handing its runs to another: each wait ends `released`,
+   * and its step stands down (`steps.ts` `HANDED_OVER`), so its run ends untried and the next process starts one. Ended
+   * interrupted, the engine tried the step again 10 times and then failed its run: a run waiting for an agent was recorded
+   * as a failed try of its task (2026-11-19). A waiting step has done no work, and kept
    * waiting it held its process's handover open for the engine's full limit, 10 minutes (2026-11-11).
    */
   readonly releaseWaiting: () => void;
@@ -147,18 +152,18 @@ export const makePickWakes = (): PickWakes => {
       for (const waiter of [...waiters]) waiter.release();
     },
     untilPickWoken: (input) =>
-      Effect.callback<void>((resume) => {
-        if (released) return resume(Effect.interrupt);
-        if (pickWakesSoFar(input.workflow) !== input.after) return resume(Effect.void);
+      Effect.callback<'woken' | 'released'>((resume) => {
+        if (released) return resume(Effect.succeed('released'));
+        if (pickWakesSoFar(input.workflow) !== input.after) return resume(Effect.succeed('woken'));
         const waiter: Waiter = {
           workflow: input.workflow,
           wake: () => {
             waiters.delete(waiter);
-            resume(Effect.void);
+            resume(Effect.succeed('woken'));
           },
           release: () => {
             waiters.delete(waiter);
-            resume(Effect.interrupt);
+            resume(Effect.succeed('released'));
           },
         };
         waiters.add(waiter);

@@ -1,12 +1,13 @@
 'use client';
 
 /**
- * THE GENERIC VIEW OF A PROJECT'S WORKFLOWS: each queue over time, and every workflow a box on one map, with its queue, its
- * runs now and its limits. An opened workflow shows its steps (what each cost and where its runs are now, what a waiting
- * one waits on), its step graph with the window's runs on each edge, and where its runs stopped and why. It reads the
- * platform's two readings (`views/workflows-view.ts`: every workflow at each poll, one workflow's figures when it is
- * opened) and runs now (`views/runs-now.ts`); a project plugs its own panels in around it (`header`, `panels`,
- * `phaseSummary`). Uses React and the layout library the map names, which the host page brings.
+ * THE GENERIC VIEW OF A PROJECT'S WORKFLOWS, A WORKFLOW AT A TIME (`drilldown.ts`): the page enters at the project's top
+ * workflow and opens one sub-workflow step at a time, a breadcrumb saying where it is. A workflow's view shows its tasks as
+ * an addition (queued + in progress + blocked + done), its runs and limits, its tasks over time, its own steps with their
+ * kinds, and, read from its own records while it is open, why its blocked tasks are blocked, what its steps cost, its step
+ * graph and where its runs stopped. At the top it also shows what the project gives of its machine and its agents'
+ * account: the CPU limit, the stop of everything, and usage. It reads the platform's two readings
+ * (`views/workflows-view.ts`) and runs now (`views/runs-now.ts`). Uses React, which the host page brings.
  */
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { PhaseRunsNow, StepRunsNow, WorkflowRunsNow } from '../views/runs-now';
@@ -19,14 +20,23 @@ import { QueueBar } from './queue-bar';
 import { QueueChart } from './queue-chart';
 import { Breadcrumb, StepList } from './workflow-drilldown';
 import { StepGraph } from './step-graph';
-import { WorkflowDag } from './workflow-dag';
+import { AgentUsageLine } from './agent-usage-line';
+import type { AgentUsage } from './agent-usage';
+import { MachineControls } from './machine-controls';
 
 /** What the page is given at each poll, all of it read at the request: every workflow, and where runs are now. */
 export interface WorkflowsPageData {
   readonly view: WorkflowsView;
   readonly runsNow: ReadonlyArray<PhaseRunsNow>;
-  /** The one CPU limit and the newest reading of what the project used (`CpuLimit`). */
-  readonly cpu: { readonly limit: number; readonly use: { readonly at: number; readonly cores: number; readonly held: number; readonly waiting: number } | null };
+  /**
+   * The one CPU limit and the newest reading of what the project used (`CpuLimit`); `threads`, how many the machine has,
+   * the most the limit can be set to.
+   */
+  readonly cpu: { readonly limit: number; readonly threads?: number; readonly use: { readonly at: number; readonly cores: number; readonly held: number; readonly waiting: number } | null };
+  /** When everything was stopped by hand, unix seconds; none, or absent, while the project runs. */
+  readonly stopped?: { readonly at: number } | null;
+  /** What the agents' account has used of its limits (`agent-usage.ts`); absent where the project reads none. */
+  readonly usage?: AgentUsage;
 }
 
 type WorkflowLimits = NonNullable<WorkflowView['limits']>;
@@ -36,6 +46,11 @@ export type LimitName = 'runs' | 'agents';
 
 /** Stores one of a workflow's limits: a whole number, or none for the run limit's default (its agents' limit). The project's own route. */
 export type SetLimit = (r: { readonly workflow: string; readonly limit: LimitName; readonly value: number | null }) => Promise<void>;
+/** What starts a workflow's runs, in words. */
+const startsLine = (w: WorkflowView): string =>
+  w.startsOn.kind === 'queue' ? 'Runs on its queue.'
+    : w.startsOn.kind === 'inputs' ? `Runs when its inputs change: ${w.startsOn.says}.`
+      : 'Runs on a timer or a request.';
 
 /** Where the project stands against its one CPU limit, in words. */
 const cpuLine = (cpu: WorkflowsPageData['cpu'], now: number): string =>
@@ -49,18 +64,19 @@ export interface WorkflowsDashboardProps {
   readonly error: string | null;
   /** Where one workflow's figures are read from when it is opened (`WorkflowFigures`): the project's route for them. */
   readonly figuresUrl: (workflow: string) => string;
-  /** Where a definition's link goes: the project's source viewer. */
-  readonly sourceHref: (source: SourceLink) => string;
-  /** The project's own lines above everything: its title, its status. */
+  /** Where a definition's link goes, where the project has somewhere to show its source; with none, no link shows. */
+  readonly sourceHref?: (source: SourceLink) => string;
+  /** The project's own lines above everything: its title. */
   readonly header?: ReactNode;
-  /** The project's own panels, between the header and the workflows. */
-  readonly panels?: ReactNode;
   /** The project's name for one phase, in its own words; the phase's key where it gives none. */
   readonly phaseLabel?: (phase: string) => string;
-  /** The project's figures for one phase, on its heading line. */
-  readonly phaseSummary?: (phase: string) => ReactNode;
   /** How the page sets a limit; with none the limits show without controls. */
   readonly setLimit?: SetLimit;
+  /** Stores a new CPU limit; with none the limit shows without buttons (`machine-controls.tsx`). */
+  readonly setCpuLimit?: (limit: number) => Promise<void>;
+  /** Stops everything the project runs, and resumes it; with neither, no button shows. */
+  readonly stopEverything?: () => Promise<void>;
+  readonly resume?: () => Promise<void>;
   /**
    * THE DRILL-DOWN (`drilldown.ts`): the sub-workflow steps opened below the top workflow, top first, and each level's
    * address, which the host page routes back here as `path`.
@@ -277,6 +293,16 @@ function WorkflowDetail({ workflow, runs, now, figuresUrl }: { readonly workflow
       {figures === null ? <p className={read.error === null ? 'wp-line wp-mut' : 'wp-line wp-bad'}>{read.error === null ? 'Reading its figures…' : `Its figures could not be read: ${read.error}`}</p> : (
         <>
           <p className="wp-line wp-mut">Its figures over the last {figures.hours} h, read {whenAgo(figures.at, now)}.</p>
+          {figures.blocked.length === 0 ? null : (
+            <>
+              <h4 className="wp-h4">Blocked, by reason</h4>
+              <table className="wp-reasons">
+                <tbody>
+                  {figures.blocked.map((b) => <tr key={b.why}><td className="wp-r">{b.tasks.toLocaleString("en-US")}</td><td>{b.why}</td></tr>)}
+                </tbody>
+              </table>
+            </>
+          )}
           {workflow.item === null ? null : <p className="wp-line">{yieldLine(figures, workflow.finishedWord)}</p>}
           <p className="wp-line">{runCostLine(figures)}</p>
           <StepsTable workflow={figures} usesAgents={workflow.usesAgents} runs={runs} now={now} />
@@ -296,7 +322,7 @@ function WorkflowDetail({ workflow, runs, now, figuresUrl }: { readonly workflow
  */
 function DrillLevelView({ data, path, hrefOf, now, figuresUrl, sourceHref, phaseLabel, setLimit }: {
   readonly data: WorkflowsPageData; readonly path: ReadonlyArray<string>; readonly hrefOf: (path: ReadonlyArray<string>) => string; readonly now: number;
-  readonly figuresUrl: (workflow: string) => string; readonly sourceHref: (source: SourceLink) => string; readonly phaseLabel: (phase: string) => string; readonly setLimit: SetLimit | undefined;
+  readonly figuresUrl: (workflow: string) => string; readonly sourceHref: ((source: SourceLink) => string) | undefined; readonly phaseLabel: (phase: string) => string; readonly setLimit: SetLimit | undefined;
 }) {
   const level = drillLevel(data.view, path);
   const all = data.view.groups.flatMap((g) => g.workflows);
@@ -309,9 +335,10 @@ function DrillLevelView({ data, path, hrefOf, now, figuresUrl, sourceHref, phase
   return (
     <section className="wp-drill">
       {/* The breadcrumb is the title: its last part names the workflow opened. */}
-      <Breadcrumb crumbs={level.crumbs} hrefOf={hrefOf} after={w === null ? null : <a className="wp-mut wp-drill-source" href={sourceHref(w.source)}>source</a>} />
+      <Breadcrumb crumbs={level.crumbs} hrefOf={hrefOf} after={w === null || sourceHref === undefined ? null : <a className="wp-mut wp-drill-source" href={sourceHref(w.source)}>source</a>} />
       {level.notFound === null ? null : <p className="wp-line wp-bad">{level.name} has no sub-workflow step named {level.notFound}.</p>}
       <p className="wp-line">{level.description}</p>
+      {w === null ? null : <p className="wp-line wp-mut">{startsLine(w)}</p>}
       {w === null || w.queue === null ? null : <QueueBar queue={w.queue} />}
       {w === null ? null : <div className="wp-node-status wp-drill-status"><WorkflowStatus workflow={w} runs={runs} limits={w.limits} setLimit={setLimit} /></div>}
       {/* Its tasks over time: at the top a row for each step that has tasks; below it, the workflow opened and each such step of its own. */}
@@ -327,9 +354,9 @@ function DrillLevelView({ data, path, hrefOf, now, figuresUrl, sourceHref, phase
   );
 }
 
-export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header, panels, phaseLabel, phaseSummary, setLimit, path, hrefOf }: WorkflowsDashboardProps) {
+export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header, phaseLabel, setLimit, setCpuLimit, stopEverything, resume, path, hrefOf }: WorkflowsDashboardProps) {
   const now = Date.now() / 1000;
-  const below = path.length > 0;
+  const atTheTop = path.length === 0;
   return (
     <div className="wp-page">
       {header}
@@ -337,27 +364,16 @@ export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header
         {error !== null ? `The workflows could not be read: ${error}` : data === null ? 'Reading the workflows…' : `Read from the records ${whenAgo(data.view.at, now)}.`}
       </p>
       {data === null ? null : <p className={data.cpu.use !== null && data.cpu.use.cores > data.cpu.limit ? 'wp-line wp-bad' : 'wp-line'}>{cpuLine(data.cpu, now)}</p>}
+      {/* Nothing a level decides is drawn before the first read: a server draws one page for every level's address. */}
+      {data === null || !atTheTop ? null : (
+        <>
+          <MachineControls cpu={data.cpu} stopped={data.stopped ?? null} now={now} {...(setCpuLimit === undefined ? {} : { setCpuLimit })} {...(stopEverything === undefined ? {} : { stopEverything })} {...(resume === undefined ? {} : { resume })} />
+          {data.usage === undefined ? null : <AgentUsageLine usage={data.usage} now={now} />}
+        </>
+      )}
       {data === null ? null : (
         <DrillLevelView data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} sourceHref={sourceHref} phaseLabel={(phase) => (phaseLabel === undefined ? phase : phaseLabel(phase))} setLimit={setLimit} />
       )}
-      {/* Nothing a level decides is drawn before the first read: a server draws one page for every level's address. */}
-      {data === null || below ? null : panels}
-      {data === null || below ? null : (() => {
-        const runsOf = (w: WorkflowView) => data.runsNow.find((p) => p.phase === w.phase)?.workflows.find((r) => r.workflow === w.name);
-        return (
-          <WorkflowDag
-            view={data.view}
-            phaseLabel={(phase) => (phaseLabel === undefined ? phase : phaseLabel(phase))}
-            phaseLine={(phase) => {
-              const p = data.runsNow.find((r) => r.phase === phase);
-              return <>{p === undefined ? 0 : p.runs} running, {p === undefined ? 0 : p.onAgents} on agents{phaseSummary === undefined ? null : <> · {phaseSummary(phase)}</>}</>;
-            }}
-            nodeStatus={(w) => <WorkflowStatus workflow={w} runs={runsOf(w)} limits={w.limits} setLimit={setLimit} />}
-            nodeHref={(w) => sourceHref(w.source)}
-            detail={(w) => <WorkflowDetail workflow={w} runs={runsOf(w)} now={now} figuresUrl={figuresUrl} />}
-          />
-        );
-      })()}
     </div>
   );
 }

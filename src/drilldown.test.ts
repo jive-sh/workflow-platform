@@ -5,7 +5,7 @@ import { drillLevel, kindWords } from './dashboard/drilldown';
 const step = (s: Partial<StepSummary> & Pick<StepSummary, 'name' | 'kind'>): StepSummary => ({ usesAgent: false, description: `${s.name} described`, workflow: null, ...s });
 const workflow = (name: string, steps: ReadonlyArray<StepSummary>): WorkflowView => ({
   name, steps, phase: 'main', description: `${name} described`, source: { path: 'a.ts', anchor: name, line: 1 }, item: null, finishedWord: null, usesAgents: false,
-  limits: null, queue: null, startsOn: { kind: 'timer or request' }, fedBy: [], place: { workflow: name, stage: 0, depth: 0 },
+  limits: null, queue: null, startsOn: { kind: 'timer or request' },
 });
 
 const view: Pick<WorkflowsView, 'top' | 'groups'> = {

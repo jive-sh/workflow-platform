@@ -11,7 +11,7 @@ import {
   stepErrorKept, type FunnelStepRecord, type ItemCost, type ItemHistoryRow, type LastStepNow, type NewestStepRecord, type RunCost, type RunOutcomeRow, type StepEdgeTaken,
   type StepFileCount, type StepRecords, type StepRunRow, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
 } from './step-records';
-import type { Listed, ListedWait, NewInputFlow, NewNote, QueueCount, TaskFacts, TaskNote, TaskRef, TaskStore } from './task-store';
+import { LISTED_AGAIN, MOVED_TO_FRONT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, type Listed, type NewNote, type QueueCount, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
 import type { InputRecords, InputRun } from './input-records';
 import { storeCall, storeCalls } from './storage-error';
 
@@ -165,7 +165,7 @@ CREATE INDEX IF NOT EXISTS queue_counts_by_at ON queue_counts (at);`;
  * that applies the schema only when it must (a write takes the lock) asks this first.
  */
 export const stepRecordsSchemaApplied = (db: Database): boolean => {
-  const newest = ['step_runs', 'queue_counts', 'step_runs_by_workflow'];
+  const newest = ['step_runs', 'queue_counts', 'step_runs_by_workflow', 'step_runs_by_child'];
   const present = new Set((db.query('SELECT name FROM sqlite_master').all() as Array<{ name: string }>).map((r) => r.name));
   return newest.every((name) => present.has(name));
 };
@@ -193,6 +193,9 @@ export const applyStepRecordsSchema = (db: Database): void => {
   if (!columns.includes('owner_started_at')) db.exec('ALTER TABLE step_runs ADD COLUMN owner_started_at REAL');
   // Why it ended as it did, in a line (`steps.ts` `reasonOf`): what the platform counts outcomes by.
   if (!columns.includes('reason')) db.exec('ALTER TABLE step_runs ADD COLUMN reason TEXT');
+  // The run a sub-workflow step started (`steps.ts` `defineSubWorkflow`): what ties that run to the run above it.
+  if (!columns.includes('child_run')) db.exec('ALTER TABLE step_runs ADD COLUMN child_run TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS step_runs_by_child ON step_runs (child_run) WHERE child_run IS NOT NULL');
   db.exec(STEP_ITEMS_SCHEMA);
   db.exec(UNDECLARED_WRITES_SCHEMA);
   db.exec(INPUT_RUNS_SCHEMA);
@@ -282,6 +285,56 @@ const noteOf = (r: NoteRow): TaskNote => ({
   aboutSha: r.about_sha, finished: r.finished === null ? null : r.finished === 1, inputSha: r.input_sha, inputs: r.inputs,
   change: r.before_sha === null || r.after_sha === null ? null : { beforeSha: r.before_sha, afterSha: r.after_sha, flags: r.flags ?? '', diff: r.diff ?? '' },
 });
+
+const quoted = (kinds: ReadonlyArray<string>): string => kinds.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');
+/** A note a task's status is read from (`task-store.ts` `STATUS_KINDS`): an outcome of a run that did not stand down, or one of the kinds. */
+const IS_STATUS_NOTE = `((n.kind = 'outcome' AND n.why <> '${STOOD_DOWN_OUTCOME}') OR n.kind IN (${quoted(Object.keys(STATUS_KINDS))}))`;
+/** A note after which a task's failed tries are counted again: its final check passing, or a return to its queue. */
+const STARTS_TRIES_AGAIN = `((n.kind = 'outcome' AND n.finished = 1) OR n.kind IN (${quoted(TRIES_START_AGAIN_KINDS)}))`;
+
+interface StateRow {
+  readonly id: number; readonly workflow: string; readonly item: string; readonly listed: string | null; readonly created_at: number;
+  readonly note: number | null; readonly front: number | null; readonly kind: string | null; readonly why: string | null; readonly at: number | null;
+  readonly finished: number | null; readonly inputs: string | null; readonly about_workflow: string | null; readonly about_item: string | null;
+  readonly tries: number; readonly changes: number; readonly start_kind: string | null;
+}
+
+/**
+ * EVERY TASK MATCHING `where` AS ITS NOTES LEAVE IT, in one query: its newest status note, its failed tries since they last
+ * started again, and whether the reorder call moved it since. Nothing stores a status; it is read from the notes each time
+ * (0.3 s for a project's 20,000 tasks and 55,000 notes, 2026-11-19).
+ */
+const statesWhere = (db: Database, where: string, params: ReadonlyArray<string | number>): ReadonlyArray<TaskState> =>
+  (db.query(`
+    WITH s AS (
+      SELECT t.id AS id,
+             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND ${IS_STATUS_NOTE}) AS note,
+             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND ${STARTS_TRIES_AGAIN}) AS start,
+             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = '${MOVED_TO_FRONT}') AS front
+        FROM tasks t WHERE ${where})
+    SELECT t.id, t.workflow, t.item, t.listed, t.created_at, s.note, s.front, n.kind, n.why, n.at, n.finished, n.inputs,
+           a.workflow AS about_workflow, a.item AS about_item,
+           (SELECT COUNT(*) FROM task_notes o WHERE o.task = t.id AND o.kind = 'outcome' AND o.finished = 0 AND o.why <> '${STOOD_DOWN_OUTCOME}' AND o.id > COALESCE(s.start, 0)) AS tries,
+           (SELECT COUNT(*) FROM task_notes c WHERE c.task = t.id AND c.before_sha IS NOT NULL) AS changes,
+           (SELECT k.kind FROM task_notes k WHERE k.id = s.start) AS start_kind
+      FROM s JOIN tasks t ON t.id = s.id LEFT JOIN task_notes n ON n.id = s.note LEFT JOIN tasks a ON a.id = n.about
+     ORDER BY t.id`).all(...params) as ReadonlyArray<StateRow>).map((r): TaskState => ({
+    id: r.id, ref: { workflow: r.workflow, item: r.item }, listed: r.listed === null ? null : (JSON.parse(r.listed) as Listed),
+    status: r.kind === null ? 'queued' : r.kind === 'outcome' ? (r.finished === 1 ? 'done' : 'queued') : STATUS_KINDS[r.kind]!,
+    why: r.why, kind: r.kind, since: r.at ?? r.created_at, note: r.note ?? 0,
+    front: r.front !== null && r.front > (r.note ?? 0) ? r.front : null,
+    tries: r.tries, inputs: r.inputs,
+    about: r.about_workflow === null || r.about_item === null ? null : { workflow: r.about_workflow, item: r.about_item },
+    changes: r.changes,
+    returned: r.start_kind !== null && TRIES_START_AGAIN_KINDS.includes(r.start_kind),
+  }));
+
+/**
+ * WHETHER A TASK IS ITS WORKFLOW'S NOW: on its list; or done; or put back in its queue by a step or a person and not
+ * finished since (a task another needs redone is work whatever its list says). Never one `removed`.
+ */
+const isItsWorkflowsNow = (s: TaskState): boolean =>
+  s.status !== 'removed' && (s.listed !== null || s.status === 'done' || s.returned);
 
 /** A task's id, made the first time it is named. */
 const taskIdIn = (db: Database, task: TaskRef, now: number): number => {
@@ -417,7 +470,15 @@ export const sqliteStore = (options: {
   const stepRecords: StepRecords = storeCalls<StepRecords>('step records', {
     openStepRun: (r) => tryWrite((db) => {
       const now = Date.now() / 1000;
-      const inherited = r.subject ?? (db.query('SELECT subject FROM step_runs WHERE run = ? AND subject IS NOT NULL ORDER BY id DESC LIMIT 1').get(r.run) as { subject: string } | null)?.subject ?? null;
+      if (r.resume === true) {
+        const open = db.query('SELECT id FROM step_runs WHERE run = ? AND step = ? AND call IS ? AND ended IS NULL ORDER BY id DESC LIMIT 1').get(r.run, r.step, r.call) as { id: number } | null;
+        if (open !== null) return open.id;
+      }
+      // What it works on: named, or what its run last worked on, or what the step that started its run as a sub-workflow works on.
+      const inherited = r.subject
+        ?? (db.query('SELECT subject FROM step_runs WHERE run = ? AND subject IS NOT NULL ORDER BY id DESC LIMIT 1').get(r.run) as { subject: string } | null)?.subject
+        ?? (db.query('SELECT subject FROM step_runs WHERE child_run = ? AND subject IS NOT NULL ORDER BY id DESC LIMIT 1').get(r.run) as { subject: string } | null)?.subject
+        ?? null;
       const owner = ownerOfNewRecords();
       return Number(db.query(
         'INSERT INTO step_runs (workflow, run, step, call, agent, started, beat, subject, owner_pid, owner_started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -485,8 +546,25 @@ export const sqliteStore = (options: {
           .get(run) as { step: string; outcome: string | null; owner_pid: number | null; owner_started_at: number | null } | null;
         return r === null ? null : { step: r.step, failed: r.outcome === 'failure', owner: r.owner_pid === null || r.owner_started_at === null ? null : { pid: r.owner_pid, startedAt: r.owner_started_at } };
       }),
+    setStepChild: (r) => {
+      tryWrite((db) => db.query('UPDATE step_runs SET child_run = ? WHERE id = ?').run(r.childRun, r.id));
+    },
+    rootOfRun: (run) =>
+      read((db) => db.query(
+        `WITH RECURSIVE up(run, workflow, depth) AS (
+           SELECT p.run, p.workflow, 1 FROM step_runs p WHERE p.child_run = ?1
+           UNION SELECT p.run, p.workflow, u.depth + 1 FROM up u JOIN step_runs p ON p.child_run = u.run WHERE u.depth < 32)
+         SELECT run, workflow FROM up ORDER BY depth DESC LIMIT 1`,
+      ).get(run) as { run: string; workflow: string } | null, null),
     runsInAgentStep: (workflow) =>
-      read((db) => (db.query('SELECT DISTINCT run FROM step_runs WHERE ended IS NULL AND agent = 1 AND waiting IS NULL AND workflow = ?').all(workflow) as ReadonlyArray<{ run: string }>).map((r) => r.run), []),
+      // Each open agent step, then the run that started its run as a sub-workflow, and so on up: every one of them that is a
+      // run of this workflow has an agent working for it.
+      read((db) => (db.query(
+        `WITH RECURSIVE up(run, depth) AS (
+           SELECT s.run, 0 FROM step_runs s WHERE s.ended IS NULL AND s.agent = 1 AND s.waiting IS NULL
+           UNION SELECT p.run, u.depth + 1 FROM up u JOIN step_runs p ON p.child_run = u.run WHERE u.depth < 32)
+         SELECT DISTINCT u.run AS run FROM up u WHERE EXISTS (SELECT 1 FROM step_runs r WHERE r.run = u.run AND r.workflow = ?)`,
+      ).all(workflow) as ReadonlyArray<{ run: string }>).map((r) => r.run), []),
     stepOfRun: (run) =>
       read((db) => db.query('SELECT step, subject, (SELECT MIN(started) FROM step_runs s WHERE s.run = ?1) AS started FROM step_runs WHERE run = ?1 ORDER BY id DESC LIMIT 1').get(run) as { step: string; subject: string | null; started: number } | null, null),
     subjectOfRun: (run) =>
@@ -619,19 +697,6 @@ export const sqliteStore = (options: {
       }, { edges: [], lasts: [] }),
   });
 
-  /** The tasks matching `where`, each with its notes. */
-  const factsWhere = (where: string, params: ReadonlyArray<string | number>): ReadonlyArray<TaskFacts> =>
-    read((db) => {
-      const tasks = db.query(`SELECT id, workflow, item, listed FROM tasks t WHERE ${where}`).all(...params) as ReadonlyArray<{ id: number; workflow: string; item: string; listed: string | null }>;
-      if (tasks.length === 0) return [];
-      const notes = new Map<number, TaskNote[]>();
-      for (const r of db.query(`${NOTE_SELECT} WHERE n.task IN (SELECT id FROM tasks t WHERE ${where}) ORDER BY n.id`).all(...params) as ReadonlyArray<NoteRow>) {
-        const list = notes.get(r.task_id);
-        if (list === undefined) notes.set(r.task_id, [noteOf(r)]); else list.push(noteOf(r));
-      }
-      return tasks.map((t) => ({ id: t.id, ref: { workflow: t.workflow, item: t.item }, listed: t.listed === null ? null : (JSON.parse(t.listed) as Listed), notes: notes.get(t.id) ?? [] }));
-    }, []);
-
   /** A write in one transaction; it throws, for the caller to say what it could not record. */
   const inTransaction = <A>(write: (db: Database) => A): A => {
     const db = writer();
@@ -647,31 +712,53 @@ export const sqliteStore = (options: {
     appendOutcome: (r) => storeCall('tasks: appendOutcome', () => inTransaction((db) => {
       const now = Date.now() / 1000;
       if (appendIn(db, { task: r.task, by: r.by, kind: 'outcome', why: r.why, finished: r.finished, ...(r.inputs === null ? {} : { inputs: r.inputs }) }, now) === null) return { appended: false, resumed: [] };
+      if (r.blocked !== null) appendIn(db, { task: r.task, by: r.by, kind: 'blocked', why: r.blocked, ...(r.inputs === null ? {} : { inputs: r.inputs }) }, now);
       if (!r.finished) return { appended: true, resumed: [] };
+      // Every task whose block, still in force, waits on this one goes back to its queue.
       const id = taskIdIn(db, r.task, now);
-      const waiters = db.query(
-        `SELECT DISTINCT w.workflow AS workflow, w.item AS item FROM task_notes n JOIN tasks w ON w.id = n.task
-          WHERE n.kind = 'waits on' AND n.about = ?1
-            AND NOT EXISTS (SELECT 1 FROM task_notes r WHERE r.task = n.task AND r.kind = 'resumed' AND r.about = ?1 AND r.id > n.id)`,
-      ).all(id) as ReadonlyArray<TaskRef>;
-      for (const w of waiters) {
-        const why = r.resumedWhy(w);
-        appendIn(db, { task: w, by: r.by, kind: 'resumed', why: why.resumed, about: r.task }, now);
-        appendIn(db, { task: r.task, by: r.by, kind: 'waiter resumed', why: why.waiterResumed, about: w }, now);
-      }
+      const waiters = statesWhere(db, `t.id IN (SELECT n.task FROM task_notes n WHERE n.about = ?)`, [id])
+        .filter((w) => w.status === 'blocked' && w.about !== null && w.about.workflow === r.task.workflow && keyOf(w.about.item) === keyOf(r.task.item))
+        .map((w) => w.ref);
+      for (const w of waiters) appendIn(db, { task: w, by: r.by, kind: 'queued', why: r.resumedWhy(w), about: r.task }, now);
       return { appended: true, resumed: waiters };
     })),
-    recordListing: ({ workflow, listed }) => storeCall('tasks: recordListing', () => inTransaction((db) => {
+    recordListing: ({ workflow, listed, everyItem, readAt, by }) => storeCall('tasks: recordListing', () => inTransaction((db) => {
       const now = Date.now() / 1000;
-      const wasListed = new Set((db.query('SELECT item_key FROM tasks WHERE workflow = ? AND listed IS NOT NULL').all(workflow) as Array<{ item_key: string }>).map((r) => r.item_key));
-      const fresh = listed.some((l) => !wasListed.has(keyOf(l.item)));
-      db.query('UPDATE tasks SET listed = NULL WHERE workflow = ? AND listed IS NOT NULL').run(workflow);
-      const set = db.query('UPDATE tasks SET listed = ?, listed_at = ? WHERE id = ?');
-      for (const l of listed) set.run(JSON.stringify(l.listed), now, taskIdIn(db, { workflow, item: l.item }, now));
-      return fresh;
+      const before = new Map(statesWhere(db, 't.workflow = ?', [workflow]).map((s) => [keyOf(s.ref.item), s]));
+      const setListed = db.query('UPDATE tasks SET listed = ?, listed_at = ? WHERE id = ?');
+      const listedNow = new Set<string>();
+      let fresh = false;
+      for (const l of listed) {
+        const key = keyOf(l.item);
+        if (listedNow.has(key)) continue;
+        listedNow.add(key);
+        const was = before.get(key);
+        const text = JSON.stringify(l.listed);
+        if (was === undefined) {
+          setListed.run(text, now, taskIdIn(db, { workflow, item: l.item }, now));
+          fresh = true;
+          continue;
+        }
+        const wasGone = !isItsWorkflowsNow(was);
+        // A list read before the task finished still held it: only one read since says it is work again.
+        const workAgain = !everyItem && was.status === 'done' && l.listed.kind === 'line' && was.since < readAt;
+        if (wasGone || workAgain) {
+          appendIn(db, { task: was.ref, by, kind: LISTED_AGAIN, why: wasGone ? 'its workflow lists it again' : 'its workflow lists it as work again' }, now);
+          fresh = true;
+        }
+        if (was.listed === null || JSON.stringify(was.listed) !== text) setListed.run(text, now, was.id);
+      }
+      const clearListed = db.query('UPDATE tasks SET listed = NULL WHERE id = ?');
+      for (const [key, was] of before) {
+        if (listedNow.has(key)) continue;
+        if (was.listed !== null) clearListed.run(was.id);
+        if (everyItem && was.status === 'done') appendIn(db, { task: was.ref, by, kind: 'removed', why: 'its workflow no longer has this item' }, now);
+      }
+      return { fresh };
     })),
-    tasksOf: (workflow) => storeCall('tasks: tasksOf', () => factsWhere('t.workflow = ?', [workflow])),
-    task: (task) => storeCall('tasks: task', () => factsWhere('t.workflow = ? AND t.item_key = ?', [task.workflow, keyOf(task.item)])[0] ?? null),
+    statesOf: (workflow) => storeCall('tasks: statesOf', () =>
+      read((db) => statesWhere(db, 't.workflow = ?', [workflow]).filter(isItsWorkflowsNow), [])),
+    state: (task) => storeCall('tasks: state', () => read((db) => statesWhere(db, 't.workflow = ? AND t.item_key = ?', [task.workflow, keyOf(task.item)])[0] ?? null, null)),
     notes: (task) => storeCall('tasks: notes', () =>
       read((db) => (db.query(`${NOTE_SELECT} WHERE t.workflow = ? AND t.item_key = ? ORDER BY n.id`).all(task.workflow, keyOf(task.item)) as ReadonlyArray<NoteRow>).map(noteOf), [])),
     taskId: (task) => storeCall('tasks: taskId', () =>
@@ -692,16 +779,6 @@ export const sqliteStore = (options: {
           WHERE at >= ?1 OR at = (SELECT MAX(p.at) FROM queue_counts p WHERE p.workflow = q.workflow AND p.bucket = q.bucket AND p.at < ?1)
           ORDER BY at`,
       ).all(since) as ReadonlyArray<QueueCount>, [])),
-    newInputFlows: () => storeCall('tasks: newInputFlows', () =>
-      read((db) => db.query(
-        `SELECT n.by_workflow AS "from", t.workflow AS "to", COUNT(*) AS notes, MAX(n.at) AS last FROM task_notes n JOIN tasks t ON t.id = n.task
-          WHERE n.kind = 'new input' AND n.by_workflow IS NOT NULL AND n.by_workflow <> t.workflow GROUP BY 1, 2 ORDER BY 1, 2`,
-      ).all() as ReadonlyArray<NewInputFlow>, [])),
-    listedWaits: () => storeCall('tasks: listedWaits', () =>
-      read((db) => db.query(
-        `SELECT workflow, json_extract(listed, '$.on') AS "on", json_extract(listed, '$.label') AS label, COUNT(*) AS tasks FROM tasks
-          WHERE listed IS NOT NULL AND json_extract(listed, '$.kind') = 'wait' GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`,
-      ).all() as ReadonlyArray<ListedWait>, [])),
     writable: () => options.file() !== null,
   };
 

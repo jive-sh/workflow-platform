@@ -6,13 +6,19 @@ item a workflow works on is a task in a queue.
 A project defines its workflows here and supplies only what it alone knows: its files, its process runner, its words for
 items. The platform does the rest the same way for every workflow:
 
-- **One way to define a workflow and its steps.** Each step says whether it uses an agent, what it may write, and which
-  step can follow it. Nothing else defines a step.
+- **One way to define a workflow and its steps.** Each step has a kind, which a page says in words: plain code, an agent
+  step, a check (it decides whether the work passes) or a sub-workflow. It also says what it may write and which step can
+  follow it. Nothing else defines a step.
+- **Workflows all the way down.** A workflow is a step of another through `defineSubWorkflow`: the step starts it as a run
+  of its own and waits for it, the engine suspending the run above until it ends. One record in the workflow above names
+  that run, its steps work on the item the run above works on, and its agent steps count against the agents' limit of the
+  workflow at the top. The top of a project is one workflow, which a page enters at and drills down from.
 - **Every step is measured, never self-reported.** Time, tokens, CPU (its own and its child processes'), peak memory,
   files written and compiles go on one record per step run, per item.
-- **Every item is a task**, with an append-only log of notes and a bucket the platform derives: queued, running, waiting,
-  stuck, held or done. A workflow declares its items and each run's outcome; the queue order, the stuck rule (over 10 runs
-  with no success) and the waits are the platform's.
+- **Every item is a task**, with an append-only log of notes and one of four statuses read from them: queued, in
+  progress, blocked or done (`src/tasks.ts`). Done means its workflow's final check passed. A queue is first in, first out,
+  and one call reorders it by hand (`moveToFront`). Blocking is the logic of the step that picks: 10 failed tries, flipping
+  between two versions, nothing new since its last failed try, or a reason of the workflow's own, each in words on the task.
 - **Waiting is event-driven.** A Pick with nothing to claim waits for an event that can change that (a note, a new item,
   a run ending, a budget change) and never polls.
 - **A run limit on every workflow, and an agents' limit where it has agent steps.** Every start of every workflow, however it
@@ -27,11 +33,8 @@ items. The platform does the rest the same way for every workflow:
   that finds nothing. In any other it is before a Pick, before an agent step, or at its first step when the engine
   resumes it after a restart. A step between those still runs, so what an agent step just made is checked and recorded.
   There is no pause beside it.
-- **Where work flows between workflows, from declarations and records.** A workflow names the ones whose results it works
-  on (`fedBy`); new input one gives another (`giveNewInput`) and the waits its list names are recorded. The view turns them
-  into a DAG's edges (`views/workflow-flows.ts`): feeds, sends back (to one upstream), gives input, waits on.
 - **Each queue's counts, kept current.** When a queue may have changed (a wake of its Picks, or a Pick claiming an item),
-  the process that runs the workflows counts it within 5 seconds and stores each bucket's count where it moved
+  the process that runs the workflows counts it within 5 seconds and stores each status's count where it moved
   (`queue-counts.ts`, `queue_counts`). A page reads the newest rows and their history and never counts.
 - **A page read from the records at each request.** Every workflow with its limits, its queue and where work goes between
   them is a few small readings (`platform.view`, under 100 ms for 52 workflows and 166,000 step records); one workflow's
@@ -41,7 +44,7 @@ items. The platform does the rest the same way for every workflow:
 - **Runs only when their inputs change.** A workflow declares what it runs on (`inputs`); its trigger starts a run only
   when their fingerprint differs from its last successful run's, whose result stands meanwhile. A timer is only the fallback
   that checks. A workflow with a list of work can declare what each task runs on (`taskInputs`): each outcome records the
-  task's fingerprint as its run left it, and a task whose inputs and notes have not changed since waits for them to.
+  task's fingerprint as its run left it, and its Pick blocks a task nothing new has reached since its last failed try.
 - **A reason with every outcome.** Each step record says why it ended as it did; the dashboard counts endings per step,
   where runs stopped and why, what each workflow yields per run, per million tokens and per compile against the window
   before, and what a run costs, its child processes included.
@@ -79,7 +82,6 @@ const platform = createWorkflowPlatform<'main', never>({
     isTransientFailure: (e) => String(e).includes('database is locked'),
   },
   storage: sqliteStorage({ stepRecordsFile: () => `${ROOT}/local/app.db`, engineFile: () => `${ROOT}/local/app.db`, budgetsFile: () => `${ROOT}/local/app.db`, processes: { thisProcess, isAlive } }),
-  rules: { urgent: () => false },
 });
 const { defineStep, defineWorkflow } = platform.steps;
 
@@ -139,7 +141,7 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `step-meter.ts` | Measures what a step uses: CPU, memory, compiles, files | process usage, files written | `StepMeter` |
 | `step-usage.ts` | Which step a piece of code works for, so its processes' usage reaches it | the step-record variable | `CurrentStepUsage` |
 | `step-files.ts` | What an agent step changed in the tree, and taking it back | the project's tree | `StepFiles`, `filesChanged` |
-| `tasks.ts` | The queue's rules (buckets, order, list view) and the task writes | task store, engine records, step records, wakes, texts, rules | `Tasks`, `queueOrder`, `bucketView`, `PendingWork` |
+| `tasks.ts` | The task rules (the four statuses, first-in-first-out order and the reorder call, the blocking a Pick runs) and the task writes | task store, engine records, step records, wakes, texts | `Tasks`, `queueOrder`, `standardBlock`, `PendingWork` |
 | `steps.ts` | `defineWorkflow`, `defineStep`, `defineItemTest`: running and recording every step | every store above | `Steps` |
 | `keep-running.ts` | The trigger's plan: how many runs of each budgeted workflow to start | declarations, budgets, runs going | `planRunStarts`, `oneTurnAtATime` |
 | `budget-states.ts` | Each budget against the runs it has, for a page | budgets, runs | `workflowBudgetStates` |
@@ -152,7 +154,7 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `views/step-graph.ts` | The declared graph with the window's runs on each edge, and the moves it does not declare | declarations, the window's moves | `workflowGraphs` |
 | `queue-counts.ts` | Each queue counted when it may have changed, and stored where a count moved | tasks, task store, wakes | `makeQueueCounts` (also `platform.queueCounts`) |
 | `views/workflows-view.ts` | The dashboard's two readings: every workflow (limits, queue, flows), and one workflow's figures (steps with their cost, graph, funnel) | task store, limits; step records, engine records | `buildWorkflowsView`, `buildWorkflowFigures` (also `platform.view`, `platform.figures`) |
-| `dashboard/` | React components for a project's page: `WorkflowsDashboard`, which a project gives its own header, panels and phase names; `dashboard.css` | the two readings and runs now, as JSON | `src/dashboard/index.tsx`, named by path from the host page |
+| `dashboard/` | React components for a project's page: `WorkflowsDashboard`, which a project gives its own header, phase names and controls; `dashboard.css` | the two readings and runs now, as JSON | `src/dashboard/index.tsx`, named by path from the host page |
 
 `src/imports.test.ts` fails on any import from outside this package other than effect, Bun and Node (and, in a test, the
 SQL client it runs the engine on), and on a dashboard file importing anything but React, its own folder, `graph.ts`,
@@ -179,18 +181,27 @@ SQL client it runs the engine on), and on a dashboard file importing anything bu
 A project serves `{ view, runsNow, cpu }` as JSON, all read at the request (`platform.view(...)` and `runsNow`), and one
 workflow's figures at a route of their own (`platform.figures(...)`), which the page reads while that workflow is open. In
 the process that runs its workflows it starts the queue counts once: `platform.queueCounts.record((count) => runtime.runPromise(count))`.
-It renders `WorkflowsDashboard` on a page of its own, which brings React. It draws:
+It renders `WorkflowsDashboard` on a page of its own, which brings React. The page shows a workflow at a time
+(`src/dashboard/drilldown.ts`): it enters at the project's top workflow, a sub-workflow step opens that workflow's view,
+and a breadcrumb says where it is. The host routes each level's address back as `path`. A workflow's view draws:
 
-- each queue over time, small, the lines the reader chooses kept in the browser (`src/dashboard/queue-chart.tsx`);
-- the workflows as a DAG, a node per workflow in its stage's row, its queue's progress and its tasks by category as a column
-  addition with their total (`src/dashboard/queue-table.ts`), what starts it, its runs and limits,
-  and its steps when opened (`src/dashboard/workflow-dag.tsx`).
+- its tasks as a column addition, `queued + in progress + blocked + done = total` (`src/dashboard/queue-table.ts`), its
+  runs now and its two limits with − and +;
+- its tasks over time, each line one status as a percent of the workflow's tasks, chosen in a table with a row per
+  workflow and a column per status (`src/dashboard/queue-chart.tsx`);
+- its own steps, each with its kind in words and whether it uses an agent (`src/dashboard/workflow-drilldown.tsx`);
+- while it is open: why its blocked tasks are blocked, what each step cost, its step graph and where its runs stopped.
+
+At the top it also draws what the project gives of its machine and its agents' account, each only where given: the CPU
+limit with − and + (`setCpuLimit`, `cpu.threads`), the stop of everything and its resume (`stopEverything`, `resume`,
+`stopped`), and what the account has used of each of its limits (`usage`, `src/dashboard/agent-usage.ts`).
 
 ```tsx
 import { usePolledJson, WorkflowsDashboard, type WorkflowsPageData } from '@jive-sh/workflow-platform/dashboard';
 
 const { data, error } = usePolledJson<WorkflowsPageData>('/api/platform/workflows', 10_000);
-<WorkflowsDashboard data={data} error={error} figuresUrl={(workflow) => `/api/platform/workflows/${encodeURIComponent(workflow)}`} sourceHref={(s) => `/source?path=${s.path}#L${s.line}`} panels={<MyPanels />} setLimit={storeLimit} />
+<WorkflowsDashboard data={data} error={error} path={path} hrefOf={(path) => `/workflows/${path.map(encodeURIComponent).join('/')}`}
+  figuresUrl={(workflow) => `/api/platform/workflows/${encodeURIComponent(workflow)}`} setLimit={storeLimit} />
 ```
 
 The dashboard ships in the npm release as source, in `src/dashboard`: every file of it is a `.tsx` or a stylesheet, which
@@ -198,5 +209,37 @@ the package's build (`jive-abstract-library`, compiling `src/**/*.ts` with no JS
 release exports the main entry only, so a host names the dashboard's two files by path: alias
 `@jive-sh/workflow-platform/dashboard` to `node_modules/@jive-sh/workflow-platform/src/dashboard/index.tsx` and
 `@jive-sh/workflow-platform/dashboard/dashboard.css` to `.../src/dashboard/dashboard.css`, in the bundler and in
-`tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` and
-`elkjs/lib/elk.bundled.js` to the app's copies (`aoe2-in-browser/decomp-dashboard/next.config.ts` does all of this).
+`tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` to the
+app's copy (`aoe2-in-browser/decomp-dashboard/next.config.ts` does this).
+
+## Moving from six buckets to four statuses (0.x, 2026-11-19)
+
+Until this version a task stood in one of six derived buckets (queued, running, waiting, stuck, held, done) and its queue
+was ranked. A consumer changes this:
+
+| Before | Now |
+|---|---|
+| `createWorkflowPlatform({ ..., rules: { urgent } })` | No `rules`. A step that needs a task first calls `tasks.moveToFront`. |
+| `tasks.giveNewInput`, `tasks.releaseTask` | `tasks.requeue`: the task joins the back of its queue, its failed tries counted again. |
+| `tasks.hold` | `tasks.block`, with the reason in words. A run's own step can also block its task with its outcome (`RunOutcome.blocked`). |
+| `tasks.bucketOf`, `bucketCounts`, `BUCKETS`, `TaskSummary.bucket` | `tasks.statusOf`, `statusCounts`, `TASK_STATUSES`, `TaskSummary.status`. |
+| `TaskSummary.front`, `urgent`, `reopened`, `unchanged`, `PendingWork.last` | Gone, with the ordering rules they fed. `TaskSummary.returned`: a step or a person put it back, and it has not finished since. |
+| `tasks.recordListing(workflow, work)` | `tasks.recordListing({ workflow, work, everyItem })`. |
+| A waiting, stuck or held task | Blocked by its Pick, with the reason (`settleQueue`, which `queueNow` and `pickOrder` run). |
+| Done: off its workflow's list | Done: its final check passed (a run's outcome with `finished`). A task that only left a `pending` list is no longer its workflow's task and is not counted. |
+
+Nothing stored changes shape. Notes written before are read as what they did (`storage/task-store.ts` `STATUS_KINDS`),
+and counts recorded under the six names are drawn as the four (`views/workflows-view.ts` `historyByStatus`).
+
+A workflow keeps its `pending` list and works unchanged. It declares `items` in place of it (every item it has a task
+for, done or not) once its final check is the one thing that marks its task done.
+
+The dashboard changed with it. `WorkflowsDashboard` now takes two more props, both required: `path`, the sub-workflow
+steps opened below the top workflow, and `hrefOf`, each level's address, which the host page routes back as `path`.
+`platform.view` takes `top`, the project's top workflow in its own words. Each workflow's view shows its own steps with
+their kinds, its tasks as `queued + in progress + blocked + done = total`, and its blocked tasks counted by reason.
+The map of workflows is gone, with what fed it: `fedBy` on a workflow, the `panels` and `phaseSummary` props, the
+store's `newInputFlows` and `listedWaits`, and the host's alias for `elkjs`. `sourceHref` is optional now.
+
+Two projects run on the platform: the aoe2-in-browser decompilation service, by path from a checkout beside it, and
+skill-sync's daemon, on the published release. A release with these changes is a breaking one for the second.

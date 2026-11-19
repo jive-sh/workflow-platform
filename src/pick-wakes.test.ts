@@ -1,6 +1,6 @@
 /** What wakes a waiting Pick: its own workflow's wakes, every workflow's, a wake relayed from another process, and a drain. */
 import { expect, test } from 'bun:test';
-import { Cause, Effect, Exit, Fiber } from 'effect';
+import { Effect, Exit, Fiber } from 'effect';
 import { makePickWakes, type Wake } from './pick-wakes';
 
 const waiting = (wakes: ReturnType<typeof makePickWakes>, workflow: string) =>
@@ -15,7 +15,7 @@ test("a Pick waits until its own workflow's wake, or every workflow's, and no ot
   wakes.wakePicksOf('B', 'a test');
   expect(await settled(pick)).toBe('still waiting');
   wakes.wakePicksOf('A', 'a test');
-  expect(Exit.isSuccess((await settled(pick)) as Exit.Exit<void>)).toBe(true);
+  expect(Exit.isSuccess((await settled(pick)) as Exit.Exit<'woken' | 'released'>)).toBe(true);
   const again = waiting(wakes, 'A');
   wakes.wakeEveryPick('a test');
   expect(Exit.isSuccess((await settled(again)) as Exit.Exit<void>)).toBe(true);
@@ -30,18 +30,18 @@ test('a wake raised in one process reaches the Picks of another, and is not rela
   runner.relayTo((w) => echoed.push(w));
   const pick = waiting(runner, 'Decompile');
   route.wakePicksOf('Decompile', 'its budget set');
-  expect(Exit.isSuccess((await settled(pick)) as Exit.Exit<void>)).toBe(true);
+  expect(Exit.isSuccess((await settled(pick)) as Exit.Exit<'woken' | 'released'>)).toBe(true);
   expect(sent).toEqual([{ workflow: 'Decompile', source: 'its budget set' }]);
   expect(echoed).toEqual([]);
 });
 
-test('a draining process lets its waiting Picks go, interrupted, and any that waits after', async () => {
+test('a draining process lets its waiting steps go, each told it was released, and any that waits after', async () => {
   const wakes = makePickWakes();
   const pick = waiting(wakes, 'A');
   expect(await settled(pick)).toBe('still waiting');
   wakes.releaseWaiting();
   const exit = await settled(pick);
-  expect(exit !== 'still waiting' && Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+  expect(exit !== 'still waiting' && Exit.isSuccess(exit) && exit.value === 'released').toBe(true);
   const late = await settled(waiting(wakes, 'B'));
-  expect(late !== 'still waiting' && Exit.isFailure(late) && Cause.hasInterruptsOnly(late.cause)).toBe(true);
+  expect(late !== 'still waiting' && Exit.isSuccess(late) && late.value === 'released').toBe(true);
 });

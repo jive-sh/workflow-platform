@@ -32,7 +32,6 @@ const platform = createWorkflowPlatform<'upkeep', never>({
     processes, stepRecordVariable: 'TEST_STEP_RECORD', isTransientFailure: () => false, cpu: { limit: () => 1, newestUse: () => null },
   },
   storage: sqliteStorage({ stepRecordsFile: () => path.join(scratch, 'records.db'), engineFile: () => path.join(scratch, 'engine.db'), budgetsFile: () => budgetsFile, processes }),
-  rules: { urgent: () => false },
 });
 const { defineStep, defineWorkflow } = platform.steps;
 

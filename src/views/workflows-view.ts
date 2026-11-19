@@ -1,7 +1,7 @@
 /**
  * A PROJECT'S WORKFLOWS AS ITS DASHBOARD SHOWS THEM, READ FROM THE RECORDS AT EACH REQUEST, in two readings:
  *
- *   every workflow   what it is, its limits, its queue's buckets and their history, and where work goes between workflows
+ *   every workflow   what it is, its steps with their kinds, its limits, and its tasks by status with their history
  *                    (`buildWorkflowsView`): what a page shows before a workflow is opened, a few small readings.
  *   one workflow     its steps and their cost over a window, its step graph with the window's runs on it, and where its
  *                    runs stopped and why (`buildWorkflowFigures`): read from its own records when a page opens it.
@@ -11,7 +11,7 @@
  * Built from the declarations and the stores alone, so any project's workflows read the same; a project adds its own
  * panels beside it. Where its runs are now (`runs-now.ts`) is read at each request too.
  */
-import { stepKindOf, type SourceRef, type StepDeclaration, type StepKind, type WorkflowDeclaration } from '../steps';
+import { stepKindOf, stepUsesAnAgent, type SourceRef, type StepDeclaration, type StepKind, type WorkflowDeclaration } from '../steps';
 
 /** A definition's link: its file and text, and the line that text is on now; none when the text is no longer in the file. */
 export interface SourceLink extends SourceRef {
@@ -21,11 +21,10 @@ import { Effect } from 'effect';
 import type { StorageError } from '../storage/storage-error';
 import type { EngineRecords } from '../storage/engine-records';
 import type { FunnelStepRecord, RunCost, RunOutcomeRow, StepRecords, StepRunRow } from '../storage/step-records';
-import { BUCKETS, type Bucket } from '../tasks';
+import { TASK_STATUSES, type BlockedReason, type TaskStatus } from '../tasks';
 import type { QueueCount, TaskStore } from '../storage/task-store';
 import { stepFunnel, type StepFunnel } from './step-funnel';
 import { workflowGraphs, type WorkflowGraph } from './step-graph';
-import { pipelinePlaces, workflowFlows, type PipelinePlace, type WorkflowFlow } from './workflow-flows';
 
 /**
  * WHAT STARTS ITS RUNS, from its declaration: its queue (a list of work, its runs kept going while it has some), its inputs
@@ -168,7 +167,7 @@ export interface TopWorkflowView {
   readonly steps: ReadonlyArray<StepSummary>;
 }
 
-/** A workflow as a page shows it before it is opened: what it is, its limits, its queue, and its place among the others. */
+/** A workflow as a page shows it before it is opened: what it is, its steps, its limits and its queue. */
 export interface WorkflowView {
   readonly name: string;
   /** Its own steps, in order, each with its kind. */
@@ -186,14 +185,10 @@ export interface WorkflowView {
    * any other). None where no store is read.
    */
   readonly limits: { readonly agents: number | null; readonly runs: number | null; readonly runsSet: boolean } | null;
-  /** Its tasks by bucket, as last counted (`queue-counts.ts`); none for a workflow with no item. */
-  readonly queue: Readonly<Record<Bucket, number>> | null;
+  /** Its tasks by status, as last counted (`queue-counts.ts`); none for a workflow with no item. */
+  readonly queue: Readonly<Record<TaskStatus, number>> | null;
   /** What starts its runs. */
   readonly startsOn: StartsOn;
-  /** The workflows whose results become its tasks, as declared (`fedBy`). */
-  readonly fedBy: ReadonlyArray<string>;
-  /** Its place in the pipeline: what the DAG lays it out by. */
-  readonly place: PipelinePlace;
 }
 
 /** Every workflow, read at the request: nothing here is stored for the page. */
@@ -202,9 +197,7 @@ export interface WorkflowsView {
   readonly at: number;
   readonly top: TopWorkflowView;
   readonly groups: ReadonlyArray<{ readonly phase: string; readonly workflows: ReadonlyArray<WorkflowView> }>;
-  /** Where work goes between workflows: the DAG's edges (`workflow-flows.ts`). */
-  readonly flows: ReadonlyArray<WorkflowFlow>;
-  /** Each queue's counts over the last `QUEUE_HISTORY_DAYS`, a row where one changed, oldest first. */
+  /** Each queue's counts by status over the last `QUEUE_HISTORY_DAYS` (`historyByStatus`), a row where one changed, oldest first. */
   readonly queueHistory: ReadonlyArray<QueueCount>;
 }
 
@@ -224,6 +217,8 @@ export interface WorkflowFigures {
   readonly runCosts: RunCosts;
   /** What its runs gave in the window, and in the window before it: the trend. */
   readonly yields: { readonly now: Yield; readonly before: Yield };
+  /** Why its blocked tasks are blocked now: a count for each reason, most tasks first (`tasks.ts` `blockedReasons`). */
+  readonly blocked: ReadonlyArray<BlockedReason>;
 }
 
 const NO_COST: StepCost = { calls: 0, failed: 0, open: 0, seconds: 0, inputTokens: 0, outputTokens: 0, cpuSeconds: 0, compiles: 0, items: 0 };
@@ -248,18 +243,57 @@ export const costOf = (rows: ReadonlyArray<StepRunRow>): StepCost | null =>
     items: new Set(rows.flatMap((r) => (r.subject === null ? [] : [r.subject.toLowerCase()]))).size,
   };
 
-type Declared = Pick<WorkflowDeclaration<string, unknown>, 'name' | 'phase' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'inputs'> & {
+type Declared = Pick<WorkflowDeclaration<string, unknown>, 'name' | 'phase' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'pending' | 'items' | 'inputs'> & {
   readonly steps: () => ReadonlyArray<StepDeclaration>;
 };
 
-const noTasks = (): Record<Bucket, number> => Object.fromEntries(BUCKETS.map((b) => [b, 0])) as Record<Bucket, number>;
+const noTasks = (): Record<TaskStatus, number> => Object.fromEntries(TASK_STATUSES.map((s) => [s, 0])) as Record<TaskStatus, number>;
 
-/** Each queue's newest count from its history (`queueCountsSince`, oldest first), a bucket never counted at 0. Pure. */
-export const queuesNow = (history: ReadonlyArray<QueueCount>): ReadonlyMap<string, Readonly<Record<Bucket, number>>> => {
-  const queues = new Map<string, Record<Bucket, number>>();
+/**
+ * The names a count was recorded under before 2026-11-19, when a task stood in one of six buckets, and the status each is
+ * part of now. `queued` and `done` kept their names.
+ */
+const RECORDED_BEFORE: Readonly<Record<string, TaskStatus>> = { running: 'in progress', waiting: 'blocked', stuck: 'blocked', held: 'blocked' };
+
+/**
+ * THE RECORDED COUNTS (`queueCountsSince`, oldest first) AS THE FOUR STATUSES: a row for each status of each workflow where
+ * its count moved. A count recorded under an older name is part of its status until the workflow has a count under the
+ * four, which replaces it; one recorded under an older name after that (by code still running as the newer began) is
+ * not read. Pure.
+ */
+export const historyByStatus = (recorded: ReadonlyArray<QueueCount>): ReadonlyArray<QueueCount> => {
+  const raw = new Map<string, Map<string, number>>();
+  const countedByStatus = new Set<string>();
+  const last = new Map<string, number>();
+  const out: QueueCount[] = [];
+  recorded.forEach((row, i) => {
+    const counts = raw.get(row.workflow) ?? new Map<string, number>();
+    raw.set(row.workflow, counts);
+    const olderName = RECORDED_BEFORE[row.bucket] !== undefined;
+    if (!olderName && (row.bucket === 'in progress' || row.bucket === 'blocked') && !countedByStatus.has(row.workflow)) {
+      countedByStatus.add(row.workflow);
+      for (const older of Object.keys(RECORDED_BEFORE)) counts.delete(older);
+    }
+    if (!(olderName && countedByStatus.has(row.workflow))) counts.set(row.bucket, row.tasks);
+    // Every row of one moment is one count of the workflow: its statuses are read once all of them are in.
+    const next = recorded[i + 1];
+    if (next !== undefined && next.workflow === row.workflow && next.at === row.at) return;
+    for (const status of TASK_STATUSES) {
+      const tasks = [...counts].reduce((sum, [name, n]) => sum + (name === status || RECORDED_BEFORE[name] === status ? n : 0), 0);
+      const key = `${row.workflow}\u0000${status}`;
+      if (last.get(key) !== tasks) out.push({ at: row.at, workflow: row.workflow, bucket: status, tasks });
+      last.set(key, tasks);
+    }
+  });
+  return out;
+};
+
+/** Each queue's newest count from its history by status (`historyByStatus`), a status never counted at 0. Pure. */
+export const queuesNow = (history: ReadonlyArray<QueueCount>): ReadonlyMap<string, Readonly<Record<TaskStatus, number>>> => {
+  const queues = new Map<string, Record<TaskStatus, number>>();
   for (const row of history) {
     const queue = queues.get(row.workflow) ?? noTasks();
-    if ((BUCKETS as ReadonlyArray<string>).includes(row.bucket)) queue[row.bucket as Bucket] = row.tasks;
+    if ((TASK_STATUSES as ReadonlyArray<string>).includes(row.bucket)) queue[row.bucket as TaskStatus] = row.tasks;
     queues.set(row.workflow, queue);
   }
   return queues;
@@ -267,7 +301,7 @@ export const queuesNow = (history: ReadonlyArray<QueueCount>): ReadonlyMap<strin
 
 /**
  * EVERY WORKFLOW AS A PAGE SHOWS IT BEFORE ONE IS OPENED, READ AT THE REQUEST: the declarations, the limits, each queue's
- * counts as last counted and their history, and where work goes between workflows. Four small readings of the store, so a
+ * counts as last counted and their history. A few small readings of the store, so a
  * page load needs no stored copy of it. `limitsOf` is none where no store is read.
  */
 export const buildWorkflowsView = (input: {
@@ -275,51 +309,36 @@ export const buildWorkflowsView = (input: {
   /** The project's phases, in the order its page shows them; a workflow of another phase follows them. */
   readonly phases: ReadonlyArray<string>;
   readonly now: number;
-  /** The queues' history and the new input between workflows, from the task store. */
-  readonly taskStore: Pick<TaskStore, 'queueCountsSince' | 'newInputFlows' | 'listedWaits'>;
+  /** The queues' history, from the task store. */
+  readonly taskStore: Pick<TaskStore, 'queueCountsSince'>;
   /** The line a definition's text is on now. */
   readonly locate: (source: SourceRef) => number | null;
   readonly limitsOf: (workflow: string) => WorkflowView['limits'];
   /** The project's top workflow, in its own words, until it declares one. */
   readonly top: { readonly name: string; readonly description: string };
 }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
-  const byName = new Map(input.declared.map((d) => [d.name, d]));
-  /** Whether a workflow has an agent step, at any depth under it; a sub-workflow already on the way down is not asked again. */
-  const usesAgent = (d: Declared, above: ReadonlySet<string>): boolean => d.steps().some((s) => {
-    if (s.agent) return true;
-    const sub = s.workflow === undefined ? undefined : byName.get(s.workflow);
-    return sub !== undefined && !above.has(sub.name) && usesAgent(sub, new Set([...above, d.name]));
-  });
-  const stepSummary = (owner: string) => (s: StepDeclaration): StepSummary => {
-    const sub = s.workflow === undefined ? undefined : byName.get(s.workflow);
-    return { name: s.name, kind: stepKindOf(s), usesAgent: s.agent || (sub !== undefined && usesAgent(sub, new Set([owner]))), description: s.description, workflow: s.workflow ?? null };
-  };
+  const stepSummary = (s: StepDeclaration): StepSummary => ({ name: s.name, kind: stepKindOf(s), usesAgent: stepUsesAnAgent(s), description: s.description, workflow: s.workflow ?? null });
   // Until the project declares its top workflow, its steps are every workflow no other workflow uses as a step.
   const usedAsAStep = new Set(input.declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined ? [] : [s.workflow]))));
-  const flows = workflowFlows({ declared: input.declared, newInputs: yield* input.taskStore.newInputFlows(), waits: yield* input.taskStore.listedWaits() });
   const phases = [...input.phases, ...[...new Set(input.declared.map((d) => d.phase))].filter((p) => !input.phases.includes(p))];
-  const places = new Map(pipelinePlaces({ workflows: input.declared.map((d) => ({ name: d.name, stage: d.phase })), stages: phases, flows }).map((p) => [p.workflow, p]));
-  const queueHistory = yield* input.taskStore.queueCountsSince(input.now - QUEUE_HISTORY_DAYS * 86_400);
+  const queueHistory = historyByStatus(yield* input.taskStore.queueCountsSince(input.now - QUEUE_HISTORY_DAYS * 86_400));
   const queues = queuesNow(queueHistory);
   const workflowView = (d: Declared): WorkflowView => ({
-    name: d.name, steps: d.steps().map(stepSummary(d.name)),
+    name: d.name, steps: d.steps().map(stepSummary),
     phase: d.phase, description: d.description, source: { ...d.source, line: input.locate(d.source) }, item: d.item, finishedWord: d.finishedWord,
-    usesAgents: d.steps().some((s) => s.agent),
+    usesAgents: d.steps().some(stepUsesAnAgent),
     limits: input.limitsOf(d.name),
     queue: d.item === null ? null : queues.get(d.name) ?? noTasks(),
-    startsOn: d.pending !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
-    fedBy: d.fedBy ?? [],
-    place: places.get(d.name)!,
+    startsOn: d.pending !== undefined || d.items !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
   });
   const inPageOrder = phases.flatMap((phase) => input.declared.filter((d) => d.phase === phase));
   return {
     at: input.now,
     top: {
       ...input.top,
-      steps: inPageOrder.filter((d) => !usedAsAStep.has(d.name)).map((d): StepSummary => ({ name: d.name, kind: 'sub-workflow', usesAgent: usesAgent(d, new Set()), description: d.description, workflow: d.name })),
+      steps: inPageOrder.filter((d) => !usedAsAStep.has(d.name)).map((d): StepSummary => ({ name: d.name, kind: 'sub-workflow', usesAgent: d.steps().some(stepUsesAnAgent), description: d.description, workflow: d.name })),
     },
     groups: phases.map((phase) => ({ phase, workflows: input.declared.filter((d) => d.phase === phase).map(workflowView) })).filter((g) => g.workflows.length > 0),
-    flows,
     queueHistory,
   };
 });
@@ -335,6 +354,8 @@ export const buildWorkflowFigures = (input: {
   readonly hours: number;
   readonly records: StepRecords;
   readonly engine: EngineRecords;
+  /** Why its blocked tasks are blocked now, read from its tasks. */
+  readonly blocked: Effect.Effect<ReadonlyArray<BlockedReason>, StorageError>;
   /** The line a definition's text is on now. */
   readonly locate: (source: SourceRef) => number | null;
 }): Effect.Effect<WorkflowFigures, StorageError> => Effect.gen(function* () {
@@ -371,6 +392,7 @@ export const buildWorkflowFigures = (input: {
     graph: workflowGraphs({ declared: [d], taken: moves.edges, lasts: moves.lasts, going })[0]!,
     funnel,
     runCosts: runCostsOf(runCosts),
+    blocked: yield* input.blocked,
     yields: {
       now: yieldOf({ runs: funnel.runs, finished: finished(finishedNow), tokens: costNow.inputTokens + costNow.outputTokens, compiles: costNow.compiles }),
       before: yieldOf({

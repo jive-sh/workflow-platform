@@ -29,7 +29,7 @@ export interface WorkflowRunsNow {
   readonly workflow: string;
   /** Every unfinished run: its steps' `inStep` and `waitingAfter`, and `notStarted`. */
   readonly runs: number;
-  /** Runs in an agent step now: the agent steps' `inStep`. */
+  /** Runs an agent is working for now: those in an agent step that wait on nothing (a run waiting there for a free agent is on none). */
   readonly onAgents: number;
   /** Runs with no step record yet. */
   readonly notStarted: number;
@@ -70,7 +70,8 @@ const workflowRunsNow = <Phase extends string>(d: Declared<Phase>, runs: Readonl
   return {
     workflow: d.name,
     runs: runs.length,
-    onAgents: sum(steps.filter((s) => s.agent), (s) => s.inStep),
+    // A run waiting at an agent step for a free agent (its record says what it waits on) is on no agent.
+    onAgents: steps.filter((s) => s.agent).reduce((n, s) => n + records.filter((r) => r.step === s.step && r.ended === null && r.waiting === null).length, 0),
     notStarted: runs.length - records.length,
     steps,
   };

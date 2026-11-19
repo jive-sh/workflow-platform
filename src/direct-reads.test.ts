@@ -11,7 +11,7 @@ import { makePickWakes } from './pick-wakes';
 import { makeQueueCounts } from './queue-counts';
 import { applyStepRecordsSchema, sqliteStore, stepRecordsSchemaApplied } from './storage/sqlite-store';
 import type { TaskSummary } from './tasks';
-import { queuesNow } from './views/workflows-view';
+import { historyByStatus, queuesNow } from './views/workflows-view';
 
 const scratch = path.join(import.meta.dir, '..', '.scratch', `direct-reads-${process.pid}`);
 fs.mkdirSync(scratch, { recursive: true });
@@ -52,24 +52,24 @@ test('a window\'s runs are those whose first step began in it, and one workflow\
   expect(read(store.stepRecords.stepEdgesSince(100, 'A')).edges.filter((e) => e.from === 'Pick').map((e) => `${e.from} to ${e.to}: ${e.runs}`)).toEqual(['Pick to Work: 2']);
 });
 
-test('a queue\'s counts now are its newest recorded, and a bucket never counted is 0', () => {
+test('a queue\'s counts now are its newest recorded, and a status never counted is 0', () => {
   read(store.tasks.recordQueueCounts({ at: 10, counts: [{ workflow: 'A', bucket: 'queued', tasks: 5 }, { workflow: 'A', bucket: 'done', tasks: 1 }] }));
   read(store.tasks.recordQueueCounts({ at: 20, counts: [{ workflow: 'A', bucket: 'queued', tasks: 3 }, { workflow: 'A', bucket: 'done', tasks: 1 }] }));
   const history = read(store.tasks.queueCountsSince(15));
   // A count that did not move is not written again (done, at 20), and each bucket's last before the window comes with it.
   expect(history.map((h) => `${h.at} ${h.bucket} ${h.tasks}`).sort()).toEqual(['10 done 1', '10 queued 5', '20 queued 3']);
-  expect(queuesNow(history).get('A')).toEqual({ queued: 3, running: 0, waiting: 0, stuck: 0, held: 0, done: 1 });
+  expect(queuesNow(history).get('A')).toEqual({ queued: 3, 'in progress': 0, blocked: 0, done: 1 });
 });
 
 test('a queue is counted once at the start and once for every change within the wait, and only a workflow with a queue', async () => {
   const wakes = makePickWakes();
   const counted: string[] = [];
   const recorded: Array<{ readonly workflow: string; readonly bucket: string; readonly tasks: number }> = [];
-  const task = (bucket: TaskSummary['bucket']) => ({ bucket }) as TaskSummary;
-  const counts = makeQueueCounts<never>({
+  const task = (status: TaskSummary['status']) => ({ status }) as TaskSummary;
+  const counts = makeQueueCounts({
     store: { recordQueueCounts: (r) => Effect.sync(() => { recorded.push(...r.counts); }) },
     tasks: { taskSummaries: ({ workflow }) => Effect.sync(() => { counted.push(workflow); return [task('queued'), task('queued'), task('done')]; }) },
-    wakes, withQueues: () => ['A'], readTaskInputs: () => Effect.void, countAfterMs: 20,
+    wakes, withQueues: () => ['A'], countAfterMs: 20,
   });
   // Before it records, a change counts nothing: only the process that runs the workflows counts.
   counts.changed('A');
@@ -88,4 +88,26 @@ test('a queue is counted once at the start and once for every change within the 
   wakes.wakeEveryPick('every budget was set');
   await new Promise((r) => setTimeout(r, 60));
   expect(counted).toEqual(['A', 'A', 'A']);
+});
+
+test('counts recorded under the six older names are read as the four statuses, until a status has a count of its own', () => {
+  const row = (at: number, bucket: string, tasks: number) => ({ at, workflow: 'A', bucket, tasks });
+  const history = historyByStatus([
+    row(10, 'queued', 5), row(10, 'running', 1), row(10, 'waiting', 2), row(10, 'stuck', 1), row(10, 'held', 0), row(10, 'done', 1),
+    // Only the waiting count moved: blocked is waiting, stuck and held together.
+    row(20, 'waiting', 4),
+    // The first count under the four: each status's own count replaces what the older names added up to.
+    row(30, 'in progress', 2), row(30, 'blocked', 3),
+    row(40, 'queued', 4),
+    // Code still running as the newer began counts once more under the older names: not read.
+    row(50, 'waiting', 9), row(50, 'done', 2),
+  ]);
+  expect(history.map((h) => `${h.at} ${h.bucket} ${h.tasks}`)).toEqual([
+    '10 queued 5', '10 in progress 1', '10 blocked 3', '10 done 1',
+    '20 blocked 5',
+    '30 in progress 2', '30 blocked 3',
+    '40 queued 4',
+    '50 done 2',
+  ]);
+  expect(queuesNow(history).get('A')).toEqual({ queued: 4, 'in progress': 2, blocked: 3, done: 2 });
 });
