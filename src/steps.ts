@@ -94,10 +94,30 @@ export const isStoodDown = (failure: unknown): boolean => failure === STOOD_DOWN
 /** Whether a run is surplus: it is past the budget in the workflow's runs, oldest first. A run not listed is not counted. Pure. */
 export const surplusRun = (oldestFirst: ReadonlyArray<string>, run: string, budget: number): boolean => oldestFirst.indexOf(run) >= budget;
 
+/**
+ * WHAT A STEP IS, as a page says it in words. Alex, 2026-11-19: "there are different kinds of workflow steps. like a check,
+ * like a sub workflow."
+ *
+ *   step          plain code;
+ *   agent         calls an agent;
+ *   check         decides whether the work passes;
+ *   sub-workflow  a workflow used as a step of another workflow (`StepDeclaration.workflow` names it).
+ */
+export const STEP_KINDS = ['step', 'agent', 'check', 'sub-workflow'] as const;
+export type StepKind = (typeof STEP_KINDS)[number];
+
+/** A step's kind, from its declaration: an agent step is an agent, the kind it states otherwise, and plain code with none. Pure. */
+export const stepKindOf = (s: Pick<StepDeclaration, 'agent' | 'test' | 'kind'>): StepKind =>
+  s.agent ? 'agent' : s.kind ?? (s.test === true ? 'check' : 'step');
+
 export interface StepDeclaration {
   readonly name: string;
   /** Whether this step needs an agent. */
   readonly agent: boolean;
+  /** What it is where it is neither an agent nor plain code (`stepKindOf`). */
+  readonly kind?: 'check' | 'sub-workflow';
+  /** For a sub-workflow step: the workflow it runs, by name. */
+  readonly workflow?: string;
   /** Whether this is the no-agent test an item goes through before any agent sees it. */
   readonly test?: boolean;
   /** One line on what it does, for its hover. */

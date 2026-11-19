@@ -12,9 +12,12 @@ import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { PhaseRunsNow, StepRunsNow, WorkflowRunsNow } from '../views/runs-now';
 import type { StepFunnel } from '../views/step-funnel';
 import type { WorkflowGraph } from '../views/step-graph';
-import type { SourceLink, StepCost, WorkflowFigures, WorkflowView, WorkflowsView } from '../views/workflows-view';
+import type { SourceLink, StepCost, StepSummary, WorkflowFigures, WorkflowView, WorkflowsView } from '../views/workflows-view';
 import { compact, duration, localTime, whenAgo } from '../views/format';
+import { drillLevel } from './drilldown';
+import { QueueBar } from './queue-bar';
 import { QueueChart } from './queue-chart';
+import { Breadcrumb, StepList } from './workflow-drilldown';
 import { StepGraph } from './step-graph';
 import { WorkflowDag } from './workflow-dag';
 
@@ -58,6 +61,12 @@ export interface WorkflowsDashboardProps {
   readonly phaseSummary?: (phase: string) => ReactNode;
   /** How the page sets a limit; with none the limits show without controls. */
   readonly setLimit?: SetLimit;
+  /**
+   * THE DRILL-DOWN (`drilldown.ts`): the sub-workflow steps opened below the top workflow, top first, and each level's
+   * address, which the host page routes back here as `path`.
+   */
+  readonly path: ReadonlyArray<string>;
+  readonly hrefOf: (path: ReadonlyArray<string>) => string;
 }
 
 /** Polls a JSON route one request at a time, the next asked for when this one has answered. */
@@ -272,7 +281,7 @@ function WorkflowDetail({ workflow, runs, now, figuresUrl }: { readonly workflow
           <p className="wp-line">{runCostLine(figures)}</p>
           <StepsTable workflow={figures} usesAgents={workflow.usesAgents} runs={runs} now={now} />
           <h4 className="wp-h4">Step graph</h4>
-          <StepGraph graph={figures.graph} />
+          <div className="wp-tablewrap"><StepGraph graph={figures.graph} /></div>
           <h4 className="wp-h4">Where runs stopped</h4>
           <FunnelTable funnel={figures.funnel} />
         </>
@@ -281,8 +290,46 @@ function WorkflowDetail({ workflow, runs, now, figuresUrl }: { readonly workflow
   );
 }
 
-export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header, panels, phaseLabel, phaseSummary, setLimit }: WorkflowsDashboardProps) {
+/**
+ * ONE LEVEL OF THE DRILL-DOWN: the breadcrumb, then the workflow opened: what it is, its tasks as an addition, its runs and
+ * limits, and its own steps, each with its kind, a sub-workflow step a link one level down. Below the top, its figures too.
+ */
+function DrillLevelView({ data, path, hrefOf, now, figuresUrl, sourceHref, phaseLabel, setLimit }: {
+  readonly data: WorkflowsPageData; readonly path: ReadonlyArray<string>; readonly hrefOf: (path: ReadonlyArray<string>) => string; readonly now: number;
+  readonly figuresUrl: (workflow: string) => string; readonly sourceHref: (source: SourceLink) => string; readonly phaseLabel: (phase: string) => string; readonly setLimit: SetLimit | undefined;
+}) {
+  const level = drillLevel(data.view, path);
+  const all = data.view.groups.flatMap((g) => g.workflows);
+  const workflowOf = (name: string) => all.find((w) => w.name === name);
+  const runsOf = (name: string) => data.runsNow.flatMap((p) => p.workflows).find((r) => r.workflow === name);
+  const w = level.workflow;
+  const runs = w === null ? undefined : runsOf(w.name);
+  // At the top, each step is a workflow of one of the project's stages, which heads its steps.
+  const stageOf = (workflow: string | null) => (workflow === null ? null : workflowOf(workflow)?.phase ?? null);
+  return (
+    <section className="wp-drill">
+      {/* The breadcrumb is the title: its last part names the workflow opened. */}
+      <Breadcrumb crumbs={level.crumbs} hrefOf={hrefOf} after={w === null ? null : <a className="wp-mut wp-drill-source" href={sourceHref(w.source)}>source</a>} />
+      {level.notFound === null ? null : <p className="wp-line wp-bad">{level.name} has no sub-workflow step named {level.notFound}.</p>}
+      <p className="wp-line">{level.description}</p>
+      {w === null || w.queue === null ? null : <QueueBar queue={w.queue} />}
+      {w === null ? null : <div className="wp-node-status wp-drill-status"><WorkflowStatus workflow={w} runs={runs} limits={w.limits} setLimit={setLimit} /></div>}
+      {/* Its tasks over time: at the top a row for each step that has tasks; below it, the workflow opened and each such step of its own. */}
+      <QueueChart view={data.view} level={path.join("/")} rowWord={w === null ? "step" : "workflow"}
+        workflows={[...(w === null ? [] : [w]), ...level.steps.flatMap((s) => { const sub = s.workflow === null ? undefined : workflowOf(s.workflow); return sub === undefined || sub.name === w?.name ? [] : [sub]; })]} />
+      <h3 className="wp-h3">Steps</h3>
+      <StepList
+        steps={level.steps} path={level.crumbs[level.crumbs.length - 1]!.path} hrefOf={hrefOf} workflowOf={workflowOf} runsOf={runsOf} runs={runs}
+        {...(w === null ? { groupKey: (s: StepSummary) => stageOf(s.workflow), groupOf: (s: StepSummary) => { const stage = stageOf(s.workflow); return stage === null ? null : phaseLabel(stage); } } : {})}
+      />
+      {w === null ? null : <WorkflowDetail workflow={w} runs={runs} now={now} figuresUrl={figuresUrl} />}
+    </section>
+  );
+}
+
+export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header, panels, phaseLabel, phaseSummary, setLimit, path, hrefOf }: WorkflowsDashboardProps) {
   const now = Date.now() / 1000;
+  const below = path.length > 0;
   return (
     <div className="wp-page">
       {header}
@@ -290,9 +337,12 @@ export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header
         {error !== null ? `The workflows could not be read: ${error}` : data === null ? 'Reading the workflows…' : `Read from the records ${whenAgo(data.view.at, now)}.`}
       </p>
       {data === null ? null : <p className={data.cpu.use !== null && data.cpu.use.cores > data.cpu.limit ? 'wp-line wp-bad' : 'wp-line'}>{cpuLine(data.cpu, now)}</p>}
-      {panels}
-      {data === null ? null : <QueueChart view={data.view} />}
-      {data === null ? null : (() => {
+      {data === null ? null : (
+        <DrillLevelView data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} sourceHref={sourceHref} phaseLabel={(phase) => (phaseLabel === undefined ? phase : phaseLabel(phase))} setLimit={setLimit} />
+      )}
+      {/* Nothing a level decides is drawn before the first read: a server draws one page for every level's address. */}
+      {data === null || below ? null : panels}
+      {data === null || below ? null : (() => {
         const runsOf = (w: WorkflowView) => data.runsNow.find((p) => p.phase === w.phase)?.workflows.find((r) => r.workflow === w.name);
         return (
           <WorkflowDag

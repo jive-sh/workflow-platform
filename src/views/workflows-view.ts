@@ -11,7 +11,7 @@
  * Built from the declarations and the stores alone, so any project's workflows read the same; a project adds its own
  * panels beside it. Where its runs are now (`runs-now.ts`) is read at each request too.
  */
-import type { SourceRef, StepDeclaration, WorkflowDeclaration } from '../steps';
+import { stepKindOf, type SourceRef, type StepDeclaration, type StepKind, type WorkflowDeclaration } from '../steps';
 
 /** A definition's link: its file and text, and the line that text is on now; none when the text is no longer in the file. */
 export interface SourceLink extends SourceRef {
@@ -144,9 +144,35 @@ export const yieldOf = (r: { readonly runs: number; readonly finished: number; r
   perCompile: r.compiles === 0 ? null : r.finished / r.compiles,
 });
 
+/**
+ * A step as a workflow's own view lists it: its kind in words (`steps.ts` `StepKind`), and for a sub-workflow the workflow
+ * it opens.
+ */
+export interface StepSummary {
+  readonly name: string;
+  readonly kind: StepKind;
+  /** Whether it uses an agent: an agent step, or a sub-workflow with one anywhere under it. */
+  readonly usesAgent: boolean;
+  readonly description: string;
+  /** For a sub-workflow: the workflow it runs, by name; none for any other kind. */
+  readonly workflow: string | null;
+}
+
+/**
+ * THE TOP OF A PROJECT IS ONE WORKFLOW (Alex, 2026-11-19: "decompiling an entire game is in itself a workflow"): what a page
+ * enters at. Its steps are sub-workflows, and each opens that workflow's own view.
+ */
+export interface TopWorkflowView {
+  readonly name: string;
+  readonly description: string;
+  readonly steps: ReadonlyArray<StepSummary>;
+}
+
 /** A workflow as a page shows it before it is opened: what it is, its limits, its queue, and its place among the others. */
 export interface WorkflowView {
   readonly name: string;
+  /** Its own steps, in order, each with its kind. */
+  readonly steps: ReadonlyArray<StepSummary>;
   readonly phase: string;
   readonly description: string;
   readonly source: SourceLink;
@@ -174,6 +200,7 @@ export interface WorkflowView {
 export interface WorkflowsView {
   /** When it was read, unix seconds. */
   readonly at: number;
+  readonly top: TopWorkflowView;
   readonly groups: ReadonlyArray<{ readonly phase: string; readonly workflows: ReadonlyArray<WorkflowView> }>;
   /** Where work goes between workflows: the DAG's edges (`workflow-flows.ts`). */
   readonly flows: ReadonlyArray<WorkflowFlow>;
@@ -253,14 +280,30 @@ export const buildWorkflowsView = (input: {
   /** The line a definition's text is on now. */
   readonly locate: (source: SourceRef) => number | null;
   readonly limitsOf: (workflow: string) => WorkflowView['limits'];
+  /** The project's top workflow, in its own words, until it declares one. */
+  readonly top: { readonly name: string; readonly description: string };
 }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
+  const byName = new Map(input.declared.map((d) => [d.name, d]));
+  /** Whether a workflow has an agent step, at any depth under it; a sub-workflow already on the way down is not asked again. */
+  const usesAgent = (d: Declared, above: ReadonlySet<string>): boolean => d.steps().some((s) => {
+    if (s.agent) return true;
+    const sub = s.workflow === undefined ? undefined : byName.get(s.workflow);
+    return sub !== undefined && !above.has(sub.name) && usesAgent(sub, new Set([...above, d.name]));
+  });
+  const stepSummary = (owner: string) => (s: StepDeclaration): StepSummary => {
+    const sub = s.workflow === undefined ? undefined : byName.get(s.workflow);
+    return { name: s.name, kind: stepKindOf(s), usesAgent: s.agent || (sub !== undefined && usesAgent(sub, new Set([owner]))), description: s.description, workflow: s.workflow ?? null };
+  };
+  // Until the project declares its top workflow, its steps are every workflow no other workflow uses as a step.
+  const usedAsAStep = new Set(input.declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined ? [] : [s.workflow]))));
   const flows = workflowFlows({ declared: input.declared, newInputs: yield* input.taskStore.newInputFlows(), waits: yield* input.taskStore.listedWaits() });
   const phases = [...input.phases, ...[...new Set(input.declared.map((d) => d.phase))].filter((p) => !input.phases.includes(p))];
   const places = new Map(pipelinePlaces({ workflows: input.declared.map((d) => ({ name: d.name, stage: d.phase })), stages: phases, flows }).map((p) => [p.workflow, p]));
   const queueHistory = yield* input.taskStore.queueCountsSince(input.now - QUEUE_HISTORY_DAYS * 86_400);
   const queues = queuesNow(queueHistory);
   const workflowView = (d: Declared): WorkflowView => ({
-    name: d.name, phase: d.phase, description: d.description, source: { ...d.source, line: input.locate(d.source) }, item: d.item, finishedWord: d.finishedWord,
+    name: d.name, steps: d.steps().map(stepSummary(d.name)),
+    phase: d.phase, description: d.description, source: { ...d.source, line: input.locate(d.source) }, item: d.item, finishedWord: d.finishedWord,
     usesAgents: d.steps().some((s) => s.agent),
     limits: input.limitsOf(d.name),
     queue: d.item === null ? null : queues.get(d.name) ?? noTasks(),
@@ -268,8 +311,13 @@ export const buildWorkflowsView = (input: {
     fedBy: d.fedBy ?? [],
     place: places.get(d.name)!,
   });
+  const inPageOrder = phases.flatMap((phase) => input.declared.filter((d) => d.phase === phase));
   return {
     at: input.now,
+    top: {
+      ...input.top,
+      steps: inPageOrder.filter((d) => !usedAsAStep.has(d.name)).map((d): StepSummary => ({ name: d.name, kind: 'sub-workflow', usesAgent: usesAgent(d, new Set()), description: d.description, workflow: d.name })),
+    },
     groups: phases.map((phase) => ({ phase, workflows: input.declared.filter((d) => d.phase === phase).map(workflowView) })).filter((g) => g.workflows.length > 0),
     flows,
     queueHistory,

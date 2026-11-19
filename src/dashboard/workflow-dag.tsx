@@ -15,58 +15,13 @@ import ELK, { type ElkNode } from 'elkjs/lib/elk.bundled.js';
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { WorkflowFlow } from '../views/workflow-flows';
 import type { WorkflowView, WorkflowsView } from '../views/workflows-view';
-import { queueSum } from './queue-table';
+import { QueueBar } from './queue-bar';
 
 /** What starts a workflow's runs, in words. */
 const startsLine = (w: WorkflowView): string =>
   w.startsOn.kind === 'queue' ? 'runs on its queue'
     : w.startsOn.kind === 'inputs' ? `runs when its inputs change: ${w.startsOn.says}`
       : 'runs on a timer or a request';
-
-/** A queue's progress as a bar: done, running, queued and the rest, each segment lighter or darker than its neighbours. */
-function QueueBar({ queue }: { readonly queue: NonNullable<WorkflowView['queue']> }) {
-  const rest = queue.waiting + queue.stuck + queue.held;
-  const total = Math.max(1, queue.done + queue.running + queue.queued + rest);
-  const segments = [
-    { n: queue.done, cls: 'wp-seg-done' },
-    { n: queue.running, cls: 'wp-seg-running' },
-    { n: queue.queued, cls: 'wp-seg-queued' },
-    { n: rest, cls: 'wp-seg-rest' },
-  ];
-  const words = [
-    `${queue.queued.toLocaleString('en-US')} queued`,
-    `${queue.running.toLocaleString('en-US')} running`,
-    `${queue.done.toLocaleString('en-US')} done`,
-    ...(['waiting', 'stuck', 'held'] as const).filter((b) => queue[b] > 0).map((b) => `${queue[b].toLocaleString('en-US')} ${b}`),
-  ];
-  const sum = queueSum(queue);
-  return (
-    <div className="wp-queue">
-      <div className="wp-bar" role="img" aria-label={words.join(', ')}>
-        {segments.map((s) => (s.n === 0 ? null : <span key={s.cls} className={s.cls} style={{ width: `${(100 * s.n) / total}%` }} />))}
-      </div>
-      {/* Its tasks as a column addition (`queue-table.ts`): every category, one plus sign beside the last, a rule, the total. */}
-      <table className="wp-sum">
-        <tbody>
-          {sum.addends.map((a, i) => (
-            <tr key={a.category}>
-              <td className="wp-sum-plus">{i === sum.addends.length - 1 ? '+' : ''}</td>
-              <td className="wp-sum-n">{a.text}</td>
-              <td className="wp-sum-label">{a.category}</td>
-            </tr>
-          ))}
-        </tbody>
-        <tfoot>
-          <tr className="wp-sum-total">
-            <td className="wp-sum-plus" />
-            <td className="wp-sum-n">{sum.totalText}</td>
-            <td className="wp-sum-label">total</td>
-          </tr>
-        </tfoot>
-      </table>
-    </div>
-  );
-}
 
 /** An edge's label: what it is, and along a wait how many wait. */
 const flowLabel = (f: WorkflowFlow): string => (f.kind === 'waits on' ? `${f.waiting.toLocaleString('en-US')} wait on it` : f.kind);

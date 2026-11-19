@@ -86,3 +86,36 @@
 .wp-sum .wp-sum-label { padding-left: 3ch; }
 .wp-sum-total .wp-sum-plus, .wp-sum-total .wp-sum-n { border-top: 2px solid var(--wp-fg); }
 .wp-sum-total td { font-weight: 600; padding-top: 1px; }
+
+/* The drill-down: the breadcrumb of the workflows opened, then one workflow's own steps, each a row with its kind in words. */
+.wp-crumbs { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; margin: 12px 0 6px; font-size: 13px; }
+.wp-crumbs a { color: var(--wp-fg); text-decoration: underline; padding: 6px 0; }
+.wp-crumb-sep { color: var(--wp-dim); }
+.wp-crumb-here { font-weight: 600; font-size: 17px; }
+.wp-drill-source { font-size: 11px; font-weight: normal; }
+.wp-drill-status { margin: 6px 0 10px; font-size: 12px; }
+.wp-drill-steps { list-style: none; margin: 4px 0 18px; padding: 0; counter-reset: wp-drill-step; }
+.wp-drill-step { counter-increment: wp-drill-step; border: 1px solid var(--wp-node-line); border-radius: 6px; background: var(--wp-node); padding: 7px 9px; margin: 0 0 6px; font-size: 12.5px; }
+.wp-drill-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.wp-drill-head::before { content: counter(wp-drill-step) "."; color: var(--wp-dim); min-width: 2ch; }
+.wp-drill-name { font-size: 13.5px; font-weight: 600; color: var(--wp-fg); }
+a.wp-drill-name { text-decoration: underline; padding: 4px 0; }
+/* The kind is words in a plain outline: nothing about it is told by colour. */
+.wp-kind { border: 1px solid var(--wp-node-line); border-radius: 3px; padding: 0 5px; font-size: 11px; white-space: nowrap; }
+.wp-drill-what { margin: 2px 0 0; line-height: 1.35; }
+.wp-drill-figures { margin: 2px 0 0; font-size: 11.5px; font-variant-numeric: tabular-nums; line-height: 1.35; }
+.wp-drill-group { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; margin: 14px 0 5px; padding-bottom: 3px; border-bottom: 1px solid var(--wp-line); }
+
+/* Tasks over time: the key under the chart, a numbered line of words per chart line, and the table lines are chosen in. */
+.wp-chart-axis { margin: 0 0 2px; font-size: 11px; }
+.wp-chart-key { margin: 2px 0 6px; padding-left: 22px; font-size: 11.5px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+/* The sample of its line, at its own size whatever the host page gives its drawings. */
+.wp-chart-key svg { display: inline-block; width: 26px; height: 8px; vertical-align: middle; margin: 0 6px 0 0; }
+.wp-chart-choose { font-size: 12px; }
+.wp-choose { border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; margin: 4px 0; }
+/* Its own type, whatever the host page gives its table headings: a workflow's name is read as written. */
+.wp-choose th, .wp-choose td { padding: 3px 0 3px 10px; border-bottom: 1px solid var(--wp-line); vertical-align: baseline; background: none; text-transform: none; letter-spacing: 0; font-size: inherit; color: var(--wp-fg); }
+.wp-choose thead th { color: var(--wp-dim); font-weight: normal; }
+.wp-choose th[scope='row'], .wp-choose thead th:first-child { text-align: left; padding-left: 0; font-weight: normal; }
+.wp-choose label { display: inline-flex; gap: 4px; align-items: center; justify-content: flex-end; white-space: nowrap; cursor: pointer; }
+.wp-choose input { margin: 0; width: 14px; height: 14px; }

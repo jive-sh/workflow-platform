@@ -140,9 +140,9 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
    * Every workflow as a dashboard shows it before one is opened, read now (`views/workflows-view.ts` `buildWorkflowsView`).
    * `phases` is the order the project's page shows them in.
    */
-  const view = (r: { readonly now: number; readonly phases: ReadonlyArray<string> }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
+  const view = (r: { readonly now: number; readonly phases: ReadonlyArray<string>; readonly top: { readonly name: string; readonly description: string } }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
     const limits = yield* limitsNow();
-    return yield* buildWorkflowsView({ declared: steps.declaredWorkflows(), phases: r.phases, now: r.now, taskStore: storage.tasks, locate, limitsOf: (name) => limits[name] ?? null });
+    return yield* buildWorkflowsView({ declared: steps.declaredWorkflows(), phases: r.phases, top: r.top, now: r.now, taskStore: storage.tasks, locate, limitsOf: (name) => limits[name] ?? null });
   });
 
   /** One workflow's figures over the `hours` before `now`, read from its own records (`buildWorkflowFigures`); none for one not declared. */
