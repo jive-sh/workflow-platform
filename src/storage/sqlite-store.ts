@@ -661,7 +661,7 @@ export const sqliteStore = (options: {
       read((db) => (db.query('SELECT MIN(started) AS at FROM step_runs WHERE subject IS NOT NULL').get() as { at: number | null }).at, null),
     newestStepRecords: (runs) =>
       runs.length === 0 ? [] : read((db) => db.query(
-        `SELECT s.run AS run, s.step AS step, s.agent AS agent, s.started AS started, s.ended AS ended, s.waiting AS waiting
+        `SELECT s.run AS run, s.step AS step, s.agent AS agent, s.started AS started, s.ended AS ended, s.waiting AS waiting, s.child_run AS childRun
            FROM step_runs s JOIN (SELECT value AS run FROM json_each(?1)) w ON w.run = s.run
           WHERE s.id = (SELECT MAX(id) FROM step_runs n WHERE n.run = s.run)`,
       ).all(JSON.stringify(runs)) as ReadonlyArray<NewestStepRecord>, []),

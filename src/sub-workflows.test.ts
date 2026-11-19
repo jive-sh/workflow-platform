@@ -9,7 +9,7 @@ import { Deferred, Effect, Fiber, Layer, ManagedRuntime, pipe, Schema } from 'ef
 import { WorkflowEngine } from 'effect/workflow';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createWorkflowPlatform, keptRunningByItsBudget, RUN_ENDS, RUN_STARTS, sqliteStorage, stepKindOf, stepUsesAnAgent } from './index';
+import { ABOVE_ENDED, createWorkflowPlatform, keptRunningByItsBudget, RUN_ENDS, RUN_STARTS, sqliteStorage, stepKindOf, stepUsesAnAgent } from './index';
 import { SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL } from './storage/budgets';
 
 const scratch = path.join(import.meta.dir, '..', '.scratch', `sub-workflows-${process.pid}`);
@@ -67,8 +67,50 @@ const makeLive = Make.toLayer(({ run }) => Effect.gen(function* () {
   return drafted + 1;
 }).pipe(Effect.ensuring(Effect.flatMap(Make.executionId({ run }), (id) => Effect.sync(() => { engineDb.query('UPDATE cluster_messages SET processed = 1 WHERE entity_id = ?').run(id); })))));
 
+// A workflow whose own run is in another process, as the engine of a process handing its runs over answers for it: the
+// wait for it is interrupted while it still runs there, and gives its result once it has ended.
+let elsewhere: 'running' | 'ended' = 'running';
+let startsElsewhere = 0;
+const Elsewhere = {
+  _tag: 'Elsewhere',
+  executionId: () => Effect.succeed('elsewhere-1'),
+  execute: (_payload: { readonly parent: string }) => Effect.suspend(() => {
+    startsElsewhere += 1;
+    return elsewhere === 'running' ? Effect.interrupt : Effect.succeed(5);
+  }),
+};
+const ELSEWHERE = defineSubWorkflow({ workflow: Elsewhere, at: import.meta.path, success: Schema.Number });
+const OVER = 'Over';
+const Over = defineWorkflow({
+  phase: 'main', item: null, at: import.meta.path, description: 'Waits for a workflow that runs in another process.', steps: () => [ELSEWHERE],
+  graph: () => [{ from: RUN_STARTS, to: ELSEWHERE.name, when: 'each run' }, { from: ELSEWHERE.name, to: RUN_ENDS, when: 'its workflow ended' }],
+})(OVER, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Number, error: Schema.String });
+const overLive = Over.toLayer(({ run }) => ELSEWHERE.run({ parent: run }));
+
+// A workflow used as a step whose first step waits to be let go, and then calls an agent: its run is still at work when
+// the run above it ends.
+const hold = Effect.runSync(Deferred.make<void>());
+const lateDrafts: string[] = [];
+const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', description: 'Waits to be let go.', at: import.meta.path, success: Schema.Number });
+const LATE_DRAFT = defineStep({ name: 'Late draft', runs: 'agentic', description: 'An agent drafts.', at: import.meta.path, success: Schema.Number });
+const Late = defineWorkflow({
+  phase: 'main', item: null, at: import.meta.path, description: 'Prepares, then drafts.', steps: () => [PREPARE, LATE_DRAFT],
+  graph: () => [{ from: RUN_STARTS, to: PREPARE.name, when: 'each run' }, { from: PREPARE.name, to: LATE_DRAFT.name, when: 'always' }, { from: LATE_DRAFT.name, to: RUN_ENDS, when: 'always' }],
+})('Late', { payload: { parent: Schema.String }, idempotencyKey: ({ parent }) => parent, success: Schema.Number, error: Schema.String });
+const lateLive = Late.toLayer(({ parent }) => Effect.gen(function* () {
+  yield* PREPARE.run(Effect.as(Deferred.await(hold), 1));
+  return yield* LATE_DRAFT.run(Effect.sync(() => { lateDrafts.push(parent); return 2; }));
+}));
+const LATE = defineSubWorkflow({ workflow: Late, at: import.meta.path, success: Schema.Number });
+const ABOVE = 'Above';
+const Above = defineWorkflow({
+  phase: 'main', item: null, at: import.meta.path, description: 'Runs Late as a step.', steps: () => [LATE],
+  graph: () => [{ from: RUN_STARTS, to: LATE.name, when: 'each run' }, { from: LATE.name, to: RUN_ENDS, when: 'its workflow ended' }],
+})(ABOVE, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Number, error: Schema.String });
+const aboveLive = Above.toLayer(({ run }) => LATE.run({ parent: run }));
+
 const runtime = ManagedRuntime.make(pipe(
-  Layer.mergeAll(makeLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, writeLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>),
+  Layer.mergeAll(makeLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, overLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, lateLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, aboveLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, writeLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>),
   Layer.provideMerge(WorkflowEngine.layerMemory),
 ));
 afterAll(() => runtime.dispose());
@@ -138,3 +180,38 @@ test("a sub-workflow step's start is the step's: no run limit of the sub-workflo
   expect(await Effect.runPromise(Fiber.join(third.fiber))).toBe(8);
   expect(drafting).toContain('c');
 }, 20_000);
+
+test('a run a sub-workflow step started ends with the run above it: once that run has ended, its next step stands down and no agent is called', async () => {
+  started += 1;
+  const id = await Effect.runPromise(Above.executionId({ run: 'o' }));
+  engineDb.query('INSERT INTO cluster_messages VALUES (?, ?, ?, \x27run\x27, 0)').run(started, `Workflow/${ABOVE}`, id);
+  const fiber = runtime.runFork(Above.execute({ run: 'o' }));
+  await settle();
+  // The run above ends while its sub-workflow's run is still at work, as one that failed in another process has.
+  engineDb.query('UPDATE cluster_messages SET processed = 1 WHERE entity_id = ?').run(id);
+  await Effect.runPromise(Deferred.succeed(hold, undefined));
+  const exit = await Effect.runPromise(Effect.exit(Fiber.join(fiber)));
+  // Its step with no agent, already going, ended; its agent step never began, and its run ended saying why.
+  expect(lateDrafts).toEqual([]);
+  expect(records<{ step: string; outcome: string }>('SELECT step, outcome FROM step_runs WHERE workflow = ? ORDER BY id', 'Late')).toEqual([{ step: 'Prepare', outcome: 'success' }]);
+  expect(JSON.stringify(exit)).toContain(ABOVE_ENDED);
+}, 20_000);
+
+test('a hand-over while a run is inside a sub-workflow step suspends the run for the next process: the step is not tried again, and resumed it reads its workflow\'s result on its one record', async () => {
+  const id = await Effect.runPromise(Over.executionId({ run: 'h' }));
+  // This process hands its runs over (`releaseWaiting`), and the wait for the workflow elsewhere is interrupted.
+  platform.wakes.releaseWaiting();
+  const fiber = runtime.runFork(Over.execute({ run: 'h' }));
+  // Longer than the engine's first three tries of an interrupted step (0.4 s, 0.6 s, 0.9 s).
+  await new Promise((r) => setTimeout(r, 2500));
+  expect(startsElsewhere).toBe(1);
+  const open = () => records<{ outcome: string | null; ended: number | null; child_run: string | null }>('SELECT outcome, ended, child_run FROM step_runs WHERE workflow = ? AND run = ? ORDER BY id', OVER, id);
+  // One record of the step, still open and naming its workflow's run: the run is in that step, waiting.
+  expect(open()).toEqual([{ outcome: null, ended: null, child_run: 'elsewhere-1' }]);
+  // The workflow ends in the next process, which resumes the run above: the step runs again and reads the result.
+  elsewhere = 'ended';
+  await runtime.runPromise(Over.resume(id));
+  expect(await Effect.runPromise(Fiber.join(fiber))).toBe(5);
+  expect(startsElsewhere).toBe(2);
+  expect(open().map((r) => r.outcome)).toEqual(['success']);
+}, 30_000);

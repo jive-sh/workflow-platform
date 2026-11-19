@@ -181,6 +181,8 @@ export interface NewestStepRecord {
   readonly ended: number | null;
   /** What an open step waits on, in its own words (a Pick with nothing it can claim); none while it works. */
   readonly waiting: string | null;
+  /** For a sub-workflow step: the run it started, whose own newest record says where the work is now; absent on any other. */
+  readonly childRun?: string | null;
 }
 
 /** One step record of a run in a funnel's window, in the order written. */

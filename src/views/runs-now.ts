@@ -44,7 +44,7 @@ export interface PhaseRunsNow<Phase extends string = string> {
   readonly workflows: ReadonlyArray<WorkflowRunsNow>;
 }
 
-type Declared<Phase extends string> = { readonly name: string; readonly phase: Phase; readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'runs'>> };
+type Declared<Phase extends string> = { readonly name: string; readonly phase: Phase; readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'runs' | 'workflow'>> };
 
 const sum = <T>(xs: ReadonlyArray<T>, f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
 
@@ -53,6 +53,16 @@ const workflowRunsNow = <Phase extends string>(d: Declared<Phase>, runs: Readonl
     const r = newest.get(run);
     return r === undefined ? [] : [r];
   });
+  /**
+   * Whether a run is on an agent now: its open step is an agent's and waits on none, or it is a sub-workflow step whose own
+   * run is. A run inside a sub-workflow's agent step read as on no agent, on the page of the workflow above (2026-11-19).
+   */
+  const onAnAgent = (r: NewestStepRecord, depth = 0): boolean => {
+    if (r.ended !== null) return false;
+    if (r.agent === 1) return r.waiting === null;
+    const under = r.childRun === undefined || r.childRun === null || depth > 8 ? undefined : newest.get(r.childRun);
+    return under !== undefined && onAnAgent(under, depth + 1);
+  };
   const declared = d.steps().map((s) => ({ name: s.name, agent: s.runs === 'agentic' }));
   const undeclared = [...new Set(records.map((r) => r.step))].filter((name) => !declared.some((s) => s.name === name))
     .map((name) => ({ name, agent: records.some((r) => r.step === name && r.agent === 1) }));
@@ -71,7 +81,7 @@ const workflowRunsNow = <Phase extends string>(d: Declared<Phase>, runs: Readonl
     workflow: d.name,
     runs: runs.length,
     // A run waiting at an agent step for a free agent (its record says what it waits on) is on no agent.
-    onAgents: steps.filter((s) => s.agent).reduce((n, s) => n + records.filter((r) => r.step === s.step && r.ended === null && r.waiting === null).length, 0),
+    onAgents: records.filter((r) => onAnAgent(r)).length,
     notStarted: runs.length - records.length,
     steps,
   };
@@ -90,6 +100,7 @@ export const runsNow = <Phase extends string>(input: {
 }): ReadonlyArray<PhaseRunsNow<Phase>> => {
   const newest = new Map(input.newest.map((r) => [r.run, r]));
   const names = new Set(input.declared.map((d) => d.name));
+  const asAStep = new Set(input.declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined ? [] : [s.workflow]))));
   const all: ReadonlyArray<Declared<Phase>> = [
     ...input.declared,
     ...[...new Set(input.unfinished.map((u) => u.workflow))].filter((w) => !names.has(w)).map((name): Declared<Phase> => ({ name, phase: input.undefinedPhase, steps: () => [] })),
@@ -97,6 +108,9 @@ export const runsNow = <Phase extends string>(input: {
   return input.phases.map((phase): PhaseRunsNow<Phase> => {
     const workflows = all.filter((d) => d.phase === phase)
       .map((d) => workflowRunsNow(d, input.unfinished.filter((u) => u.workflow === d.name).map((u) => u.run), newest));
-    return { phase, runs: sum(workflows, (w) => w.runs), onAgents: sum(workflows, (w) => w.onAgents), workflows };
+    // A phase's runs and agents are those of its workflows that start by themselves: a sub-workflow's run is part of the run
+    // above it, which already counts once.
+    const own = workflows.filter((w) => !asAStep.has(w.workflow));
+    return { phase, runs: sum(own, (w) => w.runs), onAgents: sum(own, (w) => w.onAgents), workflows };
   });
 };

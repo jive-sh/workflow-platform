@@ -94,7 +94,13 @@ export const STOOD_DOWN = 'stood down: its workflow has more runs going than its
  * (`pick-wakes.ts` `releaseWaiting`): its run stands down untried, and the next process starts one.
  */
 export const HANDED_OVER = 'stood down: its process is handing its runs to the next';
-export const isStoodDown = (failure: unknown): boolean => failure === STOOD_DOWN || failure === HANDED_OVER;
+/**
+ * What a step of a run a sub-workflow step started fails with once the run above it has ended: nothing is left to read its
+ * result, so it does no more work. Two runs of Write C went on writing, an agent each, for ten minutes after the runs of
+ * Decompile above them had failed (2026-11-19).
+ */
+export const ABOVE_ENDED = 'stood down: the run above it has ended';
+export const isStoodDown = (failure: unknown): boolean => failure === STOOD_DOWN || failure === HANDED_OVER || failure === ABOVE_ENDED;
 
 /** Whether a run is surplus: it is past the budget in the workflow's runs, oldest first. A run not listed is not counted. Pure. */
 export const surplusRun = (oldestFirst: ReadonlyArray<string>, run: string, budget: number): boolean => oldestFirst.indexOf(run) >= budget;
@@ -630,16 +636,25 @@ export const makeSteps = <Phase extends string, R>(deps: {
   const standDownIfSurplus = (step: { readonly agent: boolean; readonly picks: boolean }) => Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) =>
     // A run a sub-workflow step started is its top run's work: its steps stand down as that run's own would, by that
     // workflow's budget. Asked of its own, a step with no agent stood the run above down where that run's own never would.
-    Effect.flatMap(Effect.orElseSucceed(topOf(instance.workflow._tag, instance.executionId), () => ({ run: instance.executionId, workflow: instance.workflow._tag })), (top) => {
-      const declared = DECLARED.get(top.workflow);
-      const budgetKeepsIt = declared !== undefined && keptRunningByItsBudget(declared);
-      if (!step.agent && (budgetKeepsIt || (!step.picks && lastStepRan.has(instance.executionId)))) return Effect.void;
-      return Effect.flatMap(AgentBudgets, (budgets) => Effect.flatMap(budgets.standsDown(instance.workflow._tag, instance.executionId), (surplus) => {
-        if (!surplus) return Effect.void;
-        console.log(`[run limit] ${instance.workflow._tag} run ${instance.executionId} stood down: its workflow has more runs going than its run limit`);
-        return Effect.fail(STOOD_DOWN);
-      }));
-    }));
+    Effect.flatMap(Effect.orElseSucceed(topOf(instance.workflow._tag, instance.executionId), () => ({ run: instance.executionId, workflow: instance.workflow._tag })), (top) => Effect.flatMap(
+      // IT ENDS WITH THE RUN ABOVE IT. Once that run has ended (failed, or stopped), no step of this one starts: its result
+      // would be read by nothing. A read of the engine's records that fails stops no step.
+      top.run === instance.executionId ? Effect.succeed(false) : Effect.orElseSucceed(Effect.map(runsOldestFirst([top.workflow]), (unfinished) => !unfinished.includes(top.run)), () => false),
+      (aboveEnded) => {
+        if (aboveEnded) {
+          console.log(`[run limit] ${instance.workflow._tag} run ${instance.executionId} stood down: the ${top.workflow} run above it, ${top.run}, has ended`);
+          return Effect.fail(ABOVE_ENDED);
+        }
+        const declared = DECLARED.get(top.workflow);
+        const budgetKeepsIt = declared !== undefined && keptRunningByItsBudget(declared);
+        if (!step.agent && (budgetKeepsIt || (!step.picks && lastStepRan.has(instance.executionId)))) return Effect.void;
+        return Effect.flatMap(AgentBudgets, (budgets) => Effect.flatMap(budgets.standsDown(instance.workflow._tag, instance.executionId), (surplus) => {
+          if (!surplus) return Effect.void;
+          console.log(`[run limit] ${instance.workflow._tag} run ${instance.executionId} stood down: its workflow has more runs going than its run limit`);
+          return Effect.fail(STOOD_DOWN);
+        }));
+      },
+    )));
 
   /** One run of a workflow picks at a time: its choice is on its step record before the next reads what is taken. */
   const pickingOneAtATime = <A, E, R2>(workflow: string, pick: Effect.Effect<A, E, R2>): Effect.Effect<A, E, R2> => {
@@ -803,6 +818,20 @@ export const makeSteps = <Phase extends string, R>(deps: {
     const given = (result: unknown): Effect.Effect<A, string> => (isDeclared(result) ? Effect.succeed(result) : Effect.fail(`${child} gave a result that is not what this step declares`));
     const name = d.as ?? child;
     const startAsAStep = (payload: P): Effect.Effect<unknown, unknown, R2> => ((STARTS_AS_A_STEP.get(child) ?? d.workflow.execute) as (payload: P) => Effect.Effect<unknown, unknown, R2>)(payload);
+    /**
+     * ITS WORKFLOW STARTED, AND WAITED FOR. In a process handing its runs to the next, the wait is cut: its workflow's run
+     * has gone to the next process, which this one's engine can no longer reach, so the call is interrupted. Left to the
+     * engine's activity, that interrupt was tried again 10 times and then failed the run above, while its workflow went on
+     * in the next process with a result nothing would read: two runs of Decompile ended so on 2026-11-19, their agents
+     * still writing. The run above is suspended instead, as it is whenever its workflow has not ended: the next process
+     * resumes it when that workflow ends, this step runs again there and reads the result, and its record stays the one.
+     */
+    const startedAndWaitedFor = (payload: P): Effect.Effect<unknown, unknown, R2 | WorkflowEngine.WorkflowInstance> => pipe(
+      startAsAStep(payload),
+      Effect.sandbox,
+      Effect.catch((cause) => Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) =>
+        (Cause.hasInterruptsOnly(cause) && !instance.suspended && deps.wakes.handingOver() ? Workflow.suspend(instance) : Effect.failCause(cause)))),
+    );
     const declaration: StepDeclaration = {
       name, runs: null, kind: 'sub-workflow', workflow: child,
       description: DECLARED.get(child)?.description ?? `Runs ${child}.`,
@@ -827,7 +856,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
           execute: pipe(
             standDownIfSurplus({ agent: false, picks: false }),
             Effect.andThen(Effect.flatMap(d.workflow.executionId(payload), (childRun) =>
-              measured(declaration, options?.call ?? null, null, undefined, undefined, undefined, Effect.flatMap(startAsAStep(payload), given), childRun))),
+              measured(declaration, options?.call ?? null, null, undefined, undefined, undefined, Effect.flatMap(startedAndWaitedFor(payload), given), childRun))),
             Effect.mapError(describeFailure),
           ),
         }),

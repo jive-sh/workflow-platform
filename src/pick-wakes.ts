@@ -67,6 +67,8 @@ export interface PickWakes {
    * waiting it held its process's handover open for the engine's full limit, 10 minutes (2026-11-11).
    */
   readonly releaseWaiting: () => void;
+  /** Whether this process is handing its runs to another (`releaseWaiting` was called): what a step that waits on work elsewhere asks. */
+  readonly handingOver: () => boolean;
 }
 
 const SUMMARY_MS = 60_000;
@@ -147,6 +149,7 @@ export const makePickWakes = (): PickWakes => {
       relay = send;
     },
     wake: wakeHere,
+    handingOver: () => released,
     releaseWaiting: () => {
       released = true;
       for (const waiter of [...waiters]) waiter.release();
