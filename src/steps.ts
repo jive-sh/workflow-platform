@@ -6,7 +6,7 @@
  * writes its one record (`storage/step-records.ts`): start, end, outcome, tokens, compiles, and a heartbeat while an agent
  * works. A dashboard derives all it says from those records and these declarations.
  *
- *   const PICK = defineStep({ name: 'Pick', agent: false, description: '...', at: import.meta.path, success: Schema.Number });
+ *   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: '...', at: import.meta.path, success: Schema.Number });
  *   export const MyWorkflow = defineWorkflow({ phase: 'main', description: '...', at: import.meta.path, steps: () => [PICK],
  *     graph: () => [{ from: RUN_STARTS, to: PICK.name, when: 'each run' }, { from: PICK.name, to: RUN_ENDS, when: 'always' }] })('My workflow', { payload, success, error, idempotencyKey });
  *   ... yield* PICK.run(Effect.gen(...)); a repeating step gives its number: PICK.run(body, { call: 2 })
@@ -23,7 +23,7 @@
  * first agent step: an item that passes now is finished, with no agent and no tokens; one that fails gives the agent the
  * exact failure as its input; one that cannot be tested says why.
  *
- * An agent call needs `AgentStep`, which only an `agent: true` step provides, so it cannot compile anywhere else.
+ * An agent call needs `AgentStep`, which only a step that runs agentically (`runs: 'agentic'`) provides, so it cannot compile anywhere else.
  *
  * A BUDGET LIMITS THE AGENTS WORKING, NOT ONLY THE RUNS STARTED. Before each agent step, a run its workflow's budget has no
  * room for ends: oldest runs keep their places, so with 10 going and a budget of 5 exactly the newest 5 end, and no two runs
@@ -72,7 +72,7 @@ export interface ApiUsage {
   readonly output_tokens?: number | null;
 }
 
-/** Provided only inside an `agent: true` step; an agent call reports what it spent through it. */
+/** Provided only inside a step that runs agentically; an agent call reports what it spent through it. */
 export class AgentStep extends Context.Service<AgentStep, {
   /** A request's usage so far, by the message it belongs to, as it arrives: the step's record shows it at once. */
   readonly usage: (message: string, model: string | null, usage: ApiUsage) => void;
@@ -98,28 +98,40 @@ export const isStoodDown = (failure: unknown): boolean => failure === STOOD_DOWN
 
 /** Whether a run is surplus: it is past the budget in the workflow's runs, oldest first. A run not listed is not counted. Pure. */
 export const surplusRun = (oldestFirst: ReadonlyArray<string>, run: string, budget: number): boolean => oldestFirst.indexOf(run) >= budget;
-
+/**
 /**
  * WHAT A STEP IS, as a page says it in words. Alex, 2026-11-19: "there are different kinds of workflow steps. like a check,
  * like a sub workflow."
  *
- *   step          plain code;
- *   agent         calls an agent;
+ *   step          does part of the work;
  *   check         decides whether the work passes;
  *   sub-workflow  a workflow used as a step of another workflow (`StepDeclaration.workflow` names it).
  */
-export const STEP_KINDS = ['step', 'agent', 'check', 'sub-workflow'] as const;
+export const STEP_KINDS = ['step', 'check', 'sub-workflow'] as const;
 export type StepKind = (typeof STEP_KINDS)[number];
 
-/** A step's kind, from its declaration: an agent step is an agent, the kind it states otherwise, and plain code with none. Pure. */
-export const stepKindOf = (s: Pick<StepDeclaration, 'agent' | 'test' | 'kind'>): StepKind =>
-  s.agent ? 'agent' : s.kind ?? (s.test === true ? 'check' : 'step');
+/**
+ * HOW A STEP RUNS, a separate question from what it is. Alex, 2026-11-19: "rather than 'no ai' or 'agent' I think a step
+ * should be labeled as one of the following 'deterministic', 'agentic' or 'classification' where that third option allows
+ * for steps which use a separate classifier model".
+ *
+ *   deterministic   code only;
+ *   agentic         an agent does it: it waits for one of its workflow's agents (`untilAgentSlot`);
+ *   classification  a separate classifier model decides.
+ *
+ * A step or a check is any of the three. A sub-workflow step states none: its workflow's own steps state theirs.
+ */
+export const STEP_RUNS = ['deterministic', 'agentic', 'classification'] as const;
+export type StepRuns = (typeof STEP_RUNS)[number];
+
+/** A step's kind, from its declaration: the kind it states, a check where it is its workflow's test, a step otherwise. Pure. */
+export const stepKindOf = (s: Pick<StepDeclaration, 'test' | 'kind'>): StepKind => s.kind ?? (s.test === true ? 'check' : 'step');
 
 export interface StepDeclaration {
   readonly name: string;
-  /** Whether this step needs an agent. */
-  readonly agent: boolean;
-  /** What it is where it is neither an agent nor plain code (`stepKindOf`). */
+  /** How it runs; none for a sub-workflow step. */
+  readonly runs: StepRuns | null;
+  /** What it is where it is not a plain step (`stepKindOf`). */
   readonly kind?: 'check' | 'sub-workflow';
   /** For a sub-workflow step: the workflow it runs, by name. */
   readonly workflow?: string;
@@ -218,6 +230,11 @@ export interface WorkflowDeclaration<Phase extends string = string, R = never> {
   readonly items?: () => Effect.Effect<ReadonlyArray<string>, unknown, R>;
   /** Its Pick takes the first task of its queue it can claim (`tasks.ts` `queueOrder`), so a dashboard lists that queue. */
   readonly picksQueueHead?: true;
+  /**
+   * The workflows whose results become its tasks: the arrows of the project's map (`views/workflow-flows.ts`). A workflow
+   * used as a step of another needs none: it is drawn inside that one.
+   */
+  readonly fedBy?: ReadonlyArray<string>;
   /** Its step graph (`StepEdge`); none until it declares one. */
   readonly graph?: () => ReadonlyArray<StepEdge>;
   /** What it runs on (`WorkflowInputs`); none until it declares them, and it runs whenever its trigger says. */
@@ -250,7 +267,7 @@ export const runLimitOf = (d: Pick<WorkflowDeclaration<string, unknown>, 'pendin
 export const hasAList = (d: Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'items'>): boolean => d.pending !== undefined || d.items !== undefined;
 
 /** Whether a step uses an agent: it is an agent step, or a sub-workflow step whose workflow has one at any depth. Pure. */
-export const stepUsesAnAgent = (s: Pick<StepDeclaration, 'agent' | 'agentUnder'>): boolean => s.agent || s.agentUnder?.() === true;
+export const stepUsesAnAgent = (s: Pick<StepDeclaration, 'runs' | 'agentUnder'>): boolean => s.runs === 'agentic' || s.agentUnder?.() === true;
 
 /** Whether a workflow's budget rules it: a declared list, and an agent step of its own or under a sub-workflow step. Pure. */
 export const keptRunningByItsBudget = (d: Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'items' | 'steps'>): boolean =>
@@ -520,16 +537,16 @@ export const makeSteps = <Phase extends string, R>(deps: {
       const toolInputs: string[] = [];
       let before: TreeHashes | null = null;
       let recordId: number | null = null;
-      let meter = new StepMeter(null, step.agent, [], null);
+      let meter = new StepMeter(null, (step.runs === 'agentic'), [], null);
       return Effect.acquireUseRelease(
         Effect.flatMap(Effect.gen(function* () {
           yield* checkEdge(instance.workflow._tag, instance.executionId, step.name);
           // A sub-workflow step is run again when its workflow has ended: it takes its open record up again, and names the run it started.
-          const id = yield* recorded('open its record', records.openStepRun({ workflow: instance.workflow._tag, run: instance.executionId, step: step.name, call, agent: step.agent, subject, ...(childRun === null ? {} : { resume: true as const }) }));
+          const id = yield* recorded('open its record', records.openStepRun({ workflow: instance.workflow._tag, run: instance.executionId, step: step.name, call, agent: (step.runs === 'agentic'), subject, ...(childRun === null ? {} : { resume: true as const }) }));
           if (id !== null && childRun !== null) yield* recorded('name the run it started', records.setStepChild({ id, childRun }));
-          const beat = step.agent && id !== null ? setInterval(() => recordNow('its heartbeat', records.beatStepRun(id)), AGENT_BEAT_MS) : null;
+          const beat = (step.runs === 'agentic') && id !== null ? setInterval(() => recordNow('its heartbeat', records.beatStepRun(id)), AGENT_BEAT_MS) : null;
           recordId = id;
-          meter = new StepMeter(id, step.agent, step.writes ?? [], null);
+          meter = new StepMeter(id, (step.runs === 'agentic'), step.writes ?? [], null);
           meterOpened(meter);
           return { id, beat };
         }), (opened) => (mayWrite === undefined
@@ -543,7 +560,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
             return opened;
           }))),
         () => pipe(
-          step.agent ? Effect.andThen(untilAgentSlot(instance, () => recordId), execute) : execute,
+          (step.runs === 'agentic') ? Effect.andThen(untilAgentSlot(instance, () => recordId), execute) : execute,
           // What it changed, on its record, and a change it named outside where it may write refuses the step.
           Effect.tap(() => Effect.suspend(() => {
             const earlier = before;
@@ -560,12 +577,12 @@ export const makeSteps = <Phase extends string, R>(deps: {
           })),
           Effect.provideService(CurrentMeter, meter),
           Effect.provideService(deps.CurrentStepUsage, meter),
-          step.agent ? Effect.provideService(AgentStep, { usage, report, touched: (inputs) => { toolInputs.push(...inputs); }, waiting: (why) => { if (recordId !== null) recordNow('say what it waits on', records.setStepWaiting({ id: recordId, waiting: why })); } }) : (e) => e,
+          (step.runs === 'agentic') ? Effect.provideService(AgentStep, { usage, report, touched: (inputs) => { toolInputs.push(...inputs); }, waiting: (why) => { if (recordId !== null) recordNow('say what it waits on', records.setStepWaiting({ id: recordId, waiting: why })); } }) : (e) => e,
         ) as Effect.Effect<A, E, Exclude<R2, AgentStep>>,
         ({ id, beat }, exit) => Effect.gen(function* () {
           if (beat !== null) clearInterval(beat);
           // Its agent slot is free for its workflow's next run waiting on one.
-          if (step.agent) deps.wakes.wakePicksOf(TOPS.get(instance.executionId)?.workflow ?? instance.workflow._tag, 'an agent step ended');
+          if ((step.runs === 'agentic')) deps.wakes.wakePicksOf(TOPS.get(instance.executionId)?.workflow ?? instance.workflow._tag, 'an agent step ended');
           // An interrupted step is no move: the run does it again.
           if (Exit.isSuccess(exit) || !Cause.hasInterrupts(exit.cause)) lastStepRan.set(instance.executionId, { step: step.name, failed: !Exit.isSuccess(exit) });
           meterClosed(meter);
@@ -669,7 +686,8 @@ export const makeSteps = <Phase extends string, R>(deps: {
   /** A step: its declaration, and `run`, the only way to run it. */
   const defineStep = <A>(d: {
     readonly name: string;
-    readonly agent: boolean;
+    /** How it runs (`StepRuns`). */
+    readonly runs: StepRuns;
     readonly description: string;
     /** `import.meta.path`, for its link. */
     readonly at: string;
@@ -680,7 +698,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
     readonly subject?: (a: A) => string | null;
     /** For an agent step with tools: the paths, from the project's root, it may change (`step-files.ts`). */
     readonly mayWrite?: ReadonlyArray<string>;
-    /** What it is where it is neither an agent step nor plain code: a check decides whether the work passes (`StepKind`). */
+    /** A check decides whether the work passes (`StepKind`); absent, a plain step. */
     readonly kind?: 'check';
     /** Marks the no-agent test an item goes through first. Use `defineItemTest` where the step only tests. */
     readonly test?: true;
@@ -701,7 +719,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
   }) => {
     const writes = [...(d.mayWrite ?? []), ...(d.writes ?? [])];
     const declaration: StepDeclaration = {
-      name: d.name, agent: d.agent, description: d.description, ...(d.kind === undefined ? {} : { kind: d.kind }), ...(d.test === undefined ? {} : { test: true }), ...(d.shared === undefined ? {} : { shared: true }), ...(d.perItem === undefined ? {} : { perItem: true }), ...(d.picked === undefined ? {} : { picks: true }),
+      name: d.name, runs: d.runs, description: d.description, ...(d.kind === undefined ? {} : { kind: d.kind }), ...(d.test === undefined ? {} : { test: true }), ...(d.shared === undefined ? {} : { shared: true }), ...(d.perItem === undefined ? {} : { perItem: true }), ...(d.picked === undefined ? {} : { picks: true }),
       ...(writes.length === 0 ? {} : { writes }),
       source: d.prompt ?? { path: sourcePath(d.at), anchor: `'${d.name}'` },
     };
@@ -713,7 +731,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
           success: d.success,
           error: Schema.String,
           execute: pipe(
-            standDownIfSurplus({ agent: d.agent, picks: d.picked !== undefined }),
+            standDownIfSurplus({ agent: d.runs === 'agentic', picks: d.picked !== undefined }),
             Effect.andThen(measured(declaration, options?.call ?? null, options?.subject ?? null, d.subject, d.reason, d.mayWrite, d.picked === undefined ? execute : untilPicked(d.picked, execute))),
             Effect.retry({ while: deps.isTransientFailure, times: 10, schedule: Schedule.spaced('3 seconds') }),
             Effect.mapError(describeFailure),
@@ -743,7 +761,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
 
   /** The no-agent test step of a workflow, before its first agent step. */
   const defineItemTest = (d: { readonly description: string; readonly at: string }) => {
-    const step = defineStep({ name: 'Test', agent: false, test: true, description: d.description, at: d.at, prompt: { path: sourcePath(d.at), anchor: 'defineItemTest(' }, success: ItemTest });
+    const step = defineStep({ name: 'Test', runs: 'deterministic', test: true, description: d.description, at: d.at, prompt: { path: sourcePath(d.at), anchor: 'defineItemTest(' }, success: ItemTest });
     return { ...step, run: <E, R2>(test: Effect.Effect<ItemTest, E, R2>, options?: { readonly call?: number; readonly subject?: string }) => step.run(heldToItsList(test, options?.subject ?? null), options) };
   };
 
@@ -779,7 +797,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
     const given = (result: unknown): Effect.Effect<A, string> => (isDeclared(result) ? Effect.succeed(result) : Effect.fail(`${child} gave a result that is not what this step declares`));
     const name = d.as ?? child;
     const declaration: StepDeclaration = {
-      name, agent: false, kind: 'sub-workflow', workflow: child,
+      name, runs: null, kind: 'sub-workflow', workflow: child,
       description: DECLARED.get(child)?.description ?? `Runs ${child}.`,
       source: DECLARED.get(child)?.source ?? { path: sourcePath(d.at), anchor: `'${child}'` },
       agentUnder: () => {
@@ -858,6 +876,11 @@ export const makeSteps = <Phase extends string, R>(deps: {
     /** Every item it has a task for, done or not (`WorkflowDeclaration.items`), in place of `pending`. */
     readonly items?: () => Effect.Effect<ReadonlyArray<string>, unknown, R>;
     readonly picksQueueHead?: true;
+  /**
+   * The workflows whose results become its tasks: the arrows of the project's map (`views/workflow-flows.ts`). A workflow
+   * used as a step of another needs none: it is drawn inside that one.
+   */
+  readonly fedBy?: ReadonlyArray<string>;
     /** Its step graph: which step can follow which, and when. */
     readonly graph?: () => ReadonlyArray<StepEdge>;
     /** What it runs on: its trigger starts a run only when they changed (`runIfInputsChanged`). */
@@ -897,6 +920,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
         ...(d.pending === undefined ? {} : { pending: d.pending }),
         ...(d.items === undefined ? {} : { items: d.items }),
         ...(d.picksQueueHead === undefined ? {} : { picksQueueHead: d.picksQueueHead }),
+        ...(d.fedBy === undefined ? {} : { fedBy: d.fedBy }),
         ...(d.inputs === undefined ? {} : { inputs: d.inputs }),
         ...(d.taskInputs === undefined ? {} : { taskInputs: d.taskInputs }),
         item: d.item,
@@ -995,7 +1019,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
     states: { readonly phase: Phase; readonly description: string; readonly stepDescription: string; readonly at: string; readonly writes?: ReadonlyArray<string>; readonly inputs?: WorkflowInputs<R> },
     name: string, step: string, success: Schema.Codec<A, unknown>, execute: Effect.Effect<A, E, R2>,
   ) => {
-    const theStep = defineStep({ name: step, agent: false, shared: true, description: states.stepDescription, at: states.at, success, ...(states.writes === undefined ? {} : { writes: states.writes }) });
+    const theStep = defineStep({ name: step, runs: 'deterministic', shared: true, description: states.stepDescription, at: states.at, success, ...(states.writes === undefined ? {} : { writes: states.writes }) });
     const workflow = defineWorkflow({ phase: states.phase, description: states.description, at: states.at, steps: () => [theStep], item: null, ...(states.inputs === undefined ? {} : { inputs: states.inputs }),
       graph: () => [{ from: RUN_STARTS, to: step, when: 'each turn' }, { from: step, to: RUN_ENDS, when: 'always' }] })(name, {
       payload: { turn: Schema.Number },

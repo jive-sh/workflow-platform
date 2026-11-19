@@ -1,8 +1,8 @@
 'use client';
 
 /**
- * ONE WORKFLOW'S DECLARED STEP GRAPH, DRAWN SMALL: its steps one under another in the order a run takes them, an agent step
- * marked "agent" in words, and every edge an arrow with a number. The numbers' list below says each edge's condition and
+ * ONE WORKFLOW'S DECLARED STEP GRAPH, DRAWN SMALL: its steps one under another in the order a run takes them, a step that
+ * does not run deterministically marked with how it runs, in words, a sub-workflow step a link to its workflow's own level, and every edge an arrow with a number. The numbers' list below says each edge's condition and
  * how many runs took it in the window. An edge to the next row goes straight down; any other runs in a lane of its own on
  * the right, so it crosses no step.
  */
@@ -20,12 +20,12 @@ export const stepRows = (graph: WorkflowGraph): ReadonlyArray<ReadonlyArray<stri
   [RUN_ENDS],
 ];
 
-export function StepGraph({ graph }: { readonly graph: WorkflowGraph }) {
+export function StepGraph({ graph, hrefOfWorkflow }: { readonly graph: WorkflowGraph; readonly hrefOfWorkflow?: (workflow: string) => string }) {
   const box = useRef<HTMLDivElement>(null);
   const [paths, setPaths] = useState<ReadonlyArray<{ readonly key: string; readonly n: number; readonly d: string; readonly at: { readonly x: number; readonly y: number } }>>([]);
   const [size, setSize] = useState({ w: 0, h: 0 });
   const rows = stepRows(graph);
-  const agent = new Set(graph.steps.filter((s) => s.agent).map((s) => s.name));
+  const declared = new Map(graph.steps.map((s) => [s.name, s]));
   useLayoutEffect(() => {
     const el = box.current;
     if (el === null) return;
@@ -76,12 +76,20 @@ export function StepGraph({ graph }: { readonly graph: WorkflowGraph }) {
         </svg>
         {rows.map((row) => (
           <div key={row.join('|')} className="wp-steps-row">
-            {row.map((name) => (
-              <span key={name} data-step={name} className={name === RUN_STARTS || name === RUN_ENDS || name === A_STEP_FAILS ? 'wp-step wp-step-end' : 'wp-step'}
-                title={graph.steps.find((s) => s.name === name)?.description ?? name}>
-                {name}{agent.has(name) ? <em> · agent</em> : null}
-              </span>
-            ))}
+            {row.map((name) => {
+              const step = declared.get(name);
+              const className = name === RUN_STARTS || name === RUN_ENDS || name === A_STEP_FAILS ? 'wp-step wp-step-end' : 'wp-step';
+              const title = step?.description ?? name;
+              // A sub-workflow step opens its workflow's own level, as its row in the list of steps does.
+              if (step !== undefined && step.workflow !== null && hrefOfWorkflow !== undefined) {
+                return <a key={name} data-step={name} className={`${className} wp-step-link`} href={hrefOfWorkflow(step.workflow)} title={title}>{name}<em> · sub-workflow, open ›</em></a>;
+              }
+              return (
+                <span key={name} data-step={name} className={className} title={title}>
+                  {name}{step === undefined || step.runs === null || step.runs === 'deterministic' ? null : <em> · {step.runs}</em>}
+                </span>
+              );
+            })}
           </div>
         ))}
       </div>

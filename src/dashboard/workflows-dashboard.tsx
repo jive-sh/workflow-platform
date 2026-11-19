@@ -20,6 +20,7 @@ import { QueueBar } from './queue-bar';
 import { QueueChart } from './queue-chart';
 import { Breadcrumb, StepList } from './workflow-drilldown';
 import { StepGraph } from './step-graph';
+import { WorkflowDag } from './workflow-dag';
 import { AgentUsageLine } from './agent-usage-line';
 import type { AgentUsage } from './agent-usage';
 import { MachineControls } from './machine-controls';
@@ -109,12 +110,12 @@ export const usePolledJson = <A,>(url: string, everyMs: number): { readonly data
   return { data, error };
 };
 
-const costCells = (c: StepCost | null, agent: boolean): ReactNode => (
+const costCells = (c: StepCost | null, agentic: boolean): ReactNode => (
   <>
     <td className="wp-r">{c === null ? '' : c.calls.toLocaleString('en-US')}</td>
     <td className={c !== null && c.failed > 0 ? 'wp-r wp-bad' : 'wp-r'}>{c === null || c.failed === 0 ? '' : c.failed.toLocaleString('en-US')}</td>
     <td className="wp-r">{c === null ? '' : duration(c.seconds)}</td>
-    <td className="wp-r">{c === null || !agent ? '' : `${compact(c.inputTokens)} / ${compact(c.outputTokens)}`}</td>
+    <td className="wp-r">{c === null || !agentic ? '' : `${compact(c.inputTokens)} / ${compact(c.outputTokens)}`}</td>
     <td className="wp-r">{c === null ? '' : duration(c.cpuSeconds)}</td>
     <td className="wp-r">{c === null || c.items === 0 ? '' : c.items.toLocaleString('en-US')}</td>
   </>
@@ -136,7 +137,7 @@ function StepsTable({ workflow, usesAgents, runs, now }: { readonly workflow: Wo
     <div className="wp-tablewrap"><table className="wp-table">
       <thead>
         <tr>
-          <th>step</th><th title="Uses an agent">agent</th><th>runs now</th>
+          <th>step</th><th title="Deterministic: code only. Agentic: an agent does it. Classification: a separate classifier model decides.">how it runs</th><th>runs now</th>
           <th className="wp-r">calls</th><th className="wp-r">failed</th><th className="wp-r">time</th>
           <th className="wp-r" title="Input tokens, fresh and cached / output tokens">tokens in / out</th>
           <th className="wp-r" title="Its own and its processes' CPU">CPU</th><th className="wp-r">items</th>
@@ -150,9 +151,9 @@ function StepsTable({ workflow, usesAgents, runs, now }: { readonly workflow: Wo
             <Fragment key={s.name}>
               <tr>
                 <td title={s.description} className={s.declared ? '' : 'wp-bad'}>{s.name}{s.declared ? '' : ' (not declared)'}</td>
-                <td>{s.agent ? '✓' : ''}</td>
+                <td>{s.runs ?? ''}</td>
                 <td className="wp-mut">{nowCell(at, now)}</td>
-                {costCells(s.cost, s.agent)}
+                {costCells(s.cost, s.runs === 'agentic')}
                 <td className="wp-mut" title={s.endings.map((e) => `${e.records} ${e.outcome}: ${e.reason}`).join('\n')}>{s.endings.length === 0 ? '' : `${s.endings[0]!.reason} (${s.endings[0]!.records})`}</td>
               </tr>
               {at?.waitingOn === null || at?.waitingOn === undefined ? null : (
@@ -284,7 +285,7 @@ const FIGURES_EVERY_MS = 15_000;
  * An open workflow: what it gave and cost, its steps, its step graph and where its runs stopped, read from its own records
  * while it is open. The figures of the workflow opened before it are never shown under this one's name.
  */
-function WorkflowDetail({ workflow, runs, now, figuresUrl }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number; readonly figuresUrl: (workflow: string) => string }) {
+function WorkflowDetail({ workflow, runs, now, figuresUrl, hrefOfWorkflow }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number; readonly figuresUrl: (workflow: string) => string; readonly hrefOfWorkflow: (workflow: string) => string }) {
   const read = usePolledJson<WorkflowFigures>(figuresUrl(workflow.name), FIGURES_EVERY_MS);
   const figures = read.data !== null && read.data.workflow === workflow.name ? read.data : null;
   return (
@@ -307,7 +308,7 @@ function WorkflowDetail({ workflow, runs, now, figuresUrl }: { readonly workflow
           <p className="wp-line">{runCostLine(figures)}</p>
           <StepsTable workflow={figures} usesAgents={workflow.usesAgents} runs={runs} now={now} />
           <h4 className="wp-h4">Step graph</h4>
-          <div className="wp-tablewrap"><StepGraph graph={figures.graph} /></div>
+          <div className="wp-tablewrap"><StepGraph graph={figures.graph} hrefOfWorkflow={hrefOfWorkflow} /></div>
           <h4 className="wp-h4">Where runs stopped</h4>
           <FunnelTable funnel={figures.funnel} />
         </>
@@ -344,12 +345,20 @@ function DrillLevelView({ data, path, hrefOf, now, figuresUrl, sourceHref, phase
       {/* Its tasks over time: at the top a row for each step that has tasks; below it, the workflow opened and each such step of its own. */}
       <QueueChart view={data.view} level={path.join("/")} rowWord={w === null ? "step" : "workflow"}
         workflows={[...(w === null ? [] : [w]), ...level.steps.flatMap((s) => { const sub = s.workflow === null ? undefined : workflowOf(s.workflow); return sub === undefined || sub.name === w?.name ? [] : [sub]; })]} />
+      {/* At the top, the map of its steps: each workflow a box whose name opens it, with the arrows work takes between them. */}
+      {w !== null ? null : (
+        <>
+          <h3 className="wp-h3">Map</h3>
+          <WorkflowDag view={data.view} phaseLabel={phaseLabel} hrefOfWorkflow={(name) => hrefOf([name])}
+            nodeStatus={(node) => <WorkflowStatus workflow={node} runs={runsOf(node.name)} limits={node.limits} setLimit={setLimit} />} />
+        </>
+      )}
       <h3 className="wp-h3">Steps</h3>
       <StepList
         steps={level.steps} path={level.crumbs[level.crumbs.length - 1]!.path} hrefOf={hrefOf} workflowOf={workflowOf} runsOf={runsOf} runs={runs}
         {...(w === null ? { groupKey: (s: StepSummary) => stageOf(s.workflow), groupOf: (s: StepSummary) => { const stage = stageOf(s.workflow); return stage === null ? null : phaseLabel(stage); } } : {})}
       />
-      {w === null ? null : <WorkflowDetail workflow={w} runs={runs} now={now} figuresUrl={figuresUrl} />}
+      {w === null ? null : <WorkflowDetail workflow={w} runs={runs} now={now} figuresUrl={figuresUrl} hrefOfWorkflow={(name) => hrefOf([...level.crumbs[level.crumbs.length - 1]!.path, name])} />}
     </section>
   );
 }

@@ -6,7 +6,7 @@
 .wp-page {
   --wp-fg: var(--fg, #e9edf5); --wp-bg: var(--bg, #0f1218); --wp-node: var(--panel, #151a23);
   --wp-dim: color-mix(in srgb, var(--wp-fg) 74%, var(--wp-bg)); --wp-line: color-mix(in srgb, var(--wp-fg) 18%, var(--wp-bg));
-  --wp-edge: color-mix(in srgb, var(--wp-fg) 78%, var(--wp-bg)); --wp-node-line: color-mix(in srgb, var(--wp-fg) 40%, var(--wp-bg));
+  --wp-band: color-mix(in srgb, var(--wp-fg) 5%, var(--wp-bg)); --wp-edge: color-mix(in srgb, var(--wp-fg) 78%, var(--wp-bg)); --wp-node-line: color-mix(in srgb, var(--wp-fg) 40%, var(--wp-bg));
   --wp-warn: var(--warn, #e2574c); --wp-ok: var(--ok, #49c57f);
 }
 .wp-line { margin: 6px 0; }
@@ -115,3 +115,15 @@ a.wp-drill-name { text-decoration: underline; padding: 4px 0; }
 /* Every button is large enough for a finger where a finger presses it: Alex reads the page on a phone. */
 .wp-limit button { min-width: 30px; min-height: 30px; }
 @media (max-width: 620px), (pointer: coarse) { .wp-page button { min-width: 44px; min-height: 44px; } }
+
+/* The map: laid out by ELK, its boxes placed where it says, scrolled sideways inside its own box where it is wider than the page. */
+.wp-dag-wrap { margin: 6px 0 14px; }
+.wp-dag-scroll { overflow-x: auto; overflow-y: hidden; max-width: 100%; border: 1px solid var(--wp-line); border-radius: 6px; }
+.wp-dag { position: relative; min-height: 40px; }
+.wp-band-name { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--wp-fg); line-height: 1.35; }
+.wp-dag-edges { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 0; }
+.wp-node { position: relative; z-index: 1; background: var(--wp-node); border: 1px solid var(--wp-node-line); border-radius: 6px; padding: 7px 9px; width: 250px; font-size: 12px; color: var(--wp-fg); }
+.wp-node-name { display: inline-block; color: var(--wp-fg); font-size: 13px; font-weight: 600; text-decoration: underline; padding: 6px 0; }
+/* A sub-workflow step in a step graph is a link to its workflow's own level, said in words and underlined. */
+a.wp-step-link { text-decoration: underline; cursor: pointer; }
+@media (max-width: 620px), (pointer: coarse) { .wp-node-name, a.wp-step-link { min-height: 44px; display: inline-flex; align-items: center; } }

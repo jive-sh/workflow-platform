@@ -11,7 +11,7 @@ import {
   stepErrorKept, type FunnelStepRecord, type ItemCost, type ItemHistoryRow, type LastStepNow, type NewestStepRecord, type RunCost, type RunOutcomeRow, type StepEdgeTaken,
   type StepFileCount, type StepRecords, type StepRunRow, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
 } from './step-records';
-import { LISTED_AGAIN, MOVED_TO_FRONT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, type Listed, type NewNote, type QueueCount, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
+import { LISTED_AGAIN, MOVED_TO_FRONT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, type Listed, type ListedWait, type NewNote, type QueueCount, type ReturnedBetween, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
 import type { InputRecords, InputRun } from './input-records';
 import { storeCall, storeCalls } from './storage-error';
 
@@ -779,6 +779,16 @@ export const sqliteStore = (options: {
           WHERE at >= ?1 OR at = (SELECT MAX(p.at) FROM queue_counts p WHERE p.workflow = q.workflow AND p.bucket = q.bucket AND p.at < ?1)
           ORDER BY at`,
       ).all(since) as ReadonlyArray<QueueCount>, [])),
+    returnedBetween: () => storeCall('tasks: returnedBetween', () =>
+      read((db) => db.query(
+        `SELECT n.by_workflow AS "from", t.workflow AS "to", COUNT(*) AS notes, MAX(n.at) AS last FROM task_notes n JOIN tasks t ON t.id = n.task
+          WHERE n.kind IN (${TRIES_START_AGAIN_KINDS.map((k) => `'${k}'`).join(', ')}) AND n.by_workflow IS NOT NULL AND n.by_workflow <> t.workflow GROUP BY 1, 2 ORDER BY 1, 2`,
+      ).all() as ReadonlyArray<ReturnedBetween>, [])),
+    listedWaits: () => storeCall('tasks: listedWaits', () =>
+      read((db) => db.query(
+        `SELECT workflow, json_extract(listed, '$.on') AS "on", json_extract(listed, '$.label') AS label, COUNT(*) AS tasks FROM tasks
+          WHERE listed IS NOT NULL AND json_extract(listed, '$.kind') = 'wait' GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`,
+      ).all() as ReadonlyArray<ListedWait>, [])),
     writable: () => options.file() !== null,
   };
 

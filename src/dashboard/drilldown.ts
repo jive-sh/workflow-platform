@@ -39,6 +39,5 @@ export const drillLevel = (view: Pick<WorkflowsView, 'top' | 'groups'>, path: Re
   return level;
 };
 
-/** A step's kind and whether it uses an agent, in the words its row shows. */
-export const kindWords = (step: Pick<StepSummary, 'kind' | 'usesAgent'>): string =>
-  step.kind === 'agent' ? 'agent' : `${step.kind} · ${step.usesAgent ? 'uses an agent' : 'no AI'}`;
+/** What a step is and how it runs, in the words its row shows: a sub-workflow step says only that, its own steps say how they run. */
+export const kindWords = (step: Pick<StepSummary, 'kind' | 'runs'>): string => (step.runs === null ? step.kind : `${step.kind} · ${step.runs}`);

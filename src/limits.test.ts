@@ -25,7 +25,7 @@ test.each([
 });
 
 test('the trigger tops each budgeted workflow up to its run limit', () => {
-  const agentStep = () => [{ name: 'Write', agent: true, description: '', source: { path: 'x.ts', anchor: '' } }];
+  const agentStep = () => [{ name: 'Write', runs: 'agentic' as const, description: '', source: { path: 'x.ts', anchor: '' } }];
   const declared = [
     { name: 'A', pending: () => undefined as never, steps: agentStep },
     { name: 'B', pending: () => undefined as never, steps: agentStep },
@@ -75,8 +75,8 @@ const NAME = 'Limits test';
 const agentBegun: string[] = [];
 const ended: string[] = [];
 const release = Effect.runSync(Deferred.make<void>());
-const CODE = defineStep({ name: 'Code', agent: false, shared: true, description: 'Code before the agent.', at: import.meta.path, success: Schema.Number });
-const AGENT = defineStep({ name: 'Agent', agent: true, shared: true, description: 'An agent call.', at: import.meta.path, success: Schema.Number });
+const CODE = defineStep({ name: 'Code', runs: 'deterministic', shared: true, description: 'Code before the agent.', at: import.meta.path, success: Schema.Number });
+const AGENT = defineStep({ name: 'Agent', runs: 'agentic', shared: true, description: 'An agent call.', at: import.meta.path, success: Schema.Number });
 const Flow = defineWorkflow({
   phase: 'main', item: null, at: import.meta.path, description: 'Test.', steps: () => [CODE, AGENT],
   pending: () => Effect.succeed({ lines: [], waits: [] }),

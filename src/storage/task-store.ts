@@ -127,6 +127,25 @@ export interface QueueCount {
   readonly tasks: number;
 }
 
+/**
+ * Tasks of one workflow that a step of another returned to their queue (`tasks.ts` `requeue`, `reopen`): how many notes,
+ * the last when.
+ */
+export interface ReturnedBetween {
+  readonly from: string;
+  readonly to: string;
+  readonly notes: number;
+  readonly last: number;
+}
+
+/** A workflow's tasks its list last put on one wait, by what they wait on and the list's words for it. */
+export interface ListedWait {
+  readonly workflow: string;
+  readonly on: string;
+  readonly label: string;
+  readonly tasks: number;
+}
+
 /** What a reading of a workflow's list changed. */
 export interface ListingRecorded {
   /** Whether it put any task in the queue: one new to the list, or one it lists again. */
@@ -184,6 +203,10 @@ export interface TaskStore {
   readonly recordQueueCounts: (r: { readonly at: number; readonly counts: ReadonlyArray<Omit<QueueCount, 'at'>> }) => Effect.Effect<void, StorageError>;
   /** Each count recorded since `since`, and for each queue and status the last recorded before it, oldest first. */
   readonly queueCountsSince: (since: number) => Effect.Effect<ReadonlyArray<QueueCount>, StorageError>;
+  /** Every workflow a step of which returned another's tasks to their queue, by the two. */
+  readonly returnedBetween: () => Effect.Effect<ReadonlyArray<ReturnedBetween>, StorageError>;
+  /** Every wait a workflow's list puts its tasks on now, with how many. */
+  readonly listedWaits: () => Effect.Effect<ReadonlyArray<ListedWait>, StorageError>;
   /** Whether the store can be written: false in a test that named no store. */
   readonly writable: () => boolean;
 }

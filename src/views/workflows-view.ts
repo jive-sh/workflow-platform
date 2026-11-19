@@ -11,7 +11,8 @@
  * Built from the declarations and the stores alone, so any project's workflows read the same; a project adds its own
  * panels beside it. Where its runs are now (`runs-now.ts`) is read at each request too.
  */
-import { stepKindOf, stepUsesAnAgent, type SourceRef, type StepDeclaration, type StepKind, type WorkflowDeclaration } from '../steps';
+import { stepKindOf, stepUsesAnAgent, type SourceRef, type StepDeclaration, type StepKind, type StepRuns, type WorkflowDeclaration } from '../steps';
+import { pipelinePlaces, workflowFlows, type PipelinePlace, type WorkflowFlow } from './workflow-flows';
 
 /** A definition's link: its file and text, and the line that text is on now; none when the text is no longer in the file. */
 export interface SourceLink extends SourceRef {
@@ -57,7 +58,8 @@ export interface StepCost {
 
 export interface StepView {
   readonly name: string;
-  readonly agent: boolean;
+  /** How it runs (`StepRuns`); none for a sub-workflow step, and for one no longer declared that no agent ran. */
+  readonly runs: StepRuns | null;
   readonly description: string;
   readonly source: SourceLink;
   /** Whether its declaration lists it; a step only the records name is no longer declared. */
@@ -150,8 +152,8 @@ export const yieldOf = (r: { readonly runs: number; readonly finished: number; r
 export interface StepSummary {
   readonly name: string;
   readonly kind: StepKind;
-  /** Whether it uses an agent: an agent step, or a sub-workflow with one anywhere under it. */
-  readonly usesAgent: boolean;
+  /** How it runs; none for a sub-workflow step, whose own steps say theirs. */
+  readonly runs: StepRuns | null;
   readonly description: string;
   /** For a sub-workflow: the workflow it runs, by name; none for any other kind. */
   readonly workflow: string | null;
@@ -187,6 +189,8 @@ export interface WorkflowView {
   readonly limits: { readonly agents: number | null; readonly runs: number | null; readonly runsSet: boolean } | null;
   /** Its tasks by status, as last counted (`queue-counts.ts`); none for a workflow with no item. */
   readonly queue: Readonly<Record<TaskStatus, number>> | null;
+  /** Its place among the project's workflows: what the map lays it out by (`workflow-flows.ts`). */
+  readonly place: PipelinePlace;
   /** What starts its runs. */
   readonly startsOn: StartsOn;
 }
@@ -199,6 +203,8 @@ export interface WorkflowsView {
   readonly groups: ReadonlyArray<{ readonly phase: string; readonly workflows: ReadonlyArray<WorkflowView> }>;
   /** Each queue's counts by status over the last `QUEUE_HISTORY_DAYS` (`historyByStatus`), a row where one changed, oldest first. */
   readonly queueHistory: ReadonlyArray<QueueCount>;
+  /** Where work goes between the top workflow's steps: the map's arrows (`workflow-flows.ts`). */
+  readonly flows: ReadonlyArray<WorkflowFlow>;
 }
 
 /** One workflow's figures over a window, read from its own records when it is opened. */
@@ -243,7 +249,7 @@ export const costOf = (rows: ReadonlyArray<StepRunRow>): StepCost | null =>
     items: new Set(rows.flatMap((r) => (r.subject === null ? [] : [r.subject.toLowerCase()]))).size,
   };
 
-type Declared = Pick<WorkflowDeclaration<string, unknown>, 'name' | 'phase' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'pending' | 'items' | 'inputs'> & {
+type Declared = Pick<WorkflowDeclaration<string, unknown>, 'name' | 'phase' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'items' | 'inputs'> & {
   readonly steps: () => ReadonlyArray<StepDeclaration>;
 };
 
@@ -310,24 +316,29 @@ export const buildWorkflowsView = (input: {
   readonly phases: ReadonlyArray<string>;
   readonly now: number;
   /** The queues' history, from the task store. */
-  readonly taskStore: Pick<TaskStore, 'queueCountsSince'>;
+  readonly taskStore: Pick<TaskStore, 'queueCountsSince' | 'returnedBetween' | 'listedWaits'>;
   /** The line a definition's text is on now. */
   readonly locate: (source: SourceRef) => number | null;
   readonly limitsOf: (workflow: string) => WorkflowView['limits'];
   /** The project's top workflow, in its own words, until it declares one. */
   readonly top: { readonly name: string; readonly description: string };
 }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
-  const stepSummary = (s: StepDeclaration): StepSummary => ({ name: s.name, kind: stepKindOf(s), usesAgent: stepUsesAnAgent(s), description: s.description, workflow: s.workflow ?? null });
+  const stepSummary = (s: StepDeclaration): StepSummary => ({ name: s.name, kind: stepKindOf(s), runs: s.runs, description: s.description, workflow: s.workflow ?? null });
   // Until the project declares its top workflow, its steps are every workflow no other workflow uses as a step.
   const usedAsAStep = new Set(input.declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined ? [] : [s.workflow]))));
   const phases = [...input.phases, ...[...new Set(input.declared.map((d) => d.phase))].filter((p) => !input.phases.includes(p))];
   const queueHistory = historyByStatus(yield* input.taskStore.queueCountsSince(input.now - QUEUE_HISTORY_DAYS * 86_400));
   const queues = queuesNow(queueHistory);
+  // The map is of the top workflow's steps: a workflow used as a step of another is drawn inside that one, not here.
+  const onTheMap = input.declared.filter((d) => !usedAsAStep.has(d.name));
+  const flows = workflowFlows({ declared: onTheMap, returned: yield* input.taskStore.returnedBetween(), waits: yield* input.taskStore.listedWaits() });
+  const places = new Map(pipelinePlaces({ workflows: input.declared.map((d) => ({ name: d.name, stage: d.phase })), stages: phases, flows }).map((p) => [p.workflow, p]));
   const workflowView = (d: Declared): WorkflowView => ({
     name: d.name, steps: d.steps().map(stepSummary),
     phase: d.phase, description: d.description, source: { ...d.source, line: input.locate(d.source) }, item: d.item, finishedWord: d.finishedWord,
     usesAgents: d.steps().some(stepUsesAnAgent),
     limits: input.limitsOf(d.name),
+    place: places.get(d.name)!,
     queue: d.item === null ? null : queues.get(d.name) ?? noTasks(),
     startsOn: d.pending !== undefined || d.items !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
   });
@@ -336,10 +347,11 @@ export const buildWorkflowsView = (input: {
     at: input.now,
     top: {
       ...input.top,
-      steps: inPageOrder.filter((d) => !usedAsAStep.has(d.name)).map((d): StepSummary => ({ name: d.name, kind: 'sub-workflow', usesAgent: d.steps().some(stepUsesAnAgent), description: d.description, workflow: d.name })),
+      steps: inPageOrder.filter((d) => !usedAsAStep.has(d.name)).map((d): StepSummary => ({ name: d.name, kind: 'sub-workflow', runs: null, description: d.description, workflow: d.name })),
     },
     groups: phases.map((phase) => ({ phase, workflows: input.declared.filter((d) => d.phase === phase).map(workflowView) })).filter((g) => g.workflows.length > 0),
     queueHistory,
+    flows,
   };
 });
 
@@ -377,8 +389,8 @@ export const buildWorkflowFigures = (input: {
   const declaredSteps = d.steps();
   const onlyInRecords = [...new Set(own.map((r) => r.step))].filter((s) => !declaredSteps.some((x) => x.name === s));
   const steps: ReadonlyArray<StepView> = [
-    ...declaredSteps.map((s) => ({ name: s.name, agent: s.agent, description: s.description, source: link(s.source), declared: true, cost: costOf(own.filter((r) => r.step === s.name)), endings: endingsOf(funnelRecords.records.filter((r) => r.step === s.name)) })),
-    ...onlyInRecords.map((name) => ({ name, agent: own.some((r) => r.step === name && r.agent === 1), description: 'no longer declared', source: link(d.source), declared: false, cost: costOf(own.filter((r) => r.step === name)), endings: endingsOf(funnelRecords.records.filter((r) => r.step === name)) })),
+    ...declaredSteps.map((s) => ({ name: s.name, runs: s.runs, description: s.description, source: link(s.source), declared: true, cost: costOf(own.filter((r) => r.step === s.name)), endings: endingsOf(funnelRecords.records.filter((r) => r.step === s.name)) })),
+    ...onlyInRecords.map((name) => ({ name, runs: own.some((r) => r.step === name && r.agent === 1) ? 'agentic' as const : null, description: 'no longer declared', source: link(d.source), declared: false, cost: costOf(own.filter((r) => r.step === name)), endings: endingsOf(funnelRecords.records.filter((r) => r.step === name)) })),
   ];
   const funnel = stepFunnel({ declaration: d, records: funnelRecords.records, outcomes: funnelRecords.outcomes, unfinished: going, hours: input.hours, since, now: input.now });
   const funnelBefore = stepFunnel({ declaration: d, records: funnelBoth.records, outcomes: funnelBoth.outcomes, unfinished: going, hours: input.hours, since: before, now: since });

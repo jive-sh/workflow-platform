@@ -5,7 +5,7 @@
  */
 import type { LastStepNow, StepEdgeTaken } from '../storage/step-records';
 import { A_STEP_FAILS, isRetry, RUN_ENDS, RUN_STARTS, type StepEdge } from '../graph';
-import type { StepDeclaration } from '../steps';
+import type { StepDeclaration, StepRuns } from '../steps';
 
 /** A step-to-step edge of a workflow's graph, and how many runs took it in the window. */
 export interface GraphEdge {
@@ -20,7 +20,7 @@ export interface WorkflowGraph {
   readonly workflow: string;
   /** False until the workflow declares its graph: then `edges` is empty and a page says so. */
   readonly declared: boolean;
-  readonly steps: ReadonlyArray<{ readonly name: string; readonly agent: boolean; readonly description: string }>;
+  readonly steps: ReadonlyArray<{ readonly name: string; readonly runs: StepRuns | null; readonly description: string; readonly workflow: string | null }>;
   readonly edges: ReadonlyArray<GraphEdge>;
   readonly undeclared: ReadonlyArray<{ readonly from: string; readonly to: string; readonly runs: number }>;
 }
@@ -28,7 +28,7 @@ export interface WorkflowGraph {
 /** What of a declaration the graph reads. */
 interface Declared {
   readonly name: string;
-  readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'agent' | 'description'>>;
+  readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'runs' | 'description' | 'workflow'>>;
   readonly graph?: (() => ReadonlyArray<StepEdge>) | undefined;
 }
 
@@ -61,7 +61,7 @@ export const workflowGraphs = (input: {
     return {
       workflow: d.name,
       declared: d.graph !== undefined,
-      steps: d.steps().map((s) => ({ name: s.name, agent: s.agent, description: s.description })),
+      steps: d.steps().map((s) => ({ name: s.name, runs: s.runs, description: s.description, workflow: s.workflow ?? null })),
       edges: graph.map((e) => ({ ...e, runs: runs.get(`${e.from}\u0000${e.to}`) ?? 0 })),
       undeclared: [...undeclared.values()].sort((a, b) => b.runs - a.runs),
     };

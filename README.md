@@ -85,7 +85,7 @@ const platform = createWorkflowPlatform<'main', never>({
 });
 const { defineStep, defineWorkflow } = platform.steps;
 
-const COUNT = defineStep({ name: 'Count', agent: false, shared: true, description: 'Counts the files.', at: import.meta.path, success: Schema.Number });
+const COUNT = defineStep({ name: 'Count', runs: 'deterministic', shared: true, description: 'Counts the files.', at: import.meta.path, success: Schema.Number });
 
 export const CountFiles = defineWorkflow({
   phase: 'main', item: null, description: 'Counts the files.', at: import.meta.path, steps: () => [COUNT],
@@ -189,7 +189,9 @@ and a breadcrumb says where it is. The host routes each level's address back as 
   runs now and its two limits with − and +;
 - its tasks over time, each line one status as a percent of the workflow's tasks, chosen in a table with a row per
   workflow and a column per status (`src/dashboard/queue-chart.tsx`);
-- its own steps, each with its kind in words and whether it uses an agent (`src/dashboard/workflow-drilldown.tsx`);
+- its own steps, each with what it is (step, check, sub-workflow) and how it runs (deterministic, agentic, classification) in
+  words (`src/dashboard/workflow-drilldown.tsx`), and at the top the map of its steps: each workflow a box whose name opens
+  it, with the arrows work takes between them (`src/dashboard/workflow-dag.tsx`, `src/views/workflow-flows.ts`);
 - while it is open: why its blocked tasks are blocked, what each step cost, its step graph and where its runs stopped.
 
 At the top it also draws what the project gives of its machine and its agents' account, each only where given: the CPU
@@ -209,8 +211,8 @@ the package's build (`jive-abstract-library`, compiling `src/**/*.ts` with no JS
 release exports the main entry only, so a host names the dashboard's two files by path: alias
 `@jive-sh/workflow-platform/dashboard` to `node_modules/@jive-sh/workflow-platform/src/dashboard/index.tsx` and
 `@jive-sh/workflow-platform/dashboard/dashboard.css` to `.../src/dashboard/dashboard.css`, in the bundler and in
-`tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` to the
-app's copy (`aoe2-in-browser/decomp-dashboard/next.config.ts` does this).
+`tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` and `elkjs/lib/elk.bundled.js` to the
+app's copies (`aoe2-in-browser/decomp-dashboard/next.config.ts` does this).
 
 ## Moving from six buckets to four statuses (0.x, 2026-11-19)
 
@@ -238,8 +240,8 @@ The dashboard changed with it. `WorkflowsDashboard` now takes two more props, bo
 steps opened below the top workflow, and `hrefOf`, each level's address, which the host page routes back as `path`.
 `platform.view` takes `top`, the project's top workflow in its own words. Each workflow's view shows its own steps with
 their kinds, its tasks as `queued + in progress + blocked + done = total`, and its blocked tasks counted by reason.
-The map of workflows is gone, with what fed it: `fedBy` on a workflow, the `panels` and `phaseSummary` props, the
-store's `newInputFlows` and `listedWaits`, and the host's alias for `elkjs`. `sourceHref` is optional now.
+The top level draws the map of workflows again (`src/dashboard/workflow-dag.tsx`): a box a workflow, its name a link to its own level, with the arrows work takes between them, from `fedBy` on a workflow and the store's `returnedBetween` and `listedWaits` (`views/workflow-flows.ts`). A host keeps its alias for `elkjs/lib/elk.bundled.js`, which lays the map out.
+A step declares how it runs, `runs: 'deterministic' | 'agentic' | 'classification'`, where it declared `agent: true` or `false`; its kind is what it is: step, check or sub-workflow. The `panels` and `phaseSummary` props are gone, and `sourceHref` is optional now.
 
 Two projects run on the platform: the aoe2-in-browser decompilation service, by path from a checkout beside it, and
 skill-sync's daemon, on the published release. A release with these changes is a breaking one for the second.

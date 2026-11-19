@@ -38,7 +38,7 @@ const { defineStep, defineWorkflow } = platform.steps;
 // A workflow a timer starts: no agent step, no list of work.
 const NAME = 'Timer test';
 const ran: string[] = [];
-const TICK = defineStep({ name: 'Tick', agent: false, shared: true, description: 'One turn.', at: import.meta.path, success: Schema.Number });
+const TICK = defineStep({ name: 'Tick', runs: 'deterministic', shared: true, description: 'One turn.', at: import.meta.path, success: Schema.Number });
 const Timer = defineWorkflow({
   phase: 'upkeep', item: null, at: import.meta.path, description: 'Test.', steps: () => [TICK],
   graph: () => [{ from: RUN_STARTS, to: TICK.name, when: 'each run' }, { from: TICK.name, to: RUN_ENDS, when: 'always' }],
@@ -93,9 +93,9 @@ const LOOP = 'Loop test';
 const queue = ['x', 'y', 'z'];
 const worked: string[] = [];
 const recorded: string[] = [];
-const PICK = defineStep({ name: 'Pick', agent: false, description: 'The next item.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null });
-const WORK = defineStep({ name: 'Work', agent: false, shared: true, description: 'Works on it.', at: import.meta.path, success: Schema.String });
-const RECORD = defineStep({ name: 'Record', agent: false, shared: true, description: 'Records it.', at: import.meta.path, success: Schema.String });
+const PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: 'The next item.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null });
+const WORK = defineStep({ name: 'Work', runs: 'deterministic', shared: true, description: 'Works on it.', at: import.meta.path, success: Schema.String });
+const RECORD = defineStep({ name: 'Record', runs: 'deterministic', shared: true, description: 'Records it.', at: import.meta.path, success: Schema.String });
 const Loop = defineWorkflow({
   phase: 'upkeep', item: null, at: import.meta.path, description: 'Test.', steps: () => [PICK, WORK, RECORD],
   graph: () => [
@@ -130,9 +130,9 @@ test('a run limit set to 0 ends a run already going at its next Pick: the item i
 const KEPT = 'Kept test';
 const keptQueue = ['x', 'y'];
 const kept = { picked: [] as string[], checked: [] as string[], written: [] as string[] };
-const KEPT_PICK = defineStep({ name: 'Pick', agent: false, description: 'The next item.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null });
-const KEPT_CHECK = defineStep({ name: 'Check', agent: false, shared: true, description: 'Checks it with no agent.', at: import.meta.path, success: Schema.String });
-const KEPT_WRITE = defineStep({ name: 'Write', agent: true, shared: true, description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+const KEPT_PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: 'The next item.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null });
+const KEPT_CHECK = defineStep({ name: 'Check', runs: 'deterministic', shared: true, description: 'Checks it with no agent.', at: import.meta.path, success: Schema.String });
+const KEPT_WRITE = defineStep({ name: 'Write', runs: 'agentic', shared: true, description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
 const Kept = defineWorkflow({
   phase: 'upkeep', item: null, at: import.meta.path, description: 'Test.', steps: () => [KEPT_PICK, KEPT_CHECK, KEPT_WRITE],
   pending: () => Effect.succeed({ lines: [{ label: 'to do', items: keptQueue }], waits: [] }),

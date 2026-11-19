@@ -331,3 +331,19 @@ describe('why blocked tasks are blocked', () => {
     ]);
   });
 });
+
+describe("the arrows of a project's map are read from its tasks", () => {
+  it('counts the tasks a step of another workflow returned to their queue, and never a return by the workflow itself', async () => {
+    await p.listed(lines('a', 'b'));
+    await run(p.tasks.requeue({ task: task('a'), by: BY, why: 'its check failed' }));
+    await run(p.tasks.requeue({ task: task('b'), by: BY, why: 'its check failed' }));
+    await run(p.tasks.requeue({ task: task('b'), by: { workflow: WORKFLOW, run: 'r9', step: 'Keep' }, why: 'its own step returned it' }));
+    const returned = await run(p.store.tasks.returnedBetween());
+    expect(returned.map((r) => ({ from: r.from, to: r.to, notes: r.notes }))).toEqual([{ from: 'Check', to: WORKFLOW, notes: 2 }]);
+  });
+
+  it("counts the tasks a list holds on a wait, by what they wait on and the list's words", async () => {
+    await p.listed({ lines: [{ label: 'to make', items: ['a'] }], waits: [{ on: 'Check', label: 'waits for its check', items: ['b', 'c'] }] });
+    expect(await run(p.store.tasks.listedWaits())).toEqual([{ workflow: WORKFLOW, on: 'Check', label: 'waits for its check', tasks: 2 }]);
+  });
+});

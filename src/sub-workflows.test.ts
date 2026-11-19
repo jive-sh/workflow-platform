@@ -36,7 +36,7 @@ const { defineStep, defineSubWorkflow, defineWorkflow } = platform.steps;
 // The workflow used as a step: one agent step, which waits to be let go so a test sees it at work.
 const drafting: string[] = [];
 const letGo = Effect.runSync(Deferred.make<void>());
-const DRAFT = defineStep({ name: 'Draft', agent: true, description: 'An agent drafts.', at: import.meta.path, success: Schema.Number });
+const DRAFT = defineStep({ name: 'Draft', runs: 'agentic', description: 'An agent drafts.', at: import.meta.path, success: Schema.Number });
 const Write = defineWorkflow({
   phase: 'main', item: null, at: import.meta.path, description: 'Writes a draft.', steps: () => [DRAFT],
   graph: () => [{ from: RUN_STARTS, to: DRAFT.name, when: 'each run' }, { from: DRAFT.name, to: RUN_ENDS, when: 'always' }],
@@ -48,9 +48,9 @@ const writeLive = Write.toLayer(({ parent }) => DRAFT.run(Effect.gen(function* (
 })));
 
 // The workflow above: it names its item, then runs Write as a step.
-const START = defineStep({ name: 'Start', agent: false, description: 'Names the item.', at: import.meta.path, success: Schema.String, subject: (item) => item });
+const START = defineStep({ name: 'Start', runs: 'deterministic', description: 'Names the item.', at: import.meta.path, success: Schema.String, subject: (item) => item });
 const WRITE = defineSubWorkflow({ workflow: Write, at: import.meta.path, success: Schema.Number });
-const CHECK = defineStep({ name: 'Final check', agent: false, kind: 'check', description: 'Decides whether the draft passes.', at: import.meta.path, success: Schema.Boolean });
+const CHECK = defineStep({ name: 'Final check', runs: 'deterministic', kind: 'check', description: 'Decides whether the draft passes.', at: import.meta.path, success: Schema.Boolean });
 const MAKE = 'Make';
 const Make = defineWorkflow({
   phase: 'main', item: null, at: import.meta.path, description: 'Makes an item.', steps: () => [START, WRITE, CHECK],

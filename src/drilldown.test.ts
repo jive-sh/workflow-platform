@@ -2,19 +2,19 @@ import { describe, expect, it } from 'bun:test';
 import type { StepSummary, WorkflowView, WorkflowsView } from './views/workflows-view';
 import { drillLevel, kindWords } from './dashboard/drilldown';
 
-const step = (s: Partial<StepSummary> & Pick<StepSummary, 'name' | 'kind'>): StepSummary => ({ usesAgent: false, description: `${s.name} described`, workflow: null, ...s });
+const step = (s: Partial<StepSummary> & Pick<StepSummary, 'name' | 'kind'>): StepSummary => ({ runs: s.kind === 'sub-workflow' ? null : 'deterministic', description: `${s.name} described`, workflow: null, ...s });
 const workflow = (name: string, steps: ReadonlyArray<StepSummary>): WorkflowView => ({
   name, steps, phase: 'main', description: `${name} described`, source: { path: 'a.ts', anchor: name, line: 1 }, item: null, finishedWord: null, usesAgents: false,
-  limits: null, queue: null, startsOn: { kind: 'timer or request' },
+  limits: null, queue: null, place: { workflow: name, stage: 0, depth: 0 }, startsOn: { kind: 'timer or request' },
 });
 
 const view: Pick<WorkflowsView, 'top' | 'groups'> = {
-  top: { name: 'Whole project', description: 'Everything.', steps: [step({ name: 'Make', kind: 'sub-workflow', workflow: 'Make', usesAgent: true }), step({ name: 'Ship', kind: 'sub-workflow', workflow: 'Ship' })] },
+  top: { name: 'Whole project', description: 'Everything.', steps: [step({ name: 'Make', kind: 'sub-workflow', workflow: 'Make' }), step({ name: 'Ship', kind: 'sub-workflow', workflow: 'Ship' })] },
   groups: [{
     phase: 'main',
     workflows: [
-      workflow('Make', [step({ name: 'Pick', kind: 'step' }), step({ name: 'Write', kind: 'sub-workflow', workflow: 'Write', usesAgent: true }), step({ name: 'Final check', kind: 'check' })]),
-      workflow('Write', [step({ name: 'Draft', kind: 'agent', usesAgent: true })]),
+      workflow('Make', [step({ name: 'Pick', kind: 'step' }), step({ name: 'Write', kind: 'sub-workflow', workflow: 'Write' }), step({ name: 'Final check', kind: 'check' })]),
+      workflow('Write', [step({ name: 'Draft', kind: 'step', runs: 'agentic' })]),
       workflow('Ship', []),
     ],
   }],
@@ -44,13 +44,14 @@ describe('the drill-down level a path opens', () => {
   });
 });
 
-describe("a step's kind in words", () => {
+describe("what a step is and how it runs, in words", () => {
   it.each([
-    { name: 'a plain step', step: { kind: 'step', usesAgent: false } as const, words: 'step · no AI' },
-    { name: 'a check', step: { kind: 'check', usesAgent: false } as const, words: 'check · no AI' },
-    { name: 'an agent step', step: { kind: 'agent', usesAgent: true } as const, words: 'agent' },
-    { name: 'a sub-workflow with no agent under it', step: { kind: 'sub-workflow', usesAgent: false } as const, words: 'sub-workflow · no AI' },
-    { name: 'a sub-workflow with an agent under it', step: { kind: 'sub-workflow', usesAgent: true } as const, words: 'sub-workflow · uses an agent' },
+    { name: 'a step of code only', step: { kind: 'step', runs: 'deterministic' } as const, words: 'step · deterministic' },
+    { name: 'a check of code only', step: { kind: 'check', runs: 'deterministic' } as const, words: 'check · deterministic' },
+    { name: 'a check an agent makes', step: { kind: 'check', runs: 'agentic' } as const, words: 'check · agentic' },
+    { name: 'a step an agent does', step: { kind: 'step', runs: 'agentic' } as const, words: 'step · agentic' },
+    { name: 'a step a classifier model decides', step: { kind: 'step', runs: 'classification' } as const, words: 'step · classification' },
+    { name: 'a sub-workflow, whose own steps say how they run', step: { kind: 'sub-workflow', runs: null } as const, words: 'sub-workflow' },
   ])('says $words for $name', ({ step: s, words }) => {
     expect(kindWords(s)).toBe(words);
   });

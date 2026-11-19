@@ -50,6 +50,7 @@ export * from './views/runs-now';
 export * from './views/step-funnel';
 export * from './views/step-graph';
 export * from './views/workflows-view';
+export * from './views/workflow-flows';
 export type { NewNote, TaskStore, TextChange } from './storage/task-store';
 export type { AgentUsage, UsageLimit } from './dashboard/agent-usage';
 

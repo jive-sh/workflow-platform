@@ -27,7 +27,7 @@ const { defineStep, defineWorkflow, runIfInputsChanged } = platform.steps;
 
 let source = 'version 1';
 let worked = 0;
-const WORK = defineStep({ name: 'Work', agent: false, shared: true, description: 'Works.', at: import.meta.path, success: Schema.Number });
+const WORK = defineStep({ name: 'Work', runs: 'deterministic', shared: true, description: 'Works.', at: import.meta.path, success: Schema.Number });
 const Flow = defineWorkflow({
   phase: 'main', item: null, at: import.meta.path, description: 'Test.', steps: () => [WORK],
   graph: () => [{ from: RUN_STARTS, to: WORK.name, when: 'each run' }, { from: WORK.name, to: RUN_ENDS, when: 'always' }],

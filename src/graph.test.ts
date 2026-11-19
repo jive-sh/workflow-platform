@@ -22,8 +22,8 @@ const platform = createWorkflowPlatform<'main', never>({
 });
 const { defineStep, defineWorkflow } = platform.steps;
 
-const A = defineStep({ name: 'A', agent: false, shared: true, description: 'A.', at: import.meta.path, success: Schema.Number });
-const B = defineStep({ name: 'B', agent: false, shared: true, description: 'B.', at: import.meta.path, success: Schema.Number });
+const A = defineStep({ name: 'A', runs: 'deterministic', shared: true, description: 'A.', at: import.meta.path, success: Schema.Number });
+const B = defineStep({ name: 'B', runs: 'deterministic', shared: true, description: 'B.', at: import.meta.path, success: Schema.Number });
 
 const flow = (name: string, body: Effect.Effect<number, string, WorkflowEngine.WorkflowInstance | WorkflowEngine.WorkflowEngine>) => {
   const W = defineWorkflow({

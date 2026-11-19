@@ -44,7 +44,7 @@ export interface PhaseRunsNow<Phase extends string = string> {
   readonly workflows: ReadonlyArray<WorkflowRunsNow>;
 }
 
-type Declared<Phase extends string> = { readonly name: string; readonly phase: Phase; readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'agent'>> };
+type Declared<Phase extends string> = { readonly name: string; readonly phase: Phase; readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'runs'>> };
 
 const sum = <T>(xs: ReadonlyArray<T>, f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
 
@@ -53,7 +53,7 @@ const workflowRunsNow = <Phase extends string>(d: Declared<Phase>, runs: Readonl
     const r = newest.get(run);
     return r === undefined ? [] : [r];
   });
-  const declared = d.steps().map((s) => ({ name: s.name, agent: s.agent }));
+  const declared = d.steps().map((s) => ({ name: s.name, agent: s.runs === 'agentic' }));
   const undeclared = [...new Set(records.map((r) => r.step))].filter((name) => !declared.some((s) => s.name === name))
     .map((name) => ({ name, agent: records.some((r) => r.step === name && r.agent === 1) }));
   const steps = [...declared, ...undeclared].map((s): StepRunsNow => {

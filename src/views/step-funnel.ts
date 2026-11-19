@@ -62,7 +62,7 @@ export const FUNNEL_WINDOW_HOURS = [1, 24] as const;
 /** Reasons listed under the step most runs stopped at; the rest are counted together. */
 export const TOP_STOP_REASONS = 3;
 
-type Declared = { readonly item: string | null } & { readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'agent'>> };
+type Declared = { readonly item: string | null } & { readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'runs'>> };
 
 /** The commonest of a run's item outcomes, so a batch run gives one reason. */
 const commonest = (xs: ReadonlyArray<string>): string => {
@@ -123,7 +123,7 @@ export const stepFunnel = (input: {
     return { step: last.step, finished, reason: finished ? null : stopReason(last, theirs) };
   });
 
-  const declared = input.declaration.steps().map((s) => ({ name: s.name, agent: s.agent }));
+  const declared = input.declaration.steps().map((s) => ({ name: s.name, agent: s.runs === 'agentic' }));
   const undeclared = [...new Set(runs.flatMap(([, rs]) => rs.map((r) => r.step)))].filter((name) => !declared.some((s) => s.name === name))
     .map((name) => ({ name, agent: runs.some(([, rs]) => rs.some((r) => r.step === name && r.agent === 1)) }));
   const counted = [...declared, ...undeclared].map((s) => {

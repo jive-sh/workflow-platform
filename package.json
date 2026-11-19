@@ -1,7 +1,7 @@
 {
   "$schema": "./package.schema.json",
   "name": "@jive-sh/workflow-platform",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "MIT",
   "type": "module",
   "description": "Durable workflows on effect/workflow: steps, step records, task queues, waiting picks, budgets, the trigger that keeps runs going, and a dashboard of them.",
