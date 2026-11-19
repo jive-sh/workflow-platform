@@ -34,7 +34,9 @@ import { workflowGraphs, type WorkflowGraph } from './step-graph';
 export type StartsOn =
   | { readonly kind: 'queue' }
   | { readonly kind: 'inputs'; readonly says: string }
-  | { readonly kind: 'timer or request' };
+  | { readonly kind: 'timer or request' }
+  /** It runs only as a step of the workflows named (`defineSubWorkflow`). */
+  | { readonly kind: 'a step'; readonly of: ReadonlyArray<string> };
 
 /** How long the queues' history reaches back. */
 export const QUEUE_HISTORY_DAYS = 7;
@@ -337,10 +339,12 @@ export const buildWorkflowsView = (input: {
     name: d.name, steps: d.steps().map(stepSummary),
     phase: d.phase, description: d.description, source: { ...d.source, line: input.locate(d.source) }, item: d.item, finishedWord: d.finishedWord,
     usesAgents: d.steps().some(stepUsesAnAgent),
-    limits: input.limitsOf(d.name),
+    // A workflow used as a step has no limit of its own to show: its starts are its parent's steps (`defineSubWorkflow`).
+    limits: usedAsAStep.has(d.name) ? null : input.limitsOf(d.name),
     place: places.get(d.name)!,
     queue: d.item === null ? null : queues.get(d.name) ?? noTasks(),
-    startsOn: d.pending !== undefined || d.items !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
+    startsOn: usedAsAStep.has(d.name) ? { kind: 'a step', of: input.declared.filter((p) => p.steps().some((s) => s.workflow === d.name)).map((p) => p.name) }
+      : d.pending !== undefined || d.items !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
   });
   const inPageOrder = phases.flatMap((phase) => input.declared.filter((d) => d.phase === phase));
   return {

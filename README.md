@@ -241,7 +241,7 @@ steps opened below the top workflow, and `hrefOf`, each level's address, which t
 `platform.view` takes `top`, the project's top workflow in its own words. Each workflow's view shows its own steps with
 their kinds, its tasks as `queued + in progress + blocked + done = total`, and its blocked tasks counted by reason.
 The top level draws the map of workflows again (`src/dashboard/workflow-dag.tsx`): a box a workflow, its name a link to its own level, with the arrows work takes between them, from `fedBy` on a workflow and the store's `returnedBetween` and `listedWaits` (`views/workflow-flows.ts`). A host keeps its alias for `elkjs/lib/elk.bundled.js`, which lays the map out.
-A step declares how it runs, `runs: 'deterministic' | 'agentic' | 'classification'`, where it declared `agent: true` or `false`; its kind is what it is: step, check or sub-workflow. The `panels` and `phaseSummary` props are gone, and `sourceHref` is optional now.
+A step declares how it runs, `runs: 'deterministic' | 'agentic' | 'classification'`, where it declared `agent: true` or `false`; its kind is what it is: step, check or sub-workflow. The `panels` and `phaseSummary` props are gone, and `sourceHref` is optional now. A sub-workflow step starts its workflow with no run limit of that workflow's own asked, and its steps stand down by the budget of the run at the top: a limit belongs to the workflow whose runs it lets start.
 
 Two projects run on the platform: the aoe2-in-browser decompilation service, by path from a checkout beside it, and
 skill-sync's daemon, on the published release. A release with these changes is a breaking one for the second.

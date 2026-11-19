@@ -130,3 +130,11 @@ test("a sub-workflow step runs its workflow as a run of its own and waits for it
   const steps = records<{ run: string; step: string; outcome: string }>('SELECT run, step, outcome FROM step_runs WHERE workflow = ? ORDER BY id', MAKE);
   for (const id of [first.id, second.id]) expect(steps.filter((s) => s.run === id).map((s) => `${s.step}: ${s.outcome}`)).toEqual(['Start: success', 'Write: success', 'Final check: success']);
 }, 20_000);
+
+test("a sub-workflow step's start is the step's: no run limit of the sub-workflow's own stops it, and its steps stand down only with the run at the top", async () => {
+  // At a run limit of 0 no run of Write starts by itself; as a step of Make it runs all the same, its agent step included.
+  budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run('Write', 0, Date.now() / 1000);
+  const third = await start('c');
+  expect(await Effect.runPromise(Fiber.join(third.fiber))).toBe(8);
+  expect(drafting).toContain('c');
+}, 20_000);

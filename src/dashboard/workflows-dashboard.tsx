@@ -49,7 +49,8 @@ export type LimitName = 'runs' | 'agents';
 export type SetLimit = (r: { readonly workflow: string; readonly limit: LimitName; readonly value: number | null }) => Promise<void>;
 /** What starts a workflow's runs, in words. */
 const startsLine = (w: WorkflowView): string =>
-  w.startsOn.kind === 'queue' ? 'Runs on its queue.'
+  w.startsOn.kind === 'a step' ? `Runs as a step of ${w.startsOn.of.join(', ')}.`
+    : w.startsOn.kind === 'queue' ? 'Runs on its queue.'
     : w.startsOn.kind === 'inputs' ? `Runs when its inputs change: ${w.startsOn.says}.`
       : 'Runs on a timer or a request.';
 

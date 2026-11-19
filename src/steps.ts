@@ -419,6 +419,8 @@ export const makeSteps = <Phase extends string, R>(deps: {
    * against the agents' limit of the workflow at the top. Kept while the run goes: it never changes.
    */
   const TOPS = new Map<string, { readonly run: string; readonly workflow: string }>();
+  /** Each workflow's start with no run limit asked, by name: what a sub-workflow step starts it by (`defineSubWorkflow`). */
+  const STARTS_AS_A_STEP = new Map<string, (payload: unknown) => Effect.Effect<unknown, unknown, unknown>>();
   const topOf = (workflow: string, run: string): Effect.Effect<{ readonly run: string; readonly workflow: string }, StorageError> => {
     const known = TOPS.get(run);
     if (known !== undefined) return Effect.succeed(known);
@@ -625,16 +627,19 @@ export const makeSteps = <Phase extends string, R>(deps: {
    *
    * A step between those goes on, so what an agent step just made is still checked and recorded.
    */
-  const standDownIfSurplus = (step: { readonly agent: boolean; readonly picks: boolean }) => Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) => {
-    const declared = DECLARED.get(instance.workflow._tag);
-    const budgetKeepsIt = declared !== undefined && keptRunningByItsBudget(declared);
-    if (!step.agent && (budgetKeepsIt || (!step.picks && lastStepRan.has(instance.executionId)))) return Effect.void;
-    return Effect.flatMap(AgentBudgets, (budgets) => Effect.flatMap(budgets.standsDown(instance.workflow._tag, instance.executionId), (surplus) => {
-      if (!surplus) return Effect.void;
-      console.log(`[run limit] ${instance.workflow._tag} run ${instance.executionId} stood down: its workflow has more runs going than its run limit`);
-      return Effect.fail(STOOD_DOWN);
+  const standDownIfSurplus = (step: { readonly agent: boolean; readonly picks: boolean }) => Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) =>
+    // A run a sub-workflow step started is its top run's work: its steps stand down as that run's own would, by that
+    // workflow's budget. Asked of its own, a step with no agent stood the run above down where that run's own never would.
+    Effect.flatMap(Effect.orElseSucceed(topOf(instance.workflow._tag, instance.executionId), () => ({ run: instance.executionId, workflow: instance.workflow._tag })), (top) => {
+      const declared = DECLARED.get(top.workflow);
+      const budgetKeepsIt = declared !== undefined && keptRunningByItsBudget(declared);
+      if (!step.agent && (budgetKeepsIt || (!step.picks && lastStepRan.has(instance.executionId)))) return Effect.void;
+      return Effect.flatMap(AgentBudgets, (budgets) => Effect.flatMap(budgets.standsDown(instance.workflow._tag, instance.executionId), (surplus) => {
+        if (!surplus) return Effect.void;
+        console.log(`[run limit] ${instance.workflow._tag} run ${instance.executionId} stood down: its workflow has more runs going than its run limit`);
+        return Effect.fail(STOOD_DOWN);
+      }));
     }));
-  });
 
   /** One run of a workflow picks at a time: its choice is on its step record before the next reads what is taken. */
   const pickingOneAtATime = <A, E, R2>(workflow: string, pick: Effect.Effect<A, E, R2>): Effect.Effect<A, E, R2> => {
@@ -780,7 +785,8 @@ export const makeSteps = <Phase extends string, R>(deps: {
    *   the workflow's steps work on the item the run above works on, with no code naming it (`StepRecords.openStepRun`);
    *   its agent steps count against the agents' limit of the workflow at the top, and stand down with its run (`topOf`).
    *
-   * Its own run limit applies as to any start: at 0 the step fails, saying so, and the workflow above decides what follows.
+   * Its start is the step's, so no run limit of its own gates it: the run above is the one a limit lets start or not, and a
+   * limit on a workflow used only as a step would fail the steps of runs already going.
    */
   const defineSubWorkflow = <P, A, R2>(d: {
     /** The workflow, as `defineWorkflow` gave it: define it above the workflow that uses it. */
@@ -796,6 +802,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
     const isDeclared = Schema.is(d.success);
     const given = (result: unknown): Effect.Effect<A, string> => (isDeclared(result) ? Effect.succeed(result) : Effect.fail(`${child} gave a result that is not what this step declares`));
     const name = d.as ?? child;
+    const startAsAStep = (payload: P): Effect.Effect<unknown, unknown, R2> => ((STARTS_AS_A_STEP.get(child) ?? d.workflow.execute) as (payload: P) => Effect.Effect<unknown, unknown, R2>)(payload);
     const declaration: StepDeclaration = {
       name, runs: null, kind: 'sub-workflow', workflow: child,
       description: DECLARED.get(child)?.description ?? `Runs ${child}.`,
@@ -820,7 +827,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
           execute: pipe(
             standDownIfSurplus({ agent: false, picks: false }),
             Effect.andThen(Effect.flatMap(d.workflow.executionId(payload), (childRun) =>
-              measured(declaration, options?.call ?? null, null, undefined, undefined, undefined, Effect.flatMap(d.workflow.execute(payload), given), childRun))),
+              measured(declaration, options?.call ?? null, null, undefined, undefined, undefined, Effect.flatMap(startAsAStep(payload), given), childRun))),
             Effect.mapError(describeFailure),
           ),
         }),
@@ -931,6 +938,8 @@ export const makeSteps = <Phase extends string, R>(deps: {
         executionIdOf: (payload) => workflow.executionId(payload),
       });
       const toLayer = workflow.toLayer.bind(workflow);
+      // Its start as a step of another workflow, which no run limit of its own gates (`defineSubWorkflow`).
+      STARTS_AS_A_STEP.set(name, execute as (payload: unknown) => Effect.Effect<unknown, unknown, unknown>);
       Object.assign(workflow, { execute: gatedExecute });
       // Every run of every workflow ends here: its items' outcomes are recorded, and the next run can start at once.
       return Object.assign(workflow, {
