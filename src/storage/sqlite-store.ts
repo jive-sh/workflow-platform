@@ -11,7 +11,7 @@ import {
   stepErrorKept, type FunnelStepRecord, type ItemCost, type ItemHistoryRow, type LastStepNow, type NewestStepRecord, type RunCost, type RunOutcomeRow, type StepEdgeTaken,
   type StepFileCount, type StepRecords, type StepRunRow, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
 } from './step-records';
-import { LISTED_AGAIN, MOVED_TO_FRONT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, type Listed, type ListedWait, type NewNote, type QueueCount, type ReturnedBetween, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
+import { AGENT_STEP_RAN, LISTED_AGAIN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, type Listed, type ListedWait, type NewNote, type QueueCount, type ReturnedBetween, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
 import type { InputRecords, InputRun } from './input-records';
 import { storeCall, storeCalls } from './storage-error';
 
@@ -291,12 +291,19 @@ const quoted = (kinds: ReadonlyArray<string>): string => kinds.map((k) => `'${k.
 const IS_STATUS_NOTE = `((n.kind = 'outcome' AND n.why <> '${STOOD_DOWN_OUTCOME}') OR n.kind IN (${quoted(Object.keys(STATUS_KINDS))}))`;
 /** A note after which a task's failed tries are counted again: its final check passing, or a return to its queue. */
 const STARTS_TRIES_AGAIN = `((n.kind = 'outcome' AND n.finished = 1) OR n.kind IN (${quoted(TRIES_START_AGAIN_KINDS)}))`;
+/**
+ * A note `c` that clears task `t`'s `needs an agent` mark (`task-store.ts` `TaskState.needsAgent`): something new from outside
+ * its workflow (a return to its queue, a move to the front, any note by a person or by another workflow), an agent step that
+ * ran on it, or its final check passing.
+ */
+const CLEARS_NEEDS_AN_AGENT = `(c.kind IN (${quoted([...TRIES_START_AGAIN_KINDS, MOVED_TO_FRONT, AGENT_STEP_RAN])}) OR (c.kind = 'outcome' AND c.finished = 1)
+  OR c.by_workflow IS NULL OR c.by_workflow <> t.workflow)`;
 
 interface StateRow {
   readonly id: number; readonly workflow: string; readonly item: string; readonly listed: string | null; readonly created_at: number;
   readonly note: number | null; readonly front: number | null; readonly kind: string | null; readonly why: string | null; readonly at: number | null;
   readonly finished: number | null; readonly inputs: string | null; readonly about_workflow: string | null; readonly about_item: string | null;
-  readonly tries: number; readonly changes: number; readonly start_kind: string | null;
+  readonly tries: number; readonly changes: number; readonly start_kind: string | null; readonly needs_agent: string | null;
 }
 
 /**
@@ -310,10 +317,13 @@ const statesWhere = (db: Database, where: string, params: ReadonlyArray<string |
       SELECT t.id AS id,
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND ${IS_STATUS_NOTE}) AS note,
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND ${STARTS_TRIES_AGAIN}) AS start,
-             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = '${MOVED_TO_FRONT}') AS front
+             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = '${MOVED_TO_FRONT}') AS front,
+             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = '${NEEDS_AN_AGENT}') AS mark
         FROM tasks t WHERE ${where})
     SELECT t.id, t.workflow, t.item, t.listed, t.created_at, s.note, s.front, n.kind, n.why, n.at, n.finished, n.inputs,
            a.workflow AS about_workflow, a.item AS about_item,
+           CASE WHEN s.mark IS NULL OR EXISTS (SELECT 1 FROM task_notes c WHERE c.task = t.id AND c.id > s.mark AND ${CLEARS_NEEDS_AN_AGENT}) THEN NULL
+                ELSE (SELECT m.why FROM task_notes m WHERE m.id = s.mark) END AS needs_agent,
            (SELECT COUNT(*) FROM task_notes o WHERE o.task = t.id AND o.kind = 'outcome' AND o.finished = 0 AND o.why <> '${STOOD_DOWN_OUTCOME}' AND o.id > COALESCE(s.start, 0)) AS tries,
            (SELECT COUNT(*) FROM task_notes c WHERE c.task = t.id AND c.before_sha IS NOT NULL) AS changes,
            (SELECT k.kind FROM task_notes k WHERE k.id = s.start) AS start_kind
@@ -327,6 +337,7 @@ const statesWhere = (db: Database, where: string, params: ReadonlyArray<string |
     about: r.about_workflow === null || r.about_item === null ? null : { workflow: r.about_workflow, item: r.about_item },
     changes: r.changes,
     returned: r.start_kind !== null && TRIES_START_AGAIN_KINDS.includes(r.start_kind),
+    needsAgent: r.needs_agent,
   }));
 
 /**

@@ -8,7 +8,7 @@ import { Effect } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makePickWakes } from './pick-wakes';
-import { makeQueueCounts } from './queue-counts';
+import { makeQueueCounts, QUEUED_NEEDING_AN_AGENT } from './queue-counts';
 import { applyStepRecordsSchema, sqliteStore, stepRecordsSchemaApplied } from './storage/sqlite-store';
 import type { TaskSummary } from './tasks';
 import { historyByStatus, queuesNow } from './views/workflows-view';
@@ -65,10 +65,10 @@ test('a queue is counted once at the start and once for every change within the 
   const wakes = makePickWakes();
   const counted: string[] = [];
   const recorded: Array<{ readonly workflow: string; readonly bucket: string; readonly tasks: number }> = [];
-  const task = (status: TaskSummary['status']) => ({ status }) as TaskSummary;
+  const task = (status: TaskSummary['status'], needsAgent: string | null = null) => ({ status, needsAgent }) as TaskSummary;
   const counts = makeQueueCounts({
     store: { recordQueueCounts: (r) => Effect.sync(() => { recorded.push(...r.counts); }) },
-    tasks: { taskSummaries: ({ workflow }) => Effect.sync(() => { counted.push(workflow); return [task('queued'), task('queued'), task('done')]; }) },
+    tasks: { taskSummaries: ({ workflow }) => Effect.sync(() => { counted.push(workflow); return [task('queued', "its agents' limit is 0"), task('queued'), task('done')]; }) },
     wakes, withQueues: () => ['A'], countAfterMs: 20,
   });
   // Before it records, a change counts nothing: only the process that runs the workflows counts.
@@ -78,7 +78,7 @@ test('a queue is counted once at the start and once for every change within the 
   counts.record((count) => Effect.runPromise(count));
   await new Promise((r) => setTimeout(r, 40));
   expect(counted).toEqual(['A']);
-  expect(recorded.filter((c) => c.tasks > 0)).toEqual([{ workflow: 'A', bucket: 'queued', tasks: 2 }, { workflow: 'A', bucket: 'done', tasks: 1 }]);
+  expect(recorded.filter((c) => c.tasks > 0)).toEqual([{ workflow: 'A', bucket: 'queued', tasks: 2 }, { workflow: 'A', bucket: 'done', tasks: 1 }, { workflow: 'A', bucket: QUEUED_NEEDING_AN_AGENT, tasks: 1 }]);
   wakes.wakePicksOf('A', 'a note on one of its tasks: outcome');
   wakes.wakePicksOf('A', 'one of its runs ended');
   counts.changed('A');

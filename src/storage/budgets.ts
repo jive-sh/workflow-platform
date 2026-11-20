@@ -3,8 +3,9 @@
  *
  *   runs    how many runs it keeps going, and nothing else does. None stored means the default: its agents' limit.
  *   agents  how many of its runs may be in an agent step at once: its budget, as its owner sets it. A run at an agent step
- *           with none free waits there for one (`steps.ts` `agentSlot`), its task kept and no CPU used, until a limit is set.
- *           0 is the owner's decision and no fault: nothing gets past a first agent step.
+ *           whose agents are all in use waits there for one (`steps.ts` `agentSlot`), its task kept and no CPU used.
+ *           0 is the owner's decision and no fault: nothing gets past a first agent step, and a run with a task ends there,
+ *           its task marked as needing an agent (`steps.ts` `untilAgentSlot`).
  *
  * Alex, 2026-11-14: "there was supposed to be a number of runs concurrently allowed setting per workflow and also a number
  * of concurrent agents allowed per workflow setting". One number did both until 2026-11-12; until 2026-11-14 the default
@@ -26,6 +27,23 @@ export const SET_WORKFLOW_BUDGET_SQL =
 export const SET_WORKFLOW_RUNS_SQL =
   'INSERT INTO workflow_budgets(workflow, budget, runs, changed_at) VALUES (?, 0, ?, ?) ON CONFLICT(workflow) DO UPDATE SET runs = excluded.runs, changed_at = excluded.changed_at';
 
+/**
+ * THE ONE SPENDING LIMIT (`spending-limit.ts`): a table of one row beside `workflow_budgets`, since it is the account's and
+ * no workflow's: `spending_limit(id INTEGER PRIMARY KEY CHECK (id = 1), week_percent INTEGER NOT NULL, changed_at REAL NOT
+ * NULL)`. None stored is the default. As with `workflow_budgets`, the project makes the table and writes it through the
+ * statement below.
+ */
+export const SPENDING_LIMIT_SQL = 'SELECT week_percent, changed_at FROM spending_limit WHERE id = 1';
+/** Sets the spending limit: the percent of the week at which agents stop. */
+export const SET_SPENDING_LIMIT_SQL =
+  'INSERT INTO spending_limit(id, week_percent, changed_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET week_percent = excluded.week_percent, changed_at = excluded.changed_at';
+
+/** The spending limit as stored: the percent of the week at which agents stop, and when it was set, unix seconds. */
+export interface StoredSpendingLimit {
+  readonly weekPercent: number;
+  readonly changedAt: number;
+}
+
 export interface WorkflowBudgetRow {
   readonly workflow: string;
   /** The agents' limit. */
@@ -46,6 +64,8 @@ export interface LimitStore {
   readonly limitsOf: (workflow: string) => Effect.Effect<WorkflowLimits | null, StorageError>;
   /** Every stored workflow's limits, by name, in one read: one with none stored is absent. None where there is no store. */
   readonly storedLimits: () => Effect.Effect<ReadonlyMap<string, WorkflowLimits> | null, StorageError>;
+  /** The spending limit as set; none where none was set or there is no store, which is the default. */
+  readonly spendingLimit: () => Effect.Effect<StoredSpendingLimit | null, StorageError>;
 }
 
 /**
@@ -74,6 +94,18 @@ export const sqliteBudgets = (options: { readonly file: () => string }): LimitSt
     try {
       if (db.query(`SELECT 1 FROM sqlite_master WHERE name = 'workflow_budgets'`).get() === null) return null;
       return new Map((db.query(WORKFLOW_BUDGETS_SQL).all() as ReadonlyArray<WorkflowBudgetRow>).map((r) => [r.workflow, { agents: r.budget, runs: r.runs }]));
+    } finally {
+      db.close();
+    }
+  }),
+  spendingLimit: () => storeCall('limits: spendingLimit', () => {
+    const file = options.file();
+    if (!fs.existsSync(file)) return null;
+    const db = new Database(file, { readonly: true });
+    try {
+      if (db.query(`SELECT 1 FROM sqlite_master WHERE name = 'spending_limit'`).get() === null) return null;
+      const row = db.query(SPENDING_LIMIT_SQL).get() as { week_percent: number; changed_at: number } | null;
+      return row === null ? null : { weekPercent: row.week_percent, changedAt: row.changed_at };
     } finally {
       db.close();
     }

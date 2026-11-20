@@ -96,7 +96,7 @@ function Node({ w, nodeStatus, href, style }: { readonly w: WorkflowView; readon
   return (
     <div data-workflow={w.name} className="wp-node" style={style}>
       <a className="wp-node-name" href={href} title={`Open ${w.name}: ${w.description}`}>{w.name} ›</a>
-      {w.queue === null ? null : <QueueBar queue={w.queue} />}
+      {w.queue === null ? null : <QueueBar queue={w.queue} queuedNeedingAnAgent={w.queuedNeedingAnAgent} />}
       <div className="wp-node-status">{nodeStatus(w)}</div>
     </div>
   );

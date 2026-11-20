@@ -18,6 +18,12 @@ import { statusCounts, type Tasks } from './tasks';
 /** How long after a queue's first change it is counted: every change in that time is in the one count. */
 export const COUNT_AFTER_MS = 5_000;
 
+/**
+ * The count recorded beside the four statuses: how many queued tasks are marked as needing an agent (`tasks.ts`
+ * `TaskSummary.needsAgent`). Part of `queued`, never an addend of its own: a page shows it beside that row.
+ */
+export const QUEUED_NEEDING_AN_AGENT = 'queued, needing an agent';
+
 export const makeQueueCounts = (deps: {
   readonly store: Pick<TaskStore, 'recordQueueCounts'>;
   readonly tasks: Pick<Tasks, 'taskSummaries'>;
@@ -29,7 +35,8 @@ export const makeQueueCounts = (deps: {
 }) => {
   /** Counts one workflow's queue now and records it. */
   const count = (workflow: string): Effect.Effect<void, StorageError> => Effect.gen(function* () {
-    const counts = statusCounts(yield* deps.tasks.taskSummaries({ workflow }));
+    const summaries = yield* deps.tasks.taskSummaries({ workflow });
+    const counts = { ...statusCounts(summaries), [QUEUED_NEEDING_AN_AGENT]: summaries.filter((t) => t.status === 'queued' && t.needsAgent !== null).length };
     yield* deps.store.recordQueueCounts({ at: Date.now() / 1000, counts: Object.entries(counts).map(([bucket, tasks]) => ({ workflow, bucket, tasks })) });
   });
 

@@ -41,16 +41,16 @@ import type { PickWakes } from './pick-wakes';
 import type { EngineRecords } from './storage/engine-records';
 import type { StepRecords } from './storage/step-records';
 import type { StorageError } from './storage/storage-error';
-import { MOVED_TO_FRONT, STATUS_KINDS, TRIES_START_AGAIN_KINDS, type Listed, type NewNote, type NoteBy, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './storage/task-store';
+import { AGENT_STEP_RAN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, TRIES_START_AGAIN_KINDS, type Listed, type NewNote, type NoteBy, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './storage/task-store';
 
-export { STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS } from './storage/task-store';
+export { AGENT_STEP_RAN, NEEDS_AN_AGENT, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS } from './storage/task-store';
 export type { Listed, NoteBy, TaskNote, TaskRef, TaskState } from './storage/task-store';
 
 export const TASK_STATUSES = ['queued', 'in progress', 'blocked', 'done'] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
 /** The kinds only the engine writes: a step's own note takes another. */
-export const ENGINE_NOTE_KINDS: ReadonlyArray<string> = ['outcome', MOVED_TO_FRONT, ...Object.keys(STATUS_KINDS), 'waiter resumed'];
+export const ENGINE_NOTE_KINDS: ReadonlyArray<string> = ['outcome', MOVED_TO_FRONT, AGENT_STEP_RAN, ...Object.keys(STATUS_KINDS), 'waiter resumed'];
 
 /** Failed tries of one workflow on one item after which a Pick blocks it: it gets no run again until someone returns it to the queue. */
 export const BLOCK_AFTER_TRIES = 10;
@@ -101,6 +101,11 @@ export interface TaskSummary {
   readonly movedToFront: boolean;
   /** Whether a step or a person put it back in its queue (`requeue`, `reopen`), and its final check has not passed since. */
   readonly returned: boolean;
+  /**
+   * Why it needs an agent, in words, while it is marked so (`TaskState.needsAgent`): its Pick passes over it while no agent
+   * is available to its workflow. None otherwise.
+   */
+  readonly needsAgent: string | null;
   readonly listed: Listed | null;
   /** What its notes say, for the rules that read them (`standardBlock`). */
   readonly noted: TaskState;
@@ -169,13 +174,23 @@ export const summarize = (input: { readonly state: TaskState; readonly running: 
     id: state.id, ref: state.ref, tries: state.tries, since: state.since, listed: state.listed, noted: state,
     movedToFront: state.front !== null,
     returned: state.returned,
+    needsAgent: state.needsAgent,
   };
   if (running) return { ...base, status: 'in progress', why: 'a run is on it now' };
   if (state.listed?.kind === 'wait') return { ...base, status: 'blocked', why: state.listed.label };
   if (state.status === 'done') return { ...base, status: 'done', why: state.why ?? 'its final check passed' };
   if (state.status === 'blocked') return { ...base, status: 'blocked', why: state.why ?? 'blocked by a step' };
   const said = state.kind === null ? 'not tried yet' : state.kind === 'outcome' ? `tried ${state.tries} time${state.tries === 1 ? '' : 's'}; the last: ${state.why}` : `${state.kind}: ${state.why}`;
-  return { ...base, status: 'queued', why: state.front === null ? said : `moved to the front by hand; ${said}` };
+  // A mark a later note of its own workflow left standing is said too: its Pick passes over it while no agent is available.
+  const marked = state.needsAgent === null || state.kind === NEEDS_AN_AGENT ? said : `${said}; ${NEEDS_AN_AGENT}: ${state.needsAgent}`;
+  return { ...base, status: 'queued', why: state.front === null ? marked : `moved to the front by hand; ${marked}` };
+};
+
+/** How many of a workflow's queued tasks need an agent, for one reason each, most tasks first. Pure. */
+export const needsAgentReasons = (tasks: ReadonlyArray<TaskSummary>): ReadonlyArray<BlockedReason> => {
+  const counts = new Map<string, number>();
+  for (const t of tasks) if (t.status === 'queued' && t.needsAgent !== null) counts.set(t.needsAgent, (counts.get(t.needsAgent) ?? 0) + 1);
+  return [...counts].map(([why, n]) => ({ why, tasks: n })).sort((a, b) => b.tasks - a.tasks || a.why.localeCompare(b.why));
 };
 
 /**
@@ -473,16 +488,32 @@ export const makeTasks = (deps: {
 
   /** One task's status now, and why; a task no workflow has named yet is queued. */
   const statusOf = (task: TaskRef): Effect.Effect<TaskSummary, StorageError> => Effect.gen(function* () {
-    const state = (yield* store.state(task)) ?? { id: 0, ref: task, listed: null, status: 'queued' as const, why: null, kind: null, since: Date.now() / 1000, note: 0, front: null, tries: 0, inputs: null, about: null, changes: 0, returned: false };
+    const state = (yield* store.state(task)) ?? { id: 0, ref: task, listed: null, status: 'queued' as const, why: null, kind: null, since: Date.now() / 1000, note: 0, front: null, tries: 0, inputs: null, about: null, changes: 0, returned: false, needsAgent: null };
     return summarize({ state, running: (yield* itemsRunningNow()).get(task.workflow)?.has(keyOf(task.item)) === true });
   });
 
   /** What a run's agent is told of its own task: its notes, as `notesText` words them; empty with none, or with no store. */
   const notesForAgent = (task: TaskRef): Effect.Effect<string, StorageError> => (store.writable() ? Effect.map(store.notes(task), (notes) => notesText(notes)) : Effect.succeed(''));
 
+  /**
+   * MARKS A TASK AS NEEDING AN AGENT, by the run that stopped at an agent step no agent could be had for (`steps.ts`
+   * `untilAgentSlot`): the note puts it at the back of its queue, and its Pick passes over it while no agent is available.
+   * Whether it was written: with no store, or a write that failed, the run waits at its step as before.
+   */
+  const markNeedsAgent = (input: { readonly task: TaskRef; readonly by: NoteBy; readonly why: string }): Effect.Effect<boolean> =>
+    Effect.map(engineWrite(`the mark that ${input.task.workflow} ${input.task.item} needs an agent`, store.append([{ task: input.task, by: input.by, kind: NEEDS_AN_AGENT, why: input.why }])), (ids) => ids !== null);
+
+  /** After an agent step ran on a task marked as needing an agent: the mark clears, since it may need none now. */
+  const agentStepRan = (input: { readonly task: TaskRef; readonly by: NoteBy }): Effect.Effect<void> => Effect.gen(function* () {
+    const state = yield* engineWrite(`the state of ${input.task.workflow} ${input.task.item}`, store.state(input.task));
+    if (state === null || state.needsAgent === null) return;
+    yield* engineWrite(`the end of the mark on ${input.task.workflow} ${input.task.item}`, store.append([{ task: input.task, by: input.by, kind: AGENT_STEP_RAN, why: `${input.by.step ?? 'an agent step'} ran on it, so it may need no agent now` }]));
+  });
+
   return {
     appendTaskNote, noteText, requeue, block, reopen, moveToFront, appendOutcome, recordListing, recordTaskInputs,
     taskNotes: store.notes, taskIdOf: store.taskId, itemsRunningNow, taskSummaries, settleQueue, statusOf, notesForAgent,
+    markNeedsAgent, agentStepRan,
   };
 };
 

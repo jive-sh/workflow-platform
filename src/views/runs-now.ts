@@ -8,6 +8,7 @@
  * while the step it is in is an agent step and that step's record is still open; between steps it waits after the step
  * it last ended, and uses no agent.
  */
+import { isSpendingLimitWait } from '../spending-limit';
 import type { UnfinishedRun } from '../storage/engine-records';
 import type { NewestStepRecord } from '../storage/step-records';
 import type { StepDeclaration } from '../steps';
@@ -23,6 +24,8 @@ export interface StepRunsNow {
   readonly waitingSince: number | null;
   /** What a run in it waits on, in the step's own words (a Pick with nothing it can claim); none while each works. */
   readonly waitingOn: string | null;
+  /** Runs in it that the spending limit holds before their agent call (`spending-limit.ts`). */
+  readonly heldBySpendingLimit: number;
 }
 
 export interface WorkflowRunsNow {
@@ -75,6 +78,7 @@ const workflowRunsNow = <Phase extends string>(d: Declared<Phase>, runs: Readonl
       waitingAfter: waiting.length,
       waitingSince: waiting.length === 0 ? null : Math.min(...waiting),
       waitingOn: on.find((r) => r.ended === null && r.waiting !== null)?.waiting ?? null,
+      heldBySpendingLimit: on.filter((r) => r.ended === null && r.waiting !== null && isSpendingLimitWait(r.waiting)).length,
     };
   });
   return {

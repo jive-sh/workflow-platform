@@ -5,10 +5,10 @@
  * rule, the total. The bar's segments differ in lightness, and every count is also in words.
  */
 import type { WorkflowView } from '../views/workflows-view';
-import { queueSum } from './queue-table';
+import { addendLabel, queueSum } from './queue-table';
 
-export function QueueBar({ queue }: { readonly queue: NonNullable<WorkflowView['queue']> }) {
-  const sum = queueSum(queue);
+export function QueueBar({ queue, queuedNeedingAnAgent }: { readonly queue: NonNullable<WorkflowView['queue']>; readonly queuedNeedingAnAgent: WorkflowView['queuedNeedingAnAgent'] }) {
+  const sum = queueSum(queue, queuedNeedingAnAgent);
   const segments = [
     { n: queue.done, cls: 'wp-seg-done' },
     { n: queue['in progress'], cls: 'wp-seg-running' },
@@ -17,7 +17,7 @@ export function QueueBar({ queue }: { readonly queue: NonNullable<WorkflowView['
   ];
   return (
     <div className="wp-queue">
-      <div className="wp-bar" role="img" aria-label={sum.addends.map((a) => `${a.text} ${a.category}`).join(', ')}>
+      <div className="wp-bar" role="img" aria-label={sum.addends.map((a) => `${a.text} ${addendLabel(a)}`).join(', ')}>
         {segments.map((s) => (s.n === 0 ? null : <span key={s.cls} className={s.cls} style={{ width: `${(100 * s.n) / Math.max(1, sum.total)}%` }} />))}
       </div>
       <table className="wp-sum">
@@ -26,7 +26,7 @@ export function QueueBar({ queue }: { readonly queue: NonNullable<WorkflowView['
             <tr key={a.category}>
               <td className="wp-sum-plus">{i === sum.addends.length - 1 ? '+' : ''}</td>
               <td className="wp-sum-n">{a.text}</td>
-              <td className="wp-sum-label">{a.category}</td>
+              <td className="wp-sum-label">{addendLabel(a)}</td>
             </tr>
           ))}
         </tbody>

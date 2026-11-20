@@ -76,9 +76,19 @@ export type Listed =
  */
 export type NotedStatus = 'queued' | 'blocked' | 'done' | 'removed';
 
+/**
+ * THE KIND THE ENGINE WRITES WHEN A RUN ENDS AT AN AGENT STEP NO AGENT CAN BE HAD FOR (`steps.ts` `untilAgentSlot`): its task
+ * goes to the back of its queue, marked as needing an agent, with why in words. Alex, 2026-11-20: "if a workflow run is
+ * paused because it needs an agent it should probably go to the back of the queue and the task gets marked for needing an
+ * agent such that the workflow dequeuing logic can skip over functions which need an agent when the agentic budget is zero."
+ */
+export const NEEDS_AN_AGENT = 'needs an agent';
+/** The kind the engine writes on a marked task after an agent step ran on it: it may need no agent now, so the mark clears. */
+export const AGENT_STEP_RAN = 'an agent step ran';
+
 /** The note kinds a status is read from, and what each leaves a task as. A run that stood down wrote no such note. */
 export const STATUS_KINDS: Readonly<Record<string, NotedStatus>> = {
-  queued: 'queued', unblocked: 'queued', 'listed again': 'queued', blocked: 'blocked', removed: 'removed',
+  queued: 'queued', unblocked: 'queued', 'listed again': 'queued', blocked: 'blocked', removed: 'removed', [NEEDS_AN_AGENT]: 'queued',
   // Kinds written before 2026-11-19, read as what they did: each put its task back in its queue, or held it out.
   reopened: 'queued', 'new input': 'queued', resumed: 'queued', released: 'queued', held: 'blocked', 'waits on': 'blocked',
 };
@@ -117,6 +127,12 @@ export interface TaskState {
   readonly returned: boolean;
   /** Notes on it that changed its text: what the flipping rule reads only where there are enough to flip. */
   readonly changes: number;
+  /**
+   * WHY IT NEEDS AN AGENT, from its newest `needs an agent` note, while that mark stands; none otherwise. Something new from
+   * outside its workflow clears it (a return to its queue, a move to the front, any note by a person or another workflow),
+   * and so do an agent step that ran on it and its final check passing (`AGENT_STEP_RAN`, a finished outcome).
+   */
+  readonly needsAgent: string | null;
 }
 
 /** How many of a workflow's tasks stood in one status from `at` on, unix seconds. */

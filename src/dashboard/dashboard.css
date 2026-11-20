@@ -103,6 +103,11 @@ a.wp-drill-name { text-decoration: underline; padding: 4px 0; }
 .wp-machine .wp-limit button, .wp-stop { min-width: 30px; min-height: 30px; font-size: 14px; touch-action: manipulation; }
 .wp-stop { background: none; color: var(--wp-fg); border: 1px solid var(--wp-node-line); border-radius: 4px; padding: 2px 10px; cursor: pointer; font: inherit; }
 
+/* The spending limit: its setting with its buttons, then its verdict, a stale reading and the steps waiting, each a line of words. */
+.wp-spending { margin: 8px 0; font-size: 12.5px; }
+.wp-spending .wp-limit button { min-width: 30px; min-height: 30px; font-size: 14px; touch-action: manipulation; }
+.wp-spending .wp-line { margin: 4px 0; }
+
 /* The agents' account: a row a limit, its figure in words and a bar that only repeats it, the pace line a mark on the bar. */
 .wp-usage { margin: 10px 0 14px; }
 .wp-usage-limit { margin: 6px 0; font-size: 12px; }

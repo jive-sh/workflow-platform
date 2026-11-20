@@ -14,9 +14,10 @@ import { makePickWakes } from './pick-wakes';
 import { makeStepFiles } from './step-files';
 import { makeStepUsage } from './step-usage';
 import { keptRunningByItsBudget, makeSteps, runLimitOf } from './steps';
-import { blockedReasons, makeTasks } from './tasks';
+import { blockedReasons, makeTasks, needsAgentReasons } from './tasks';
 import { buildWorkflowFigures, buildWorkflowsView, type WorkflowFigures, type WorkflowsView, type WorkflowView } from './views/workflows-view';
 import { makeQueueCounts } from './queue-counts';
+import { makeSpendingLimit } from './spending-limit';
 import { sqliteBudgets, type LimitStore } from './storage/budgets';
 import { sqliteEngineRecords, type EngineRecords } from './storage/engine-records';
 import { sqliteStore } from './storage/sqlite-store';
@@ -30,6 +31,7 @@ export * from './budget-states';
 export * from './keep-running';
 export * from './pick-wakes';
 export * from './queue-counts';
+export * from './spending-limit';
 export * from './step-files';
 export * from './step-meter';
 export * from './steps';
@@ -100,10 +102,12 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
   const stepFiles = makeStepFiles({ tree: project.tree, runLightNow: project.runLightNow });
   const stepUsage = makeStepUsage({ variable: project.stepRecordVariable, addStepCompile: (record) => { Effect.runFork(Effect.catchTag(storage.stepRecords.addStepCompile(record), 'StorageError', (e) => Effect.logError(`[step-runs] a compile of step record ${record}: ${e.reason}`))); } });
   const tasks = makeTasks({ store: storage.tasks, engine: storage.engine, stepRecords: storage.stepRecords, wakes, texts: project.texts });
+  const spending = makeSpendingLimit({ store: storage.budgets, usage: project.weekUsage === undefined ? null : project.weekUsage, wakes });
   const steps = makeSteps<Phase, R>({
     sourceRoot: project.sourceRoot, stepRecords: storage.stepRecords, engine: storage.engine, tasks, wakes, budgets: storage.budgets, stepFiles,
     CurrentStepUsage: stepUsage.CurrentStepUsage, isTransientFailure: project.isTransientFailure, thisProcess: project.processes.thisProcess, inputs: storage.inputs,
     queueChanged: (workflow) => queueCounts.changed(workflow),
+    spendingHoldsAgents: spending.holdsAgents,
   });
   const queueCounts = makeQueueCounts({
     store: storage.tasks, tasks, wakes,
@@ -141,7 +145,7 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
    */
   const view = (r: { readonly now: number; readonly phases: ReadonlyArray<string>; readonly top: { readonly name: string; readonly description: string } }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
     const limits = yield* limitsNow();
-    return yield* buildWorkflowsView({ declared: steps.declaredWorkflows(), phases: r.phases, top: r.top, now: r.now, taskStore: storage.tasks, locate, limitsOf: (name) => limits[name] ?? null });
+    return yield* buildWorkflowsView({ declared: steps.declaredWorkflows(), phases: r.phases, top: r.top, now: r.now, taskStore: storage.tasks, locate, limitsOf: (name) => limits[name] ?? null, spending: yield* spending.state(r.now) });
   });
 
   /** One workflow's figures over the `hours` before `now`, read from its own records (`buildWorkflowFigures`); none for one not declared. */
@@ -149,10 +153,15 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
     const declaration = steps.declaredWorkflows().find((d) => d.name === r.workflow);
     return declaration === undefined ? Effect.succeed(null) : buildWorkflowFigures({
       declaration, now: r.now, hours: r.hours, records: storage.stepRecords, engine: storage.engine, locate,
-      blocked: declaration.item === null ? Effect.succeed([]) : Effect.map(tasks.taskSummaries({ workflow: r.workflow }), blockedReasons),
+      reasons: declaration.item === null
+        ? Effect.succeed({ blocked: [], needingAnAgent: { reasons: [], passedOverBecause: null } })
+        : Effect.map(Effect.all({ summaries: tasks.taskSummaries({ workflow: r.workflow }), unavailable: steps.agentsUnavailable(r.workflow) }), ({ summaries, unavailable }) => ({
+          blocked: blockedReasons(summaries),
+          needingAnAgent: { reasons: needsAgentReasons(summaries), passedOverBecause: unavailable },
+        })),
     });
   };
-  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts };
+  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts, spending };
 };
 
 export type WorkflowPlatform<Phase extends string, R> = ReturnType<typeof createWorkflowPlatform<Phase, R>>;

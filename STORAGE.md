@@ -50,6 +50,7 @@ Each part below is marked **decided**, **proposed** or **replaced**.
 | Input runs (feature 3) | `local/db/step-runs.db` | the trigger |
 | The CPU limit's pool: slots, line, use samples, settings, work outside a step | `local/db/decomp.db` (`cpu-slots.db` until 2026-11-17), 0.4 MB | every process of the project, tests and an agent's shell commands included, from before anything is installed |
 | Each workflow's two limits (`workflow_budgets`) and its pause (`workflow_pauses`) | inside `decomp.db` | the API worker's routes, the stop button |
+| The one spending limit (`spending_limit`, one row; none is 95%), added 2026-11-20 and not exported to `records/`, so a database rebuilt from them starts at 95% | inside `decomp.db` | the API worker's `POST /api/spending-limit` |
 | The storage view's sizes | `local/db/disk-use.db`, 3 MB | the Disk use workflow |
 
 ## Why the files were split, and whether one file brings the problem back

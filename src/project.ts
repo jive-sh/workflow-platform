@@ -2,6 +2,8 @@
  * WHAT A PROJECT TELLS THE PLATFORM ABOUT ITSELF: the facts no generic code can know. Everything else (how a step is
  * measured, how a task is queued, when a waiting Pick wakes) is the platform's.
  */
+import type { Effect } from 'effect';
+import type { StorageError } from './storage/storage-error';
 
 /** A process, by its pid and the second it started (as `ps` reports it), so a reused pid is never taken for it. */
 export interface ProcessIdentity {
@@ -58,6 +60,34 @@ export interface CpuLimit {
   readonly newestUse: () => { readonly at: number; readonly cores: number; readonly held: number; readonly waiting: number } | null;
 }
 
+/** One good reading of the week the project's agents spend from, as its account reports it. */
+export interface WeekUsageReading {
+  /** How much of the week is used, in percent. */
+  readonly usedPercent: number;
+  /** When it was read, unix seconds. */
+  readonly readAt: number;
+  /** When the week starts again, unix seconds; none where the account does not say. */
+  readonly resetsAt: number | null;
+}
+
+/** What the project knows of its week now: its newest good reading, and a read that failed after it. */
+export interface WeekUsageNow {
+  /** The newest reading that succeeded, however old; none before the first. */
+  readonly good: WeekUsageReading | null;
+  /** The newest read, where it failed after that one: when, and why in words. */
+  readonly failedSince: { readonly at: number; readonly error: string } | null;
+}
+
+/**
+ * THE WEEK THE PROJECT'S AGENTS SPEND FROM, as the project reads it: the one figure the spending limit judges
+ * (`spending-limit.ts`). The project reads it however it reads its account; the platform never asks the account itself.
+ */
+export interface WeekUsage {
+  readonly now: () => Effect.Effect<WeekUsageNow, StorageError>;
+  /** How old a good reading may be before a page calls it stale: the project's time between readings, and its margin. */
+  readonly staleAfterSeconds: number;
+}
+
 export interface WorkflowProject {
   /** The folder a workflow's or step's source link is relative to. */
   readonly sourceRoot: string;
@@ -77,4 +107,9 @@ export interface WorkflowProject {
   /** A failure that says nothing about the work and is waited out: a step retries on it (a locked database). */
   readonly isTransientFailure: (failure: unknown) => boolean;
   readonly cpu: CpuLimit;
+  /**
+   * The week its agents spend from, where it reads one: the spending limit holds its agent steps by it
+   * (`spending-limit.ts`). A project that gives none has no spending limit.
+   */
+  readonly weekUsage?: WeekUsage;
 }

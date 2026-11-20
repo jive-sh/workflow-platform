@@ -16,6 +16,9 @@ export const compact = (n: number): string => {
   return `${(n / 1_000_000).toFixed(1)}M`;
 };
 
+/** A percent to one place, cut rather than rounded, so 94.96 never reads as 95: "94.9%", "89%". */
+export const percentCut = (percent: number): string => `${Math.floor(percent * 10) / 10}%`;
+
 const pad = (n: number) => String(n).padStart(2, '0');
 
 /** A time as the clock on this device shows it, with the date when it is not today: "5:04 AM", "Nov 11, 5:04 AM". */

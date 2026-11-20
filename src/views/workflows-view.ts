@@ -20,6 +20,8 @@ export interface SourceLink extends SourceRef {
 }
 import { Effect } from 'effect';
 import type { StorageError } from '../storage/storage-error';
+import type { SpendingLimitState } from '../spending-limit';
+import { QUEUED_NEEDING_AN_AGENT } from '../queue-counts';
 import type { EngineRecords } from '../storage/engine-records';
 import type { FunnelStepRecord, RunCost, RunOutcomeRow, StepRecords, StepRunRow } from '../storage/step-records';
 import { TASK_STATUSES, type BlockedReason, type TaskStatus } from '../tasks';
@@ -191,6 +193,11 @@ export interface WorkflowView {
   readonly limits: { readonly agents: number | null; readonly runs: number | null; readonly runsSet: boolean } | null;
   /** Its tasks by status, as last counted (`queue-counts.ts`); none for a workflow with no item. */
   readonly queue: Readonly<Record<TaskStatus, number>> | null;
+  /**
+   * How many of its queued tasks are marked as needing an agent, as last counted (`queue-counts.ts`, `QUEUED_NEEDING_AN_AGENT`);
+   * none for a workflow with no item or no agent step, where no task can be marked.
+   */
+  readonly queuedNeedingAnAgent: number | null;
   /** Its place among the project's workflows: what the map lays it out by (`workflow-flows.ts`). */
   readonly place: PipelinePlace;
   /** What starts its runs. */
@@ -207,6 +214,8 @@ export interface WorkflowsView {
   readonly queueHistory: ReadonlyArray<QueueCount>;
   /** Where work goes between the top workflow's steps: the map's arrows (`workflow-flows.ts`). */
   readonly flows: ReadonlyArray<WorkflowFlow>;
+  /** The spending limit against the newest reading of the week (`spending-limit.ts`); none for a project that reads no week. */
+  readonly spending: SpendingLimitState | null;
 }
 
 /** One workflow's figures over a window, read from its own records when it is opened. */
@@ -227,6 +236,11 @@ export interface WorkflowFigures {
   readonly yields: { readonly now: Yield; readonly before: Yield };
   /** Why its blocked tasks are blocked now: a count for each reason, most tasks first (`tasks.ts` `blockedReasons`). */
   readonly blocked: ReadonlyArray<BlockedReason>;
+  /**
+   * Its queued tasks marked as needing an agent, a count for each reason (`tasks.ts` `needsAgentReasons`), and whether its
+   * Pick passes over them now because no agent can be had, with why in words; none while one can.
+   */
+  readonly needingAnAgent: { readonly reasons: ReadonlyArray<BlockedReason>; readonly passedOverBecause: string | null };
 }
 
 const NO_COST: StepCost = { calls: 0, failed: 0, open: 0, seconds: 0, inputTokens: 0, outputTokens: 0, cpuSeconds: 0, compiles: 0, items: 0 };
@@ -296,6 +310,10 @@ export const historyByStatus = (recorded: ReadonlyArray<QueueCount>): ReadonlyAr
   return out;
 };
 
+/** Each queue's newest count of queued tasks marked as needing an agent, from the recorded counts (oldest first). Pure. */
+export const queuedNeedingAnAgentNow = (recorded: ReadonlyArray<QueueCount>): ReadonlyMap<string, number> =>
+  new Map(recorded.filter((row) => row.bucket === QUEUED_NEEDING_AN_AGENT).map((row) => [row.workflow, row.tasks]));
+
 /** Each queue's newest count from its history by status (`historyByStatus`), a status never counted at 0. Pure. */
 export const queuesNow = (history: ReadonlyArray<QueueCount>): ReadonlyMap<string, Readonly<Record<TaskStatus, number>>> => {
   const queues = new Map<string, Record<TaskStatus, number>>();
@@ -324,13 +342,16 @@ export const buildWorkflowsView = (input: {
   readonly limitsOf: (workflow: string) => WorkflowView['limits'];
   /** The project's top workflow, in its own words, until it declares one. */
   readonly top: { readonly name: string; readonly description: string };
+  readonly spending: SpendingLimitState | null;
 }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
   const stepSummary = (s: StepDeclaration): StepSummary => ({ name: s.name, kind: stepKindOf(s), runs: s.runs, description: s.description, workflow: s.workflow ?? null });
   // Until the project declares its top workflow, its steps are every workflow no other workflow uses as a step.
   const usedAsAStep = new Set(input.declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined ? [] : [s.workflow]))));
   const phases = [...input.phases, ...[...new Set(input.declared.map((d) => d.phase))].filter((p) => !input.phases.includes(p))];
-  const queueHistory = historyByStatus(yield* input.taskStore.queueCountsSince(input.now - QUEUE_HISTORY_DAYS * 86_400));
+  const recordedCounts = yield* input.taskStore.queueCountsSince(input.now - QUEUE_HISTORY_DAYS * 86_400);
+  const queueHistory = historyByStatus(recordedCounts);
   const queues = queuesNow(queueHistory);
+  const needingAnAgent = queuedNeedingAnAgentNow(recordedCounts);
   // The map is of the top workflow's steps: a workflow used as a step of another is drawn inside that one, not here.
   const onTheMap = input.declared.filter((d) => !usedAsAStep.has(d.name));
   const flows = workflowFlows({ declared: onTheMap, returned: yield* input.taskStore.returnedBetween(), waits: yield* input.taskStore.listedWaits() });
@@ -343,6 +364,7 @@ export const buildWorkflowsView = (input: {
     limits: usedAsAStep.has(d.name) ? null : input.limitsOf(d.name),
     place: places.get(d.name)!,
     queue: d.item === null ? null : queues.get(d.name) ?? noTasks(),
+    queuedNeedingAnAgent: d.item === null || !d.steps().some(stepUsesAnAgent) ? null : needingAnAgent.get(d.name) ?? 0,
     startsOn: usedAsAStep.has(d.name) ? { kind: 'a step', of: input.declared.filter((p) => p.steps().some((s) => s.workflow === d.name)).map((p) => p.name) }
       : d.pending !== undefined || d.items !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
   });
@@ -356,6 +378,7 @@ export const buildWorkflowsView = (input: {
     groups: phases.map((phase) => ({ phase, workflows: input.declared.filter((d) => d.phase === phase).map(workflowView) })).filter((g) => g.workflows.length > 0),
     queueHistory,
     flows,
+    spending: input.spending,
   };
 });
 
@@ -370,8 +393,8 @@ export const buildWorkflowFigures = (input: {
   readonly hours: number;
   readonly records: StepRecords;
   readonly engine: EngineRecords;
-  /** Why its blocked tasks are blocked now, read from its tasks. */
-  readonly blocked: Effect.Effect<ReadonlyArray<BlockedReason>, StorageError>;
+  /** Why its blocked tasks are blocked now, and its queued tasks marked as needing an agent, read from its tasks. */
+  readonly reasons: Effect.Effect<Pick<WorkflowFigures, 'blocked' | 'needingAnAgent'>, StorageError>;
   /** The line a definition's text is on now. */
   readonly locate: (source: SourceRef) => number | null;
 }): Effect.Effect<WorkflowFigures, StorageError> => Effect.gen(function* () {
@@ -408,7 +431,7 @@ export const buildWorkflowFigures = (input: {
     graph: workflowGraphs({ declared: [d], taken: moves.edges, lasts: moves.lasts, going })[0]!,
     funnel,
     runCosts: runCostsOf(runCosts),
-    blocked: yield* input.blocked,
+    ...(yield* input.reasons),
     yields: {
       now: yieldOf({ runs: funnel.runs, finished: finished(finishedNow), tokens: costNow.inputTokens + costNow.outputTokens, compiles: costNow.compiles }),
       before: yieldOf({

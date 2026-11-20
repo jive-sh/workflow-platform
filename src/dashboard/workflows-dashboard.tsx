@@ -6,7 +6,7 @@
  * an addition (queued + in progress + blocked + done), its runs and limits, its tasks over time, its own steps with their
  * kinds, and, read from its own records while it is open, why its blocked tasks are blocked, what its steps cost, its step
  * graph and where its runs stopped. At the top it also shows what the project gives of its machine and its agents'
- * account: the CPU limit, the stop of everything, and usage. It reads the platform's two readings
+ * account: the CPU limit, the stop of everything, and usage; and on every level the spending limit (`spending-limit-control.tsx`). It reads the platform's two readings
  * (`views/workflows-view.ts`) and runs now (`views/runs-now.ts`). Uses React, which the host page brings.
  */
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
@@ -24,6 +24,8 @@ import { WorkflowDag } from './workflow-dag';
 import { AgentUsageLine } from './agent-usage-line';
 import type { AgentUsage } from './agent-usage';
 import { MachineControls } from './machine-controls';
+import { SpendingLimitControl } from './spending-limit-control';
+import { heldSteps } from './spending-words';
 
 /** What the page is given at each poll, all of it read at the request: every workflow, and where runs are now. */
 export interface WorkflowsPageData {
@@ -79,6 +81,8 @@ export interface WorkflowsDashboardProps {
   /** Stops everything the project runs, and resumes it; with neither, no button shows. */
   readonly stopEverything?: () => Promise<void>;
   readonly resume?: () => Promise<void>;
+  /** Stores a new spending limit, a whole percent of the week; with none the limit shows without buttons (`spending-limit-control.tsx`). */
+  readonly setSpendingLimit?: (weekPercent: number) => Promise<void>;
   /**
    * THE DRILL-DOWN (`drilldown.ts`): the sub-workflow steps opened below the top workflow, top first, and each level's
    * address, which the host page routes back here as `path`.
@@ -279,6 +283,12 @@ function WorkflowStatus({ workflow, runs, limits, setLimit }: { readonly workflo
   );
 }
 
+/** What its Pick does with its tasks marked as needing an agent, in words. */
+const needingAnAgentLine = (passedOverBecause: string | null): string =>
+  passedOverBecause === null
+    ? 'Each ended a run at an agent step when no agent could be had. An agent can be had now, so its Pick takes them in their queue\'s order again.'
+    : `Each ended a run at an agent step when no agent could be had. Its Pick passes over them now, because ${passedOverBecause}, and takes them in their queue's order once an agent can be had.`;
+
 /** How often an open workflow's figures are read again. */
 const FIGURES_EVERY_MS = 15_000;
 
@@ -301,6 +311,17 @@ function WorkflowDetail({ workflow, runs, now, figuresUrl, hrefOfWorkflow }: { r
               <table className="wp-reasons">
                 <tbody>
                   {figures.blocked.map((b) => <tr key={b.why}><td className="wp-r">{b.tasks.toLocaleString("en-US")}</td><td>{b.why}</td></tr>)}
+                </tbody>
+              </table>
+            </>
+          )}
+          {figures.needingAnAgent.reasons.length === 0 ? null : (
+            <>
+              <h4 className="wp-h4">Queued, needing an agent</h4>
+              <p className={figures.needingAnAgent.passedOverBecause === null ? 'wp-line' : 'wp-line wp-bad'}>{needingAnAgentLine(figures.needingAnAgent.passedOverBecause)}</p>
+              <table className="wp-reasons">
+                <tbody>
+                  {figures.needingAnAgent.reasons.map((b) => <tr key={b.why}><td className="wp-r">{b.tasks.toLocaleString("en-US")}</td><td>{b.why}</td></tr>)}
                 </tbody>
               </table>
             </>
@@ -341,7 +362,7 @@ function DrillLevelView({ data, path, hrefOf, now, figuresUrl, sourceHref, phase
       {level.notFound === null ? null : <p className="wp-line wp-bad">{level.name} has no sub-workflow step named {level.notFound}.</p>}
       <p className="wp-line">{level.description}</p>
       {w === null ? null : <p className="wp-line wp-mut">{startsLine(w)}</p>}
-      {w === null || w.queue === null ? null : <QueueBar queue={w.queue} />}
+      {w === null || w.queue === null ? null : <QueueBar queue={w.queue} queuedNeedingAnAgent={w.queuedNeedingAnAgent} />}
       {w === null ? null : <div className="wp-node-status wp-drill-status"><WorkflowStatus workflow={w} runs={runs} limits={w.limits} setLimit={setLimit} /></div>}
       {/* Its tasks over time: at the top a row for each step that has tasks; below it, the workflow opened and each such step of its own. */}
       <QueueChart view={data.view} level={path.join("/")} rowWord={w === null ? "step" : "workflow"}
@@ -364,7 +385,7 @@ function DrillLevelView({ data, path, hrefOf, now, figuresUrl, sourceHref, phase
   );
 }
 
-export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header, phaseLabel, setLimit, setCpuLimit, stopEverything, resume, path, hrefOf }: WorkflowsDashboardProps) {
+export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header, phaseLabel, setLimit, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf }: WorkflowsDashboardProps) {
   const now = Date.now() / 1000;
   const atTheTop = path.length === 0;
   return (
@@ -374,6 +395,10 @@ export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header
         {error !== null ? `The workflows could not be read: ${error}` : data === null ? 'Reading the workflows…' : `Read from the records ${whenAgo(data.view.at, now)}.`}
       </p>
       {data === null ? null : <p className={data.cpu.use !== null && data.cpu.use.cores > data.cpu.limit ? 'wp-line wp-bad' : 'wp-line'}>{cpuLine(data.cpu, now)}</p>}
+      {/* The spending limit holds agent steps at every level, so every level says where it stands. */}
+      {data === null || data.view.spending === null ? null : (
+        <SpendingLimitControl spending={data.view.spending} held={heldSteps(data.runsNow)} now={now} {...(setSpendingLimit === undefined ? {} : { setSpendingLimit })} />
+      )}
       {/* Nothing a level decides is drawn before the first read: a server draws one page for every level's address. */}
       {data === null || !atTheTop ? null : (
         <>

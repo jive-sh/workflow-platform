@@ -25,14 +25,30 @@ items. The platform does the rest the same way for every workflow:
   starts (a timer, its inputs changing, its queue, a request), passes its run limit (`steps.ts` `gatedExecute`): a new run
   starts only while fewer are going, 0 starts none, and none set is no limit, or for a workflow with an agent step and a list
   of work its agents' limit. That kind of workflow also keeps its run limit's number of runs going, and at most its agents'
-  limit of them are in an agent step at once: a run at an agent step with no agent free waits there, its task kept and its
-  record saying so, until a limit is set. At 0 agents nothing gets past a first agent step. Setting either limit
+  limit of them are in an agent step at once: a run at an agent step whose agents are all in use waits there, its task kept and its
+  record saying so, until one frees. At 0 agents nothing gets past a first agent step: a run with a task ends there, its task marked as needing an agent (below). Setting either limit
   (`runPlanChanged`) has the run planner plan again at once. The run limit is the one way to stop a workflow: at 0 no run
   of it starts, and a run already going ends before it takes on more work (`steps.ts` `standDownIfSurplus`). In a workflow
   its budget keeps going that is before an agent step: the run still picks and tests with no agent, and ends at a Pick
   that finds nothing. In any other it is before a Pick, before an agent step, or at its first step when the engine
   resumes it after a restart. A step between those still runs, so what an agent step just made is checked and recorded.
   There is no pause beside it.
+- **A task that needs an agent no run can have gives its run slot up** (`steps.ts` `untilAgentSlot`). Where no agent
+  can be had (its workflow's agents' limit is 0, or the spending limit holds), a run with a task ends at its agent step
+  instead of waiting there: its task goes to the back of its queue, marked "needs an agent" with why in words, and its
+  slot goes to work that needs none. Its Pick passes over marked tasks while no agent can be had, and takes them in queue
+  order once one can. Something new from outside the workflow clears the mark (a return to its queue, a move to the
+  front, any note by a person or another workflow), and so do an agent step that ran on the task and its final check
+  passing. A run with no task, or one waiting for an agent another run holds, still waits. The status table's queued row
+  says how many need agent, "804 queued (12 need agent)", and an open workflow lists them by reason.
+- **One spending limit for the whole account: "agents stop at X% of the week"** (`spending-limit.ts`, 95 when none is
+  set). While the newest good reading of the week is at or past X, every agent step of every workflow waits before its
+  agent call, as at an agents' limit of 0, its record saying "waits: the week's use is N%, at or past the spending limit of
+  X%", and goes on by itself once a reading is below X. It judges the account's week, not the step records' tokens,
+  because the week also counts what no workflow runs (agent threads run by hand). The project gives the reading
+  (`WorkflowProject.weekUsage`) and tells the platform of each one it takes (`platform.spending.readingTaken`); a project
+  that gives none has no spending limit. A failed or old reading never lifts it: the limit keeps the newest good reading's
+  verdict, however old, and the page says the reading is stale and why. An unreadable one holds every agent step.
 - **Each queue's counts, kept current.** When a queue may have changed (a wake of its Picks, or a Pick claiming an item),
   the process that runs the workflows counts it within 5 seconds and stores each status's count where it moved
   (`queue-counts.ts`, `queue_counts`). A page reads the newest rows and their history and never counts.
@@ -126,12 +142,13 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 
 | Module | What it does | Takes | Gives |
 |---|---|---|---|
-| `project.ts` | What a project tells the platform about itself | n/a | `WorkflowProject`, `ProcessIdentity`, `UsageSink`, `TextStore`, `ProjectTree` |
+| `project.ts` | What a project tells the platform about itself | n/a | `WorkflowProject`, `ProcessIdentity`, `UsageSink`, `TextStore`, `ProjectTree`, `WeekUsage` |
 | `storage/storage-error.ts` | What every store call fails with, and a synchronous store's calls as effects | a store's calls | `StorageError`, `storeCall`, `storeCalls` |
 | `storage/step-records.ts` | The step records' interface: one record per step run, and every read of them | n/a | `StepRecords`, its row types, `noSpend`, `StepScope` |
 | `storage/task-store.ts` | The task store's interface: tasks, their append-only notes, their listing | n/a | `TaskStore`, `TaskNote`, `TaskRef`, `Listed` |
 | `storage/engine-records.ts` | Which runs the engine has not finished, from its `cluster_*` tables | the engine's file | `EngineRecords`, `sqliteEngineRecords`, `ensureEngineIndexes` |
-| `storage/budgets.ts` | Each workflow's two limits: runs going and agents in an agent step | the file with `workflow_budgets` | `LimitStore`, `runLimit`, the limit SQL |
+| `storage/budgets.ts` | Each workflow's two limits: runs going and agents in an agent step; and the one spending limit | the file with `workflow_budgets` and `spending_limit` | `LimitStore`, `runLimit`, the limit SQL |
+| `spending-limit.ts` | The spending limit: the rule, its verdict for a page, its wake on a reading, the one way to set it | limits, the project's `WeekUsage`, wakes | `makeSpendingLimit` (also `platform.spending`), `judgeSpending`, `spendingWait` |
 | `storage/input-records.ts` | What each run ran on and how it ended; the check of re-runs on unchanged inputs | runs a trigger started | `InputRecords`, `rerunsOnUnchangedInputs` |
 | `reasons.ts` | Why a step ended as it did, in a line, read from its result | a step's result | `standardReason`, `oneLine` |
 | `storage/sqlite-store.ts` | Step records, tasks and input runs in the project's database | its file, the project's processes, the file they moved from | `sqliteStore`, `applyStepRecordsSchema` |
@@ -172,7 +189,7 @@ SQL client it runs the engine on), and on a dashboard file importing anything bu
   (`relayTo`, then `wake` there).
 - A task's inputs changed by anything but a note, a listing or one of its workflow's runs ending (another workflow's write,
   say) wake no waiting Pick: the next of those events reads them.
-- A run waiting at an agent step keeps its task for as long as it waits; a lease the project keeps on the item itself can
+- A run waiting at an agent step for an agent another run holds keeps its task for as long as it waits; a lease the project keeps on the item itself can
   run out meanwhile.
 - The scheduler's job ledger (which job turn is due) is still the first project's own.
 
@@ -198,6 +215,11 @@ At the top it also draws what the project gives of its machine and its agents' a
 limit with − and + (`setCpuLimit`, `cpu.threads`), the stop of everything and its resume (`stopEverything`, `resume`,
 `stopped`), and what the account has used of each of its limits (`usage`, `src/dashboard/agent-usage.ts`).
 
+On every level it draws the spending limit where the project reads its week (`view.spending`,
+`src/dashboard/spending-limit-control.tsx`): what it is set to with − and + (`setSpendingLimit`), the week's reading
+against it and whether it holds every agent step, why the reading is stale where it is, and which agent steps wait on it,
+each in words.
+
 ```tsx
 import { usePolledJson, WorkflowsDashboard, type WorkflowsPageData } from '@jive-sh/workflow-platform/dashboard';
 
@@ -213,6 +235,29 @@ release exports the main entry only, so a host names the dashboard's two files b
 `@jive-sh/workflow-platform/dashboard/dashboard.css` to `.../src/dashboard/dashboard.css`, in the bundler and in
 `tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` and `elkjs/lib/elk.bundled.js` to the
 app's copies (`aoe2-in-browser/decomp-dashboard/next.config.ts` does this).
+
+## The spending limit, and tasks that need an agent (0.6.0, 2026-11-20)
+
+A project gets a spending limit by giving its week and storing the setting:
+
+- **`WorkflowProject.weekUsage`**: `now()`, its newest good reading of the week (used percent, when read, when it resets)
+  and a read that failed after it; and `staleAfterSeconds`, when a page calls the reading stale. Without it nothing
+  changes.
+- **`platform.spending.readingTaken()`** after each reading it stores: a verdict that changed wakes every waiting step.
+- **A table `spending_limit`** in the file with `workflow_budgets` (`storage/budgets.ts` gives its shape); no row is 95%.
+- **A route** that calls `platform.spending.set({ weekPercent, from, write })`, which checks the percent, writes it with
+  the platform's statement, wakes every waiting step and logs who asked; and the page's `setSpendingLimit`.
+
+Three shapes grew: `LimitStore` has `spendingLimit`, `WorkflowsView` has `spending`, and `StepRunsNow` has
+`heldBySpendingLimit`, so a store of its own, or a test building these by hand, needs them.
+
+The same release marks a task that needs an agent no run can have (above). Nothing stored changes shape: the mark is two
+new note kinds, `needs an agent` and `an agent step ran` (`storage/task-store.ts`), and the queued tasks marked are a
+count of their own in `queue_counts` (`queue-counts.ts` `QUEUED_NEEDING_AN_AGENT`). A workflow that branches on
+`isStoodDown` treats the new end of a run, `NEEDS_AN_AGENT_STOOD_DOWN`, as it treats a run that stood down: no try, its
+item given back. Shapes that grew: `TaskState` and `TaskSummary` have `needsAgent`, a fake `AgentBudgets.agentSlot`
+answers `unavailable` beside `why`, `WorkflowFigures` has `needingAnAgent`, `WorkflowView` has `queuedNeedingAnAgent`,
+and `QueueBar` takes it.
 
 ## Moving from six buckets to four statuses (0.x, 2026-11-19)
 

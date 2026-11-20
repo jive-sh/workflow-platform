@@ -8,7 +8,7 @@ import { Fragment, type ReactNode } from 'react';
 import type { StepRunsNow, WorkflowRunsNow } from '../views/runs-now';
 import type { StepSummary, WorkflowView } from '../views/workflows-view';
 import { kindWords, type Crumb } from './drilldown';
-import { queueSum } from './queue-table';
+import { addendLabel, queueSum } from './queue-table';
 
 /** The path opened, top first: every part but the last a link to its level, the last the page's title; `after` follows it. */
 export function Breadcrumb({ crumbs, hrefOf, after }: { readonly crumbs: ReadonlyArray<Crumb>; readonly hrefOf: (path: ReadonlyArray<string>) => string; readonly after?: ReactNode }) {
@@ -26,9 +26,9 @@ export function Breadcrumb({ crumbs, hrefOf, after }: { readonly crumbs: Readonl
 }
 
 /** A sub-workflow's tasks on one line, as an addition: every category, then their total. */
-const tasksLine = (queue: NonNullable<WorkflowView['queue']>): string => {
-  const sum = queueSum(queue);
-  return `${sum.addends.map((a) => `${a.text} ${a.category}`).join(' + ')} = ${sum.totalText}`;
+const tasksLine = (queue: NonNullable<WorkflowView['queue']>, queuedNeedingAnAgent: WorkflowView['queuedNeedingAnAgent']): string => {
+  const sum = queueSum(queue, queuedNeedingAnAgent);
+  return `${sum.addends.map((a) => `${a.text} ${addendLabel(a)}`).join(' + ')} = ${sum.totalText}`;
 };
 
 /** A sub-workflow's runs now against its run limit, in words. */
@@ -77,7 +77,7 @@ export function StepList({ steps, path, hrefOf, workflowOf, runsOf, runs, groupO
                 <span className="wp-kind">{kindWords(s)}</span>
               </div>
               <div className="wp-drill-what wp-mut">{s.description}</div>
-              {sub === undefined || sub.queue === null ? null : <div className="wp-drill-figures">{tasksLine(sub.queue)}</div>}
+              {sub === undefined || sub.queue === null ? null : <div className="wp-drill-figures">{tasksLine(sub.queue, sub.queuedNeedingAnAgent)}</div>}
               {sub === undefined ? null : <div className="wp-drill-figures wp-mut">{runsLine(sub, runsOf(sub.name))}</div>}
               {inStep === null ? null : <div className="wp-drill-figures">{inStep}</div>}
             </li>
