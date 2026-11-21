@@ -15,10 +15,10 @@ const PACKAGE = path.dirname(SRC);
 // `src/**/*.ts` with no JSX, leaves as source for the host page's bundler; its `.ts` files hold no JSX and name no `.tsx`.
 const DASHBOARD = path.join(SRC, 'dashboard') + path.sep;
 const ALLOWED = /^(effect(\/.*)?|bun:.+|node:.+)$/;
-/** React, which the host page brings. */
-const ALLOWED_IN_DASHBOARD = /^react(\/.*)?$/;
-/** A test may also run the engine on a real SQL client, a devDependency only (`storage/contention.test.ts`). */
-const ALLOWED_IN_TESTS = /^@effect\/sql-sqlite-bun$/;
+/** React, and ELK, which lays a workflow's steps out (`workflow-dag.tsx`): both the host page brings. */
+const ALLOWED_IN_DASHBOARD = /^(react(\/.*)?|elkjs\/lib\/elk\.bundled\.js)$/;
+/** A test may also run the engine on a real SQL client (`storage/contention.test.ts`), and render a page as a server does (`workflow-page.test.tsx`): devDependencies only. */
+const ALLOWED_IN_TESTS = /^(@effect\/sql-sqlite-bun|react-dom\/server)$/;
 /** What a dashboard file may import for its values, beside its own folder. */
 const DASHBOARD_MAY_RUN = [path.join(SRC, 'graph'), path.join(SRC, 'views', 'format')];
 
@@ -35,7 +35,7 @@ const fault = (file: string, i: { readonly spec: string; readonly typeOnly: bool
   const inDashboard = file.startsWith(DASHBOARD);
   if (!i.spec.startsWith('.')) {
     if (inDashboard) return ALLOWED_IN_DASHBOARD.test(i.spec) ? null : at;
-    return ALLOWED.test(i.spec) || (file.endsWith('.test.ts') && ALLOWED_IN_TESTS.test(i.spec)) ? null : at;
+    return ALLOWED.test(i.spec) || (/\.test\.tsx?$/.test(file) && ALLOWED_IN_TESTS.test(i.spec)) ? null : at;
   }
   const target = path.resolve(path.dirname(file), i.spec);
   if (!target.startsWith(SRC + path.sep)) return at;

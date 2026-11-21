@@ -171,7 +171,7 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `graph.ts` | A workflow's declared step graph and the check of a move against it; no dependencies, so a page can import it | declared edges, a run's last step | `StepEdge`, `edgeDeclared`, `RUN_STARTS`, `RUN_ENDS` |
 | `views/runs-now.ts` | Where each unfinished run is now: the step it is in or waits after, and what a waiting step waits on | unfinished runs, their newest step records | `runsNow`, `WorkflowRunsNow` |
 | `views/step-funnel.ts` | For each step, the window's runs that reached it, stopped or finished there, and why most stopped | the window's step records and item outcomes | `stepFunnel` |
-| `views/step-graph.ts` | The declared graph with the window's runs on each edge, and the moves it does not declare | declarations, the window's moves | `workflowGraphs` |
+| `views/step-graph.ts` | The declared graph (or, with none declared, the steps in their declared order) with the window's runs on each edge, and the moves it does not declare | declarations, the window's moves | `workflowGraphs`, `inOrder` |
 | `queue-counts.ts` | Each queue counted when it may have changed, and stored where a count moved | tasks, task store, wakes | `makeQueueCounts` (also `platform.queueCounts`) |
 | `views/workflows-view.ts` | The dashboard's two readings: every workflow (limits, queue, the top and the other outermost workflows), and one workflow's figures (steps with their cost, graph, funnel) | task store, limits; step records, engine records | `buildWorkflowsView`, `buildWorkflowFigures` (also `platform.view`, `platform.figures`) |
 | `dashboard/` | React components for a project's page: `WorkflowsDashboard`, which a project gives its own header and controls; `dashboard.css` | the two readings and runs now, as JSON | `src/dashboard/index.tsx`, named by path from the host page |
@@ -203,20 +203,24 @@ workflow's figures at a route of their own (`platform.figures(...)`), which the 
 the process that runs its workflows it starts the queue counts once: `platform.queueCounts.record((count) => runtime.runPromise(count))`.
 It renders `WorkflowsDashboard` on a page of its own, which brings React. The page shows a workflow at a time
 (`src/dashboard/drilldown.ts`): it enters at the project's top workflow, a sub-workflow step opens that workflow's view,
-and a breadcrumb says where it is. The host routes each level's address back as `path`. A workflow's view draws:
+and a breadcrumb says where it is. The host routes each level's address back as `path`. Every workflow, at every depth,
+the top included, gets the same page (`WorkflowPage`), with these sections in this order whatever kind of workflow it is;
+a section with nothing to show says so in a line:
 
-- its tasks as a column addition, `queued + in progress + blocked + done = total` (`src/dashboard/queue-table.ts`), its
-  runs now and its two limits with − and +;
-- its tasks over time, each line one status as a percent of the workflow's tasks, chosen in a table with a row per
-  workflow and a column per status (`src/dashboard/queue-chart.tsx`);
-- its own steps, each with what it is (step, check, sub-workflow) and how it runs (deterministic, agentic, classification) in
-  words (`src/dashboard/workflow-drilldown.tsx`);
-- its step graph (`src/dashboard/step-graph.tsx`), the one drawing of a workflow at every level, the top included, a
-  step that is a workflow a link to that workflow's own level;
-- while it is open: why its blocked tasks are blocked, what each step cost and where its runs stopped; a workflow made of
-  workflows has no runs of its own, so its level shows its steps and its graph, and each step's own level its figures.
+- **Tasks**: its tasks as a column addition, `queued + in progress + blocked + done = total` (`src/dashboard/queue-table.ts`),
+  its runs now and its two limits with − and +;
+- **Steps**: its step graph (`src/dashboard/workflow-dag.tsx`), laid out by ELK, its declared graph or, where it declares
+  none, its steps in their declared order (`views/step-graph.ts` `inOrder`). Each step is a box headed by its name, with
+  what it is and how it runs in words and its description as text. A step that is a workflow links to that workflow's own
+  page and shows that workflow's tasks, runs and limits; any other step shows its own calls in the window as an addition,
+  `in progress + failed + done = calls` (its step records: nothing records a task's status at a step), its runs in it now,
+  and what its calls cost. Each edge carries its condition and the window's runs beside its own line;
+- **Tasks over time**: each line one status as a percent of a workflow's tasks, chosen in a table with a row for it and
+  each workflow among its steps (`src/dashboard/queue-chart.tsx`);
+- **Blocked, by reason**, **Queued, needing an agent**, **What its runs gave** and **Where runs stopped**, read from its
+  own records while it is open.
 
-At the top it also draws what the project gives of its machine and its agents' account, each only where given: the CPU
+Above it, the same on every page, it draws what the project gives of its machine and its agents' account, each only where given: the CPU
 limit with − and + (`setCpuLimit`, `cpu.threads`), the stop of everything and its resume (`stopEverything`, `resume`,
 `stopped`), and what the account has used of each of its limits (`usage`, `src/dashboard/agent-usage.ts`).
 
@@ -277,9 +281,14 @@ Phases are gone. `defineWorkflow` and `oneStepWorkflow` take no `phase`; `Workfl
 returns one `WorkflowRunsNow` a workflow (`PhaseRunsNow` is gone). A project moves each group of its workflows into a
 workflow made of them, and its top into one more.
 
-One renderer: the map (`dashboard/workflow-dag.tsx`, `views/workflow-flows.ts`) is gone, and with it the store's
-`returnedBetween` and `listedWaits`, which only it read, and the host's alias for `elkjs`. `WorkflowsDashboard` takes no
-`phaseLabel`; every level, the top included, draws the step graph. Nothing stored changes shape.
+One renderer: the map of workflows (`views/workflow-flows.ts`) is gone, and with it the store's `returnedBetween` and
+`listedWaits`, which only it read. `WorkflowsDashboard` takes no `phaseLabel`. Nothing stored changes shape.
+
+One page and one graph, the map's: every workflow's page has the same sections, and its steps are drawn by the map's
+renderer and box (`dashboard/workflow-dag.tsx`, ELK), each step a box with its name, kind, description and bar; the bare
+step graph (`dashboard/step-graph.tsx`) and the list of steps (`StepList`) are gone. A workflow that declares no graph has
+its steps in their declared order (`inOrder`), so `WorkflowGraph.edges` is never empty for one with steps. A host keeps its
+alias for `elkjs/lib/elk.bundled.js`.
 
 ## The spending limit, and tasks that need an agent (0.6.0, 2026-11-20)
 

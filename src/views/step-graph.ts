@@ -18,7 +18,10 @@ export interface GraphEdge {
 /** A workflow's declared graph with the window's runs on it, and the moves it does not declare. */
 export interface WorkflowGraph {
   readonly workflow: string;
-  /** False until the workflow declares its graph: then `edges` is empty and a page says so. */
+  /**
+   * Whether the workflow declares its graph. One that declares none still has one: its steps in the order it declares
+   * them, from the run's start to its end (`inOrder`), each such edge with no condition of its own.
+   */
   readonly declared: boolean;
   readonly steps: ReadonlyArray<{ readonly name: string; readonly runs: StepRuns | null; readonly description: string; readonly workflow: string | null }>;
   readonly edges: ReadonlyArray<GraphEdge>;
@@ -32,6 +35,12 @@ interface Declared {
   readonly graph?: (() => ReadonlyArray<StepEdge>) | undefined;
 }
 
+/** The graph of a workflow that declares none: the run's start, each step in the order declared, the run's end. Pure. */
+export const inOrder = (steps: ReadonlyArray<{ readonly name: string }>): ReadonlyArray<StepEdge> => {
+  const names = [RUN_STARTS, ...steps.map((s) => s.name), RUN_ENDS];
+  return names.slice(1).map((to, i) => ({ from: names[i]!, to, when: '' }));
+};
+
 export const workflowGraphs = (input: {
   readonly declared: ReadonlyArray<Declared>;
   readonly taken: ReadonlyArray<StepEdgeTaken>;
@@ -40,7 +49,7 @@ export const workflowGraphs = (input: {
   readonly going: ReadonlySet<string>;
 }): ReadonlyArray<WorkflowGraph> =>
   input.declared.map((d) => {
-    const graph = d.graph?.() ?? [];
+    const graph = d.graph?.() ?? inOrder(d.steps());
     const runs = new Map(graph.map((e) => [`${e.from}\u0000${e.to}`, 0]));
     const undeclared = new Map<string, { from: string; to: string; runs: number }>();
     const count = (from: string, failed: boolean, to: string, n: number) => {

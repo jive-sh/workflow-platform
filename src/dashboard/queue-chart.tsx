@@ -67,7 +67,7 @@ export function QueueChart({ view, workflows, level, rowWord }: QueueChartProps)
     return () => watch.disconnect();
   }, []);
 
-  if (rows.length === 0) return null;
+  if (rows.length === 0) return <p className="wp-line wp-mut">Neither it nor any workflow among its steps records tasks.</p>;
   const statuses = rows[0]!.lines.map((l) => l.status);
   const H = 130;
   const P = { t: 8, r: 18, b: 18, l: 40 };
@@ -82,7 +82,6 @@ export function QueueChart({ view, workflows, level, rowWord }: QueueChartProps)
   return (
     <section className="wp-chart" aria-label="Tasks over time, as a percent of each workflow's tasks">
       <div className="wp-chart-head">
-        <span>Tasks over time</span>
         <span className="wp-mut">{recordedSince === null ? 'recorded from now on, each time a count moves' : `recorded since ${localTime(recordedSince)}`}</span>
       </div>
       <div ref={box} className="wp-chart-box">

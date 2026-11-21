@@ -2,24 +2,26 @@
 
 /**
  * THE GENERIC VIEW OF A PROJECT'S WORKFLOWS, A WORKFLOW AT A TIME (`drilldown.ts`): the page enters at the project's top
- * workflow and opens one sub-workflow step at a time, a breadcrumb saying where it is. A workflow's view shows its tasks as
- * an addition (queued + in progress + blocked + done), its runs and limits, its tasks over time, its own steps with their
- * kinds, and, read from its own records while it is open, why its blocked tasks are blocked, what its steps cost, its step
- * graph and where its runs stopped. At the top it also shows what the project gives of its machine and its agents'
- * account: the CPU limit, the stop of everything, and usage; and on every level the spending limit (`spending-limit-control.tsx`). It reads the platform's two readings
- * (`views/workflows-view.ts`) and runs now (`views/runs-now.ts`). Uses React, which the host page brings.
+ * workflow and opens one sub-workflow step at a time, a breadcrumb saying where it is. Alex, 2026-11-21: "a workflow is a
+ * workflow. stop building bespoke pages". So every workflow, at every depth, the top included, gets one page with the same
+ * sections, in the same order, whatever kind of workflow it is (`WorkflowPage`): its tasks as an addition with its runs and
+ * limits, its steps as a graph (`workflow-dag.tsx`), its tasks over time, why its tasks are blocked or wait for an agent,
+ * what its runs gave and cost, and where its runs stopped. A section with nothing to show says so in a line.
+ *
+ * Above it, the same on every page: what the project gives of its machine and its agents' account (the CPU limit, the stop
+ * of everything, the spending limit and usage). It reads the platform's two readings (`views/workflows-view.ts`) and runs
+ * now (`views/runs-now.ts`). Uses React, which the host page brings.
  */
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { StepRunsNow, WorkflowRunsNow } from '../views/runs-now';
 import type { StepFunnel } from '../views/step-funnel';
-import type { WorkflowGraph } from '../views/step-graph';
-import type { SourceLink, StepCost, WorkflowFigures, WorkflowView, WorkflowsView } from '../views/workflows-view';
+import type { SourceLink, StepCost, StepSummary, StepView, WorkflowFigures, WorkflowView, WorkflowsView } from '../views/workflows-view';
 import { compact, duration, localTime, whenAgo } from '../views/format';
-import { drillLevel } from './drilldown';
+import { drillLevel, kindWords, type DrillLevel } from './drilldown';
 import { QueueBar } from './queue-bar';
 import { QueueChart } from './queue-chart';
-import { Breadcrumb, StepList } from './workflow-drilldown';
-import { StepGraph } from './step-graph';
+import { Breadcrumb } from './workflow-drilldown';
+import { WorkflowDag, type StepBox } from './workflow-dag';
 import { AgentUsageLine } from './agent-usage-line';
 import type { AgentUsage } from './agent-usage';
 import { MachineControls } from './machine-controls';
@@ -113,70 +115,61 @@ export const usePolledJson = <A,>(url: string, everyMs: number): { readonly data
   return { data, error };
 };
 
-const costCells = (c: StepCost | null, agentic: boolean): ReactNode => (
-  <>
-    <td className="wp-r">{c === null ? '' : c.calls.toLocaleString('en-US')}</td>
-    <td className={c !== null && c.failed > 0 ? 'wp-r wp-bad' : 'wp-r'}>{c === null || c.failed === 0 ? '' : c.failed.toLocaleString('en-US')}</td>
-    <td className="wp-r">{c === null ? '' : duration(c.seconds)}</td>
-    <td className="wp-r">{c === null || !agentic ? '' : `${compact(c.inputTokens)} / ${compact(c.outputTokens)}`}</td>
-    <td className="wp-r">{c === null ? '' : duration(c.cpuSeconds)}</td>
-    <td className="wp-r">{c === null || c.items === 0 ? '' : c.items.toLocaleString('en-US')}</td>
-  </>
-);
-
 /** Where a step's runs are now, in words: "2 in it", "1 waiting after it since 5:04 AM · 3 min ago". */
-const nowCell = (s: StepRunsNow | undefined, now: number): string => {
+const nowWords = (s: StepRunsNow | undefined, now: number): string => {
   if (s === undefined) return '';
-  const parts = [
-    ...(s.inStep > 0 ? [`${s.inStep} in it`] : []),
+  return [
+    ...(s.inStep > 0 ? [`${s.inStep} run${s.inStep === 1 ? '' : 's'} in it`] : []),
     ...(s.waitingAfter > 0 ? [`${s.waitingAfter} after it${s.waitingSince === null ? '' : `, since ${whenAgo(s.waitingSince, now)}`}`] : []),
-  ];
-  return parts.join(', ');
+  ].join(', ');
 };
 
-function StepsTable({ workflow, usesAgents, runs, now }: { readonly workflow: WorkflowFigures; readonly usesAgents: boolean; readonly runs: WorkflowRunsNow | undefined; readonly now: number }) {
-  const runsOf = (step: string) => runs?.steps.find((s) => s.step === step);
-  return (
-    <div className="wp-tablewrap"><table className="wp-table">
-      <thead>
-        <tr>
-          <th>step</th><th title="Deterministic: code only. Agentic: an agent does it. Classification: a separate classifier model decides.">how it runs</th><th>runs now</th>
-          <th className="wp-r">calls</th><th className="wp-r">failed</th><th className="wp-r">time</th>
-          <th className="wp-r" title="Input tokens, fresh and cached / output tokens">tokens in / out</th>
-          <th className="wp-r" title="Its own and its processes' CPU">CPU</th><th className="wp-r">items</th>
-          <th title="How its records ended, commonest first; the rest in the hover">ended</th>
-        </tr>
-      </thead>
-      <tbody>
-        {workflow.steps.map((s) => {
-          const at = runsOf(s.name);
-          return (
-            <Fragment key={s.name}>
-              <tr>
-                <td title={s.description} className={s.declared ? '' : 'wp-bad'}>{s.name}{s.declared ? '' : ' (not declared)'}</td>
-                <td>{s.runs ?? ''}</td>
-                <td className="wp-mut">{nowCell(at, now)}</td>
-                {costCells(s.cost, s.runs === 'agentic')}
-                <td className="wp-mut" title={s.endings.map((e) => `${e.records} ${e.outcome}: ${e.reason}`).join('\n')}>{s.endings.length === 0 ? '' : `${s.endings[0]!.reason} (${s.endings[0]!.records})`}</td>
-              </tr>
-              {at?.waitingOn === null || at?.waitingOn === undefined ? null : (
-                <tr><td /><td /><td colSpan={8} className="wp-mut">waits: {at.waitingOn}</td></tr>
-              )}
-            </Fragment>
-          );
-        })}
-        <tr className="wp-total">
-          <td>total</td><td /><td className="wp-mut">{runs === undefined || runs.runs === 0 ? '' : `${runs.runs} run${runs.runs === 1 ? '' : 's'}`}</td>
-          {costCells(workflow.total, usesAgents)}
-          <td />
-        </tr>
-      </tbody>
-    </table></div>
-  );
-}
+/** What a step's calls cost in the window, in words: time, tokens (an agent step's), CPU, compiles and items. */
+const costWords = (c: StepCost, agentic: boolean): string => [
+  duration(c.seconds),
+  ...(agentic ? [`${compact(c.inputTokens)} / ${compact(c.outputTokens)} tokens`] : []),
+  `${duration(c.cpuSeconds)} CPU`,
+  ...(c.compiles === 0 ? [] : [`${compact(c.compiles)} compiles`]),
+  ...(c.items === 0 ? [] : [`${c.items.toLocaleString('en-US')} item${c.items === 1 ? '' : 's'}`]),
+].join(' · ');
+
+/**
+ * A STEP'S OWN CALLS AS AN ADDITION, from its step records in the window (`StepCost`): in progress (its records still
+ * open), failed, and done (ended without failing), adding up to its calls. Nothing records a task's status at a step, so
+ * a step that is no workflow shows its calls, never its workflow's tasks. Pure.
+ */
+export const stepCalls = (c: StepCost): Readonly<Record<string, number>> => ({ 'in progress': c.open, failed: c.failed, done: c.calls - c.open - c.failed });
+
+/** What its runs finished over the window, per run, per million tokens and per compile, with the window before beside it. */
+const yieldLine = (w: WorkflowFigures, finishedWord: string | null): string => {
+  const { now, before } = w.yields;
+  if (now.runs === 0 && before.runs === 0) return `No run of its own in the last ${2 * w.hours} h.`;
+  const word = finishedWord ?? 'finished';
+  const trend = now.finished === before.finished ? 'the same as' : now.finished > before.finished ? 'up from' : 'down from';
+  return `${now.finished.toLocaleString('en-US')} ${word} in ${now.runs.toLocaleString('en-US')} runs, ${trend} ${before.finished.toLocaleString('en-US')} in the ${before.runs.toLocaleString('en-US')} before: `
+    + `${per(now.perRun)} a run, ${per(now.perMillionTokens)} per million tokens, ${per(now.perCompile)} a compile (before: ${per(before.perRun)}, ${per(before.perMillionTokens)}, ${per(before.perCompile)}).`;
+};
+
+/** A figure to two places, or "none" where there was nothing to divide by. */
+const per = (n: number | null): string => (n === null ? 'none' : n === 0 ? '0' : n < 0.01 ? n.toPrecision(2) : n.toFixed(n >= 10 ? 0 : 2));
+
+/** What a run of it costs: the median run's time, tokens, CPU (its processes' part) and compiles, and its costliest run. */
+const runCostLine = (w: WorkflowFigures): string => {
+  const c = w.runCosts;
+  if (c.median === null) return 'No run of its own ended in the window.';
+  const tokens = c.median.tokens === 0 ? '' : `, ${compact(c.median.tokens)} tokens`;
+  const compiles = c.median.compiles === 0 ? '' : `, ${compact(c.median.compiles)} compiles`;
+  const costliest = c.costliest === null ? '' : `; costliest ${duration(c.costliest.cpuSeconds)} of CPU, started ${localTime(c.costliest.started)}`;
+  return `A run costs ${duration(c.median.seconds)}${tokens}, ${duration(c.median.cpuSeconds)} of CPU (${duration(c.median.childCpuSeconds)} in its processes)${compiles}, the median of ${c.runs.toLocaleString('en-US')} runs${costliest}.`;
+};
+
+/** Its steps' calls added up, in words. */
+const totalLine = (w: WorkflowFigures, usesAgents: boolean): string =>
+  w.total.calls === 0 ? `No step of its own was called in the last ${w.hours} h.`
+    : `Its steps in all, last ${w.hours} h: ${w.total.calls.toLocaleString('en-US')} calls, ${w.total.failed.toLocaleString('en-US')} failed, ${costWords(w.total, usesAgents)}.`;
 
 function FunnelTable({ funnel }: { readonly funnel: StepFunnel }) {
-  if (funnel.runs === 0) return <p className="wp-line wp-mut">No run began since {localTime(funnel.since)}.</p>;
+  if (funnel.runs === 0) return <p className="wp-line wp-mut">No run of its own began since {localTime(funnel.since)}.</p>;
   return (
     <>
       <p className="wp-line">
@@ -206,28 +199,6 @@ function FunnelTable({ funnel }: { readonly funnel: StepFunnel }) {
     </>
   );
 }
-
-/** A figure to two places, or "none" where there was nothing to divide by. */
-const per = (n: number | null): string => (n === null ? 'none' : n === 0 ? '0' : n < 0.01 ? n.toPrecision(2) : n.toFixed(n >= 10 ? 0 : 2));
-
-/** What its runs finished over the window, per run, per million tokens and per compile, with the window before beside it. */
-const yieldLine = (w: WorkflowFigures, finishedWord: string | null): string => {
-  const { now, before } = w.yields;
-  const word = finishedWord ?? 'finished';
-  const trend = now.finished === before.finished ? 'the same as' : now.finished > before.finished ? 'up from' : 'down from';
-  return `${now.finished.toLocaleString('en-US')} ${word} in ${now.runs.toLocaleString('en-US')} runs, ${trend} ${before.finished.toLocaleString('en-US')} in the ${before.runs.toLocaleString('en-US')} before: `
-    + `${per(now.perRun)} a run, ${per(now.perMillionTokens)} per million tokens, ${per(now.perCompile)} a compile (before: ${per(before.perRun)}, ${per(before.perMillionTokens)}, ${per(before.perCompile)}).`;
-};
-
-/** What a run of it costs: the median run's time, tokens, CPU (its processes' part) and compiles, and its costliest run. */
-const runCostLine = (w: WorkflowFigures): string => {
-  const c = w.runCosts;
-  if (c.median === null) return 'No run ended in the window.';
-  const tokens = c.median.tokens === 0 ? '' : `, ${compact(c.median.tokens)} tokens`;
-  const compiles = c.median.compiles === 0 ? '' : `, ${compact(c.median.compiles)} compiles`;
-  const costliest = c.costliest === null ? '' : `; costliest ${duration(c.costliest.cpuSeconds)} of CPU, started ${localTime(c.costliest.started)}`;
-  return `A run costs ${duration(c.median.seconds)}${tokens}, ${duration(c.median.cpuSeconds)} of CPU (${duration(c.median.childCpuSeconds)} in its processes)${compiles}, the median of ${c.runs.toLocaleString('en-US')} runs${costliest}.`;
-};
 
 /** What each limit sets, said on its control. */
 const LIMIT_WORDS: Readonly<Record<LimitName, { readonly unit: (n: number) => string; readonly says: string }>> = {
@@ -264,11 +235,11 @@ function LimitControl({ workflow, limit, value, isDefault, setLimit }: { readonl
   );
 }
 
-/** A workflow's runs and agents now, and its limits with their controls: what its node shows below its queue. */
+/** A workflow's runs and agents now, and its limits with their controls: what its box shows below its tasks. */
 function WorkflowStatus({ workflow, runs, limits, setLimit }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly limits: WorkflowLimits | null; readonly setLimit: SetLimit | undefined }) {
   const going = runs?.runs ?? 0;
   return (
-    <>
+    <div className="wp-node-status">
       <span className={going === 0 ? 'wp-mut' : ''}>{going === 0 ? 'no run going' : `${going} run${going === 1 ? '' : 's'} going`}</span>
       {workflow.usesAgents ? <span className="wp-count" title="Its runs in an agent step now">{runs?.onAgents ?? 0} on agents</span> : null}
       {limits === null ? null : (
@@ -277,8 +248,15 @@ function WorkflowStatus({ workflow, runs, limits, setLimit }: { readonly workflo
           {limits.agents === null ? null : <LimitControl workflow={workflow.name} limit="agents" value={limits.agents} isDefault={false} setLimit={setLimit} />}
         </>
       )}
-    </>
+    </div>
   );
+}
+
+/** A workflow's tasks as an addition, or a line saying it records none. */
+function Tasks({ workflow }: { readonly workflow: WorkflowView }) {
+  return workflow.queue === null
+    ? <p className="wp-line wp-mut">It records no tasks.</p>
+    : <QueueBar queue={workflow.queue} queuedNeedingAnAgent={workflow.queuedNeedingAnAgent} />;
 }
 
 /** What its Pick does with its tasks marked as needing an agent, in words. */
@@ -287,118 +265,176 @@ const needingAnAgentLine = (passedOverBecause: string | null): string =>
     ? 'Each ended a run at an agent step when no agent could be had. An agent can be had now, so its Pick takes them in their queue\'s order again.'
     : `Each ended a run at an agent step when no agent could be had. Its Pick passes over them now, because ${passedOverBecause}, and takes them in their queue's order once an agent can be had.`;
 
-/** How often an open workflow's figures are read again. */
-const FIGURES_EVERY_MS = 15_000;
-
-/**
- * An open workflow: what it gave and cost, its steps, its step graph and where its runs stopped, read from its own records
- * while it is open. The figures of the workflow opened before it are never shown under this one's name.
- */
-function WorkflowDetail({ workflow, runs, now, figuresUrl, hrefOfWorkflow }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly now: number; readonly figuresUrl: (workflow: string) => string; readonly hrefOfWorkflow: (workflow: string) => string }) {
-  const read = usePolledJson<WorkflowFigures>(figuresUrl(workflow.name), FIGURES_EVERY_MS);
-  const figures = read.data !== null && read.data.workflow === workflow.name ? read.data : null;
-  const madeOfWorkflows = workflow.startsOn.kind === 'its steps';
+/** One step's box under its heading: a step that is a workflow shows that workflow's tasks and status; any other, its own calls. */
+function StepBody({ step, sub, subRuns, view, runsNow, hours, now, setLimit }: {
+  readonly step: StepSummary; readonly sub: WorkflowView | undefined; readonly subRuns: WorkflowRunsNow | undefined;
+  readonly view: StepView | undefined; readonly runsNow: StepRunsNow | undefined; readonly hours: number; readonly now: number; readonly setLimit: SetLimit | undefined;
+}) {
+  // What it is and what it does, in words a phone shows: its kind, then its description, never only a hover.
+  const kind = <><span className="wp-kind">{kindWords(step)}</span><p className="wp-node-what">{step.description}</p></>;
+  const cost = view?.cost ?? null;
+  const at = nowWords(runsNow, now);
+  // The bar: a workflow step's own tasks where its workflow records them; otherwise this workflow's calls of the step, from
+  // its own step records, which a workflow run as a step on this workflow's item records too (its tasks passing through it).
+  const bar = sub !== undefined && sub.queue !== null ? <Tasks workflow={sub} />
+    : cost !== null ? <QueueBar queue={stepCalls(cost)} queuedNeedingAnAgent={null} counts="calls" totalLabel={`calls, ${hours} h`} />
+    : <p className="wp-line wp-mut">{sub === undefined ? `No call in the last ${hours} h.` : `It records no tasks, and no call of it in the last ${hours} h.`}</p>;
   return (
     <>
-      <h3 className="wp-h3">{workflow.name}: its steps</h3>
-      {figures === null ? <p className={read.error === null ? 'wp-line wp-mut' : 'wp-line wp-bad'}>{read.error === null ? 'Reading its figures…' : `Its figures could not be read: ${read.error}`}</p> : (
-        <>
-          <p className="wp-line wp-mut">Its figures over the last {figures.hours} h, read {whenAgo(figures.at, now)}.</p>
-          {figures.blocked.length === 0 ? null : (
-            <>
-              <h4 className="wp-h4">Blocked, by reason</h4>
-              <table className="wp-reasons">
-                <tbody>
-                  {figures.blocked.map((b) => <tr key={b.why}><td className="wp-r">{b.tasks.toLocaleString("en-US")}</td><td>{b.why}</td></tr>)}
-                </tbody>
-              </table>
-            </>
-          )}
-          {figures.needingAnAgent.reasons.length === 0 ? null : (
-            <>
-              <h4 className="wp-h4">Queued, needing an agent</h4>
-              <p className={figures.needingAnAgent.passedOverBecause === null ? 'wp-line' : 'wp-line wp-bad'}>{needingAnAgentLine(figures.needingAnAgent.passedOverBecause)}</p>
-              <table className="wp-reasons">
-                <tbody>
-                  {figures.needingAnAgent.reasons.map((b) => <tr key={b.why}><td className="wp-r">{b.tasks.toLocaleString("en-US")}</td><td>{b.why}</td></tr>)}
-                </tbody>
-              </table>
-            </>
-          )}
-          {/* A workflow made of workflows has no runs of its own: its steps' own levels show what theirs cost. */}
-          {madeOfWorkflows || workflow.item === null ? null : <p className="wp-line">{yieldLine(figures, workflow.finishedWord)}</p>}
-          {madeOfWorkflows ? null : <p className="wp-line">{runCostLine(figures)}</p>}
-          {madeOfWorkflows ? null : <StepsTable workflow={figures} usesAgents={workflow.usesAgents} runs={runs} now={now} />}
-          <h4 className="wp-h4">Step graph</h4>
-          <div className="wp-tablewrap"><StepGraph graph={figures.graph} hrefOfWorkflow={hrefOfWorkflow} /></div>
-          {madeOfWorkflows ? null : <h4 className="wp-h4">Where runs stopped</h4>}
-          {madeOfWorkflows ? null : <FunnelTable funnel={figures.funnel} />}
-        </>
+      {kind}
+      {bar}
+      {sub !== undefined ? <WorkflowStatus workflow={sub} runs={subRuns} limits={sub.limits} setLimit={setLimit} /> : (
+        <div className="wp-node-status">
+          <span className={at === '' ? 'wp-mut' : ''}>{at === '' ? 'no run in it' : at}</span>
+          {runsNow?.waitingOn === null || runsNow?.waitingOn === undefined ? null : <span>waits: {runsNow.waitingOn}</span>}
+        </div>
+      )}
+      {cost === null ? null : <div className="wp-node-status wp-mut">{costWords(cost, step.runs === 'agentic')}</div>}
+      {view === undefined || view.endings.length === 0 ? null : (
+        <div className="wp-node-status wp-mut" title={view.endings.map((e) => `${e.records} ${e.outcome}: ${e.reason}`).join('\n')}>
+          ended: {view.endings[0]!.reason} ({view.endings[0]!.records})
+        </div>
       )}
     </>
   );
 }
 
+/** One of the page's sections: a heading, and what it shows or a line saying why it shows nothing. */
+function Section({ name, children }: { readonly name: string; readonly children: ReactNode }) {
+  return <section className="wp-section" data-section={name}><h3 className="wp-h3">{name}</h3>{children}</section>;
+}
+
+export interface WorkflowPageProps {
+  readonly data: WorkflowsPageData;
+  /** The opened workflow's figures as last read, and why they could not be read, if they could not. */
+  readonly figures: { readonly data: WorkflowFigures | null; readonly error: string | null };
+  readonly path: ReadonlyArray<string>;
+  readonly hrefOf: (path: ReadonlyArray<string>) => string;
+  readonly now: number;
+  readonly sourceHref?: ((source: SourceLink) => string) | undefined;
+  readonly setLimit?: SetLimit | undefined;
+}
+
 /**
- * ONE LEVEL OF THE DRILL-DOWN: the breadcrumb, then the workflow opened: what it is, its tasks as an addition, its runs and
- * limits, and its own steps, each with its kind, a sub-workflow step a link one level down. Below the top, its figures too.
+ * ONE WORKFLOW'S PAGE, THE SAME FOR EVERY WORKFLOW AT EVERY DEPTH: the breadcrumb, then the workflow opened and each of its
+ * sections in one order. Nothing here asks what kind of workflow it is; what differs is only what its records hold.
  */
-function DrillLevelView({ data, path, hrefOf, now, figuresUrl, sourceHref, setLimit }: {
-  readonly data: WorkflowsPageData; readonly path: ReadonlyArray<string>; readonly hrefOf: (path: ReadonlyArray<string>) => string; readonly now: number;
-  readonly figuresUrl: (workflow: string) => string; readonly sourceHref: ((source: SourceLink) => string) | undefined; readonly setLimit: SetLimit | undefined;
-}) {
-  const level = drillLevel(data.view, path);
+export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHref, setLimit }: WorkflowPageProps) {
+  const level: DrillLevel = drillLevel(data.view, path);
   const all = data.view.workflows;
   const workflowOf = (name: string) => all.find((w) => w.name === name);
   const runsOf = (name: string) => data.runsNow.find((r) => r.workflow === name);
+  const here = level.crumbs[level.crumbs.length - 1]!.path;
   const w = level.workflow;
-  const runs = w === null ? undefined : runsOf(w.name);
+  const figures = read.data !== null && read.data.workflow === level.name ? read.data : null;
+  // The figures of the workflow opened before this one are never shown under this one's name.
+  const withFigures = (show: (f: WorkflowFigures) => ReactNode): ReactNode => (figures !== null ? show(figures)
+    : <p className={read.error === null ? 'wp-line wp-mut' : 'wp-line wp-bad'}>{read.error === null ? 'Reading its figures…' : `Its figures could not be read: ${read.error}`}</p>);
+  const outer = [data.view.top.name, ...data.view.outermost];
+  const box = (f: WorkflowFigures) => (name: string): StepBox => {
+    const step = level.steps.find((s) => s.name === name);
+    const sub = step?.workflow === null || step?.workflow === undefined ? undefined : workflowOf(step.workflow);
+    return {
+      href: sub === undefined ? null : hrefOf([...here, name]),
+      title: sub === undefined ? name : `Open ${sub.name}`,
+      body: step === undefined ? null : (
+        <StepBody step={step} sub={sub} subRuns={sub === undefined ? undefined : runsOf(sub.name)} view={f.steps.find((s) => s.name === name)}
+          runsNow={w === null ? undefined : runsOf(w.name)?.steps.find((s) => s.step === name)} hours={f.hours} now={now} setLimit={setLimit} />
+      ),
+    };
+  };
   return (
     <section className="wp-drill">
       {/* The breadcrumb is the title: its last part names the workflow opened. */}
       <Breadcrumb crumbs={level.crumbs} hrefOf={hrefOf} after={w === null || sourceHref === undefined ? null : <a className="wp-mut wp-drill-source" href={sourceHref(w.source)}>source</a>} />
       {level.notFound === null ? null : <p className="wp-line wp-bad">{level.name} has no sub-workflow step named {level.notFound}.</p>}
-      {/* The other workflows no workflow has as a step: each a top of its own, beside the project's. */}
-      {path.length > 0 || data.view.outermost.length === 0 ? null : (
-        <p className="wp-line">Other workflows: {data.view.outermost.map((name, i) => <Fragment key={name}>{i === 0 ? '' : ', '}<a href={hrefOf([name])}>{name}</a></Fragment>)}</p>
-      )}
+      {/* The workflows no workflow has as a step, each a top of its own: the same line on every page. */}
+      <p className="wp-line">Outer workflows: {outer.map((name, i) => <Fragment key={name}>{i === 0 ? '' : ', '}<a href={hrefOf(i === 0 ? [] : [name])}>{name}</a></Fragment>)}</p>
       <p className="wp-line">{level.description}</p>
       {w === null ? null : <p className="wp-line wp-mut">{startsLine(w)}</p>}
-      {w === null || w.queue === null ? null : <QueueBar queue={w.queue} queuedNeedingAnAgent={w.queuedNeedingAnAgent} />}
-      {w === null ? null : <div className="wp-node-status wp-drill-status"><WorkflowStatus workflow={w} runs={runs} limits={w.limits} setLimit={setLimit} /></div>}
-      {/* Its tasks over time: at the top a row for each step that has tasks; below it, the workflow opened and each such step of its own. */}
-      <QueueChart view={data.view} level={path.join("/")} rowWord={w === null ? "step" : "workflow"}
-        workflows={[...(w === null ? [] : [w]), ...level.steps.flatMap((s) => { const sub = s.workflow === null ? undefined : workflowOf(s.workflow); return sub === undefined || sub.name === w?.name ? [] : [sub]; })]} />
-      <h3 className="wp-h3">Steps</h3>
-      <StepList steps={level.steps} path={level.crumbs[level.crumbs.length - 1]!.path} hrefOf={hrefOf} workflowOf={workflowOf} runsOf={runsOf} runs={runs} />
-      {w === null ? null : <WorkflowDetail workflow={w} runs={runs} now={now} figuresUrl={figuresUrl} hrefOfWorkflow={(name) => hrefOf([...level.crumbs[level.crumbs.length - 1]!.path, name])} />}
+      <Section name="Tasks">
+        {w === null ? <p className="wp-line wp-mut">It is not declared, so it records nothing.</p> : (
+          <>
+            <Tasks workflow={w} />
+            <WorkflowStatus workflow={w} runs={runsOf(w.name)} limits={w.limits} setLimit={setLimit} />
+          </>
+        )}
+      </Section>
+      <Section name="Steps">
+        {level.steps.length === 0 ? <p className="wp-line wp-mut">It declares no steps.</p> : withFigures((f) => (
+          <>
+            <WorkflowDag graph={f.graph} box={box(f)} />
+            <p className="wp-line wp-mut">{totalLine(f, w?.usesAgents ?? false)}</p>
+            {f.steps.every((s) => s.declared) ? null : (
+              <p className="wp-line wp-bad">Named by its records, no longer declared: {f.steps.filter((s) => !s.declared).map((s) => `${s.name} (${s.cost?.calls ?? 0} calls)`).join('; ')}</p>
+            )}
+          </>
+        ))}
+      </Section>
+      <Section name="Tasks over time">
+        {/* The workflow opened and each workflow among its steps. */}
+        <QueueChart view={data.view} level={path.join('/')} rowWord="workflow"
+          workflows={[...(w === null ? [] : [w]), ...level.steps.flatMap((s) => { const sub = s.workflow === null ? undefined : workflowOf(s.workflow); return sub === undefined || sub.name === w?.name ? [] : [sub]; })]} />
+      </Section>
+      <Section name="Blocked, by reason">
+        {withFigures((f) => f.blocked.length === 0 ? <p className="wp-line wp-mut">None of its tasks is blocked.</p> : (
+          <table className="wp-reasons">
+            <tbody>{f.blocked.map((b) => <tr key={b.why}><td className="wp-r">{b.tasks.toLocaleString('en-US')}</td><td>{b.why}</td></tr>)}</tbody>
+          </table>
+        ))}
+      </Section>
+      <Section name="Queued, needing an agent">
+        {withFigures((f) => f.needingAnAgent.reasons.length === 0 ? <p className="wp-line wp-mut">None of its queued tasks needs an agent.</p> : (
+          <>
+            <p className={f.needingAnAgent.passedOverBecause === null ? 'wp-line' : 'wp-line wp-bad'}>{needingAnAgentLine(f.needingAnAgent.passedOverBecause)}</p>
+            <table className="wp-reasons">
+              <tbody>{f.needingAnAgent.reasons.map((b) => <tr key={b.why}><td className="wp-r">{b.tasks.toLocaleString('en-US')}</td><td>{b.why}</td></tr>)}</tbody>
+            </table>
+          </>
+        ))}
+      </Section>
+      <Section name="What its runs gave">
+        {withFigures((f) => (
+          <>
+            <p className="wp-line wp-mut">Its figures over the last {f.hours} h, read {whenAgo(f.at, now)}.</p>
+            <p className="wp-line">{yieldLine(f, w?.finishedWord ?? null)}</p>
+            <p className="wp-line">{runCostLine(f)}</p>
+          </>
+        ))}
+      </Section>
+      <Section name="Where runs stopped">{withFigures((f) => <FunnelTable funnel={f.funnel} />)}</Section>
     </section>
   );
 }
 
+/** How often an open workflow's figures are read again. */
+const FIGURES_EVERY_MS = 15_000;
+
+/** The opened workflow's figures, read from its own records while it is open. */
+function PolledWorkflowPage(props: Omit<WorkflowPageProps, 'figures'> & { readonly figuresUrl: (workflow: string) => string }) {
+  const figures = usePolledJson<WorkflowFigures>(props.figuresUrl(drillLevel(props.data.view, props.path).name), FIGURES_EVERY_MS);
+  return <WorkflowPage {...props} figures={figures} />;
+}
+
 export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header, setLimit, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf }: WorkflowsDashboardProps) {
   const now = Date.now() / 1000;
-  const atTheTop = path.length === 0;
   return (
     <div className="wp-page">
       {header}
       <p className={error === null ? 'wp-line wp-mut' : 'wp-line wp-bad'}>
         {error !== null ? `The workflows could not be read: ${error}` : data === null ? 'Reading the workflows…' : `Read from the records ${whenAgo(data.view.at, now)}.`}
       </p>
-      {data === null ? null : <p className={data.cpu.use !== null && data.cpu.use.cores > data.cpu.limit ? 'wp-line wp-bad' : 'wp-line'}>{cpuLine(data.cpu, now)}</p>}
-      {/* The spending limit holds agent steps at every level, so every level says where it stands. */}
-      {data === null || data.view.spending === null ? null : (
-        <SpendingLimitControl spending={data.view.spending} held={heldSteps(data.runsNow)} now={now} {...(setSpendingLimit === undefined ? {} : { setSpendingLimit })} />
-      )}
-      {/* Nothing a level decides is drawn before the first read: a server draws one page for every level's address. */}
-      {data === null || !atTheTop ? null : (
+      {/* What the project gives of its machine and its agents' account: the same on every page. Nothing is drawn before the first read. */}
+      {data === null ? null : (
         <>
+          <p className={data.cpu.use !== null && data.cpu.use.cores > data.cpu.limit ? 'wp-line wp-bad' : 'wp-line'}>{cpuLine(data.cpu, now)}</p>
+          {data.view.spending === null ? null : (
+            <SpendingLimitControl spending={data.view.spending} held={heldSteps(data.runsNow)} now={now} {...(setSpendingLimit === undefined ? {} : { setSpendingLimit })} />
+          )}
           <MachineControls cpu={data.cpu} stopped={data.stopped ?? null} now={now} {...(setCpuLimit === undefined ? {} : { setCpuLimit })} {...(stopEverything === undefined ? {} : { stopEverything })} {...(resume === undefined ? {} : { resume })} />
           {data.usage === undefined ? null : <AgentUsageLine usage={data.usage} now={now} />}
+          <PolledWorkflowPage data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} sourceHref={sourceHref} setLimit={setLimit} />
         </>
-      )}
-      {data === null ? null : (
-        <DrillLevelView data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} sourceHref={sourceHref} setLimit={setLimit} />
       )}
     </div>
   );

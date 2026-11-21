@@ -1,0 +1,89 @@
+/**
+ * ONE PAGE FOR EVERY WORKFLOW. Alex, 2026-11-21: "a workflow is a workflow. stop building bespoke pages", and "why does only
+ * the decompile workflow sub view have a graph?".
+ *
+ *   1. The top (made of workflows), a part (made of workflows, used as a step) and a leaf (on its queue) render the same
+ *      sections in the same order, each with a box for every one of its steps, each box with its description in words.
+ *   2. A workflow that declares no graph still has one: its steps in their declared order, from the run's start to its end,
+ *      and ELK lays every edge of it out.
+ */
+import { Database } from 'bun:sqlite';
+import { afterAll, expect, test } from 'bun:test';
+import { Effect, Schema } from 'effect';
+import fs from 'node:fs';
+import path from 'node:path';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createWorkflowPlatform, RUN_ENDS, RUN_STARTS, sqliteStorage, type WorkflowFigures } from './index';
+import { layOut } from './dashboard/workflow-dag';
+import { WorkflowPage, type WorkflowsPageData } from './dashboard/workflows-dashboard';
+
+const scratch = path.join(import.meta.dir, '..', '.scratch', `workflow-page-${process.pid}`);
+fs.mkdirSync(scratch, { recursive: true });
+afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
+const budgetsFile = path.join(scratch, 'budgets.db');
+new Database(budgetsFile, { create: true }).exec('CREATE TABLE workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
+new Database(path.join(scratch, 'engine.db'), { create: true })
+  .exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
+const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
+const platform = createWorkflowPlatform<never>({
+  project: {
+    sourceRoot: scratch, tree: { root: scratch, snapshots: path.join(scratch, 'snapshots'), notTree: [] },
+    texts: { write: () => '', read: () => '' },
+    runLightNow: () => ({ code: 0, stdout: '', stdoutBytes: new Uint8Array(), stderr: '' }),
+    processes, stepRecordVariable: 'TEST_STEP_RECORD', isTransientFailure: () => false, cpu: { limit: () => 1, newestUse: () => null },
+  },
+  storage: sqliteStorage({ stepRecordsFile: () => path.join(scratch, 'records.db'), engineFile: () => path.join(scratch, 'engine.db'), budgetsFile: () => budgetsFile, processes }),
+});
+const { defineStep, defineWorkflow, defineWorkflowStep, graphOfFeeds } = platform.steps;
+const run = { payload: { run: Schema.String }, idempotencyKey: ({ run: r }: { readonly run: string }) => r, success: Schema.Void, error: Schema.String };
+
+const PICK = defineStep({ name: 'Pick a page', runs: 'deterministic', description: 'Takes the first page of its queue.', at: import.meta.path, success: Schema.String });
+const WRITE = defineStep({ name: 'Write the page', runs: 'agentic', description: 'An agent writes the page it took.', at: import.meta.path, success: Schema.String });
+// The leaf: a workflow on its queue that declares no graph.
+defineWorkflow({ item: 'page', finishedWord: 'done', at: import.meta.path, description: 'Writes pages.', steps: () => [PICK, WRITE], items: () => Effect.succeed(['a']), outcomes: () => [] })('Page writing', run);
+const madeOf = (name: string, steps: ReadonlyArray<string>) =>
+  defineWorkflow({ item: null, at: import.meta.path, description: `${name}.`, steps: () => steps.map(defineWorkflowStep), graph: () => graphOfFeeds(steps) })(name, run);
+madeOf('Page part', ['Page writing']);
+madeOf('Page project', ['Page part']);
+
+const now = Date.now() / 1000;
+const read = async () => {
+  const view = await Effect.runPromise(platform.view({ now, top: 'Page project' }));
+  const data: WorkflowsPageData = { view, runsNow: [], cpu: { limit: 1, use: null } };
+  const figuresOf = async (workflow: string): Promise<WorkflowFigures> => (await Effect.runPromise(platform.figures({ workflow, now, hours: 24 })))!;
+  return { data, figuresOf };
+};
+
+/** A page as a reader's browser gets it from the server, with its workflow's figures read. */
+const page = async (at: ReadonlyArray<string>, workflow: string) => {
+  const { data, figuresOf } = await read();
+  const html = renderToStaticMarkup(<WorkflowPage data={data} figures={{ data: await figuresOf(workflow), error: null }} path={at} hrefOf={(p) => `/${p.join('/')}`} now={now} />);
+  return {
+    sections: [...html.matchAll(/data-section="([^"]+)"/g)].map((m) => m[1]),
+    boxes: [...html.matchAll(/data-step="([^"]+)" class="wp-node"/g)].map((m) => m[1]),
+    descriptions: [...html.matchAll(/<p class="wp-node-what">([^<]*)<\/p>/g)].map((m) => m[1]),
+  };
+};
+
+test('1. the top, a part and a leaf render the same sections in the same order, a box for each step with its description', async () => {
+  const top = await page([], 'Page project');
+  const part = await page(['Page part'], 'Page part');
+  const leaf = await page(['Page part', 'Page writing'], 'Page writing');
+  const sections = ['Tasks', 'Steps', 'Tasks over time', 'Blocked, by reason', 'Queued, needing an agent', 'What its runs gave', 'Where runs stopped'];
+  expect({ top: top.sections, part: part.sections, leaf: leaf.sections }).toEqual({ top: sections, part: sections, leaf: sections });
+  expect({ top: top.boxes, part: part.boxes, leaf: leaf.boxes }).toEqual({ top: ['Page part'], part: ['Page writing'], leaf: ['Pick a page', 'Write the page'] });
+  expect(leaf.descriptions).toEqual(['Takes the first page of its queue.', 'An agent writes the page it took.']);
+});
+
+test('2. a workflow that declares no graph has its steps in their declared order, and every edge of it is laid out', async () => {
+  const { figuresOf } = await read();
+  const figures = await figuresOf('Page writing');
+  expect({ declared: figures.graph.declared, edges: figures.graph.edges.map((e) => `${e.from} > ${e.to}`) })
+    .toEqual({ declared: false, edges: [`${RUN_STARTS} > Pick a page`, 'Pick a page > Write the page', `Write the page > ${RUN_ENDS}`] });
+  const laid = await layOut({ graph: figures.graph, heightOf: () => 80 });
+  expect({ boxes: [...laid.boxes.keys()], edges: laid.edges.filter((e) => e.points.length >= 2).length })
+    .toEqual({ boxes: [RUN_STARTS, 'Pick a page', 'Write the page', RUN_ENDS], edges: 3 });
+  // Down the page: each box below the one before it.
+  const ys = [RUN_STARTS, 'Pick a page', 'Write the page', RUN_ENDS].map((b) => laid.boxes.get(b)!.y);
+  expect(ys).toEqual([...ys].sort((a, b) => a - b));
+});
