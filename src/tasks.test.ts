@@ -238,6 +238,24 @@ describe('blocking is the logic of the step that picks', () => {
     expect(await p.queue()).toEqual(['b', 'a']);
   });
 
+  // 2026-11-21: the lapse counted as entering the queue, so 112 Decompile tasks went from their places to the back of 803.
+  it('returns a task whose block for nothing new lapsed to the place it held, ahead of tasks that entered after it', async () => {
+    await p.listed(lines('a', 'b'));
+    await p.ended('a', { inputs: 'v1' });
+    p.tasks.recordTaskInputs(WORKFLOW, new Map([['a', { fingerprint: 'v1' }]]));
+    await p.settle();
+    await Bun.sleep(5);
+    await p.listed(lines('a', 'b', 'c'));
+    await Bun.sleep(5);
+    p.tasks.recordTaskInputs(WORKFLOW, new Map([['a', { fingerprint: 'v2' }]]));
+    // The Pick's own read of its queue, and every later read, put it where it was: after b, ahead of c.
+    expect(queueOrder(await p.settle()).map((t) => t.ref.item)).toEqual(['b', 'a', 'c']);
+    expect(await p.queue()).toEqual(['b', 'a', 'c']);
+    // A run that gives it back puts it at the back, as before.
+    await p.ended('a', { inputs: 'v2' });
+    expect(await p.queue()).toEqual(['b', 'c', 'a']);
+  });
+
   it('keeps the count of failed tries across a block for nothing new', async () => {
     await p.listed(lines('a'));
     for (let i = 0; i < BLOCK_AFTER_TRIES; i += 1) {

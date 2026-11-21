@@ -100,6 +100,8 @@ export const STOOD_DOWN_OUTCOME = 'stood down';
 export const LISTED_AGAIN = 'listed again';
 /** The kind the reorder call writes: its task goes ahead of the queue until a run takes it. */
 export const MOVED_TO_FRONT = 'moved to front';
+/** Why a task blocked for nothing new went back to its queue: the lapse of that block (`tasks.ts` `blockLapsed`). */
+export const UNBLOCKED_INPUTS_CHANGED = 'something new since its last failed try';
 
 /** A task as its queue reads it, from one query: no note is read in code. */
 export interface TaskState {
@@ -115,6 +117,16 @@ export interface TaskState {
   readonly since: number;
   /** That note's id: what orders two tasks of one moment. 0 with none. */
   readonly note: number;
+  /**
+   * ITS PLACE IN ITS QUEUE: when it entered it, unix seconds, and that note's id (0 with none), what `tasks.ts` `queueOrder`
+   * sorts by. The note that put it there, or when it was made; a block for nothing new and that block's lapse are no
+   * entry, so a task whose block lapsed is back at the place it held before it, and a blocked task holds that place for
+   * when it lapses.
+   *
+   * Why (2026-11-21): a lapse counted as entering the queue, so the 112 Decompile tasks a new answer revision reached went
+   * from the places their last failed tries gave them, some days old, to the back of 803 queued, about 85 hours away.
+   */
+  readonly entered: { readonly at: number; readonly note: number };
   /** The id of its `moved to front` note written since it came to that status; none otherwise. */
   readonly front: number | null;
   /** Failed tries since its count last started again. */

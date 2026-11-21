@@ -21,7 +21,8 @@
  *
  * THE QUEUE IS FIRST IN, FIRST OUT, with one escape hatch (Alex, 2026-11-19: "the queue should essentially be fifo with an
  * escape hatch api to reorder work on a queue manually"). A task's place is when it entered the queue: the time of the note
- * that put it there, or when it was made. `moveToFront` is the escape hatch: the tasks it names go first, in the order
+ * that put it there, or when it was made (`TaskState.entered`). A block for nothing new is no leaving it: when the block
+ * lapses, the task is back at the place it held. `moveToFront` is the escape hatch: the tasks it names go first, in the order
  * given, until a run takes them. There is no other ordering rule.
  *
  * BLOCKING IS A STEP'S LOGIC (Alex, 2026-11-19, of not retrying a task nothing new has reached: "why can't that be logic in
@@ -41,7 +42,7 @@ import type { PickWakes } from './pick-wakes';
 import type { EngineRecords } from './storage/engine-records';
 import type { StepRecords } from './storage/step-records';
 import type { StorageError } from './storage/storage-error';
-import { AGENT_STEP_RAN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, TRIES_START_AGAIN_KINDS, type Listed, type NewNote, type NoteBy, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './storage/task-store';
+import { AGENT_STEP_RAN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, TRIES_START_AGAIN_KINDS, UNBLOCKED_INPUTS_CHANGED, type Listed, type NewNote, type NoteBy, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './storage/task-store';
 
 export { AGENT_STEP_RAN, NEEDS_AN_AGENT, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS } from './storage/task-store';
 export type { Listed, NoteBy, TaskNote, TaskRef, TaskState } from './storage/task-store';
@@ -61,8 +62,7 @@ export const BLOCK_AFTER_RETURNS = 2;
 export const BLOCKED_NOTHING_NEW = 'nothing new since its last failed try';
 export const BLOCKED_FLIPPING = 'it keeps flipping between two versions';
 export const blockedAfterTries = (tries: number): string => `${tries} failed tries`;
-/** Why a task blocked for nothing new went back to its queue. */
-export const UNBLOCKED_INPUTS_CHANGED = 'something new since its last failed try';
+export { UNBLOCKED_INPUTS_CHANGED };
 /**
  * Why a task blocked for its failed tries went back to its queue: fewer count now, as when a release stops counting a kind
  * of run (0.6.2, a run an outside service failed). Its count stands, so the next failed try that brings it to
@@ -200,12 +200,12 @@ export const needsAgentReasons = (tasks: ReadonlyArray<TaskSummary>): ReadonlyAr
 };
 
 /**
- * THE ONE ORDER OF A QUEUE: first in, first out, by when each task entered it, after the tasks the reorder call moved to
- * the front, the last moved first. Pure.
+ * THE ONE ORDER OF A QUEUE: first in, first out, by when each task entered it (`TaskState.entered`), after the tasks the
+ * reorder call moved to the front, the last moved first. Pure.
  */
 export const queueOrder = (tasks: ReadonlyArray<TaskSummary>): ReadonlyArray<TaskSummary> =>
   tasks.filter((t) => t.status === 'queued').sort((a, b) =>
-    (b.noted.front ?? 0) - (a.noted.front ?? 0) || a.since - b.since || a.noted.note - b.noted.note || a.id - b.id);
+    (b.noted.front ?? 0) - (a.noted.front ?? 0) || a.noted.entered.at - b.noted.entered.at || a.noted.entered.note - b.noted.entered.note || a.id - b.id);
 
 /**
  * THE STANDARD REASON A PICK BLOCKS A QUEUED TASK FOR, none where none holds: `BLOCK_AFTER_TRIES` failed tries; or nothing
@@ -507,6 +507,7 @@ export const makeTasks = (deps: {
       const lapsed = t.status === 'blocked' ? blockLapsed(t, own) : null;
       if (lapsed !== null) {
         notes.push({ task: t.ref, by: input.by, kind: 'unblocked', why: lapsed });
+        // A lapsed block for nothing new keeps the place it held: `entered` passes over its note (`sqlite-store.ts`).
         settled.push({ ...t, status: 'queued', why: lapsed, since: Date.now() / 1000 });
         continue;
       }
@@ -521,7 +522,7 @@ export const makeTasks = (deps: {
 
   /** One task's status now, and why; a task no workflow has named yet is queued. */
   const statusOf = (task: TaskRef): Effect.Effect<TaskSummary, StorageError> => Effect.gen(function* () {
-    const state = (yield* store.state(task)) ?? { id: 0, ref: task, listed: null, status: 'queued' as const, why: null, kind: null, since: Date.now() / 1000, note: 0, front: null, tries: 0, inputs: null, about: null, changes: 0, returned: false, needsAgent: null, lastRunInputs: null };
+    const state = (yield* store.state(task)) ?? { id: 0, ref: task, listed: null, status: 'queued' as const, why: null, kind: null, since: Date.now() / 1000, note: 0, entered: { at: Date.now() / 1000, note: 0 }, front: null, tries: 0, inputs: null, about: null, changes: 0, returned: false, needsAgent: null, lastRunInputs: null };
     return summarize({ state, running: (yield* itemsRunningNow()).get(task.workflow)?.has(keyOf(task.item)) === true });
   });
 

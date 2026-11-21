@@ -12,7 +12,7 @@ import {
   type StepFileCount, type StepRecords, type StepRunRow, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
 } from './step-records';
 import { OUTSIDE_FAILURE_PATTERNS } from '../outside-failure';
-import { AGENT_STEP_RAN, LISTED_AGAIN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, type Listed, type NewNote, type QueueCount, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
+import { AGENT_STEP_RAN, LISTED_AGAIN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, UNBLOCKED_INPUTS_CHANGED, type Listed, type NewNote, type QueueCount, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
 import type { InputRecords, InputRun } from './input-records';
 import { storeCall, storeCalls } from './storage-error';
 
@@ -302,10 +302,18 @@ const STARTS_TRIES_AGAIN = `((n.kind = 'outcome' AND n.finished = 1) OR n.kind I
 const CLEARS_NEEDS_AN_AGENT = `(c.kind IN (${quoted([...TRIES_START_AGAIN_KINDS, MOVED_TO_FRONT, AGENT_STEP_RAN])}) OR (c.kind = 'outcome' AND c.finished = 1)
   OR c.by_workflow IS NULL OR c.by_workflow <> t.workflow)`;
 
+/**
+ * A status note `n` that put its task in its queue (`TaskState.entered`): any but a block and a lapsed block's return, so
+ * a task whose block for nothing new lapsed keeps the place it held before it.
+ */
+const ENTERS_THE_QUEUE = `(${IS_STATUS_NOTE} AND n.kind NOT IN (${quoted(Object.keys(STATUS_KINDS).filter((k) => STATUS_KINDS[k] === 'blocked'))})
+  AND NOT (n.kind = 'unblocked' AND n.why = '${UNBLOCKED_INPUTS_CHANGED}'))`;
+
 interface StateRow {
   readonly id: number; readonly workflow: string; readonly item: string; readonly listed: string | null; readonly created_at: number;
   readonly note: number | null; readonly front: number | null; readonly kind: string | null; readonly why: string | null; readonly at: number | null;
   readonly finished: number | null; readonly inputs: string | null; readonly about_workflow: string | null; readonly about_item: string | null;
+  readonly entered: number | null; readonly entered_at: number | null;
   readonly tries: number; readonly changes: number; readonly start_kind: string | null; readonly needs_agent: string | null; readonly last_run_inputs: string | null;
 }
 
@@ -320,11 +328,12 @@ const statesWhere = (db: Database, where: string, params: ReadonlyArray<string |
       SELECT t.id AS id,
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND ${IS_STATUS_NOTE}) AS note,
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND ${STARTS_TRIES_AGAIN}) AS start,
+             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND ${ENTERS_THE_QUEUE}) AS entered,
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = '${MOVED_TO_FRONT}') AS front,
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = '${NEEDS_AN_AGENT}') AS mark,
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = 'outcome') AS last_run
         FROM tasks t WHERE ${where})
-    SELECT t.id, t.workflow, t.item, t.listed, t.created_at, s.note, s.front, n.kind, n.why, n.at, n.finished, n.inputs,
+    SELECT t.id, t.workflow, t.item, t.listed, t.created_at, s.note, s.front, s.entered, (SELECT e.at FROM task_notes e WHERE e.id = s.entered) AS entered_at, n.kind, n.why, n.at, n.finished, n.inputs,
            a.workflow AS about_workflow, a.item AS about_item,
            CASE WHEN s.mark IS NULL OR EXISTS (SELECT 1 FROM task_notes c WHERE c.task = t.id AND c.id > s.mark AND ${CLEARS_NEEDS_AN_AGENT}) THEN NULL
                 ELSE (SELECT m.why FROM task_notes m WHERE m.id = s.mark) END AS needs_agent,
@@ -338,6 +347,7 @@ const statesWhere = (db: Database, where: string, params: ReadonlyArray<string |
     id: r.id, ref: { workflow: r.workflow, item: r.item }, listed: r.listed === null ? null : (JSON.parse(r.listed) as Listed),
     status: r.kind === null ? 'queued' : r.kind === 'outcome' ? (r.finished === 1 ? 'done' : 'queued') : STATUS_KINDS[r.kind]!,
     why: r.why, kind: r.kind, since: r.at ?? r.created_at, note: r.note ?? 0,
+    entered: { at: r.entered_at ?? r.created_at, note: r.entered ?? 0 },
     front: r.front !== null && r.front > (r.note ?? 0) ? r.front : null,
     tries: r.tries, inputs: r.inputs,
     about: r.about_workflow === null || r.about_item === null ? null : { workflow: r.about_workflow, item: r.about_item },
