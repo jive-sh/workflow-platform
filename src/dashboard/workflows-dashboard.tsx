@@ -16,8 +16,10 @@ import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { StepRunsNow, WorkflowRunsNow } from '../views/runs-now';
 import type { StepFunnel } from '../views/step-funnel';
 import type { SourceLink, StepCost, StepSummary, StepView, WorkflowFigures, WorkflowView, WorkflowsView } from '../views/workflows-view';
+import type { StepTimes } from '../step-times';
+import { TimeDistribution } from './time-distribution';
 import { compact, duration, localTime, whenAgo } from '../views/format';
-import { drillLevel, kindWords, type DrillLevel } from './drilldown';
+import { drillLevel, kindWords, workflowsUnder, type DrillLevel } from './drilldown';
 import { QueueBar } from './queue-bar';
 import { QueueChart } from './queue-chart';
 import { Breadcrumb, WorkflowTitle } from './workflow-drilldown';
@@ -70,6 +72,8 @@ export interface WorkflowsDashboardProps {
   readonly error: string | null;
   /** Where one workflow's figures are read from when it is opened (`WorkflowFigures`): the project's route for them. */
   readonly figuresUrl: (workflow: string) => string;
+  /** Where one workflow's step times are read from (`StepTimes`); with none, no step shows its time distribution. */
+  readonly timesUrl?: (workflow: string) => string;
   /** Where a definition's link goes, where the project has somewhere to show its source; with none, no link shows. */
   readonly sourceHref?: (source: SourceLink) => string;
   /** The project's own lines above everything: its title. */
@@ -92,10 +96,12 @@ export interface WorkflowsDashboardProps {
 }
 
 /** Polls a JSON route one request at a time, the next asked for when this one has answered. */
-export const usePolledJson = <A,>(url: string, everyMs: number): { readonly data: A | null; readonly error: string | null } => {
+export const usePolledJson = <A,>(url: string | null, everyMs: number): { readonly data: A | null; readonly error: string | null } => {
   const [data, setData] = useState<A | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
+    // No address, nothing to read: a part of the page the project gives no route for.
+    if (url === null) return;
     let alive = true;
     let next: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
@@ -280,9 +286,11 @@ const needingAnAgentLine = (passedOverBecause: string | null): string =>
     : `Each ended a run at an agent step when no agent could be had. Its Pick passes over them now, because ${passedOverBecause}, and takes them in their queue's order once an agent can be had.`;
 
 /** One step's box under its heading: a step that is a workflow shows that workflow's tasks and status; any other, its own calls. */
-function StepBody({ step, sub, subRuns, view, runsNow, hours, now, setLimit }: {
+function StepBody({ step, sub, subRuns, view, runsNow, hours, now, setLimit, timing }: {
   readonly step: StepSummary; readonly sub: WorkflowView | undefined; readonly subRuns: WorkflowRunsNow | undefined;
   readonly view: StepView | undefined; readonly runsNow: StepRunsNow | undefined; readonly hours: number; readonly now: number; readonly setLimit: SetLimit | undefined;
+  /** Its time distribution (`StepTimesPart`); none until its times are read. */
+  readonly timing: ReactNode;
 }) {
   // What it is and what it does, in words a phone shows: its kind, then its description, never only a hover.
   const kind = <><span className="wp-kind">{kindWords(step)}</span><p className="wp-node-what">{step.description}</p></>;
@@ -309,6 +317,7 @@ function StepBody({ step, sub, subRuns, view, runsNow, hours, now, setLimit }: {
           ended: {view.endings[0]!.reason} ({view.endings[0]!.records})
         </div>
       )}
+      {timing}
     </>
   );
 }
@@ -327,13 +336,34 @@ export interface WorkflowPageProps {
   readonly now: number;
   readonly sourceHref?: ((source: SourceLink) => string) | undefined;
   readonly setLimit?: SetLimit | undefined;
+  /** Its steps' times as last read (`step-times.ts`), and why they could not be read; absent where the project gives none. */
+  readonly times?: { readonly data: StepTimes | null; readonly error: string | null } | undefined;
+}
+
+/**
+ * ONE STEP'S TIME DISTRIBUTION IN ITS BOX: over the current version of its workflow, every task's value; before the first task
+ * of a new version, the previous version's, said to be that. None until the times are first read.
+ */
+function StepTimesPart({ step, times, now }: { readonly step: string; readonly times: StepTimes; readonly now: number }) {
+  const current = times.steps.find((s) => s.step === step)?.values ?? [];
+  if (current.length > 0) return <TimeDistribution values={current} />;
+  if (times.previous === null) {
+    return <p className="wp-line wp-mut">{times.steps.some((s) => s.values.length > 0) ? 'No task has left this step in this version yet.' : `No runs of this version yet, since ${localTime(times.since, now)}.`}</p>;
+  }
+  const before = times.previous.steps.find((s) => s.step === step)?.values ?? [];
+  return (
+    <>
+      <p className="wp-line wp-mut">No runs of this version yet, since {localTime(times.since, now)}. The previous version{before.length === 0 ? ' had no task leave this step.' : ':'}</p>
+      {before.length === 0 ? null : <TimeDistribution values={before} />}
+    </>
+  );
 }
 
 /**
  * ONE WORKFLOW'S PAGE, THE SAME FOR EVERY WORKFLOW AT EVERY DEPTH: the breadcrumb, then the workflow opened and each of its
  * sections in one order. Nothing here asks what kind of workflow it is; what differs is only what its records hold.
  */
-export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHref, setLimit }: WorkflowPageProps) {
+export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHref, setLimit, times }: WorkflowPageProps) {
   const level: DrillLevel = drillLevel(data.view, path);
   const all = data.view.workflows;
   const workflowOf = (name: string) => all.find((w) => w.name === name);
@@ -353,7 +383,8 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
       title: sub === undefined ? name : `Open ${sub.name}`,
       body: step === undefined ? null : (
         <StepBody step={step} sub={sub} subRuns={sub === undefined ? undefined : runsOf(sub.name)} view={f.steps.find((s) => s.name === name)}
-          runsNow={w === null ? undefined : runsOf(w.name)?.steps.find((s) => s.step === name)} hours={f.hours} now={now} setLimit={setLimit} />
+          runsNow={w === null ? undefined : runsOf(w.name)?.steps.find((s) => s.step === name)} hours={f.hours} now={now} setLimit={setLimit}
+          timing={times?.data === null || times?.data === undefined ? null : <StepTimesPart step={name} times={times.data} now={now} />} />
       ),
     };
   };
@@ -395,9 +426,8 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
         ))}
       </Section>
       <Section name="Tasks over time">
-        {/* The workflow opened and each workflow among its steps. */}
-        <QueueChart view={data.view} level={path.join('/')} rowWord="workflow"
-          workflows={[...(w === null ? [] : [w]), ...level.steps.flatMap((s) => { const sub = s.workflow === null ? undefined : workflowOf(s.workflow); return sub === undefined || sub.name === w?.name ? [] : [sub]; })]} />
+        {/* The workflow opened and every workflow under it, at any depth. */}
+        <QueueChart view={data.view} level={path.join('/')} rowWord="workflow" workflows={w === null ? [] : workflowsUnder(data.view, w.name)} />
       </Section>
       <Section name="Blocked, by reason">
         {withFigures((f) => f.blocked.length === 0 ? <p className="wp-line wp-mut">None of its tasks is blocked.</p> : (
@@ -433,13 +463,20 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
 /** How often an open workflow's figures are read again. */
 const FIGURES_EVERY_MS = 15_000;
 
-/** The opened workflow's figures, read from its own records while it is open. */
-function PolledWorkflowPage(props: Omit<WorkflowPageProps, 'figures'> & { readonly figuresUrl: (workflow: string) => string }) {
-  const figures = usePolledJson<WorkflowFigures>(props.figuresUrl(drillLevel(props.data.view, props.path).name), FIGURES_EVERY_MS);
-  return <WorkflowPage {...props} figures={figures} />;
+/** How often an open workflow's step times are read again: they change as tasks leave steps, a minute is soon enough. */
+const TIMES_EVERY_MS = 60_000;
+
+/** The opened workflow's figures, read from its own records while it is open, and its steps' times where the project gives them. */
+function PolledWorkflowPage(props: Omit<WorkflowPageProps, 'figures' | 'times'> & { readonly figuresUrl: (workflow: string) => string; readonly timesUrl: ((workflow: string) => string) | undefined }) {
+  const opened = drillLevel(props.data.view, props.path).name;
+  const figures = usePolledJson<WorkflowFigures>(props.figuresUrl(opened), FIGURES_EVERY_MS);
+  const times = usePolledJson<StepTimes>(props.timesUrl === undefined ? null : props.timesUrl(opened), TIMES_EVERY_MS);
+  // Times of the workflow opened before this one are never shown under this one's name.
+  const own = times.data !== null && times.data.workflow === opened ? times : { data: null, error: times.error };
+  return <WorkflowPage {...props} figures={figures} {...(props.timesUrl === undefined ? {} : { times: own })} />;
 }
 
-export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header, setLimit, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf }: WorkflowsDashboardProps) {
+export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHref, header, setLimit, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf }: WorkflowsDashboardProps) {
   const now = Date.now() / 1000;
   return (
     <div className="wp-page">
@@ -456,7 +493,7 @@ export function WorkflowsDashboard({ data, error, figuresUrl, sourceHref, header
           )}
           <MachineControls cpu={data.cpu} stopped={data.stopped ?? null} now={now} {...(setCpuLimit === undefined ? {} : { setCpuLimit })} {...(stopEverything === undefined ? {} : { stopEverything })} {...(resume === undefined ? {} : { resume })} />
           {data.usage === undefined ? null : <AgentUsageLine usage={data.usage} now={now} />}
-          <PolledWorkflowPage data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} sourceHref={sourceHref} setLimit={setLimit} />
+          <PolledWorkflowPage data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} timesUrl={timesUrl} sourceHref={sourceHref} setLimit={setLimit} />
         </>
       )}
     </div>

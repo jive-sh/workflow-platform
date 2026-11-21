@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import type { StepSummary, WorkflowView, WorkflowsView } from './views/workflows-view';
-import { drillLevel, kindWords } from './dashboard/drilldown';
+import { drillLevel, kindWords, workflowsUnder } from './dashboard/drilldown';
 
 const step = (s: Partial<StepSummary> & Pick<StepSummary, 'name' | 'kind'>): StepSummary => ({ runs: s.kind === 'sub-workflow' ? null : 'deterministic', description: `${s.name} described`, workflow: null, ...s });
 const workflow = (name: string, steps: ReadonlyArray<StepSummary>): WorkflowView => ({
@@ -49,6 +49,18 @@ describe('the drill-down level a path opens', () => {
   ])('stops at the level above $name, and names the part that opened nothing', ({ path, stopsAt, notFound }) => {
     const level = drillLevel(view, path);
     expect({ name: level.name, notFound: level.notFound }).toEqual({ name: stopsAt, notFound });
+  });
+
+  it("opens what follows a path beginning with the top workflow's own name, its links the path without that name", () => {
+    expect(drillLevel(view, ['Whole project', 'Make', 'Write'])).toEqual(drillLevel(view, ['Make', 'Write']));
+    expect(drillLevel(view, ['Whole project'])).toEqual(drillLevel(view, []));
+  });
+});
+
+describe('the workflows under a workflow', () => {
+  it('are every workflow its steps reach, at any depth, each once, itself first', () => {
+    expect(workflowsUnder(view, 'Whole project').map((w) => w.name)).toEqual(['Whole project', 'Make', 'Write', 'Ship']);
+    expect(workflowsUnder(view, 'Write').map((w) => w.name)).toEqual(['Write']);
   });
 });
 

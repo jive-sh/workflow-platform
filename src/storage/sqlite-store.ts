@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import type { ProcessIdentity } from '../project';
 import {
   stepErrorKept, type FunnelStepRecord, type ItemCost, type ItemHistoryRow, type LastStepNow, type NewestStepRecord, type RunCost, type RunOutcomeRow, type StepEdgeTaken,
-  type StepFileCount, type StepRecords, type StepRunRow, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
+  type StepFileCount, type StepRecords, type StepRunRow, type TimedPart, type TimedRecord, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
 } from './step-records';
 import { OUTSIDE_FAILURE_PATTERNS } from '../outside-failure';
 import { AGENT_STEP_RAN, LISTED_AGAIN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, UNBLOCKED_INPUTS_CHANGED, type Listed, type NewNote, type QueueCount, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
@@ -166,7 +166,7 @@ CREATE INDEX IF NOT EXISTS queue_counts_by_at ON queue_counts (at);`;
  * that applies the schema only when it must (a write takes the lock) asks this first.
  */
 export const stepRecordsSchemaApplied = (db: Database): boolean => {
-  const newest = ['step_runs', 'queue_counts', 'step_runs_by_workflow', 'step_runs_by_child'];
+  const newest = ['step_runs', 'queue_counts', 'step_runs_by_workflow', 'step_runs_by_child', 'step_runs_by_version'];
   const present = new Set((db.query('SELECT name FROM sqlite_master').all() as Array<{ name: string }>).map((r) => r.name));
   return newest.every((name) => present.has(name));
 };
@@ -196,6 +196,9 @@ export const applyStepRecordsSchema = (db: Database): void => {
   if (!columns.includes('reason')) db.exec('ALTER TABLE step_runs ADD COLUMN reason TEXT');
   // The run a sub-workflow step started (`steps.ts` `defineSubWorkflow`): what ties that run to the run above it.
   if (!columns.includes('child_run')) db.exec('ALTER TABLE step_runs ADD COLUMN child_run TEXT');
+  // The version of its workflow its run started on (`steps.ts` `versionOf`): what each step's time distribution is read by.
+  if (!columns.includes('version')) db.exec('ALTER TABLE step_runs ADD COLUMN version TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS step_runs_by_version ON step_runs (workflow, version, step)');
   db.exec('CREATE INDEX IF NOT EXISTS step_runs_by_child ON step_runs (child_run) WHERE child_run IS NOT NULL');
   db.exec(STEP_ITEMS_SCHEMA);
   db.exec(UNDECLARED_WRITES_SCHEMA);
@@ -286,6 +289,16 @@ const noteOf = (r: NoteRow): TaskNote => ({
   aboutSha: r.about_sha, finished: r.finished === null ? null : r.finished === 1, inputSha: r.input_sha, inputs: r.inputs,
   change: r.before_sha === null || r.after_sha === null ? null : { beforeSha: r.before_sha, afterSha: r.after_sha, flags: r.flags ?? '', diff: r.diff ?? '' },
 });
+
+/** What a step's time distribution reads of a record (`TimedRecord`). */
+const TIMED_COLUMNS = 'id, workflow, version, run, step, subject, started, ended, scope';
+/** Ids in lists short enough for one statement's parameters. */
+const chunked = (ids: ReadonlyArray<number>): ReadonlyArray<ReadonlyArray<number>> =>
+  Array.from({ length: Math.ceil(ids.length / 500) }, (_, i) => ids.slice(i * 500, i * 500 + 500));
+/** The parts of each batch record among `records` (`step_functions`), through their index by record. */
+const partsOf = (db: Database, records: ReadonlyArray<TimedRecord>): ReadonlyArray<TimedPart> =>
+  chunked(records.filter((r) => r.scope === 'functions').map((r) => r.id)).flatMap((ids) =>
+    db.query(`SELECT step_run AS stepRun, subject, started, ended FROM step_functions WHERE step_run IN (${ids.map(() => '?').join(', ')})`).all(...ids) as ReadonlyArray<TimedPart>);
 
 const quoted = (kinds: ReadonlyArray<string>): string => kinds.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');
 /** A note a task's status is read from (`task-store.ts` `STATUS_KINDS`): an outcome of a run that did not stand down, or one of the kinds. */
@@ -509,8 +522,9 @@ export const sqliteStore = (options: {
         ?? null;
       const owner = ownerOfNewRecords();
       return Number(db.query(
-        'INSERT INTO step_runs (workflow, run, step, call, agent, started, beat, subject, owner_pid, owner_started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).run(r.workflow, r.run, r.step, r.call, r.agent ? 1 : 0, now, now, inherited, owner === null ? null : owner.pid, owner === null ? null : owner.startedAt).lastInsertRowid);
+        // Its run's version, from the run's first record: a run resumed under newer code keeps the version it started on.
+        'INSERT INTO step_runs (workflow, run, step, call, agent, started, beat, subject, owner_pid, owner_started_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT v.version FROM step_runs v WHERE v.run = ? AND v.version IS NOT NULL ORDER BY v.id LIMIT 1), ?))',
+      ).run(r.workflow, r.run, r.step, r.call, r.agent ? 1 : 0, now, now, inherited, owner === null ? null : owner.pid, owner === null ? null : owner.startedAt, r.run, r.version).lastInsertRowid);
     }),
     beatStepRun: (id) => {
       tryWrite((db) => db.query('UPDATE step_runs SET beat = ? WHERE id = ?').run(Date.now() / 1000, id));
@@ -723,6 +737,23 @@ export const sqliteStore = (options: {
           .all(...windowOf(since, workflow)) as ReadonlyArray<Omit<LastStepNow, 'failed'> & { failed: number }>).map((l) => ({ ...l, failed: l.failed === 1 }));
         return { edges, lasts };
       }, { edges: [], lasts: [] }),
+    versionRecords: ({ workflow, version }) =>
+      read((db) => {
+        // The newest id first, and the version's records up to it: a record written between the two is read from it on.
+        const newestId = (db.query('SELECT COALESCE(MAX(id), 0) AS id FROM step_runs').get() as { id: number }).id;
+        const records = db.query(`SELECT ${TIMED_COLUMNS} FROM step_runs WHERE workflow = ? AND version = ? AND id <= ? ORDER BY id`).all(workflow, version, newestId) as ReadonlyArray<TimedRecord>;
+        return { records, parts: partsOf(db, records), newestId };
+      }, { records: [], parts: [], newestId: 0 }),
+    recordsSince: ({ after, again }) =>
+      read((db) => {
+        const fresh = db.query(`SELECT ${TIMED_COLUMNS} FROM step_runs WHERE id > ? ORDER BY id`).all(after) as ReadonlyArray<TimedRecord>;
+        const reread = chunked(again).flatMap((ids) => db.query(`SELECT ${TIMED_COLUMNS} FROM step_runs WHERE id IN (${ids.map(() => '?').join(', ')})`).all(...ids) as ReadonlyArray<TimedRecord>);
+        const records = [...reread, ...fresh];
+        return { records, parts: partsOf(db, records) };
+      }, { records: [], parts: [] }),
+    previousVersion: ({ workflow, version }) =>
+      read((db) => (db.query(`SELECT version, MAX(started) AS at FROM step_runs WHERE workflow = ? AND version IS NOT NULL AND version <> ? GROUP BY version ORDER BY at DESC LIMIT 1`)
+        .get(workflow, version) as { version: string; at: number } | null), null),
   });
 
   /** A write in one transaction; it throws, for the caller to say what it could not record. */

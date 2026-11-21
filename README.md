@@ -299,6 +299,23 @@ succeeds, blocked when it fails or stands down, with why (the step it failed at,
 run limit refuses leaves no run waiting, so none is queued. Every task is kept and read, as any workflow's are. Its
 counts start at its first run after this change.
 
+Each step's time distribution, over the current version of its workflow, from every task's data:
+
+- **A workflow's version** (`steps.versionOf`) is a hash of the code a process loaded: its own file and each step's file (an
+  agent step's prompt included), a step that is a workflow counted by that workflow's version. Each step record carries
+  its run's version (`step_runs.version`, indexed with workflow and step); a run resumed under newer code keeps the version
+  of its first record. Whole files are hashed (`codeOf`), so any change in such a file is a new version; records from
+  before versions were recorded have none, and are no version's (`previousVersion` reads only versions).
+- **One value per task per run** (`step-times.ts` `taskTimes`): the task's whole time in the step within the run, its calls
+  added up; a batch record counts each item by its own part. A value counts once the run has left the step.
+- **Held in memory** (`makeStepTimes`, `platform.stepTimes.timesOf`): a version's records are read once through their index,
+  then each read takes only the records written since and those still open. Where the current version has no value yet,
+  the previous version's are given, said to be that. A host routes it (`/api/platform/workflows/<name>/times`) and names
+  the route as `timesUrl`; the page reads it each minute.
+- **Drawn in each step's box** (`dashboard/time-distribution.tsx`): a continuous bar graph, x time taken on a linear axis
+  from 0 to the slowest, one bar per pixel column, y how many tasks took that long; n, the median (▲) and the 90th
+  percentile (◆) in words, both marked on the axis by those shapes.
+
 ## The spending limit, and tasks that need an agent (0.6.0, 2026-11-20)
 
 A project gets a spending limit by giving its week and storing the setting:

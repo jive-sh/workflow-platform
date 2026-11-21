@@ -17,6 +17,7 @@ import { keptRunningByItsBudget, makeSteps, runLimitOf, tasksAreRuns } from './s
 import { blockedReasons, makeTasks, needsAgentReasons } from './tasks';
 import { buildWorkflowFigures, buildWorkflowsView, type WorkflowFigures, type WorkflowsView, type WorkflowView } from './views/workflows-view';
 import { makeQueueCounts } from './queue-counts';
+import { makeStepTimes } from './step-times';
 import { makeSpendingLimit } from './spending-limit';
 import { sqliteBudgets, type LimitStore } from './storage/budgets';
 import { sqliteEngineRecords, type EngineRecords } from './storage/engine-records';
@@ -52,6 +53,7 @@ export * from './reasons';
 export * from './views/runs-now';
 export * from './views/step-funnel';
 export * from './views/step-graph';
+export * from './step-times';
 export * from './views/workflows-view';
 export type { NewNote, TaskStore, TextChange } from './storage/task-store';
 export type { AgentUsage, UsageLimit } from './dashboard/agent-usage';
@@ -168,7 +170,12 @@ export const createWorkflowPlatform = <R>(input: {
         })),
     });
   };
-  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts, spending };
+  /** Each step's time distribution over the current version of its workflow, held in memory (`step-times.ts`). */
+  const stepTimes = makeStepTimes({
+    records: storage.stepRecords, engine: storage.engine, versionOf: steps.versionOf,
+    stepsOf: (workflow) => steps.declaredWorkflows().find((d) => d.name === workflow)?.steps().map((s) => s.name) ?? [],
+  });
+  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts, spending, stepTimes };
 };
 
 export type WorkflowPlatform<R> = ReturnType<typeof createWorkflowPlatform<R>>;

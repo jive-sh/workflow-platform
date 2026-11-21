@@ -67,7 +67,7 @@ export function QueueChart({ view, workflows, level, rowWord }: QueueChartProps)
     return () => watch.disconnect();
   }, []);
 
-  if (rows.length === 0) return <p className="wp-line wp-mut">Neither it nor any workflow among its steps records tasks.</p>;
+  if (rows.length === 0) return <p className="wp-line wp-mut">Neither it nor any workflow under it, at any depth, records tasks.</p>;
   const statuses = rows[0]!.lines.map((l) => l.status);
   const H = 130;
   const P = { t: 8, r: 18, b: 18, l: 40 };

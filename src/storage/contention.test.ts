@@ -118,7 +118,7 @@ test('the engine, a step writer, the slot line and a yielding transaction share 
     for (let n = 0; Date.now() < until; n += 1) {
       await yieldFor(10);
       await timed(steps, () => Effect.runPromise(Effect.flatMap(
-        store.openStepRun({ workflow: 'Contended', run: `r${n}`, step: 'Step', call: null, agent: false, subject: null }),
+        store.openStepRun({ workflow: 'Contended', run: `r${n}`, step: 'Step', call: null, agent: false, subject: null, version: 'v1' }),
         (id) => (id === null ? Effect.void : store.closeStepRun({ id, outcome: 'success', reason: null, error: null, spend: { fresh: 0, cacheWrite: 0, cacheRead: 0, output: 0, compiles: 0, requests: 0 }, subject: null, used: { childCpuSeconds: 0, ownCpuSeconds: 0, peakMemoryMb: 0, filesWritten: 0, compiles: 0 }, scope: 'shared' })),
       )));
     }

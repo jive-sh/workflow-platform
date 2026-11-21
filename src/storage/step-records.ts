@@ -222,9 +222,11 @@ export interface StepRecords {
   /**
    * Opens a step's record. It works on what `subject` names, else on what the run last worked on, else on what the run
    * that started it as a sub-workflow works on. `resume`: the run's open record of this step and call is taken up again
-   * where there is one (a sub-workflow step, run again when its workflow has ended). Null where nothing is written.
+   * where there is one (a sub-workflow step, run again when its workflow has ended). `version` is its workflow's version now
+   * (`steps.ts` `versionOf`); the record takes its run's, the version on the run's first record, so a run resumed under newer
+   * code keeps the version it started on. Null where nothing is written.
    */
-  readonly openStepRun: (r: { readonly workflow: string; readonly run: string; readonly step: string; readonly call: number | null; readonly agent: boolean; readonly subject: string | null; readonly resume?: true }) => Effect.Effect<number | null, StorageError>;
+  readonly openStepRun: (r: { readonly workflow: string; readonly run: string; readonly step: string; readonly call: number | null; readonly agent: boolean; readonly subject: string | null; readonly version: string; readonly resume?: true }) => Effect.Effect<number | null, StorageError>;
   /** The run a sub-workflow step started, on that step's open record: what ties a run to the run above it. */
   readonly setStepChild: (r: { readonly id: number; readonly childRun: string }) => Effect.Effect<void, StorageError>;
   /** The run at the top of the runs that started this one as a sub-workflow, with its workflow; none for a run nothing started so. */
@@ -303,4 +305,41 @@ export interface StepRecords {
   readonly newestCallsByItem: (r: { readonly workflow: string; readonly steps: ReadonlyArray<string> }) => Effect.Effect<ReadonlyArray<{ readonly subject: string; readonly run: string; readonly activity: string; readonly ended: number }>, StorageError>;
   /** Every step-to-step move in the window, by workflow, and each run's last step. Interrupted records are not moves. */
   readonly stepEdgesSince: (since: number, workflow?: string) => Effect.Effect<{ readonly edges: ReadonlyArray<StepEdgeTaken>; readonly lasts: ReadonlyArray<LastStepNow> }, StorageError>;
+  // ------------------------------------------------------------------ read for each step's time distribution (`step-times.ts`)
+  /**
+   * Every record of one version of a workflow up to `newestId`, the newest record of any when it was read, through their
+   * index (`step_runs_by_version`), with each batch record's parts: `recordsSince` reads on from `newestId`, so none is missed.
+   */
+  readonly versionRecords: (r: { readonly workflow: string; readonly version: string }) => Effect.Effect<TimedRecords & { readonly newestId: number }, StorageError>;
+  /** Every record written after record `after` (by id, so only new ones are read), and these records again by id, with parts. */
+  readonly recordsSince: (r: { readonly after: number; readonly again: ReadonlyArray<number> }) => Effect.Effect<TimedRecords, StorageError>;
+  /** The version of a workflow other than `version` whose newest record is newest, and when that was; none where it has none. */
+  readonly previousVersion: (r: { readonly workflow: string; readonly version: string }) => Effect.Effect<{ readonly version: string; readonly at: number } | null, StorageError>;
+}
+
+/** A step record as its time distribution reads it. */
+export interface TimedRecord {
+  readonly id: number;
+  readonly workflow: string;
+  readonly version: string | null;
+  readonly run: string;
+  readonly step: string;
+  readonly subject: string | null;
+  readonly started: number;
+  readonly ended: number | null;
+  /** 'functions' for a batch record, whose items' parts are its `TimedPart`s. */
+  readonly scope: string | null;
+}
+
+/** One item's part of a batch record (`step_functions`). */
+export interface TimedPart {
+  readonly stepRun: number;
+  readonly subject: string;
+  readonly started: number;
+  readonly ended: number | null;
+}
+
+export interface TimedRecords {
+  readonly records: ReadonlyArray<TimedRecord>;
+  readonly parts: ReadonlyArray<TimedPart>;
 }

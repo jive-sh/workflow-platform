@@ -39,6 +39,8 @@
  * compiles, on its one record. A step working on items says which: `subject` names the run's one, `eachItem` gives a batch
  * step one record per item, and a step whose work no one item owns declares `shared` rather than dividing it up.
  */
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { Cause, Context, Data, Effect, Exit, pipe, Result, Schedule, Schema, Semaphore } from 'effect';
 import { Activity, Workflow, WorkflowEngine } from 'effect/workflow';
@@ -329,6 +331,18 @@ export const tasksAreRuns = (
   declared: ReadonlyArray<{ readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'workflow' | 'runsOnItsOwnTrigger'>> }>,
 ): boolean => d.item === null && !isMadeOfWorkflows(d) && !startedAsSteps(declared).has(d.name);
 
+/** A file's code as a process loaded it: its content's hash, and when it last changed, unix seconds. */
+export interface FileCode {
+  readonly hash: string;
+  readonly changed: number;
+}
+
+/** A workflow's version (`makeSteps` `versionOf`): the hash of its code loaded now, and when the newest of it changed. */
+export interface WorkflowVersion {
+  readonly version: string;
+  readonly since: number;
+}
+
 /** An unfinished run of a workflow with an agent step. */
 export interface AssignedRun {
   readonly workflow: string;
@@ -414,6 +428,58 @@ export const makeSteps = <R>(deps: {
 
   /** A file's path relative to the project's source root, from its absolute path. */
   const sourcePath = (absolute: string) => path.relative(deps.sourceRoot, absolute).split(path.sep).join('/');
+
+  /** Each file's code as this process loaded it (`codeOf`), by its absolute path. */
+  const CODE_OF_FILE = new Map<string, FileCode>();
+  /**
+   * A FILE'S CODE AS THIS PROCESS LOADED IT, read once, when the first definition naming it is made: its content's hash, and
+   * when it last changed. What a workflow's version is made of (`versionOf`). An unreadable file is code too: its hash says so.
+   */
+  const codeOf = (file: string): FileCode => {
+    const known = CODE_OF_FILE.get(file);
+    if (known !== undefined) return known;
+    let code: FileCode;
+    try {
+      code = { hash: createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 16), changed: fs.statSync(file).mtimeMs / 1000 };
+    } catch {
+      code = { hash: 'unreadable', changed: 0 };
+    }
+    CODE_OF_FILE.set(file, code);
+    return code;
+  };
+  /** Each step's code (`defineStep`): the file that defines it, and an agent step's prompt file. */
+  const STEP_CODE = new WeakMap<object, ReadonlyArray<FileCode>>();
+  /** Each workflow's own file's code (`defineWorkflow`). */
+  const WORKFLOW_CODE = new Map<string, FileCode>();
+  const VERSIONS = new Map<string, WorkflowVersion>();
+  /**
+   * A WORKFLOW'S VERSION, THE CODE LOADED NOW: a hash of its own file and each of its steps' files (an agent step's prompt
+   * included), in their order; a step that is a workflow counts by that workflow's version, never its files inlined. `since`
+   * is when the newest of those files last changed. Read once per process, after every workflow is defined: a version
+   * changes only with the code a process loads. Every step record of a run carries its run's version
+   * (`StepRecords.openStepRun`).
+   */
+  const versionOf = (workflow: string, under: ReadonlySet<string> = new Set()): WorkflowVersion => {
+    const known = VERSIONS.get(workflow);
+    if (known !== undefined) return known;
+    const d = DECLARED.get(workflow);
+    if (d === undefined || under.has(workflow)) return { version: 'undeclared', since: 0 };
+    const own = WORKFLOW_CODE.get(workflow) ?? { hash: 'unknown', changed: 0 };
+    let since = own.changed;
+    const parts = [own.hash, ...d.steps().map((s) => {
+      if (s.workflow !== undefined) {
+        const sub = versionOf(s.workflow, new Set([...under, workflow]));
+        since = Math.max(since, sub.since);
+        return `${s.name}>${sub.version}`;
+      }
+      const codes = STEP_CODE.get(s) ?? [];
+      for (const c of codes) since = Math.max(since, c.changed);
+      return `${s.name}:${codes.map((c) => c.hash).join(',')}`;
+    })];
+    const version = { version: createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 12), since };
+    VERSIONS.set(workflow, version);
+    return version;
+  };
 
   /** The runs of these workflows not finished now, oldest first. */
   const runsOldestFirst = (workflows: ReadonlyArray<string>): Effect.Effect<ReadonlyArray<string>, StorageError> => deps.engine.runsOldestFirst(workflows);
@@ -683,7 +749,7 @@ export const makeSteps = <R>(deps: {
           yield* checkEdge(instance.workflow._tag, instance.executionId, step.name);
           yield* checkItem(instance.workflow._tag, instance.executionId, step.name, subject);
           // A sub-workflow step is run again when its workflow has ended: it takes its open record up again, and names the run it started.
-          const id = yield* recorded('open its record', records.openStepRun({ workflow: instance.workflow._tag, run: instance.executionId, step: step.name, call, agent: (step.runs === 'agentic'), subject, ...(childRun === null ? {} : { resume: true as const }) }));
+          const id = yield* recorded('open its record', records.openStepRun({ workflow: instance.workflow._tag, run: instance.executionId, step: step.name, call, agent: (step.runs === 'agentic'), subject, version: versionOf(instance.workflow._tag).version, ...(childRun === null ? {} : { resume: true as const }) }));
           if (id !== null && childRun !== null) yield* recorded('name the run it started', records.setStepChild({ id, childRun }));
           const beat = (step.runs === 'agentic') && id !== null ? setInterval(() => recordNow('its heartbeat', records.beatStepRun(id)), AGENT_BEAT_MS) : null;
           recordId = id;
@@ -892,7 +958,7 @@ export const makeSteps = <R>(deps: {
       ...(writes.length === 0 ? {} : { writes }),
       source: d.prompt ?? { path: sourcePath(d.at), anchor: `'${d.name}'` },
     };
-    return {
+    const step = {
       ...declaration,
       run: <E, R2>(execute: Effect.Effect<A, E, R2>, options?: { readonly call?: number; readonly subject?: string }) =>
         Activity.make({
@@ -907,6 +973,9 @@ export const makeSteps = <R>(deps: {
           ),
         }),
     };
+    // Its code as loaded now, for its workflow's version (`versionOf`): its file, and an agent step's prompt file.
+    STEP_CODE.set(step, [codeOf(d.at), ...(d.prompt === undefined ? [] : [codeOf(path.join(deps.sourceRoot, d.prompt.path))])]);
+    return step;
   };
 
   /**
@@ -1166,6 +1235,7 @@ export const makeSteps = <R>(deps: {
         const say = Date.now() - refusedSaidAt < REFUSED_SAID_EVERY_MS ? Effect.void : Effect.sync(() => { refusedSaidAt = Date.now(); console.log(`[run limit] ${name}: not started, its run limit of ${gate.limit} is reached`); });
         return Effect.andThen(say, startOptions?.discard === true ? workflow.executionId(payload) : Effect.fail(new RunLimitReached({ workflow: name, limit: gate.limit })));
       });
+      WORKFLOW_CODE.set(name, codeOf(d.at));
       DECLARED.set(name, {
         name, description: d.description, steps: d.steps,
         ...(d.graph === undefined ? {} : { graph: d.graph }),
@@ -1311,7 +1381,7 @@ export const makeSteps = <R>(deps: {
   return {
     defineStep, defineItemTest, defineSubWorkflow, defineWorkflowStep, graphOfFeeds, defineWorkflow, oneStepWorkflow, declaredWorkflows, onRunEnded,
     eachItem, undoAgentStep, AgentBudgets, pickingOneAtATime, pickOrder, itemsOfOtherRuns,
-    runsOldestFirst, runningRunIds, runningRuns, sourcePath, runIfInputsChanged, queueNow, readTaskInputs, agentsUnavailable, whyNoRunCanTakeWork,
+    runsOldestFirst, runningRunIds, runningRuns, sourcePath, runIfInputsChanged, queueNow, readTaskInputs, agentsUnavailable, whyNoRunCanTakeWork, versionOf,
   };
 };
 
