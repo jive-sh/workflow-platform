@@ -3,7 +3,6 @@ import { runLimit, type WorkflowBudgetRow } from './storage/budgets';
 
 export interface WorkflowBudgetState {
   readonly workflow: string;
-  readonly phase: string;
   /** Its agents' limit. */
   readonly budget: number;
   /** Its run limit in force: the one set, or the default (`runLimit`). */
@@ -19,7 +18,7 @@ export interface WorkflowBudgetState {
 }
 
 export const workflowBudgetStates = (
-  workflows: ReadonlyArray<{ readonly name: string; readonly phase: string }>,
+  workflows: ReadonlyArray<{ readonly name: string }>,
   budgets: ReadonlyArray<WorkflowBudgetRow>,
   work: ReadonlyArray<{ readonly workflow: string; readonly items: number }>,
   assigned: ReadonlyArray<{ readonly workflow: string; readonly started: number }>,
@@ -29,7 +28,7 @@ export const workflowBudgetStates = (
     const runs = assigned.filter((a) => a.workflow === w.name);
     const limits = { agents: row?.budget ?? 0, runs: row?.runs ?? null };
     return {
-      workflow: w.name, phase: w.phase, budget: limits.agents, runs: runLimit(limits),
+      workflow: w.name, budget: limits.agents, runs: runLimit(limits),
       changedAt: row?.changed_at ?? 0, running: runs.length,
       items: work.find((x) => x.workflow === w.name)?.items ?? 0,
       newestStart: runs.length === 0 ? null : Math.max(...runs.map((r) => r.started)),

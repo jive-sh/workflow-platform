@@ -22,7 +22,7 @@ budgetsDb.exec('CREATE TABLE workflow_budgets (workflow TEXT PRIMARY KEY, budget
 const engineDb = new Database(path.join(scratch, 'engine.db'), { create: true });
 engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
-const platform = createWorkflowPlatform<'main', never>({
+const platform = createWorkflowPlatform<never>({
   project: {
     sourceRoot: scratch, tree: { root: scratch, snapshots: path.join(scratch, 'snapshots'), notTree: [] },
     texts: { write: () => '', read: () => '' },
@@ -38,7 +38,7 @@ const drafting: string[] = [];
 const letGo = Effect.runSync(Deferred.make<void>());
 const DRAFT = defineStep({ name: 'Draft', runs: 'agentic', description: 'An agent drafts.', at: import.meta.path, success: Schema.Number });
 const Write = defineWorkflow({
-  phase: 'main', item: null, at: import.meta.path, description: 'Writes a draft.', steps: () => [DRAFT],
+  item: null, at: import.meta.path, description: 'Writes a draft.', steps: () => [DRAFT],
   graph: () => [{ from: RUN_STARTS, to: DRAFT.name, when: 'each run' }, { from: DRAFT.name, to: RUN_ENDS, when: 'always' }],
 })('Write', { payload: { parent: Schema.String }, idempotencyKey: ({ parent }) => parent, success: Schema.Number, error: Schema.String });
 const writeLive = Write.toLayer(({ parent }) => DRAFT.run(Effect.gen(function* () {
@@ -53,7 +53,7 @@ const WRITE = defineSubWorkflow({ workflow: Write, at: import.meta.path, success
 const CHECK = defineStep({ name: 'Final check', runs: 'deterministic', kind: 'check', description: 'Decides whether the draft passes.', at: import.meta.path, success: Schema.Boolean });
 const MAKE = 'Make';
 const Make = defineWorkflow({
-  phase: 'main', item: null, at: import.meta.path, description: 'Makes an item.', steps: () => [START, WRITE, CHECK],
+  item: null, at: import.meta.path, description: 'Makes an item.', steps: () => [START, WRITE, CHECK],
   pending: () => Effect.succeed({ lines: [], waits: [] }),
   graph: () => [
     { from: RUN_STARTS, to: START.name, when: 'each run' }, { from: START.name, to: WRITE.name, when: 'always' },
@@ -82,7 +82,7 @@ const Elsewhere = {
 const ELSEWHERE = defineSubWorkflow({ workflow: Elsewhere, at: import.meta.path, success: Schema.Number });
 const OVER = 'Over';
 const Over = defineWorkflow({
-  phase: 'main', item: null, at: import.meta.path, description: 'Waits for a workflow that runs in another process.', steps: () => [ELSEWHERE],
+  item: null, at: import.meta.path, description: 'Waits for a workflow that runs in another process.', steps: () => [ELSEWHERE],
   graph: () => [{ from: RUN_STARTS, to: ELSEWHERE.name, when: 'each run' }, { from: ELSEWHERE.name, to: RUN_ENDS, when: 'its workflow ended' }],
 })(OVER, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Number, error: Schema.String });
 const overLive = Over.toLayer(({ run }) => ELSEWHERE.run({ parent: run }));
@@ -94,7 +94,7 @@ const lateDrafts: string[] = [];
 const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', description: 'Waits to be let go.', at: import.meta.path, success: Schema.Number });
 const LATE_DRAFT = defineStep({ name: 'Late draft', runs: 'agentic', description: 'An agent drafts.', at: import.meta.path, success: Schema.Number });
 const Late = defineWorkflow({
-  phase: 'main', item: null, at: import.meta.path, description: 'Prepares, then drafts.', steps: () => [PREPARE, LATE_DRAFT],
+  item: null, at: import.meta.path, description: 'Prepares, then drafts.', steps: () => [PREPARE, LATE_DRAFT],
   graph: () => [{ from: RUN_STARTS, to: PREPARE.name, when: 'each run' }, { from: PREPARE.name, to: LATE_DRAFT.name, when: 'always' }, { from: LATE_DRAFT.name, to: RUN_ENDS, when: 'always' }],
 })('Late', { payload: { parent: Schema.String }, idempotencyKey: ({ parent }) => parent, success: Schema.Number, error: Schema.String });
 const lateLive = Late.toLayer(({ parent }) => Effect.gen(function* () {
@@ -104,7 +104,7 @@ const lateLive = Late.toLayer(({ parent }) => Effect.gen(function* () {
 const LATE = defineSubWorkflow({ workflow: Late, at: import.meta.path, success: Schema.Number });
 const ABOVE = 'Above';
 const Above = defineWorkflow({
-  phase: 'main', item: null, at: import.meta.path, description: 'Runs Late as a step.', steps: () => [LATE],
+  item: null, at: import.meta.path, description: 'Runs Late as a step.', steps: () => [LATE],
   graph: () => [{ from: RUN_STARTS, to: LATE.name, when: 'each run' }, { from: LATE.name, to: RUN_ENDS, when: 'its workflow ended' }],
 })(ABOVE, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Number, error: Schema.String });
 const aboveLive = Above.toLayer(({ run }) => LATE.run({ parent: run }));

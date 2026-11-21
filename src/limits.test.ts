@@ -44,7 +44,7 @@ test('the trigger tops each budgeted workflow up to its run limit', () => {
 });
 
 test('the figures judge runs against the run limit: none at 0 agents and no run limit is no fault', () => {
-  const [decompile] = workflowBudgetStates([{ name: 'Decompile', phase: 'matched' }], [{ workflow: 'Decompile', budget: 0, runs: null, changed_at: 10 }], [], []);
+  const [decompile] = workflowBudgetStates([{ name: 'Decompile' }], [{ workflow: 'Decompile', budget: 0, runs: null, changed_at: 10 }], [], []);
   expect(decompile).toMatchObject({ budget: 0, runs: 0, running: 0 });
   expect(belowBudget(decompile!)).toBe(false);
   expect(startedAboveBudget(decompile!)).toBe(false);
@@ -61,7 +61,7 @@ budgetsDb.exec('CREATE TABLE workflow_budgets (workflow TEXT PRIMARY KEY, budget
 const engineDb = new Database(path.join(scratch, 'engine.db'), { create: true });
 engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
-const platform = createWorkflowPlatform<'main', never>({
+const platform = createWorkflowPlatform<never>({
   project: {
     sourceRoot: scratch, tree: { root: scratch, snapshots: path.join(scratch, 'snapshots'), notTree: [] },
     texts: { write: () => '', read: () => '' },
@@ -79,7 +79,7 @@ const release = Effect.runSync(Deferred.make<void>());
 const CODE = defineStep({ name: 'Code', runs: 'deterministic', shared: true, description: 'Code before the agent.', at: import.meta.path, success: Schema.Number });
 const AGENT = defineStep({ name: 'Agent', runs: 'agentic', shared: true, description: 'An agent call.', at: import.meta.path, success: Schema.Number });
 const Flow = defineWorkflow({
-  phase: 'main', item: null, at: import.meta.path, description: 'Test.', steps: () => [CODE, AGENT],
+  item: null, at: import.meta.path, description: 'Test.', steps: () => [CODE, AGENT],
   pending: () => Effect.succeed({ lines: [], waits: [] }),
   graph: () => [{ from: RUN_STARTS, to: CODE.name, when: 'each run' }, { from: CODE.name, to: AGENT.name, when: 'always' }, { from: AGENT.name, to: RUN_ENDS, when: 'always' }],
 })(NAME, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Number, error: Schema.String });

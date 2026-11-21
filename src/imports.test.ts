@@ -15,8 +15,8 @@ const PACKAGE = path.dirname(SRC);
 // `src/**/*.ts` with no JSX, leaves as source for the host page's bundler; its `.ts` files hold no JSX and name no `.tsx`.
 const DASHBOARD = path.join(SRC, 'dashboard') + path.sep;
 const ALLOWED = /^(effect(\/.*)?|bun:.+|node:.+)$/;
-/** React, and ELK, which lays out the workflows' map (`src/dashboard/workflow-dag.tsx`): both the host page brings. */
-const ALLOWED_IN_DASHBOARD = /^(react(\/.*)?|elkjs\/lib\/elk\.bundled\.js)$/;
+/** React, which the host page brings. */
+const ALLOWED_IN_DASHBOARD = /^react(\/.*)?$/;
 /** A test may also run the engine on a real SQL client, a devDependency only (`storage/contention.test.ts`). */
 const ALLOWED_IN_TESTS = /^@effect\/sql-sqlite-bun$/;
 /** What a dashboard file may import for its values, beside its own folder. */

@@ -40,8 +40,7 @@ test('a step held by it says so in words, and the page counts it and names its s
   expect(isSpendingLimitWait(why)).toBe(true);
   expect(isSpendingLimitWait("waits for an agent: its agents' limit is 0")).toBe(false);
   const now = runsNow({
-    phases: ['main'], undefinedPhase: 'main',
-    declared: [{ name: 'Decompile', phase: 'main', steps: () => [{ name: 'Write C', runs: 'agentic' }] }],
+    declared: [{ name: 'Decompile', steps: () => [{ name: 'Write C', runs: 'agentic' }] }],
     unfinished: [{ workflow: 'Decompile', run: 'a' }, { workflow: 'Decompile', run: 'b' }, { workflow: 'Decompile', run: 'c' }],
     newest: [
       { run: 'a', step: 'Write C', agent: 1, started: 1, ended: null, waiting: why },
@@ -49,7 +48,7 @@ test('a step held by it says so in words, and the page counts it and names its s
       { run: 'c', step: 'Write C', agent: 1, started: 1, ended: null, waiting: "waits for an agent: 1 of its 1 in use" },
     ],
   });
-  expect(now[0]!.workflows[0]!.steps[0]!.heldBySpendingLimit).toBe(2);
+  expect(now[0]!.steps[0]!.heldBySpendingLimit).toBe(2);
   expect(now[0]!.onAgents).toBe(0);
   const held = heldSteps(now);
   expect(heldStepsWords({ holds: true }, held)).toBe('Waiting on it: Decompile, step Write C (2 runs).');
@@ -90,7 +89,7 @@ const weekUsage: WeekUsage = {
 
 /** A platform with one workflow of a code step and an agent step, whose agent call waits for `release`. */
 const platformWith = (r: { readonly name: string; readonly weekUsage: WeekUsage | null }) => {
-  const platform = createWorkflowPlatform<'main', never>({
+  const platform = createWorkflowPlatform<never>({
     project: {
       sourceRoot: scratch, tree: { root: scratch, snapshots: path.join(scratch, 'snapshots'), notTree: [] },
       texts: { write: () => '', read: () => '' },
@@ -106,7 +105,7 @@ const platformWith = (r: { readonly name: string; readonly weekUsage: WeekUsage 
   const CODE = defineStep({ name: 'Code', runs: 'deterministic', shared: true, description: 'Code before the agent.', at: import.meta.path, success: Schema.Number });
   const AGENT = defineStep({ name: 'Agent', runs: 'agentic', shared: true, description: 'An agent call.', at: import.meta.path, success: Schema.Number });
   const Flow = defineWorkflow({
-    phase: 'main', item: null, at: import.meta.path, description: 'Test.', steps: () => [CODE, AGENT],
+    item: null, at: import.meta.path, description: 'Test.', steps: () => [CODE, AGENT],
     graph: () => [{ from: RUN_STARTS, to: CODE.name, when: 'each run' }, { from: CODE.name, to: AGENT.name, when: 'always' }, { from: AGENT.name, to: RUN_ENDS, when: 'always' }],
   })(r.name, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Number, error: Schema.String });
   const live = Flow.toLayer(({ run }) => Effect.gen(function* () {
@@ -132,7 +131,7 @@ const platformWith = (r: { readonly name: string; readonly weekUsage: WeekUsage 
   return { platform, agentBegun, release, start: (run: string) => runtime.runFork(Flow.execute({ run })), waiting };
 };
 const settle = () => new Promise((r) => setTimeout(r, 50));
-const view = (platform: ReturnType<typeof platformWith>['platform']) => Effect.runPromise(platform.view({ now: Date.now() / 1000, phases: ['main'], top: { name: 'Test', description: 'Test.' } }));
+const view = (platform: ReturnType<typeof platformWith>['platform']) => Effect.runPromise(platform.view({ now: Date.now() / 1000, top: 'Test' }));
 
 /** Sets the limit as the project's route does, its log captured. */
 const setByTheRoute = async (platform: ReturnType<typeof platformWith>['platform'], weekPercent: unknown, from: string) => {

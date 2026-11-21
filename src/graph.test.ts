@@ -11,7 +11,7 @@ fs.mkdirSync(scratch, { recursive: true });
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
-const platform = createWorkflowPlatform<'main', never>({
+const platform = createWorkflowPlatform<never>({
   project: {
     sourceRoot: scratch, tree: { root: scratch, snapshots: path.join(scratch, 'snapshots'), notTree: [] },
     texts: { write: () => '', read: () => '' },
@@ -27,7 +27,7 @@ const B = defineStep({ name: 'B', runs: 'deterministic', shared: true, descripti
 
 const flow = (name: string, body: Effect.Effect<number, string, WorkflowEngine.WorkflowInstance | WorkflowEngine.WorkflowEngine>) => {
   const W = defineWorkflow({
-    phase: 'main', item: null, at: import.meta.path, description: 'Test.', steps: () => [A, B],
+    item: null, at: import.meta.path, description: 'Test.', steps: () => [A, B],
     graph: () => [{ from: RUN_STARTS, to: A.name, when: 'each run' }, { from: A.name, to: RUN_ENDS, when: 'always' }],
   })(name, { payload: { turn: Schema.Number }, idempotencyKey: ({ turn }) => String(turn), success: Schema.Number, error: Schema.String });
   const live = W.toLayer(() => body);

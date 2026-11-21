@@ -14,7 +14,7 @@ fs.mkdirSync(scratch, { recursive: true });
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
-const platform = createWorkflowPlatform<'main', never>({
+const platform = createWorkflowPlatform<never>({
   project: {
     sourceRoot: scratch, tree: { root: scratch, snapshots: path.join(scratch, 'snapshots'), notTree: [] },
     texts: { write: () => '', read: () => '' },
@@ -29,7 +29,7 @@ let source = 'version 1';
 let worked = 0;
 const WORK = defineStep({ name: 'Work', runs: 'deterministic', shared: true, description: 'Works.', at: import.meta.path, success: Schema.Number });
 const Flow = defineWorkflow({
-  phase: 'main', item: null, at: import.meta.path, description: 'Test.', steps: () => [WORK],
+  item: null, at: import.meta.path, description: 'Test.', steps: () => [WORK],
   graph: () => [{ from: RUN_STARTS, to: WORK.name, when: 'each run' }, { from: WORK.name, to: RUN_ENDS, when: 'always' }],
   inputs: { says: 'the source text', read: () => Effect.sync(() => source) },
 })('Inputs test', { payload: { turn: Schema.Number }, idempotencyKey: ({ turn }) => String(turn), success: Schema.Number, error: Schema.String });

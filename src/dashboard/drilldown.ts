@@ -15,7 +15,7 @@ export interface Crumb {
   readonly path: ReadonlyArray<string>;
 }
 
-/** The level a path opens: its breadcrumb, its steps, and its workflow (none at the top, which is the project's own). */
+/** The level a path opens: its breadcrumb, its steps, and its workflow (none where the top is not declared). */
 export interface DrillLevel {
   readonly crumbs: ReadonlyArray<Crumb>;
   readonly name: string;
@@ -27,10 +27,14 @@ export interface DrillLevel {
 }
 
 /** The level `path` opens. A part that opens nothing stops there: the level above it is shown, and the part is named. */
-export const drillLevel = (view: Pick<WorkflowsView, 'top' | 'groups'>, path: ReadonlyArray<string>): DrillLevel => {
-  const workflows = new Map(view.groups.flatMap((g) => g.workflows).map((w) => [w.name, w]));
-  let level: DrillLevel = { crumbs: [{ name: view.top.name, path: [] }], name: view.top.name, description: view.top.description, steps: view.top.steps, workflow: null, notFound: null };
+export const drillLevel = (view: Pick<WorkflowsView, 'top' | 'workflows' | 'outermost'>, path: ReadonlyArray<string>): DrillLevel => {
+  const workflows = new Map(view.workflows.map((w) => [w.name, w]));
+  let level: DrillLevel = { crumbs: [{ name: view.top.name, path: [] }], name: view.top.name, description: view.top.description, steps: view.top.steps, workflow: workflows.get(view.top.name) ?? null, notFound: null };
+  // A path may begin at one of the other workflows no workflow has as a step, a top of its own.
+  const otherTop = path[0] === undefined || level.steps.some((s) => s.name === path[0]) || !view.outermost.includes(path[0]) ? undefined : workflows.get(path[0]);
+  if (otherTop !== undefined) level = { crumbs: [{ name: otherTop.name, path: [otherTop.name] }], name: otherTop.name, description: otherTop.description, steps: otherTop.steps, workflow: otherTop, notFound: null };
   for (const [i, part] of path.entries()) {
+    if (i === 0 && otherTop !== undefined) continue;
     const step = level.steps.find((s) => s.name === part && s.workflow !== null);
     const workflow = step === undefined || step.workflow === null ? undefined : workflows.get(step.workflow);
     if (workflow === undefined) return { ...level, notFound: part };

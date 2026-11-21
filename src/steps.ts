@@ -1,13 +1,13 @@
 /**
  * THE ONE WAY TO DEFINE A WORKFLOW AND ITS STEPS.
  *
- * A workflow states its phase (where the project shows it), its steps and the item it works on, and each step states
+ * A workflow states its steps and the item it works on, and each step states
  * whether it needs an agent; nothing else defines a step. Every run of every step goes through the same code here, which
  * writes its one record (`storage/step-records.ts`): start, end, outcome, tokens, compiles, and a heartbeat while an agent
  * works. A dashboard derives all it says from those records and these declarations.
  *
  *   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: '...', at: import.meta.path, success: Schema.Number });
- *   export const MyWorkflow = defineWorkflow({ phase: 'main', description: '...', at: import.meta.path, steps: () => [PICK],
+ *   export const MyWorkflow = defineWorkflow({ description: '...', at: import.meta.path, steps: () => [PICK],
  *     graph: () => [{ from: RUN_STARTS, to: PICK.name, when: 'each run' }, { from: PICK.name, to: RUN_ENDS, when: 'always' }] })('My workflow', { payload, success, error, idempotencyKey });
  *   ... yield* PICK.run(Effect.gen(...)); a repeating step gives its number: PICK.run(body, { call: 2 })
  *
@@ -160,6 +160,11 @@ export interface StepDeclaration {
   readonly workflow?: string;
   /** For a sub-workflow step: whether its workflow has an agent step, at any depth under it. */
   readonly agentUnder?: () => boolean;
+  /**
+   * For a sub-workflow step: its workflow runs on its own trigger (its queue, its inputs, a timer), and no run of this one
+   * starts it (`defineWorkflowStep`). Its runs and limits are its own; absent, a run of this one starts it and waits.
+   */
+  readonly runsOnItsOwnTrigger?: true;
   /** Whether this is the no-agent test an item goes through before any agent sees it. */
   readonly test?: boolean;
   /** One line on what it does, for its hover. */
@@ -232,10 +237,9 @@ export interface WorkflowInputs<R> {
   readonly read: () => Effect.Effect<string, unknown, R>;
 }
 
-/** A workflow as it states itself. `Phase` is where the project shows it; `R` what its list of work runs under. */
-export interface WorkflowDeclaration<Phase extends string = string, R = never> {
+/** A workflow as it states itself. `R` is what its list of work runs under. */
+export interface WorkflowDeclaration<R = never> {
   readonly name: string;
-  readonly phase: Phase;
   readonly description: string;
   readonly source: SourceRef;
   readonly steps: () => ReadonlyArray<StepDeclaration>;
@@ -256,8 +260,8 @@ export interface WorkflowDeclaration<Phase extends string = string, R = never> {
   /** Its Pick takes the first task of its queue it can claim (`tasks.ts` `queueOrder`), so a dashboard lists that queue. */
   readonly picksQueueHead?: true;
   /**
-   * The workflows whose results become its tasks: the arrows of the project's map (`views/workflow-flows.ts`). A workflow
-   * used as a step of another needs none: it is drawn inside that one.
+   * The workflows whose results become its tasks: the edges between them in the step graph of a workflow made of
+   * workflows (`graphOfFeeds`). A workflow used as a step of another needs none: it is drawn inside that one.
    */
   readonly fedBy?: ReadonlyArray<string>;
   /** Its step graph (`StepEdge`); none until it declares one. */
@@ -285,24 +289,39 @@ const REFUSED_SAID_EVERY_MS = 10 * 60 * 1000;
  * A WORKFLOW'S RUN LIMIT, whatever starts it: for one its budget keeps going, its run limit or its agents' limit
  * (`runLimit`); for any other its run limit, none meaning no limit. 0 starts nothing new. Pure.
  */
-export const runLimitOf = (d: Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'items' | 'steps'>, limits: WorkflowLimits): number | null =>
+export const runLimitOf = (d: Pick<WorkflowDeclaration<unknown>, 'pending' | 'items' | 'steps'>, limits: WorkflowLimits): number | null =>
   keptRunningByItsBudget(d) ? runLimit(limits) : limits.runs;
 
 /** Whether a workflow declares a list, of either kind: it has tasks and a queue. Pure. */
-export const hasAList = (d: Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'items'>): boolean => d.pending !== undefined || d.items !== undefined;
+export const hasAList = (d: Pick<WorkflowDeclaration<unknown>, 'pending' | 'items'>): boolean => d.pending !== undefined || d.items !== undefined;
 
 /** Whether a step uses an agent: it is an agent step, or a sub-workflow step whose workflow has one at any depth. Pure. */
 export const stepUsesAnAgent = (s: Pick<StepDeclaration, 'runs' | 'agentUnder'>): boolean => s.runs === 'agentic' || s.agentUnder?.() === true;
 
 /** Whether a workflow's budget rules it: a declared list, and an agent step of its own or under a sub-workflow step. Pure. */
-export const keptRunningByItsBudget = (d: Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'items' | 'steps'>): boolean =>
+export const keptRunningByItsBudget = (d: Pick<WorkflowDeclaration<unknown>, 'pending' | 'items' | 'steps'>): boolean =>
   hasAList(d) && d.steps().some(stepUsesAnAgent);
 
 
+/**
+ * The workflows a run of another starts as one of its steps (`defineSubWorkflow`): each of their runs is part of the run
+ * above it, which a count takes once, and they have no limit of their own. A step on its own trigger is not one. Pure.
+ */
+export const startedAsSteps = (declared: ReadonlyArray<{ readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'workflow' | 'runsOnItsOwnTrigger'>> }>): ReadonlySet<string> =>
+  new Set(declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined || s.runsOnItsOwnTrigger === true ? [] : [s.workflow]))));
+
+/**
+ * Whether every step of a workflow is another workflow on its own trigger: it starts no run of its own, and its runs, agents
+ * and costs are its steps', added up. Pure.
+ */
+export const isMadeOfWorkflows = (d: { readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'runsOnItsOwnTrigger'>> }): boolean => {
+  const steps = d.steps();
+  return steps.length > 0 && steps.every((s) => s.runsOnItsOwnTrigger === true);
+};
+
 /** An unfinished run of a workflow with an agent step. */
-export interface AssignedRun<Phase extends string = string> {
+export interface AssignedRun {
   readonly workflow: string;
-  readonly phase: Phase | 'upkeep';
   readonly run: string;
   readonly step: string;
   readonly subject: string | null;
@@ -332,7 +351,7 @@ interface RunnableWorkflow {
 }
 
 /** The definer of one project's workflows and steps, on its stores. */
-export const makeSteps = <Phase extends string, R>(deps: {
+export const makeSteps = <R>(deps: {
   readonly sourceRoot: string;
   readonly stepRecords: StepRecords;
   readonly engine: EngineRecords;
@@ -351,7 +370,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
   readonly spendingHoldsAgents: () => Effect.Effect<SpendingHold | null>;
 }) => {
   const { stepRecords: records, stepFiles } = deps;
-  type Declaration = WorkflowDeclaration<Phase, R>;
+  type Declaration = WorkflowDeclaration<R>;
   const DECLARED = new Map<string, Declaration>();
   const PICKING = new Map<string, Semaphore.Semaphore>();
   const RUN_ENDED = new Set<() => void>();
@@ -983,6 +1002,43 @@ export const makeSteps = <Phase extends string, R>(deps: {
     };
   };
 
+  /**
+   * A STEP THAT IS ANOTHER WORKFLOW, ON ITS OWN TRIGGER. Alex, 2026-11-21: "just one fucking workflow that has steps some
+   * of which can be other workflows". A workflow whose steps are workflows that start themselves (on their queues, their
+   * inputs, a timer) holds them as any workflow holds its steps: the project's top, and each part of it, is one. No run of
+   * it starts them, so it has no runs of its own: its runs, agents and costs are theirs, added up (`isMadeOfWorkflows`).
+   * Define `workflow` before the workflow that has it as a step.
+   */
+  const defineWorkflowStep = (workflow: string): StepDeclaration => {
+    const d = DECLARED.get(workflow);
+    if (d === undefined) throw new Error(`${workflow} is a step of a workflow defined before it: define ${workflow} first`);
+    return { name: workflow, runs: null, kind: 'sub-workflow', workflow, runsOnItsOwnTrigger: true, description: d.description, source: d.source, agentUnder: () => d.steps().some(stepUsesAnAgent) };
+  };
+
+  /** A workflow and every workflow under it, through each step that is a workflow. */
+  const withWorkflowsUnder = (name: string, seen: Set<string> = new Set()): ReadonlySet<string> => {
+    if (seen.has(name)) return seen;
+    seen.add(name);
+    for (const s of DECLARED.get(name)?.steps() ?? []) if (s.workflow !== undefined) withWorkflowsUnder(s.workflow, seen);
+    return seen;
+  };
+
+  /**
+   * THE STEP GRAPH OF A WORKFLOW MADE OF WORKFLOWS, from what feeds what (`WorkflowDeclaration.fedBy`): a step follows each
+   * of its fellow steps whose results become its tasks, at any depth under each; one none of them feeds is where work
+   * enters it, and one that feeds none of them is where its work leaves. The feeds are declared once, on the workflow fed.
+   */
+  const graphOfFeeds = (steps: ReadonlyArray<string>): ReadonlyArray<StepEdge> => {
+    const under = new Map(steps.map((s) => [s, withWorkflowsUnder(s)]));
+    const feeds = (from: string, to: string) => from !== to && [...under.get(to)!].some((w) => (DECLARED.get(w)?.fedBy ?? []).some((f) => under.get(from)!.has(f)));
+    const edges = steps.flatMap((to) => steps.filter((from) => feeds(from, to)).map((from): StepEdge => ({ from, to, when: `its results become ${to}'s tasks` })));
+    return [
+      ...steps.filter((s) => !edges.some((e) => e.to === s)).map((s): StepEdge => ({ from: RUN_STARTS, to: s, when: 'on its own trigger' })),
+      ...edges,
+      ...steps.filter((s) => !edges.some((e) => e.from === s)).map((s): StepEdge => ({ from: s, to: RUN_ENDS, when: 'what it finishes leaves here' })),
+    ];
+  };
+
   /** Every workflow defined so far, in the order defined. */
   const declaredWorkflows = (): ReadonlyArray<Declaration> => [...DECLARED.values()];
 
@@ -1054,7 +1110,6 @@ export const makeSteps = <Phase extends string, R>(deps: {
 
   /** A workflow: what it states about itself, then `Workflow.make`'s own name and options. */
   const defineWorkflow =<Result = never>(d: {
-    readonly phase: Phase;
     readonly description: string;
     /** `import.meta.path`, for its link. */
     readonly at: string;
@@ -1065,7 +1120,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
     readonly items?: () => Effect.Effect<ReadonlyArray<string>, unknown, R>;
     readonly picksQueueHead?: true;
   /**
-   * The workflows whose results become its tasks: the arrows of the project's map (`views/workflow-flows.ts`). A workflow
+   * The workflows whose results become its tasks: what `graphOfFeeds` draws between the steps of a workflow made of workflows. A workflow
    * used as a step of another needs none: it is drawn inside that one.
    */
   readonly fedBy?: ReadonlyArray<string>;
@@ -1102,7 +1157,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
         return Effect.andThen(say, startOptions?.discard === true ? workflow.executionId(payload) : Effect.fail(new RunLimitReached({ workflow: name, limit: gate.limit })));
       });
       DECLARED.set(name, {
-        name, phase: d.phase, description: d.description, steps: d.steps,
+        name, description: d.description, steps: d.steps,
         ...(d.graph === undefined ? {} : { graph: d.graph }),
         source: { path: sourcePath(d.at), anchor: `'${name}'` },
         ...(d.pending === undefined ? {} : { pending: d.pending }),
@@ -1210,11 +1265,11 @@ export const makeSteps = <Phase extends string, R>(deps: {
    */
   const oneStepWorkflow = <A, E, R2>(
     // One step of the project's code: no agent, and no single item.
-    states: { readonly phase: Phase; readonly description: string; readonly stepDescription: string; readonly at: string; readonly writes?: ReadonlyArray<string>; readonly inputs?: WorkflowInputs<R> },
+    states: { readonly description: string; readonly stepDescription: string; readonly at: string; readonly writes?: ReadonlyArray<string>; readonly inputs?: WorkflowInputs<R> },
     name: string, step: string, success: Schema.Codec<A, unknown>, execute: Effect.Effect<A, E, R2>,
   ) => {
     const theStep = defineStep({ name: step, runs: 'deterministic', shared: true, description: states.stepDescription, at: states.at, success, ...(states.writes === undefined ? {} : { writes: states.writes }) });
-    const workflow = defineWorkflow({ phase: states.phase, description: states.description, at: states.at, steps: () => [theStep], item: null, ...(states.inputs === undefined ? {} : { inputs: states.inputs }),
+    const workflow = defineWorkflow({ description: states.description, at: states.at, steps: () => [theStep], item: null, ...(states.inputs === undefined ? {} : { inputs: states.inputs }),
       graph: () => [{ from: RUN_STARTS, to: step, when: 'each turn' }, { from: step, to: RUN_ENDS, when: 'always' }] })(name, {
       payload: { turn: Schema.Number },
       idempotencyKey: ({ turn }) => String(turn),
@@ -1230,10 +1285,10 @@ export const makeSteps = <Phase extends string, R>(deps: {
   };
 
   return {
-    defineStep, defineItemTest, defineSubWorkflow, defineWorkflow, oneStepWorkflow, declaredWorkflows, onRunEnded,
+    defineStep, defineItemTest, defineSubWorkflow, defineWorkflowStep, graphOfFeeds, defineWorkflow, oneStepWorkflow, declaredWorkflows, onRunEnded,
     eachItem, undoAgentStep, AgentBudgets, pickingOneAtATime, pickOrder, itemsOfOtherRuns,
     runsOldestFirst, runningRunIds, runningRuns, sourcePath, runIfInputsChanged, queueNow, readTaskInputs, agentsUnavailable, whyNoRunCanTakeWork,
   };
 };
 
-export type Steps<Phase extends string, R> = ReturnType<typeof makeSteps<Phase, R>>;
+export type Steps<R> = ReturnType<typeof makeSteps<R>>;

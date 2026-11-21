@@ -90,7 +90,7 @@ It runs today inside the aoe2-in-browser decompilation service, its first projec
 import { createWorkflowPlatform, sqliteStorage, RUN_STARTS, RUN_ENDS } from '@jive-sh/workflow-platform';
 import { Effect, Schema } from 'effect';
 
-const platform = createWorkflowPlatform<'main', never>({
+const platform = createWorkflowPlatform<never>({
   project: {
     sourceRoot: ROOT,
     tree: { root: ROOT, snapshots: `${ROOT}/local/step-files`, notTree: ['local'] },
@@ -107,7 +107,7 @@ const { defineStep, defineWorkflow } = platform.steps;
 const COUNT = defineStep({ name: 'Count', runs: 'deterministic', shared: true, description: 'Counts the files.', at: import.meta.path, success: Schema.Number });
 
 export const CountFiles = defineWorkflow({
-  phase: 'main', item: null, description: 'Counts the files.', at: import.meta.path, steps: () => [COUNT],
+  item: null, description: 'Counts the files.', at: import.meta.path, steps: () => [COUNT],
   graph: () => [{ from: RUN_STARTS, to: COUNT.name, when: 'each run' }, { from: COUNT.name, to: RUN_ENDS, when: 'always' }],
 })('Count files', { payload: { turn: Schema.Number }, idempotencyKey: ({ turn }) => String(turn), success: Schema.Number, error: Schema.String });
 
@@ -169,12 +169,12 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `cpu-limit/use.ts` | The CPU limit's arithmetic: room to start, what project work uses, what to pause | `ps` output, the pool's counts | `roomInThreads`, `readUse`, `pauseOrResume` |
 | `cpu-limit/limiter.ts` | The CPU limit: the slot pool, the line, readings of use, holding work to the limit, the one way to start a process | the project's facts (`CpuLimiterFacts`) | `makeCpuLimiter`, `CpuLimiter` |
 | `graph.ts` | A workflow's declared step graph and the check of a move against it; no dependencies, so a page can import it | declared edges, a run's last step | `StepEdge`, `edgeDeclared`, `RUN_STARTS`, `RUN_ENDS` |
-| `views/runs-now.ts` | Where each unfinished run is now: the step it is in or waits after, and what a waiting step waits on | unfinished runs, their newest step records, the phase order | `runsNow`, `PhaseRunsNow` |
+| `views/runs-now.ts` | Where each unfinished run is now: the step it is in or waits after, and what a waiting step waits on | unfinished runs, their newest step records | `runsNow`, `WorkflowRunsNow` |
 | `views/step-funnel.ts` | For each step, the window's runs that reached it, stopped or finished there, and why most stopped | the window's step records and item outcomes | `stepFunnel` |
 | `views/step-graph.ts` | The declared graph with the window's runs on each edge, and the moves it does not declare | declarations, the window's moves | `workflowGraphs` |
 | `queue-counts.ts` | Each queue counted when it may have changed, and stored where a count moved | tasks, task store, wakes | `makeQueueCounts` (also `platform.queueCounts`) |
-| `views/workflows-view.ts` | The dashboard's two readings: every workflow (limits, queue, flows), and one workflow's figures (steps with their cost, graph, funnel) | task store, limits; step records, engine records | `buildWorkflowsView`, `buildWorkflowFigures` (also `platform.view`, `platform.figures`) |
-| `dashboard/` | React components for a project's page: `WorkflowsDashboard`, which a project gives its own header, phase names and controls; `dashboard.css` | the two readings and runs now, as JSON | `src/dashboard/index.tsx`, named by path from the host page |
+| `views/workflows-view.ts` | The dashboard's two readings: every workflow (limits, queue, the top and the other outermost workflows), and one workflow's figures (steps with their cost, graph, funnel) | task store, limits; step records, engine records | `buildWorkflowsView`, `buildWorkflowFigures` (also `platform.view`, `platform.figures`) |
+| `dashboard/` | React components for a project's page: `WorkflowsDashboard`, which a project gives its own header and controls; `dashboard.css` | the two readings and runs now, as JSON | `src/dashboard/index.tsx`, named by path from the host page |
 
 `src/imports.test.ts` fails on any import from outside this package other than effect, Bun and Node (and, in a test, the
 SQL client it runs the engine on), and on a dashboard file importing anything but React, its own folder, `graph.ts`,
@@ -210,9 +210,11 @@ and a breadcrumb says where it is. The host routes each level's address back as 
 - its tasks over time, each line one status as a percent of the workflow's tasks, chosen in a table with a row per
   workflow and a column per status (`src/dashboard/queue-chart.tsx`);
 - its own steps, each with what it is (step, check, sub-workflow) and how it runs (deterministic, agentic, classification) in
-  words (`src/dashboard/workflow-drilldown.tsx`), and at the top the map of its steps: each workflow a box whose name opens
-  it, with the arrows work takes between them (`src/dashboard/workflow-dag.tsx`, `src/views/workflow-flows.ts`);
-- while it is open: why its blocked tasks are blocked, what each step cost, its step graph and where its runs stopped.
+  words (`src/dashboard/workflow-drilldown.tsx`);
+- its step graph (`src/dashboard/step-graph.tsx`), the one drawing of a workflow at every level, the top included, a
+  step that is a workflow a link to that workflow's own level;
+- while it is open: why its blocked tasks are blocked, what each step cost and where its runs stopped; a workflow made of
+  workflows has no runs of its own, so its level shows its steps and its graph, and each step's own level its figures.
 
 At the top it also draws what the project gives of its machine and its agents' account, each only where given: the CPU
 limit with − and + (`setCpuLimit`, `cpu.threads`), the stop of everything and its resume (`stopEverything`, `resume`,
@@ -253,6 +255,31 @@ that fails because a service outside it could not do the work fails with `Outsid
 and its outcome is no try. Claude's own usage-limit and rate-limit words in a failure are read the same way whatever
 error carries them, so outcomes recorded before 0.6.2 count right too: a task that had 9 tries and 2 such failures, and
 so was blocked, gets its tenth try without being returned to its queue. Nothing stored changes shape.
+## Workflows made of workflows, and no phases (2026-11-21)
+
+One concept at every depth: a workflow is steps, and a step is code, an agent call or another workflow (Alex: "just one
+fucking workflow that has steps some of which can be other workflows"). A project's top is a workflow it declares like
+any other, and so is each grouping of workflows under it.
+
+- **`steps.defineWorkflowStep(name)`** is a step that is another workflow on its own trigger (its queue, its inputs, a
+  timer): no run of the workflow above starts it, so its runs and limits stay its own. A workflow whose steps are all such
+  steps (`isMadeOfWorkflows`) has no runs of its own: its runs and agents now are its steps', added up (`runsNow`), it has
+  no limits, and its view says it starts on its steps (`StartsOn` `its steps`). `defineSubWorkflow` is unchanged: a step
+  whose workflow a run of the one above starts and waits for. `startedAsSteps` names those.
+- **`steps.graphOfFeeds(steps)`** is the step graph of a workflow made of workflows, from `fedBy` at any depth under each step.
+- **`platform.view({ now, top })`**: `top` is the name of the declared workflow a page enters at, and `phases` is gone.
+  `WorkflowsView.workflows` lists every workflow in the order defined (it was `groups`, by phase), and `outermost` names
+  the other workflows no workflow has as a step, which a page opens at their own names. `flows` is gone.
+
+Phases are gone. `defineWorkflow` and `oneStepWorkflow` take no `phase`; `WorkflowDeclaration<R>`, `makeSteps<R>`,
+`createWorkflowPlatform<R>` and `WorkflowPlatform<R>` lose their `Phase` parameter; `AssignedRun` and
+`WorkflowBudgetState` lose `phase`, `WorkflowView` loses `phase` and `place`, and `runsNow` takes no `phases` and
+returns one `WorkflowRunsNow` a workflow (`PhaseRunsNow` is gone). A project moves each group of its workflows into a
+workflow made of them, and its top into one more.
+
+One renderer: the map (`dashboard/workflow-dag.tsx`, `views/workflow-flows.ts`) is gone, and with it the store's
+`returnedBetween` and `listedWaits`, which only it read, and the host's alias for `elkjs`. `WorkflowsDashboard` takes no
+`phaseLabel`; every level, the top included, draws the step graph. Nothing stored changes shape.
 
 ## The spending limit, and tasks that need an agent (0.6.0, 2026-11-20)
 

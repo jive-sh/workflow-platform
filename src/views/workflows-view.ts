@@ -11,8 +11,7 @@
  * Built from the declarations and the stores alone, so any project's workflows read the same; a project adds its own
  * panels beside it. Where its runs are now (`runs-now.ts`) is read at each request too.
  */
-import { stepKindOf, stepUsesAnAgent, type SourceRef, type StepDeclaration, type StepKind, type StepRuns, type WorkflowDeclaration } from '../steps';
-import { pipelinePlaces, workflowFlows, type PipelinePlace, type WorkflowFlow } from './workflow-flows';
+import { isMadeOfWorkflows, startedAsSteps, stepKindOf, stepUsesAnAgent, type SourceRef, type StepDeclaration, type StepKind, type StepRuns, type WorkflowDeclaration } from '../steps';
 
 /** A definition's link: its file and text, and the line that text is on now; none when the text is no longer in the file. */
 export interface SourceLink extends SourceRef {
@@ -38,7 +37,9 @@ export type StartsOn =
   | { readonly kind: 'inputs'; readonly says: string }
   | { readonly kind: 'timer or request' }
   /** It runs only as a step of the workflows named (`defineSubWorkflow`). */
-  | { readonly kind: 'a step'; readonly of: ReadonlyArray<string> };
+  | { readonly kind: 'a step'; readonly of: ReadonlyArray<string> }
+  /** Its steps are workflows on their own triggers (`steps.ts` `isMadeOfWorkflows`): it has no runs of its own. */
+  | { readonly kind: 'its steps' };
 
 /** How long the queues' history reaches back. */
 export const QUEUE_HISTORY_DAYS = 7;
@@ -164,8 +165,8 @@ export interface StepSummary {
 }
 
 /**
- * THE TOP OF A PROJECT IS ONE WORKFLOW (Alex, 2026-11-19: "decompiling an entire game is in itself a workflow"): what a page
- * enters at. Its steps are sub-workflows, and each opens that workflow's own view.
+ * THE TOP OF A PROJECT IS ONE WORKFLOW, declared like any other (Alex, 2026-11-19: "decompiling an entire game is in itself
+ * a workflow"): what a page enters at. Its steps are workflows, and each opens that workflow's own view.
  */
 export interface TopWorkflowView {
   readonly name: string;
@@ -178,7 +179,6 @@ export interface WorkflowView {
   readonly name: string;
   /** Its own steps, in order, each with its kind. */
   readonly steps: ReadonlyArray<StepSummary>;
-  readonly phase: string;
   readonly description: string;
   readonly source: SourceLink;
   /** Its word for one item, none where it works on no single item. */
@@ -198,8 +198,6 @@ export interface WorkflowView {
    * none for a workflow with no item or no agent step, where no task can be marked.
    */
   readonly queuedNeedingAnAgent: number | null;
-  /** Its place among the project's workflows: what the map lays it out by (`workflow-flows.ts`). */
-  readonly place: PipelinePlace;
   /** What starts its runs. */
   readonly startsOn: StartsOn;
 }
@@ -209,11 +207,12 @@ export interface WorkflowsView {
   /** When it was read, unix seconds. */
   readonly at: number;
   readonly top: TopWorkflowView;
-  readonly groups: ReadonlyArray<{ readonly phase: string; readonly workflows: ReadonlyArray<WorkflowView> }>;
+  /** The other workflows no workflow has as a step, by name: each is a top of its own, beside the project's. */
+  readonly outermost: ReadonlyArray<string>;
+  /** Every workflow, in the order defined: the top's steps and theirs, at every depth, each one view. */
+  readonly workflows: ReadonlyArray<WorkflowView>;
   /** Each queue's counts by status over the last `QUEUE_HISTORY_DAYS` (`historyByStatus`), a row where one changed, oldest first. */
   readonly queueHistory: ReadonlyArray<QueueCount>;
-  /** Where work goes between the top workflow's steps: the map's arrows (`workflow-flows.ts`). */
-  readonly flows: ReadonlyArray<WorkflowFlow>;
   /** The spending limit against the newest reading of the week (`spending-limit.ts`); none for a project that reads no week. */
   readonly spending: SpendingLimitState | null;
 }
@@ -265,7 +264,7 @@ export const costOf = (rows: ReadonlyArray<StepRunRow>): StepCost | null =>
     items: new Set(rows.flatMap((r) => (r.subject === null ? [] : [r.subject.toLowerCase()]))).size,
   };
 
-type Declared = Pick<WorkflowDeclaration<string, unknown>, 'name' | 'phase' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'items' | 'inputs'> & {
+type Declared = Pick<WorkflowDeclaration<unknown>, 'name' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'items' | 'inputs'> & {
   readonly steps: () => ReadonlyArray<StepDeclaration>;
 };
 
@@ -332,52 +331,42 @@ export const queuesNow = (history: ReadonlyArray<QueueCount>): ReadonlyMap<strin
  */
 export const buildWorkflowsView = (input: {
   readonly declared: ReadonlyArray<Declared>;
-  /** The project's phases, in the order its page shows them; a workflow of another phase follows them. */
-  readonly phases: ReadonlyArray<string>;
   readonly now: number;
   /** The queues' history, from the task store. */
-  readonly taskStore: Pick<TaskStore, 'queueCountsSince' | 'returnedBetween' | 'listedWaits'>;
+  readonly taskStore: Pick<TaskStore, 'queueCountsSince'>;
   /** The line a definition's text is on now. */
   readonly locate: (source: SourceRef) => number | null;
   readonly limitsOf: (workflow: string) => WorkflowView['limits'];
-  /** The project's top workflow, in its own words, until it declares one. */
-  readonly top: { readonly name: string; readonly description: string };
+  /** The project's top workflow, by name: the workflow a page enters at. */
+  readonly top: string;
   readonly spending: SpendingLimitState | null;
 }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
   const stepSummary = (s: StepDeclaration): StepSummary => ({ name: s.name, kind: stepKindOf(s), runs: s.runs, description: s.description, workflow: s.workflow ?? null });
-  // Until the project declares its top workflow, its steps are every workflow no other workflow uses as a step.
-  const usedAsAStep = new Set(input.declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined ? [] : [s.workflow]))));
-  const phases = [...input.phases, ...[...new Set(input.declared.map((d) => d.phase))].filter((p) => !input.phases.includes(p))];
+  // A workflow a run of another starts as a step has no runs or limits of its own; one on its own trigger has both.
+  const usedAsAStep = startedAsSteps(input.declared);
+  const anyStep = new Set(input.declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined ? [] : [s.workflow]))));
   const recordedCounts = yield* input.taskStore.queueCountsSince(input.now - QUEUE_HISTORY_DAYS * 86_400);
   const queueHistory = historyByStatus(recordedCounts);
   const queues = queuesNow(queueHistory);
   const needingAnAgent = queuedNeedingAnAgentNow(recordedCounts);
-  // The map is of the top workflow's steps: a workflow used as a step of another is drawn inside that one, not here.
-  const onTheMap = input.declared.filter((d) => !usedAsAStep.has(d.name));
-  const flows = workflowFlows({ declared: onTheMap, returned: yield* input.taskStore.returnedBetween(), waits: yield* input.taskStore.listedWaits() });
-  const places = new Map(pipelinePlaces({ workflows: input.declared.map((d) => ({ name: d.name, stage: d.phase })), stages: phases, flows }).map((p) => [p.workflow, p]));
   const workflowView = (d: Declared): WorkflowView => ({
     name: d.name, steps: d.steps().map(stepSummary),
-    phase: d.phase, description: d.description, source: { ...d.source, line: input.locate(d.source) }, item: d.item, finishedWord: d.finishedWord,
+    description: d.description, source: { ...d.source, line: input.locate(d.source) }, item: d.item, finishedWord: d.finishedWord,
     usesAgents: d.steps().some(stepUsesAnAgent),
     // A workflow used as a step has no limit of its own to show: its starts are its parent's steps (`defineSubWorkflow`).
-    limits: usedAsAStep.has(d.name) ? null : input.limitsOf(d.name),
-    place: places.get(d.name)!,
+    limits: usedAsAStep.has(d.name) || isMadeOfWorkflows(d) ? null : input.limitsOf(d.name),
     queue: d.item === null ? null : queues.get(d.name) ?? noTasks(),
     queuedNeedingAnAgent: d.item === null || !d.steps().some(stepUsesAnAgent) ? null : needingAnAgent.get(d.name) ?? 0,
     startsOn: usedAsAStep.has(d.name) ? { kind: 'a step', of: input.declared.filter((p) => p.steps().some((s) => s.workflow === d.name)).map((p) => p.name) }
+      : isMadeOfWorkflows(d) ? { kind: 'its steps' }
       : d.pending !== undefined || d.items !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
   });
-  const inPageOrder = phases.flatMap((phase) => input.declared.filter((d) => d.phase === phase));
   return {
     at: input.now,
-    top: {
-      ...input.top,
-      steps: inPageOrder.filter((d) => !usedAsAStep.has(d.name)).map((d): StepSummary => ({ name: d.name, kind: 'sub-workflow', runs: null, description: d.description, workflow: d.name })),
-    },
-    groups: phases.map((phase) => ({ phase, workflows: input.declared.filter((d) => d.phase === phase).map(workflowView) })).filter((g) => g.workflows.length > 0),
+    top: ((top) => ({ name: input.top, description: top?.description ?? `${input.top} is not declared`, steps: top?.steps().map(stepSummary) ?? [] }))(input.declared.find((d) => d.name === input.top)),
+    outermost: input.declared.filter((d) => d.name !== input.top && !anyStep.has(d.name)).map((d) => d.name),
+    workflows: input.declared.map(workflowView),
     queueHistory,
-    flows,
     spending: input.spending,
   };
 });

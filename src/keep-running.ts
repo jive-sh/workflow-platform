@@ -26,7 +26,7 @@ export const TURN_LIMIT_MS = 50_000;
 export const START_LIMIT_SECONDS = 20;
 
 /** The workflows this trigger keeps running, each with a budget. Pure. */
-export const budgetedWorkflows = <D extends Pick<WorkflowDeclaration<string, unknown>, 'pending' | 'items' | 'steps'>>(declared: ReadonlyArray<D>): ReadonlyArray<D> =>
+export const budgetedWorkflows = <D extends Pick<WorkflowDeclaration<unknown>, 'pending' | 'items' | 'steps'>>(declared: ReadonlyArray<D>): ReadonlyArray<D> =>
   declared.filter(keptRunningByItsBudget);
 
 /**
@@ -39,7 +39,7 @@ export const runsToStart = (w: { readonly kept: number; readonly running: number
  * One turn's plan: for each budgeted workflow, the runs going and how many to start; none where no run could take work
  * (`noWork`, from `steps.ts` `whyNoRunCanTakeWork`), which says why. Pure but for the reads it is given.
  */
-export const planRunStarts = <D extends Pick<WorkflowDeclaration<string, unknown>, 'name' | 'pending' | 'items' | 'steps'>>(input: {
+export const planRunStarts = <D extends Pick<WorkflowDeclaration<unknown>, 'name' | 'pending' | 'items' | 'steps'>>(input: {
   readonly declared: ReadonlyArray<D>;
   readonly limitsOf: (workflow: string) => WorkflowLimits;
   readonly runningRuns: (workflow: string) => number;

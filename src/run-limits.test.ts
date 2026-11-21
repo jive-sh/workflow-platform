@@ -24,7 +24,7 @@ budgetsDb.exec('CREATE TABLE workflow_budgets (workflow TEXT PRIMARY KEY, budget
 const engineDb = new Database(path.join(scratch, 'engine.db'), { create: true });
 engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
-const platform = createWorkflowPlatform<'upkeep', never>({
+const platform = createWorkflowPlatform<never>({
   project: {
     sourceRoot: scratch, tree: { root: scratch, snapshots: path.join(scratch, 'snapshots'), notTree: [] },
     texts: { write: () => '', read: () => '' },
@@ -40,7 +40,7 @@ const NAME = 'Timer test';
 const ran: string[] = [];
 const TICK = defineStep({ name: 'Tick', runs: 'deterministic', shared: true, description: 'One turn.', at: import.meta.path, success: Schema.Number });
 const Timer = defineWorkflow({
-  phase: 'upkeep', item: null, at: import.meta.path, description: 'Test.', steps: () => [TICK],
+  item: null, at: import.meta.path, description: 'Test.', steps: () => [TICK],
   graph: () => [{ from: RUN_STARTS, to: TICK.name, when: 'each run' }, { from: TICK.name, to: RUN_ENDS, when: 'always' }],
 })(NAME, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Number, error: Schema.String });
 const live = Timer.toLayer(({ run }) => TICK.run(Effect.sync(() => { ran.push(run); return 1; })));
@@ -97,7 +97,7 @@ const PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: 'The
 const WORK = defineStep({ name: 'Work', runs: 'deterministic', shared: true, description: 'Works on it.', at: import.meta.path, success: Schema.String });
 const RECORD = defineStep({ name: 'Record', runs: 'deterministic', shared: true, description: 'Records it.', at: import.meta.path, success: Schema.String });
 const Loop = defineWorkflow({
-  phase: 'upkeep', item: null, at: import.meta.path, description: 'Test.', steps: () => [PICK, WORK, RECORD],
+  item: null, at: import.meta.path, description: 'Test.', steps: () => [PICK, WORK, RECORD],
   graph: () => [
     { from: RUN_STARTS, to: PICK.name, when: 'each run' }, { from: PICK.name, to: WORK.name, when: 'it found an item' }, { from: WORK.name, to: RECORD.name, when: 'always' },
     { from: RECORD.name, to: PICK.name, when: 'always' }, { from: PICK.name, to: RUN_ENDS, when: 'it found none' },
@@ -134,7 +134,7 @@ const KEPT_PICK = defineStep({ name: 'Pick', runs: 'deterministic', description:
 const KEPT_CHECK = defineStep({ name: 'Check', runs: 'deterministic', shared: true, description: 'Checks it with no agent.', at: import.meta.path, success: Schema.String });
 const KEPT_WRITE = defineStep({ name: 'Write', runs: 'agentic', shared: true, description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
 const Kept = defineWorkflow({
-  phase: 'upkeep', item: null, at: import.meta.path, description: 'Test.', steps: () => [KEPT_PICK, KEPT_CHECK, KEPT_WRITE],
+  item: null, at: import.meta.path, description: 'Test.', steps: () => [KEPT_PICK, KEPT_CHECK, KEPT_WRITE],
   pending: () => Effect.succeed({ lines: [{ label: 'to do', items: keptQueue }], waits: [] }),
   graph: () => [
     { from: RUN_STARTS, to: KEPT_PICK.name, when: 'each run' }, { from: KEPT_PICK.name, to: KEPT_CHECK.name, when: 'it found an item' },

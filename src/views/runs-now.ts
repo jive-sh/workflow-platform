@@ -1,17 +1,17 @@
 /**
- * THE RUNS GOING NOW, by phase, workflow and step: each unfinished run counted once, on the step its newest record names.
+ * THE RUNS GOING NOW, by workflow and step: each unfinished run counted once, on the step its newest record names.
  * Pure, so it is tested alone; its inputs are the engine's unfinished runs (`EngineRecords.unfinishedRuns`) and their newest
  * step records (`StepRecords.newestStepRecords`).
  *
  * Alex, 2026-11-06: "showing current run counts for each phase and workflow and step, and then this implies a certain
  * number of agents running based on how many of the running steps involve agentic work". So a run is on an agent only
  * while the step it is in is an agent step and that step's record is still open; between steps it waits after the step
- * it last ended, and uses no agent.
+ * it last ended, and uses no agent. What was a phase is a workflow made of workflows, counted like any other.
  */
 import { isSpendingLimitWait } from '../spending-limit';
 import type { UnfinishedRun } from '../storage/engine-records';
 import type { NewestStepRecord } from '../storage/step-records';
-import type { StepDeclaration } from '../steps';
+import { isMadeOfWorkflows, type StepDeclaration } from '../steps';
 
 export interface StepRunsNow {
   readonly step: string;
@@ -40,18 +40,11 @@ export interface WorkflowRunsNow {
   readonly steps: ReadonlyArray<StepRunsNow>;
 }
 
-export interface PhaseRunsNow<Phase extends string = string> {
-  readonly phase: Phase;
-  readonly runs: number;
-  readonly onAgents: number;
-  readonly workflows: ReadonlyArray<WorkflowRunsNow>;
-}
-
-type Declared<Phase extends string> = { readonly name: string; readonly phase: Phase; readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'runs' | 'workflow'>> };
+type Declared = { readonly name: string; readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'name' | 'runs' | 'workflow' | 'runsOnItsOwnTrigger'>> };
 
 const sum = <T>(xs: ReadonlyArray<T>, f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
 
-const workflowRunsNow = <Phase extends string>(d: Declared<Phase>, runs: ReadonlyArray<string>, newest: ReadonlyMap<string, NewestStepRecord>): WorkflowRunsNow => {
+const workflowRunsNow = (d: Declared, runs: ReadonlyArray<string>, newest: ReadonlyMap<string, NewestStepRecord>): WorkflowRunsNow => {
   const records = runs.flatMap((run) => {
     const r = newest.get(run);
     return r === undefined ? [] : [r];
@@ -92,29 +85,42 @@ const workflowRunsNow = <Phase extends string>(d: Declared<Phase>, runs: Readonl
 };
 
 /**
- * Every phase in the project's order, each with every workflow that declares it, running or not. A run of a workflow no file
- * defines now still counts, under `undefinedPhase`.
+ * Every workflow, in the order declared, running or not, then each workflow no file defines now that a run is of: each run
+ * counted once, on its own workflow. One made of workflows has no runs of its own (`steps.ts` `isMadeOfWorkflows`): its runs
+ * and agents are its steps', added up, at every depth, and each of its step's rows is that workflow's runs.
  */
-export const runsNow = <Phase extends string>(input: {
-  readonly phases: ReadonlyArray<Phase>;
-  readonly undefinedPhase: Phase;
-  readonly declared: ReadonlyArray<Declared<Phase>>;
+export const runsNow = (input: {
+  readonly declared: ReadonlyArray<Declared>;
   readonly unfinished: ReadonlyArray<UnfinishedRun>;
   readonly newest: ReadonlyArray<NewestStepRecord>;
-}): ReadonlyArray<PhaseRunsNow<Phase>> => {
+}): ReadonlyArray<WorkflowRunsNow> => {
   const newest = new Map(input.newest.map((r) => [r.run, r]));
   const names = new Set(input.declared.map((d) => d.name));
-  const asAStep = new Set(input.declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined ? [] : [s.workflow]))));
-  const all: ReadonlyArray<Declared<Phase>> = [
+  const all: ReadonlyArray<Declared> = [
     ...input.declared,
-    ...[...new Set(input.unfinished.map((u) => u.workflow))].filter((w) => !names.has(w)).map((name): Declared<Phase> => ({ name, phase: input.undefinedPhase, steps: () => [] })),
+    ...[...new Set(input.unfinished.map((u) => u.workflow))].filter((w) => !names.has(w)).map((name): Declared => ({ name, steps: () => [] })),
   ];
-  return input.phases.map((phase): PhaseRunsNow<Phase> => {
-    const workflows = all.filter((d) => d.phase === phase)
-      .map((d) => workflowRunsNow(d, input.unfinished.filter((u) => u.workflow === d.name).map((u) => u.run), newest));
-    // A phase's runs and agents are those of its workflows that start by themselves: a sub-workflow's run is part of the run
-    // above it, which already counts once.
-    const own = workflows.filter((w) => !asAStep.has(w.workflow));
-    return { phase, runs: sum(own, (w) => w.runs), onAgents: sum(own, (w) => w.onAgents), workflows };
-  });
+  const byName = new Map(all.map((d) => [d.name, d]));
+  const counted = new Map<string, WorkflowRunsNow>();
+  const runsOf = (d: Declared, depth = 0): WorkflowRunsNow => {
+    const known = counted.get(d.name);
+    if (known !== undefined) return known;
+    if (!isMadeOfWorkflows(d) || depth > 8) {
+      const own = workflowRunsNow(d, input.unfinished.filter((u) => u.workflow === d.name).map((u) => u.run), newest);
+      counted.set(d.name, own);
+      return own;
+    }
+    const under = d.steps().map((s) => ({ step: s.name, runs: s.workflow === undefined || byName.get(s.workflow) === undefined ? null : runsOf(byName.get(s.workflow)!, depth + 1) }));
+    const made: WorkflowRunsNow = {
+      workflow: d.name,
+      runs: sum(under, (u) => u.runs?.runs ?? 0),
+      onAgents: sum(under, (u) => u.runs?.onAgents ?? 0),
+      notStarted: 0,
+      // Its spending-limit holds are its steps' own, said once, on them.
+      steps: under.map((u): StepRunsNow => ({ step: u.step, agent: false, inStep: u.runs?.runs ?? 0, waitingAfter: 0, waitingSince: null, waitingOn: null, heldBySpendingLimit: 0 })),
+    };
+    counted.set(d.name, made);
+    return made;
+  };
+  return all.map((d) => runsOf(d));
 };

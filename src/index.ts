@@ -53,7 +53,6 @@ export * from './views/runs-now';
 export * from './views/step-funnel';
 export * from './views/step-graph';
 export * from './views/workflows-view';
-export * from './views/workflow-flows';
 export type { NewNote, TaskStore, TextChange } from './storage/task-store';
 export type { AgentUsage, UsageLimit } from './dashboard/agent-usage';
 
@@ -92,9 +91,9 @@ export const sqliteStorage = (options: {
 };
 
 /**
- * ONE PROJECT'S PLATFORM. `Phase` is where the project shows a workflow; `R` what its workflows' lists of work run under.
+ * ONE PROJECT'S PLATFORM. `R` is what its workflows' lists of work run under.
  */
-export const createWorkflowPlatform = <Phase extends string, R>(input: {
+export const createWorkflowPlatform = <R>(input: {
   readonly project: WorkflowProject;
   readonly storage: WorkflowStorage;
 }) => {
@@ -104,7 +103,7 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
   const stepUsage = makeStepUsage({ variable: project.stepRecordVariable, addStepCompile: (record) => { Effect.runFork(Effect.catchTag(storage.stepRecords.addStepCompile(record), 'StorageError', (e) => Effect.logError(`[step-runs] a compile of step record ${record}: ${e.reason}`))); } });
   const tasks = makeTasks({ store: storage.tasks, engine: storage.engine, stepRecords: storage.stepRecords, wakes, texts: project.texts });
   const spending = makeSpendingLimit({ store: storage.budgets, usage: project.weekUsage === undefined ? null : project.weekUsage, wakes });
-  const steps = makeSteps<Phase, R>({
+  const steps = makeSteps<R>({
     sourceRoot: project.sourceRoot, stepRecords: storage.stepRecords, engine: storage.engine, tasks, wakes, budgets: storage.budgets, stepFiles,
     CurrentStepUsage: stepUsage.CurrentStepUsage, isTransientFailure: project.isTransientFailure, thisProcess: project.processes.thisProcess, inputs: storage.inputs,
     queueChanged: (workflow) => queueCounts.changed(workflow),
@@ -142,11 +141,10 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
 
   /**
    * Every workflow as a dashboard shows it before one is opened, read now (`views/workflows-view.ts` `buildWorkflowsView`).
-   * `phases` is the order the project's page shows them in.
    */
-  const view = (r: { readonly now: number; readonly phases: ReadonlyArray<string>; readonly top: { readonly name: string; readonly description: string } }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
+  const view = (r: { readonly now: number; readonly top: string }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
     const limits = yield* limitsNow();
-    return yield* buildWorkflowsView({ declared: steps.declaredWorkflows(), phases: r.phases, top: r.top, now: r.now, taskStore: storage.tasks, locate, limitsOf: (name) => limits[name] ?? null, spending: yield* spending.state(r.now) });
+    return yield* buildWorkflowsView({ declared: steps.declaredWorkflows(), top: r.top, now: r.now, taskStore: storage.tasks, locate, limitsOf: (name) => limits[name] ?? null, spending: yield* spending.state(r.now) });
   });
 
   /** One workflow's figures over the `hours` before `now`, read from its own records (`buildWorkflowFigures`); none for one not declared. */
@@ -165,4 +163,4 @@ export const createWorkflowPlatform = <Phase extends string, R>(input: {
   return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts, spending };
 };
 
-export type WorkflowPlatform<Phase extends string, R> = ReturnType<typeof createWorkflowPlatform<Phase, R>>;
+export type WorkflowPlatform<R> = ReturnType<typeof createWorkflowPlatform<R>>;

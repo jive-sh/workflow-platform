@@ -4,7 +4,7 @@
  * with no React and no JSX, so a test reads it without a page.
  */
 import type { SpendingLimitState } from '../spending-limit';
-import type { PhaseRunsNow } from '../views/runs-now';
+import type { WorkflowRunsNow } from '../views/runs-now';
 import { percentCut, whenAgo } from '../views/format';
 
 /** One agent step the limit holds runs at, and how many. */
@@ -15,8 +15,8 @@ export interface HeldStep {
 }
 
 /** Every agent step the limit holds a run at now, from where runs are now. */
-export const heldSteps = (runsNow: ReadonlyArray<PhaseRunsNow>): ReadonlyArray<HeldStep> =>
-  runsNow.flatMap((p) => p.workflows.flatMap((w) => w.steps.filter((s) => s.heldBySpendingLimit > 0).map((s) => ({ workflow: w.workflow, step: s.step, runs: s.heldBySpendingLimit }))));
+export const heldSteps = (runsNow: ReadonlyArray<WorkflowRunsNow>): ReadonlyArray<HeldStep> =>
+  runsNow.flatMap((w) => w.steps.filter((s) => s.heldBySpendingLimit > 0).map((s) => ({ workflow: w.workflow, step: s.step, runs: s.heldBySpendingLimit })));
 
 /** What the limit is set to: "agents stop at 95% of the week (the default)". */
 export const spendingSettingWords = (s: Pick<SpendingLimitState, 'limitPercent' | 'setAt'>): string =>

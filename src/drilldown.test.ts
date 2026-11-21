@@ -4,27 +4,35 @@ import { drillLevel, kindWords } from './dashboard/drilldown';
 
 const step = (s: Partial<StepSummary> & Pick<StepSummary, 'name' | 'kind'>): StepSummary => ({ runs: s.kind === 'sub-workflow' ? null : 'deterministic', description: `${s.name} described`, workflow: null, ...s });
 const workflow = (name: string, steps: ReadonlyArray<StepSummary>): WorkflowView => ({
-  name, steps, phase: 'main', description: `${name} described`, source: { path: 'a.ts', anchor: name, line: 1 }, item: null, finishedWord: null, usesAgents: false,
-  limits: null, queue: null, queuedNeedingAnAgent: null, place: { workflow: name, stage: 0, depth: 0 }, startsOn: { kind: 'timer or request' },
+  name, steps, description: `${name} described`, source: { path: 'a.ts', anchor: name, line: 1 }, item: null, finishedWord: null, usesAgents: false,
+  limits: null, queue: null, queuedNeedingAnAgent: null, startsOn: { kind: 'timer or request' },
 });
 
-const view: Pick<WorkflowsView, 'top' | 'groups'> = {
-  top: { name: 'Whole project', description: 'Everything.', steps: [step({ name: 'Make', kind: 'sub-workflow', workflow: 'Make' }), step({ name: 'Ship', kind: 'sub-workflow', workflow: 'Ship' })] },
-  groups: [{
-    phase: 'main',
-    workflows: [
+const topSteps = [step({ name: 'Make', kind: 'sub-workflow', workflow: 'Make' }), step({ name: 'Ship', kind: 'sub-workflow', workflow: 'Ship' })];
+const view: Pick<WorkflowsView, 'top' | 'workflows' | 'outermost'> = {
+  top: { name: 'Whole project', description: 'Everything.', steps: topSteps },
+  outermost: ['Upkeep'],
+  workflows: [
+      workflow('Whole project', topSteps),
+      workflow('Upkeep', [step({ name: 'Tidy', kind: 'sub-workflow', workflow: 'Tidy' })]),
+      workflow('Tidy', []),
       workflow('Make', [step({ name: 'Pick', kind: 'step' }), step({ name: 'Write', kind: 'sub-workflow', workflow: 'Write' }), step({ name: 'Final check', kind: 'check' })]),
       workflow('Write', [step({ name: 'Draft', kind: 'step', runs: 'agentic' })]),
       workflow('Ship', []),
-    ],
-  }],
+  ],
 };
 
 describe('the drill-down level a path opens', () => {
-  it('is the top workflow for the empty path: its own steps, and a breadcrumb of itself alone', () => {
+  it('is the top workflow for the empty path, a workflow like any other: its own steps, and a breadcrumb of itself alone', () => {
     const level = drillLevel(view, []);
-    expect({ name: level.name, workflow: level.workflow, steps: level.steps.map((s) => s.name), crumbs: level.crumbs, notFound: level.notFound })
-      .toEqual({ name: 'Whole project', workflow: null, steps: ['Make', 'Ship'], crumbs: [{ name: 'Whole project', path: [] }], notFound: null });
+    expect({ name: level.name, workflow: level.workflow?.name, steps: level.steps.map((s) => s.name), crumbs: level.crumbs, notFound: level.notFound })
+      .toEqual({ name: 'Whole project', workflow: 'Whole project', steps: ['Make', 'Ship'], crumbs: [{ name: 'Whole project', path: [] }], notFound: null });
+  });
+
+  it('opens another workflow no workflow has as a step at its own name, a top of its own, and its steps below it', () => {
+    const level = drillLevel(view, ['Upkeep']);
+    expect({ name: level.name, workflow: level.workflow?.name, crumbs: level.crumbs, notFound: level.notFound }).toEqual({ name: 'Upkeep', workflow: 'Upkeep', crumbs: [{ name: 'Upkeep', path: ['Upkeep'] }], notFound: null });
+    expect(drillLevel(view, ['Upkeep', 'Tidy']).crumbs.map((c) => c.name)).toEqual(['Upkeep', 'Tidy']);
   });
 
   it("is a sub-workflow's own steps only, at any depth, with every level above it in the breadcrumb", () => {

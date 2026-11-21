@@ -32,7 +32,7 @@ const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isA
 
 /** The project's week, as each test sets it: below the default limit until a test says otherwise. */
 let week: WeekUsageNow = { good: { usedPercent: 10, readAt: Date.now() / 1000, resetsAt: null }, failedSince: null };
-const platform = createWorkflowPlatform<'main', never>({
+const platform = createWorkflowPlatform<never>({
   project: {
     sourceRoot: scratch, tree: { root: scratch, snapshots: path.join(scratch, 'snapshots'), notTree: [] },
     texts: { write: () => '', read: () => '' },
@@ -50,7 +50,7 @@ const agentRan: string[] = [];
 const PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Its queue\'s head.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null, subject: (item) => item });
 const AGENT = defineStep({ name: 'Write', runs: 'agentic', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
 const Flow = defineWorkflow({
-  phase: 'main', item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [PICK, AGENT],
+  item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [PICK, AGENT],
   items: () => Effect.succeed(['a', 'b', 'c', 'd']),
   outcomes: (written: string) => [{ outcome: written, finished: false }],
   graph: () => [{ from: RUN_STARTS, to: PICK.name, when: 'each run' }, { from: PICK.name, to: AGENT.name, when: 'it found an item' }, { from: AGENT.name, to: RUN_ENDS, when: 'always' }],
@@ -152,8 +152,8 @@ test('4. the open workflow\'s figures count marked tasks by reason, and its stat
   expect(figures?.needingAnAgent).toEqual({ reasons: [{ why: "its agents' limit is 0", tasks: 1 }], passedOverBecause: "its agents' limit is 0" });
 
   await Effect.runPromise(platform.queueCounts.count(NAME));
-  const view = await Effect.runPromise(platform.view({ now: Date.now() / 1000, phases: ['main'], top: { name: 'Test', description: 'Test.' } }));
-  const w = view.groups.flatMap((g) => g.workflows).find((x) => x.name === NAME)!;
+  const view = await Effect.runPromise(platform.view({ now: Date.now() / 1000, top: NAME }));
+  const w = view.workflows.find((x) => x.name === NAME)!;
   expect(w.queuedNeedingAnAgent).toBe(1);
   expect(queueSum(w.queue!, w.queuedNeedingAnAgent).addends.map(addendLabel)).toEqual(['queued (1 needs agent)', 'in progress', 'blocked', 'done']);
   expect(queueSum({ queued: 804, 'in progress': 0, blocked: 0, done: 3 }, 12).addends.map((a) => `${a.text} ${addendLabel(a)}`)[0]).toBe('804 queued (12 need agent)');
@@ -166,7 +166,7 @@ test('5. a run whose item is not a task its Pick reads is not marked: in a test 
   const offPick = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Names an item its list does not hold.', at: import.meta.path, success: Schema.String, picked: () => true, subject: (item) => item });
   const offAgent = defineStep({ name: 'Write', runs: 'agentic', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
   const OffFlow = defineWorkflow({
-    phase: 'main', item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [offPick, offAgent],
+    item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [offPick, offAgent],
     items: () => Effect.succeed(['listed']),
     outcomes: (written: string) => [{ outcome: written, finished: false }],
     graph: () => [{ from: RUN_STARTS, to: offPick.name, when: 'each run' }, { from: offPick.name, to: offAgent.name, when: 'it found an item' }, { from: offAgent.name, to: RUN_ENDS, when: 'always' }],
@@ -195,7 +195,7 @@ const asideInputs = new Map<string, string>();
 const asidePick = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Its queue\'s head.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null, subject: (item) => item });
 const asideAgent = defineStep({ name: 'Write', runs: 'agentic', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
 const AsideFlow = defineWorkflow({
-  phase: 'main', item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [asidePick, asideAgent],
+  item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [asidePick, asideAgent],
   items: () => Effect.succeed(['x', 'y']),
   taskInputs: () => Effect.sync(() => new Map([...asideInputs].map(([item, fingerprint]) => [item, { fingerprint }] as const))),
   outcomes: (written: string) => [{ outcome: written, finished: false }],
