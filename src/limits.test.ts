@@ -35,6 +35,7 @@ test('the trigger tops each budgeted workflow up to its run limit', () => {
     declared,
     limitsOf: (w) => (w === 'A' ? { agents: 1, runs: 3 } : { agents: 0, runs: null }),
     runningRuns: (w) => (w === 'A' ? 1 : 0),
+    noWork: () => null,
   });
   expect(plan.map((p) => ({ workflow: p.declaration.name, running: p.running, start: p.start }))).toEqual([
     { workflow: 'A', running: 1, start: 2 },
@@ -117,7 +118,7 @@ test('at 0 agents and a run limit of 3, 3 runs go, all wait at their agent step,
   /** One turn of the trigger: the platform's plan, against the runs this test started and not yet ended. */
   const turn = async () => {
     const limits = (await Effect.runPromise(platform.storage.budgets.limitsOf(NAME)))!;
-    const [plan] = planRunStarts({ declared: platform.steps.declaredWorkflows().filter((d) => d.name === NAME), limitsOf: () => limits, runningRuns: () => started - ended.length });
+    const [plan] = planRunStarts({ declared: platform.steps.declaredWorkflows().filter((d) => d.name === NAME), limitsOf: () => limits, runningRuns: () => started - ended.length, noWork: () => null });
     for (let i = 0; i < plan!.start; i += 1) {
       started += 1;
       const run = `run-${started}`;

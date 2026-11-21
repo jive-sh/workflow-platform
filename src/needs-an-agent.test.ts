@@ -16,7 +16,7 @@ import { WorkflowEngine } from 'effect/workflow';
 import fs from 'node:fs';
 import path from 'node:path';
 import { addendLabel, queueSum } from './dashboard/queue-table';
-import { createWorkflowPlatform, NEEDS_AN_AGENT_STOOD_DOWN, RUN_ENDS, RUN_STARTS, sqliteStorage, type WeekUsageNow } from './index';
+import { createWorkflowPlatform, NEEDS_AN_AGENT_STOOD_DOWN, planRunStarts, RUN_ENDS, RUN_STARTS, sqliteStorage, type WeekUsageNow } from './index';
 import { SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL } from './storage/budgets';
 import { needsAgentReasons, queueOrder } from './tasks';
 
@@ -187,4 +187,90 @@ test('5. a run whose item is not a task its Pick reads is not marked: in a test 
   } finally {
     await offRuntime.dispose();
   }
+}, 20_000);
+
+/** A workflow whose tasks' inputs each test sets, for the rules that read them while no agent can be had. */
+const ASIDE = 'Stands aside test';
+const asideInputs = new Map<string, string>();
+const asidePick = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Its queue\'s head.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null, subject: (item) => item });
+const asideAgent = defineStep({ name: 'Write', runs: 'agentic', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+const AsideFlow = defineWorkflow({
+  phase: 'main', item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [asidePick, asideAgent],
+  items: () => Effect.succeed(['x', 'y']),
+  taskInputs: () => Effect.sync(() => new Map([...asideInputs].map(([item, fingerprint]) => [item, { fingerprint }] as const))),
+  outcomes: (written: string) => [{ outcome: written, finished: false }],
+  graph: () => [{ from: RUN_STARTS, to: asidePick.name, when: 'each run' }, { from: asidePick.name, to: asideAgent.name, when: 'it found an item' }, { from: asideAgent.name, to: RUN_ENDS, when: 'always' }],
+})(ASIDE, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.String, error: Schema.String });
+const asideLive = AsideFlow.toLayer(({ run }, executionId) => Effect.gen(function* () {
+  const item = yield* asidePick.run(Effect.map(queueNow({ workflow: ASIDE, run: executionId }), (queue) => queue[0]?.ref.item ?? null));
+  if (item === null) return 'nothing';
+  return yield* asideAgent.run(Effect.succeed(`${item}: an agent wrote it`));
+}).pipe(Effect.ensuring(Effect.flatMap(AsideFlow.executionId({ run }), (id) => Effect.sync(() => { engineDb.query('UPDATE cluster_messages SET processed = 1 WHERE entity_id = ?').run(id); })))));
+const asideRuntime = ManagedRuntime.make(pipe(asideLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, Layer.provideMerge(WorkflowEngine.layerMemory)));
+afterAll(() => asideRuntime.dispose());
+const asideRun = async (run: string) => {
+  started += 1;
+  engineDb.query("INSERT INTO cluster_messages VALUES (?, ?, ?, 'run', 0)").run(started, `Workflow/${ASIDE}`, await Effect.runPromise(AsideFlow.executionId({ run })));
+  return asideRuntime.runPromiseExit(AsideFlow.execute({ run }));
+};
+const setAsideAgents = (agents: number) => {
+  budgetsDb.query(SET_WORKFLOW_BUDGET_SQL).run(ASIDE, agents, Date.now() / 1000);
+  platform.wakes.runPlanChanged({ workflow: ASIDE, source: 'its agents\' limit set' });
+};
+const asideQueue = async () => (await Effect.runPromise(queueNow({ workflow: ASIDE, run: 'a look' }) as Effect.Effect<ReadonlyArray<{ readonly ref: { readonly item: string } }>, unknown>)).map((t) => t.ref.item);
+const noWork = () => Effect.runPromise(platform.steps.whyNoRunCanTakeWork(ASIDE));
+/** Its plan as the trigger makes it, with the platform's answer. */
+const triggerPlan = async () => {
+  const why = await noWork();
+  return planRunStarts({ declared: platform.steps.declaredWorkflows().filter((d) => d.name === ASIDE), limitsOf: () => ({ agents: 0, runs: 2 }), runningRuns: () => 0, noWork: () => why })[0]!;
+};
+/** The run's result, or `still waiting` where it has not ended in `ms`. */
+const endsWithin = (ms: number, ended: Promise<Exit.Exit<string, unknown>>) =>
+  Promise.race([ended.then((e) => (Exit.isSuccess(e) ? e.value : `failed: ${String(Cause.squash(e.cause))}`)), new Promise<string>((resolve) => setTimeout(() => resolve('still waiting'), ms))]);
+
+test('6. while no agent can be had and every queued task needs one, no run starts, and a run that started anyway ends at its Pick rather than wait', async () => {
+  budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run(ASIDE, 2, Date.now() / 1000);
+  setAsideAgents(0);
+  await Effect.runPromise(platform.tasks.recordListing({ workflow: ASIDE, work: { lines: [{ label: 'to write', items: ['x', 'y'] }], waits: [] }, everyItem: true }));
+  // x and y unmarked: runs start, as before.
+  expect(await noWork()).toBeNull();
+  expect((await triggerPlan()).start).toBe(2);
+  for (const item of ['x', 'y']) await Effect.runPromise(platform.tasks.markNeedsAgent({ task: { workflow: ASIDE, item }, by: { workflow: ASIDE, run: 'rx', step: 'Write' }, why: "its agents' limit is 0" }));
+  const plan = await triggerPlan();
+  expect({ start: plan.start, noWork: plan.noWork }).toEqual({ start: 0, noWork: "no agent can be had (its agents' limit is 0), and each of its 2 queued tasks needs one or has nothing new since its last run" });
+  expect(await endsWithin(5000, asideRun('s1'))).toBe('nothing');
+  // A mark cleared by something new from outside lets runs start again; so does an agent to be had.
+  await Effect.runPromise(platform.tasks.requeue({ task: { workflow: ASIDE, item: 'x' }, by: { workflow: 'Other', run: 'o3', step: 'Fix' }, why: 'its gap was fixed' }));
+  expect((await triggerPlan()).start).toBe(2);
+  await Effect.runPromise(platform.tasks.markNeedsAgent({ task: { workflow: ASIDE, item: 'x' }, by: { workflow: ASIDE, run: 'rx', step: 'Write' }, why: "its agents' limit is 0" }));
+  expect((await triggerPlan()).start).toBe(0);
+  setAsideAgents(1);
+  expect(await noWork()).toBeNull();
+}, 20_000);
+
+test('7. while no agent can be had, a task with nothing new since its last run is passed over as if marked; new inputs or new input text bring it back', async () => {
+  setAsideAgents(0);
+  // y's mark clears by hand, and x is marked; y has never run, so it is taken.
+  await Effect.runPromise(platform.tasks.moveToFront({ workflow: ASIDE, items: ['y'], by: BY_HAND, why: 'wanted first' }));
+  asideInputs.set('x', 'x1').set('y', 'y1');
+  expect(await asideQueue()).toEqual(['y']);
+  // Its run stops at the agent step: its outcome records y1, and its mark lands.
+  const ended = await asideRun('s2');
+  expect(Exit.isFailure(ended) && Cause.squash(ended.cause)).toBe(NEEDS_AN_AGENT_STOOD_DOWN);
+  // Its mark cleared by hand, nothing new has reached it since that run: still passed over, and no run starts.
+  await Effect.runPromise(platform.tasks.moveToFront({ workflow: ASIDE, items: ['y'], by: BY_HAND, why: 'wanted first again' }));
+  expect(await asideQueue()).toEqual([]);
+  expect((await triggerPlan()).noWork).toContain('each of its 2 queued tasks');
+  // Its inputs change: taken.
+  asideInputs.set('y', 'y2');
+  expect(await asideQueue()).toEqual(['y']);
+  expect(await noWork()).toBeNull();
+  // Back to those its last run had: passed over again; new input text from another workflow brings it back.
+  asideInputs.set('y', 'y1');
+  expect(await asideQueue()).toEqual([]);
+  await Effect.runPromise(platform.tasks.requeue({ task: { workflow: ASIDE, item: 'y' }, by: { workflow: 'Other', run: 'o4', step: 'Fix' }, why: 'its caller changed', input: 'the new caller' }));
+  expect(await asideQueue()).toEqual(['y']);
+  // With an agent to be had, nothing is passed over.
+  setAsideAgents(1);
+  expect(await asideQueue()).toEqual(['x', 'y']);
 }, 20_000);

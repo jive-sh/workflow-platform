@@ -522,9 +522,9 @@ export const makeSteps = <Phase extends string, R>(deps: {
 
   /**
    * WHY NO AGENT CAN BE HAD FOR A WORKFLOW'S RUNS NOW, in words; none where one can: the spending limit holds, or its
-   * agents' limit is 0. While it says so, its Pick passes over its tasks marked as needing an agent (`queueNow`,
-   * `pickOrder`), and takes them in their queue's order again once an agent can be had. A limit that cannot be read passes
-   * over none.
+   * agents' limit is 0. While it says so, its Pick passes over its tasks marked as needing an agent, and those with nothing
+   * new since their last run (`queueNow`, `pickOrder`, `tasks.ts` `passedOverWithoutAnAgent`), and takes them in their
+   * queue's order again once an agent can be had. A limit that cannot be read passes over none.
    */
   const agentsUnavailable = (workflow: string): Effect.Effect<string | null> => Effect.gen(function* () {
     const held = yield* deps.spendingHoldsAgents();
@@ -779,8 +779,8 @@ export const makeSteps = <Phase extends string, R>(deps: {
     deps.tasks.taskSummaries({ workflow }),
     Effect.map((tasks) => {
       const queued = queueOrder(tasks);
-      const needAnAgent = queued.filter((t) => t.needsAgent !== null).length;
-      return `${queued.length} queued${queued.length === 0 ? '' : ', none it can claim now'}${needAnAgent === 0 ? '' : `, ${needAnAgent} of them passed over as needing an agent`}`;
+      const needAnAgent = queued.filter((t) => deps.tasks.passedOverNow(t) !== null).length;
+      return `${queued.length} queued${queued.length === 0 ? '' : ', none it can claim now'}${needAnAgent === 0 ? '' : `, ${needAnAgent} of them passed over as needing an agent or with nothing new since their last run`}`;
     }),
     Effect.catchTag('StorageError', (e) => Effect.succeed(`its tasks could not be read: ${e.reason}`)),
     Effect.map((queued) => `no task it can claim (${queued}); it waits for a task returned to its queue, a new item, a run ending or a limit change`),
@@ -790,7 +790,9 @@ export const makeSteps = <Phase extends string, R>(deps: {
    * A PICK THAT FINDS NOTHING IT CAN CLAIM WAITS FOR AN EVENT THAT CAN CHANGE THAT (`pick-wakes.ts`), and never polls: one
    * open record, its `waiting` saying on what, and no new record while nothing changes. The run keeps its place in its
    * workflow's count, and its record starts again when it found an item, since the wait was no work. It ends with nothing
-   * only when its run is past the runs its run limit keeps (`runLimit`).
+   * when its run is past the runs its run limit keeps (`runLimit`), or when no agent can be had and nothing in its queue
+   * can be taken without one (`whyNoRunCanTakeWork`): kept waiting there, 4 Decompile runs held their run slots for 51
+   * minutes on 2026-11-20 with each of its 751 queued tasks marked, and showed as running.
    */
   const untilPicked = <A, E, R2>(picked: (a: A) => boolean, pick: Effect.Effect<A, E, R2>) => Effect.gen(function* () {
     const instance = yield* WorkflowEngine.WorkflowInstance;
@@ -804,7 +806,10 @@ export const makeSteps = <Phase extends string, R>(deps: {
       const began = performance.now();
       const found = yield* pickingOneAtATime(workflow, pick);
       if (waited) deps.wakes.countRePick(workflow, performance.now() - began);
-      if (picked(found) || !(yield* budgets.waitsForWork(workflow, instance.executionId))) {
+      // With no agent to be had and nothing it can take, it ends rather than wait (`whyNoRunCanTakeWork`).
+      const noWork = picked(found) ? null : yield* noWorkByInputsLastRead(workflow);
+      if (noWork !== null) console.log(`[agents] ${workflow} run ${instance.executionId} ended at its Pick: ${noWork}`);
+      if (picked(found) || noWork !== null || !(yield* budgets.waitsForWork(workflow, instance.executionId))) {
         if (picked(found)) deps.queueChanged(workflow);
         if (waited && record !== null) {
           yield* recorded('end its wait', records.setStepWaiting({ id: record, waiting: null }));
@@ -1014,8 +1019,38 @@ export const makeSteps = <Phase extends string, R>(deps: {
     yield* readTaskInputs(input.workflow);
     const queue = queueOrder(yield* deps.tasks.settleQueue({ workflow: input.workflow, excludingRun: input.run, by: pickedBy(input) }));
     // While no agent can be had, a task marked as needing one is passed over (`agentsUnavailable`).
-    return (yield* agentsUnavailable(input.workflow)) === null ? queue : queue.filter((t) => t.needsAgent === null);
+    return (yield* agentsUnavailable(input.workflow)) === null ? queue : queue.filter((t) => deps.tasks.passedOverNow(t) === null);
   });
+
+  /**
+   * WHY NO RUN OF A WORKFLOW CAN TAKE WORK NOW, none where one can: no agent can be had for it (`agentsUnavailable`), and
+   * every task in its queue is one its Pick passes over meanwhile, marked as needing an agent or with nothing new since its
+   * last run (`tasks.ts` `passedOverWithoutAnAgent`), or its queue is empty. Then a run would only hold a run slot and show
+   * as running: its trigger starts none (`keep-running.ts` `planRunStarts`), and a Pick that found nothing ends its run
+   * rather than wait (`untilPicked`). An agent to be had (a limit lifted, the spending limit no longer holding), a mark
+   * cleared, new input or a new item lets runs start again. Only a workflow with a list and an agent step: one with no agent
+   * step needs none. Read where it cannot be, it says nothing, and runs start and wait as before.
+   */
+  const whyNoRunCanTakeWork = (workflow: string): Effect.Effect<string | null, never, R> => Effect.gen(function* () {
+    // Its tasks' inputs, a read of every task's, are read again only where the inputs its last Pick read leave no work.
+    if ((yield* noWorkByInputsLastRead(workflow)) === null) return null;
+    yield* Effect.orElseSucceed(readTaskInputs(workflow), () => null);
+    return yield* noWorkByInputsLastRead(workflow);
+  });
+
+  /** `whyNoRunCanTakeWork` by its tasks' inputs as its last Pick read them: what a Pick that just read them asks. */
+  const noWorkByInputsLastRead = (workflow: string): Effect.Effect<string | null> => pipe(
+    Effect.gen(function* () {
+      const d = DECLARED.get(workflow);
+      if (d === undefined || !keptRunningByItsBudget(d)) return null;
+      const unavailable = yield* agentsUnavailable(workflow);
+      if (unavailable === null) return null;
+      const queued = queueOrder(yield* deps.tasks.taskSummaries({ workflow }));
+      if (queued.some((t) => deps.tasks.passedOverNow(t) === null)) return null;
+      return `no agent can be had (${unavailable}), and ${queued.length === 0 ? 'its queue is empty' : `each of its ${queued.length} queued tasks needs one or has nothing new since its last run`}`;
+    }),
+    Effect.orElseSucceed(() => null),
+  );
 
   /** A workflow: what it states about itself, then `Workflow.make`'s own name and options. */
   const defineWorkflow =<Result = never>(d: {
@@ -1166,7 +1201,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
       inPickOrder({
         candidates: input.candidates, subjectOf: input.subjectOf, tasks, ...(input.fromItem === undefined ? {} : { fromItem: input.fromItem }),
         // While no agent can be had, a task marked as needing one is passed over (`agentsUnavailable`).
-        ...(unavailable === null ? {} : { alsoLeaveOut: new Set(tasks.filter((t) => t.status === 'queued' && t.needsAgent !== null).map((t) => t.ref.item)) }),
+        ...(unavailable === null ? {} : { alsoLeaveOut: new Set(tasks.filter((t) => deps.tasks.passedOverNow(t) !== null).map((t) => t.ref.item)) }),
       }));
 
   /**
@@ -1197,7 +1232,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
   return {
     defineStep, defineItemTest, defineSubWorkflow, defineWorkflow, oneStepWorkflow, declaredWorkflows, onRunEnded,
     eachItem, undoAgentStep, AgentBudgets, pickingOneAtATime, pickOrder, itemsOfOtherRuns,
-    runsOldestFirst, runningRunIds, runningRuns, sourcePath, runIfInputsChanged, queueNow, readTaskInputs, agentsUnavailable,
+    runsOldestFirst, runningRunIds, runningRuns, sourcePath, runIfInputsChanged, queueNow, readTaskInputs, agentsUnavailable, whyNoRunCanTakeWork,
   };
 };
 

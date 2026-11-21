@@ -139,7 +139,8 @@ export const makeSpendingLimit = (deps: { readonly store: LimitStore; readonly u
       }
       heldAtLastReading = holds;
       unreadSinceLastReading = false;
-      deps.wakes.wakeEveryPick(holds ? 'a reading at or past the spending limit' : 'a reading below the spending limit');
+      // It changes whether any run can take work (`steps.ts` `whyNoRunCanTakeWork`): the run planner plans again too.
+      deps.wakes.runPlanChanged({ workflow: null, source: holds ? 'a reading at or past the spending limit' : 'a reading below the spending limit' });
     }),
     set: (r) => Effect.gen(function* () {
       const weekPercent = r.weekPercent;
@@ -147,7 +148,7 @@ export const makeSpendingLimit = (deps: { readonly store: LimitStore; readonly u
         return { ok: false as const, error: 'weekPercent must be a whole number from 0 to 100' };
       }
       yield* r.write({ sql: SET_SPENDING_LIMIT_SQL, params: [weekPercent, Date.now() / 1000] });
-      deps.wakes.wakeEveryPick('the spending limit set');
+      deps.wakes.runPlanChanged({ workflow: null, source: 'the spending limit set' });
       yield* Effect.log(`[spending limit] ${weekPercent}%, from ${r.from}`);
       return { ok: true as const, weekPercent };
     }),

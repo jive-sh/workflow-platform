@@ -133,6 +133,13 @@ export interface TaskState {
    * and so do an agent step that ran on it and its final check passing (`AGENT_STEP_RAN`, a finished outcome).
    */
   readonly needsAgent: string | null;
+  /**
+   * THE FINGERPRINT ITS NEWEST RUN LEFT IT WITH, from that run's outcome, one that stood down included; none where no run
+   * has ended on it, its outcome recorded none, or a note has brought it new input since (`NewNote.inputSha`). What a Pick
+   * reads to pass over a task nothing new has reached since its last run while no agent can be had (`tasks.ts`
+   * `passedOverWithoutAnAgent`).
+   */
+  readonly lastRunInputs: string | null;
 }
 
 /** How many of a workflow's tasks stood in one status from `at` on, unix seconds. */

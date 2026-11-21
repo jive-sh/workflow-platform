@@ -213,6 +213,23 @@ export const standardBlock = (task: TaskSummary, inputs: TaskInputs | undefined)
   return null;
 };
 
+/** Why a Pick passes over a task nothing new has reached since its last run, while no agent can be had. */
+export const NOTHING_NEW_SINCE_ITS_LAST_RUN = 'nothing new since its last run, which no agent could finish';
+
+/**
+ * WHY A PICK PASSES OVER A QUEUED TASK WHILE NO AGENT CAN BE HAD, none where it takes it: it is marked as needing an agent
+ * (`TaskSummary.needsAgent`), or nothing new has reached it since its last run (its inputs now are those its newest run's
+ * outcome recorded, and no note has brought it new input since: `TaskState.lastRunInputs`). A run on it could only repeat
+ * the steps that need no agent on what they already ran on, and stop at its agent step again. A task whose workflow
+ * declares no inputs, or whose last run recorded none, is taken. Pure.
+ */
+export const passedOverWithoutAnAgent = (task: TaskSummary, inputs: TaskInputs | undefined): string | null => {
+  if (task.status !== 'queued') return null;
+  if (task.needsAgent !== null) return task.needsAgent;
+  if (inputs !== undefined && task.noted.lastRunInputs !== null && task.noted.lastRunInputs === inputs.fingerprint) return NOTHING_NEW_SINCE_ITS_LAST_RUN;
+  return null;
+};
+
 /** Whether a blocked task's reason has lapsed: it was blocked for nothing new, and its inputs now are not those it was blocked with. Pure. */
 export const blockLapsed = (task: TaskSummary, inputs: TaskInputs | undefined): boolean =>
   task.noted.status === 'blocked' && task.noted.why === BLOCKED_NOTHING_NEW && (inputs === undefined || inputs.fingerprint !== task.noted.inputs);
@@ -441,6 +458,8 @@ export const makeTasks = (deps: {
    */
   const inputsRead = new Map<string, ReadonlyMap<string, TaskInputs>>();
   const recordTaskInputs = (workflow: string, inputs: ReadonlyMap<string, TaskInputs>): void => { inputsRead.set(workflow, inputs); };
+  /** Why its Pick passes over a task while no agent can be had (`passedOverWithoutAnAgent`), by its inputs as its workflow last read them. */
+  const passedOverNow = (task: TaskSummary): string | null => passedOverWithoutAnAgent(task, inputsRead.get(task.ref.workflow)?.get(keyOf(task.ref.item)));
 
   /** Every task of a workflow and the status it is in now. `running` is for a test. */
   const taskSummaries = (input: { readonly workflow: string; readonly excludingRun?: string; readonly running?: ReadonlyMap<string, ReadonlySet<string>> }): Effect.Effect<ReadonlyArray<TaskSummary>, StorageError> => Effect.gen(function* () {
@@ -488,7 +507,7 @@ export const makeTasks = (deps: {
 
   /** One task's status now, and why; a task no workflow has named yet is queued. */
   const statusOf = (task: TaskRef): Effect.Effect<TaskSummary, StorageError> => Effect.gen(function* () {
-    const state = (yield* store.state(task)) ?? { id: 0, ref: task, listed: null, status: 'queued' as const, why: null, kind: null, since: Date.now() / 1000, note: 0, front: null, tries: 0, inputs: null, about: null, changes: 0, returned: false, needsAgent: null };
+    const state = (yield* store.state(task)) ?? { id: 0, ref: task, listed: null, status: 'queued' as const, why: null, kind: null, since: Date.now() / 1000, note: 0, front: null, tries: 0, inputs: null, about: null, changes: 0, returned: false, needsAgent: null, lastRunInputs: null };
     return summarize({ state, running: (yield* itemsRunningNow()).get(task.workflow)?.has(keyOf(task.item)) === true });
   });
 
@@ -520,7 +539,7 @@ export const makeTasks = (deps: {
   return {
     appendTaskNote, noteText, requeue, block, reopen, moveToFront, appendOutcome, recordListing, recordTaskInputs,
     taskNotes: store.notes, taskIdOf: store.taskId, itemsRunningNow, taskSummaries, settleQueue, statusOf, notesForAgent,
-    markNeedsAgent, readByItsPick, agentStepRan,
+    markNeedsAgent, readByItsPick, agentStepRan, passedOverNow,
   };
 };
 

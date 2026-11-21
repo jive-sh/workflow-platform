@@ -8,6 +8,12 @@
  * the runs going, as soon as a run ends and otherwise on a fallback timer. There is no sharing between workflows, no order,
  * no cap per item and no check of usage: a run with nothing to pick waits for an item (`steps.ts` `untilPicked`), and the
  * blocking a Pick runs and the queue's order keep a run off what it cannot finish. A run limit of 0 holds one workflow.
+ *
+ * NO RUN STARTS THAT COULD TAKE NO WORK: while no agent can be had for a workflow and its Pick would pass over every task
+ * in its queue (`steps.ts` `whyNoRunCanTakeWork`), it starts none, and a run waiting in its Pick ends. Alex, relayed on 2026-11-20:
+ * "if the number of queued tasks that require agents is all of them, and if there is no remaining agentic budget or all
+ * agents are in use, then the workflow runner doesn't just continually cycle picking up tasks and moving them to the back
+ * of the queue again". The next turn after an agent can be had, a mark clears or new input lands starts runs again.
  */
 import { keptRunningByItsBudget, type WorkflowDeclaration } from './steps';
 import { runLimit, type WorkflowLimits } from './storage/budgets';
@@ -29,15 +35,20 @@ export const budgetedWorkflows = <D extends Pick<WorkflowDeclaration<string, unk
  */
 export const runsToStart = (w: { readonly kept: number; readonly running: number }): number => Math.max(w.kept - w.running, 0);
 
-/** One turn's plan: for each budgeted workflow, the runs going and how many to start. Pure but for the reads it is given. */
+/**
+ * One turn's plan: for each budgeted workflow, the runs going and how many to start; none where no run could take work
+ * (`noWork`, from `steps.ts` `whyNoRunCanTakeWork`), which says why. Pure but for the reads it is given.
+ */
 export const planRunStarts = <D extends Pick<WorkflowDeclaration<string, unknown>, 'name' | 'pending' | 'items' | 'steps'>>(input: {
   readonly declared: ReadonlyArray<D>;
   readonly limitsOf: (workflow: string) => WorkflowLimits;
   readonly runningRuns: (workflow: string) => number;
-}): ReadonlyArray<{ readonly declaration: D; readonly running: number; readonly start: number }> =>
+  readonly noWork: (workflow: string) => string | null;
+}): ReadonlyArray<{ readonly declaration: D; readonly running: number; readonly start: number; readonly noWork: string | null }> =>
   budgetedWorkflows(input.declared).map((d) => {
     const running = input.runningRuns(d.name);
-    return { declaration: d, running, start: runsToStart({ kept: runLimit(input.limitsOf(d.name)), running }) };
+    const noWork = input.noWork(d.name);
+    return { declaration: d, running, noWork, start: noWork !== null ? 0 : runsToStart({ kept: runLimit(input.limitsOf(d.name)), running }) };
   });
 
 /**

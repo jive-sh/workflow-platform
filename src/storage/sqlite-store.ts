@@ -303,7 +303,7 @@ interface StateRow {
   readonly id: number; readonly workflow: string; readonly item: string; readonly listed: string | null; readonly created_at: number;
   readonly note: number | null; readonly front: number | null; readonly kind: string | null; readonly why: string | null; readonly at: number | null;
   readonly finished: number | null; readonly inputs: string | null; readonly about_workflow: string | null; readonly about_item: string | null;
-  readonly tries: number; readonly changes: number; readonly start_kind: string | null; readonly needs_agent: string | null;
+  readonly tries: number; readonly changes: number; readonly start_kind: string | null; readonly needs_agent: string | null; readonly last_run_inputs: string | null;
 }
 
 /**
@@ -318,12 +318,15 @@ const statesWhere = (db: Database, where: string, params: ReadonlyArray<string |
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND ${IS_STATUS_NOTE}) AS note,
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND ${STARTS_TRIES_AGAIN}) AS start,
              (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = '${MOVED_TO_FRONT}') AS front,
-             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = '${NEEDS_AN_AGENT}') AS mark
+             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = '${NEEDS_AN_AGENT}') AS mark,
+             (SELECT MAX(n.id) FROM task_notes n WHERE n.task = t.id AND n.kind = 'outcome') AS last_run
         FROM tasks t WHERE ${where})
     SELECT t.id, t.workflow, t.item, t.listed, t.created_at, s.note, s.front, n.kind, n.why, n.at, n.finished, n.inputs,
            a.workflow AS about_workflow, a.item AS about_item,
            CASE WHEN s.mark IS NULL OR EXISTS (SELECT 1 FROM task_notes c WHERE c.task = t.id AND c.id > s.mark AND ${CLEARS_NEEDS_AN_AGENT}) THEN NULL
                 ELSE (SELECT m.why FROM task_notes m WHERE m.id = s.mark) END AS needs_agent,
+           CASE WHEN s.last_run IS NULL OR EXISTS (SELECT 1 FROM task_notes i WHERE i.task = t.id AND i.id > s.last_run AND i.input_sha IS NOT NULL) THEN NULL
+                ELSE (SELECT o.inputs FROM task_notes o WHERE o.id = s.last_run) END AS last_run_inputs,
            (SELECT COUNT(*) FROM task_notes o WHERE o.task = t.id AND o.kind = 'outcome' AND o.finished = 0 AND o.why <> '${STOOD_DOWN_OUTCOME}' AND o.id > COALESCE(s.start, 0)) AS tries,
            (SELECT COUNT(*) FROM task_notes c WHERE c.task = t.id AND c.before_sha IS NOT NULL) AS changes,
            (SELECT k.kind FROM task_notes k WHERE k.id = s.start) AS start_kind
@@ -338,6 +341,7 @@ const statesWhere = (db: Database, where: string, params: ReadonlyArray<string |
     changes: r.changes,
     returned: r.start_kind !== null && TRIES_START_AGAIN_KINDS.includes(r.start_kind),
     needsAgent: r.needs_agent,
+    lastRunInputs: r.last_run_inputs,
   }));
 
 /**
