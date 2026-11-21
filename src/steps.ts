@@ -172,6 +172,8 @@ export interface StepDeclaration {
   readonly perItem?: boolean;
   /** Whether it picks its run's work, waiting while there is none. */
   readonly picks?: boolean;
+  /** Whether its result names the item its run works on (`subject`), which later steps inherit. */
+  readonly namesItem?: boolean;
   /** The paths, from the project's root, whose changed files are counted to it: where it may write and where it writes. */
   readonly writes?: ReadonlyArray<string>;
 }
@@ -354,6 +356,8 @@ export const makeSteps = <Phase extends string, R>(deps: {
   const PICKING = new Map<string, Semaphore.Semaphore>();
   const RUN_ENDED = new Set<() => void>();
   const undeclaredSaid = new Set<string>();
+  /** Each workflow's run items a mark was refused for, said once (`markedAsNeedingAnAgent`). */
+  const offItsListSaid = new Set<string>();
   /**
    * EACH RUN'S LAST STEP, as this process ran it, until the run ends. A run resumed from another process has none here, and
    * the records of that process say; a record this process wrote for a run that has ended is no step of this one. Read from
@@ -492,9 +496,29 @@ export const makeSteps = <Phase extends string, R>(deps: {
     return Effect.map(Effect.orElseSucceed(records.subjectOfRun(top.run), () => null), (item) => (item === null ? null : { workflow: top.workflow, item }));
   };
 
-  /** Marks the task of the run at the top as needing an agent; whether it was marked (a run with no task, or no store, is not). */
+  /**
+   * Marks the task of the run at the top as needing an agent; whether it was marked (a run with no task, or no store, is not).
+   *
+   * ONLY A TASK ITS PICK READS IS MARKED (`tasks.ts` `readByItsPick`). A mark on any other passes over nothing: the run
+   * ends, the next takes the same work and ends the same way. Fix conflicts' runs named conflicts while its list named
+   * functions, and it took the same 3 names 907 times in 75 minutes (2026-11-20). Such a run is a fault in its workflow,
+   * which names its run's item differently from its list: in a test it fails the run, and live it is said once, and the
+   * run waits for an agent as a run with no task does. A task whose state cannot be read is marked as before.
+   */
   const markedAsNeedingAnAgent = (top: { readonly run: string; readonly workflow: string }, step: string, why: string): Effect.Effect<boolean> =>
-    Effect.flatMap(taskOfTop(top), (task) => (task === null ? Effect.succeed(false) : deps.tasks.markNeedsAgent({ task, by: { workflow: top.workflow, run: top.run, step }, why })));
+    Effect.flatMap(taskOfTop(top), (task) => {
+      if (task === null) return Effect.succeed(false);
+      return Effect.flatMap(Effect.orElseSucceed(deps.tasks.readByItsPick(task), () => true), (read) => {
+        if (read) return deps.tasks.markNeedsAgent({ task, by: { workflow: top.workflow, run: top.run, step }, why });
+        const fault = `${top.workflow}: its run ${top.run} works on ${task.item}, which is not a task its Pick reads (not on its list, nor returned to its queue), so a mark at ${step} would pass over nothing; it waits for an agent instead`;
+        if (process.env.NODE_ENV === 'test') return Effect.die(new Error(fault));
+        if (!offItsListSaid.has(`${top.workflow}\n${task.item}`)) {
+          offItsListSaid.add(`${top.workflow}\n${task.item}`);
+          console.error(`[agents] ${fault}`);
+        }
+        return Effect.succeed(false);
+      });
+    });
 
   /**
    * WHY NO AGENT CAN BE HAD FOR A WORKFLOW'S RUNS NOW, in words; none where one can: the spending limit holds, or its
@@ -554,6 +578,24 @@ export const makeSteps = <Phase extends string, R>(deps: {
     }
   });
 
+  /**
+   * A RUN OF A WORKFLOW WITH A LIST WORKS ON ONE OF ITS TASKS: the item its Pick named, which every later step inherits. A
+   * step naming another is the fault `markedAsNeedingAnAgent` guards against, caught where it is made: in tests it fails
+   * the run; live, it is said once.
+   */
+  const checkItem = (workflow: string, run: string, step: string, item: string | null): Effect.Effect<void> => Effect.gen(function* () {
+    const d = DECLARED.get(workflow);
+    if (item === null || d === undefined || !hasAList(d)) return;
+    const named = yield* Effect.orElseSucceed(records.subjectOfRun(run), () => null);
+    if (named === null || named.toLowerCase() === item.toLowerCase()) return;
+    const fault = `${workflow}: its step ${step} names ${item}, while its run works on ${named}: a run of a workflow with a list works on one of its tasks`;
+    if (process.env.NODE_ENV === 'test') throw new Error(fault);
+    if (!undeclaredSaid.has(fault)) {
+      undeclaredSaid.add(fault);
+      console.error(`[steps] ${fault}`);
+    }
+  });
+
   /** Checks the move to `step` against its workflow's graph: in tests an undeclared one fails the run; live, it is said once. */
   const checkEdge = (workflow: string, run: string, step: string): Effect.Effect<void> => Effect.gen(function* () {
     const graph = DECLARED.get(workflow)?.graph?.();
@@ -610,6 +652,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
       return Effect.acquireUseRelease(
         Effect.flatMap(Effect.gen(function* () {
           yield* checkEdge(instance.workflow._tag, instance.executionId, step.name);
+          yield* checkItem(instance.workflow._tag, instance.executionId, step.name, subject);
           // A sub-workflow step is run again when its workflow has ended: it takes its open record up again, and names the run it started.
           const id = yield* recorded('open its record', records.openStepRun({ workflow: instance.workflow._tag, run: instance.executionId, step: step.name, call, agent: (step.runs === 'agentic'), subject, ...(childRun === null ? {} : { resume: true as const }) }));
           if (id !== null && childRun !== null) yield* recorded('name the run it started', records.setStepChild({ id, childRun }));
@@ -665,6 +708,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
           const spend = spendNow();
           const used = meter.used();
           const named = Exit.isSuccess(exit) ? subjectOf?.(exit.value) ?? null : null;
+          yield* checkItem(instance.workflow._tag, instance.executionId, step.name, named);
           // A batch that started no process and recorded no item had none to do; one that worked outside `eachItem` stays undeclared.
           const idleBatch = step.perItem === true && Exit.isSuccess(exit) && used.childCpuSeconds === 0 && used.compiles === 0;
           const scope: StepScope = meter.items > 0 ? 'functions' : step.shared === true ? 'shared' : idleBatch ? 'none due' : subjectOf !== undefined && Exit.isSuccess(exit) && named === null ? 'nothing' : 'undeclared';
@@ -810,7 +854,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
   }) => {
     const writes = [...(d.mayWrite ?? []), ...(d.writes ?? [])];
     const declaration: StepDeclaration = {
-      name: d.name, runs: d.runs, description: d.description, ...(d.kind === undefined ? {} : { kind: d.kind }), ...(d.test === undefined ? {} : { test: true }), ...(d.shared === undefined ? {} : { shared: true }), ...(d.perItem === undefined ? {} : { perItem: true }), ...(d.picked === undefined ? {} : { picks: true }),
+      name: d.name, runs: d.runs, description: d.description, ...(d.kind === undefined ? {} : { kind: d.kind }), ...(d.test === undefined ? {} : { test: true }), ...(d.shared === undefined ? {} : { shared: true }), ...(d.perItem === undefined ? {} : { perItem: true }), ...(d.picked === undefined ? {} : { picks: true }), ...(d.subject === undefined ? {} : { namesItem: true }),
       ...(writes.length === 0 ? {} : { writes }),
       source: d.prompt ?? { path: sourcePath(d.at), anchor: `'${d.name}'` },
     };

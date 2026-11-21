@@ -160,3 +160,31 @@ test('4. the open workflow\'s figures count marked tasks by reason, and its stat
   // A workflow with no agent step can mark nothing, and its table says nothing of it.
   expect(queueSum({ queued: 804, 'in progress': 0, blocked: 0, done: 3 }, null).addends.map(addendLabel)[0]).toBe('queued');
 }, 20_000);
+
+test('5. a run whose item is not a task its Pick reads is not marked: in a test the run fails saying so, so the mark never lands where no Pick passes over it', async () => {
+  const OFF = 'Off its list test';
+  const offPick = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Names an item its list does not hold.', at: import.meta.path, success: Schema.String, picked: () => true, subject: (item) => item });
+  const offAgent = defineStep({ name: 'Write', runs: 'agentic', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+  const OffFlow = defineWorkflow({
+    phase: 'main', item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [offPick, offAgent],
+    items: () => Effect.succeed(['listed']),
+    outcomes: (written: string) => [{ outcome: written, finished: false }],
+    graph: () => [{ from: RUN_STARTS, to: offPick.name, when: 'each run' }, { from: offPick.name, to: offAgent.name, when: 'it found an item' }, { from: offAgent.name, to: RUN_ENDS, when: 'always' }],
+  })(OFF, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.String, error: Schema.String });
+  const offLive = OffFlow.toLayer(() => Effect.gen(function* () {
+    yield* offPick.run(Effect.succeed('not on its list'));
+    return yield* offAgent.run(Effect.succeed('written'));
+  }));
+  const offRuntime = ManagedRuntime.make(pipe(offLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, Layer.provideMerge(WorkflowEngine.layerMemory)));
+  try {
+    budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run(OFF, 1, Date.now() / 1000);
+    budgetsDb.query(SET_WORKFLOW_BUDGET_SQL).run(OFF, 0, Date.now() / 1000);
+    await Effect.runPromise(platform.tasks.recordListing({ workflow: OFF, work: { lines: [{ label: 'to write', items: ['listed'] }], waits: [] }, everyItem: true }));
+    const ended = await offRuntime.runPromiseExit(OffFlow.execute({ run: 'off1' }));
+    expect(Exit.isFailure(ended) && String(Cause.squash(ended.cause))).toContain('not on its list, which is not a task its Pick reads');
+    const marked = (await Effect.runPromise(platform.tasks.taskNotes({ workflow: OFF, item: 'not on its list' }))).filter((n) => n.kind === 'needs an agent');
+    expect(marked).toEqual([]);
+  } finally {
+    await offRuntime.dispose();
+  }
+}, 20_000);

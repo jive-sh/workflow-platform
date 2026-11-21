@@ -503,6 +503,13 @@ export const makeTasks = (deps: {
   const markNeedsAgent = (input: { readonly task: TaskRef; readonly by: NoteBy; readonly why: string }): Effect.Effect<boolean> =>
     Effect.map(engineWrite(`the mark that ${input.task.workflow} ${input.task.item} needs an agent`, store.append([{ task: input.task, by: input.by, kind: NEEDS_AN_AGENT, why: input.why }])), (ids) => ids !== null);
 
+  /**
+   * Whether a task is one its workflow's Pick reads: on its list, or returned to its queue by a step or a person. A mark on
+   * any other is on a task no Pick passes over.
+   */
+  const readByItsPick = (task: TaskRef): Effect.Effect<boolean, StorageError> =>
+    Effect.map(store.state(task), (s) => s !== null && s.status !== 'removed' && (s.listed !== null || s.returned));
+
   /** After an agent step ran on a task marked as needing an agent: the mark clears, since it may need none now. */
   const agentStepRan = (input: { readonly task: TaskRef; readonly by: NoteBy }): Effect.Effect<void> => Effect.gen(function* () {
     const state = yield* engineWrite(`the state of ${input.task.workflow} ${input.task.item}`, store.state(input.task));
@@ -513,7 +520,7 @@ export const makeTasks = (deps: {
   return {
     appendTaskNote, noteText, requeue, block, reopen, moveToFront, appendOutcome, recordListing, recordTaskInputs,
     taskNotes: store.notes, taskIdOf: store.taskId, itemsRunningNow, taskSummaries, settleQueue, statusOf, notesForAgent,
-    markNeedsAgent, agentStepRan,
+    markNeedsAgent, readByItsPick, agentStepRan,
   };
 };
 
