@@ -208,13 +208,16 @@ the top included, gets the same page (`WorkflowPage`), with these sections in th
 a section with nothing to show says so in a line:
 
 - **Tasks**: its tasks as a column addition, `queued + in progress + blocked + done = total` (`src/dashboard/queue-table.ts`),
-  its runs now and its two limits with − and +;
+  its runs now and its two limits with − and +. A workflow with no item on its own trigger has one task a run (below). One
+  run as a step of another (`defineSubWorkflow`) shows that workflow's calls of it, its tasks passing through
+  (`WorkflowFigures.passingThrough`); one made of workflows says its tasks are its steps', each counted under its own;
 - **Steps**: its step graph (`src/dashboard/workflow-dag.tsx`), laid out by ELK, its declared graph or, where it declares
   none, its steps in their declared order (`views/step-graph.ts` `inOrder`). Each step is a box headed by its name, with
   what it is and how it runs in words and its description as text. A step that is a workflow links to that workflow's own
-  page and shows that workflow's tasks, runs and limits; any other step shows its own calls in the window as an addition,
-  `in progress + failed + done = calls` (its step records: nothing records a task's status at a step), its runs in it now,
-  and what its calls cost. Each edge carries its condition and the window's runs beside its own line;
+  page and shows that workflow's tasks, runs and limits, or, where it has none of its own, this workflow's calls of it;
+  any other step shows its own calls in the window as an addition, `in progress + failed + done = calls` (its step
+  records: nothing records a task's status at a step), its runs in it now, and what its calls cost. Each edge carries its
+  condition and the window's runs beside its own line;
 - **Tasks over time**: each line one status as a percent of a workflow's tasks, chosen in a table with a row for it and
   each workflow among its steps (`src/dashboard/queue-chart.tsx`);
 - **Blocked, by reason**, **Queued, needing an agent**, **What its runs gave** and **Where runs stopped**, read from its
@@ -289,6 +292,12 @@ renderer and box (`dashboard/workflow-dag.tsx`, ELK), each step a box with its n
 step graph (`dashboard/step-graph.tsx`) and the list of steps (`StepList`) are gone. A workflow that declares no graph has
 its steps in their declared order (`inOrder`), so `WorkflowGraph.edges` is never empty for one with steps. A host keeps its
 alias for `elkjs/lib/elk.bundled.js`.
+
+One task a run: a workflow that works on no item, has runs of its own and runs on its own trigger (`steps.tasksAreRuns`)
+gets a task for each run, its item the run's id (`tasks.runStarted`): in progress while the run goes, done when it
+succeeds, blocked when it fails or stands down, with why (the step it failed at, or the stand-down's reason). A start its
+run limit refuses leaves no run waiting, so none is queued. Every task is kept and read, as any workflow's are. Its
+counts start at its first run after this change.
 
 ## The spending limit, and tasks that need an agent (0.6.0, 2026-11-20)
 

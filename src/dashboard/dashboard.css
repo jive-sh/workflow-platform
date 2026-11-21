@@ -118,4 +118,5 @@ a.wp-node-name { text-decoration: underline; }
 /* A step's description, whole and wrapped: Alex audits what each step does from it, on a phone too. */
 .wp-node-what { margin: 4px 0 2px; font-size: 11.5px; line-height: 1.35; color: var(--wp-fg); overflow-wrap: anywhere; }
 .wp-section { margin: 14px 0 0; }
+.wp-passing { margin: 4px 0 8px; }
 @media (max-width: 620px), (pointer: coarse) { a.wp-node-name { min-height: 44px; display: inline-flex; align-items: center; } }

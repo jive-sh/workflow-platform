@@ -32,6 +32,12 @@
  * tries; it keeps flipping between two versions; nothing new since its last failed try. A page only counts what the notes
  * say (`taskSummaries`).
  *
+ * A WORKFLOW THAT WORKS ON NO ITEM HAS ONE TASK A RUN, where it runs on its own trigger and has runs of its own (`steps.ts`
+ * `tasksAreRuns`; Alex, 2026-11-21: "a workflow is a workflow"): its item is the run's id, made as the run starts
+ * (`runStarted`), in progress while it goes, done when it succeeds, blocked when it fails or stands down, with why. A trigger
+ * whose start its run limit refuses leaves no run waiting, so none is queued: its next turn tries again. One that runs as a
+ * step of another's run has no tasks of its own: they are that workflow's, passing through it.
+ *
  * NOTES ARE APPEND-ONLY. The engine appends every run's outcome, with its run, step and time ('outcome'), and its own kinds
  * below; a step or an agent appends its own through `appendTaskNote`. A run's agent is given its task's notes
  * (`notesForAgent`). Where tasks live is the task store's business (`storage/task-store.ts`).
@@ -452,18 +458,35 @@ export const makeTasks = (deps: {
     if (recorded?.fresh === true) wakes.wakePicksOf(input.workflow, 'an item new to its list');
   });
 
-  /** The items each workflow's unfinished runs are on now, lower case; a run named in `excludingRun` is left out. */
+  /**
+   * The items each workflow's unfinished runs are on now, lower case; a run named in `excludingRun` is left out. Each run's
+   * own id is among them too: the item of a run's own task (`runStarted`), which no other workflow names.
+   */
   const itemsRunningNow = (excludingRun?: string): Effect.Effect<ReadonlyMap<string, ReadonlySet<string>>, StorageError> =>
     Effect.gen(function* () {
       const out = new Map<string, Set<string>>();
       for (const r of yield* deps.engine.unfinishedRuns()) {
         if (r.run === excludingRun) continue;
+        const items = out.get(r.workflow) ?? new Set<string>();
+        out.set(r.workflow, items.add(keyOf(r.run)));
         const subject = yield* deps.stepRecords.subjectOfRun(r.run);
-        if (subject === null) continue;
-        out.set(r.workflow, (out.get(r.workflow) ?? new Set()).add(keyOf(subject)));
+        if (subject !== null) items.add(keyOf(subject));
       }
       return out;
     });
+
+  /**
+   * A RUN'S OWN TASK, for a workflow whose tasks are its runs (`steps.ts` `tasksAreRuns`): made as its trigger starts the run,
+   * its item the run's id, with a `queued` note, so it is its workflow's task (`TaskState.returned`) and in progress while
+   * the run is going. Its outcome makes it done, or blocked with why (`appendOutcome`). A run resumed after a restart starts
+   * again here and finds its task made. It wakes no Pick: no Pick claims a run's own task (the engine has its queue counted).
+   */
+  const runStarted = (r: { readonly workflow: string; readonly run: string }): Effect.Effect<void> => Effect.gen(function* () {
+    const task = { workflow: r.workflow, item: r.run };
+    const made = yield* engineWrite(`the task of run ${r.run}`, store.taskId(task));
+    if (made !== null) return;
+    yield* engineWrite(`the task of run ${r.run}`, store.append([{ task, by: { workflow: r.workflow, run: r.run, step: null }, kind: 'queued', why: 'its trigger started a run' }]));
+  });
 
   /**
    * EACH TASK'S INPUTS AS ITS WORKFLOW LAST READ THEM (`steps.ts` `readTaskInputs`, at each Pick), by item in lower case:
@@ -554,7 +577,7 @@ export const makeTasks = (deps: {
   return {
     appendTaskNote, noteText, requeue, block, reopen, moveToFront, appendOutcome, recordListing, recordTaskInputs,
     taskNotes: store.notes, taskIdOf: store.taskId, itemsRunningNow, taskSummaries, settleQueue, statusOf, notesForAgent,
-    markNeedsAgent, readByItsPick, agentStepRan, passedOverNow,
+    markNeedsAgent, readByItsPick, agentStepRan, passedOverNow, runStarted,
   };
 };
 

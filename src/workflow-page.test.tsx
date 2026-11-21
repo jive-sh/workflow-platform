@@ -45,6 +45,11 @@ const madeOf = (name: string, steps: ReadonlyArray<string>) =>
   defineWorkflow({ item: null, at: import.meta.path, description: `${name}.`, steps: () => steps.map(defineWorkflowStep), graph: () => graphOfFeeds(steps) })(name, run);
 madeOf('Page part', ['Page writing']);
 madeOf('Page project', ['Page part']);
+// A workflow on no item that a run of another starts as a step: its tasks are that workflow's, passing through it.
+const CHECK = defineStep({ name: 'Check', runs: 'deterministic', description: 'Checks the page.', at: import.meta.path, success: Schema.String });
+const Checking = defineWorkflow({ item: null, at: import.meta.path, description: 'Checks a page.', steps: () => [CHECK] })('Page check', run);
+const CHECKING = platform.steps.defineSubWorkflow({ workflow: Checking, at: import.meta.path, success: Schema.Void });
+defineWorkflow({ item: 'page', finishedWord: 'done', at: import.meta.path, description: 'Reviews pages.', steps: () => [CHECKING], items: () => Effect.succeed(['a']), outcomes: () => [] })('Page review', run);
 
 const now = Date.now() / 1000;
 const read = async () => {
@@ -86,4 +91,21 @@ test('2. a workflow that declares no graph has its steps in their declared order
   // Down the page: each box below the one before it.
   const ys = [RUN_STARTS, 'Pick a page', 'Write the page', RUN_ENDS].map((b) => laid.boxes.get(b)!.y);
   expect(ys).toEqual([...ys].sort((a, b) => a - b));
+});
+
+/** Each addition of calls on a page, as its rows read: "1 in progress, 1 failed, 3 done, 5 calls, 24 h". */
+const callsBars = (html: string): ReadonlyArray<string> =>
+  [...html.matchAll(/<table class="wp-sum" data-counts="calls">(.*?)<\/table>/g)]
+    .map((m) => [...m[1]!.matchAll(/class="wp-sum-n">([^<]*)<\/td><td class="wp-sum-label">([^<]*)</g)].map((x) => `${x[1]} ${x[2]}`).join(', '));
+
+test('3. a workflow run as a step of another shows that workflow\'s calls of it as a bar, on its box there and on its own page alike', async () => {
+  const { data, figuresOf } = await read();
+  const cost = { calls: 5, failed: 1, open: 1, seconds: 10, inputTokens: 0, outputTokens: 0, cpuSeconds: 1, compiles: 0, items: 5 };
+  const parent = await figuresOf('Page review');
+  const onParent = renderToStaticMarkup(<WorkflowPage data={data} figures={{ data: { ...parent, steps: parent.steps.map((s) => (s.name === 'Page check' ? { ...s, cost } : s)) }, error: null }} path={['Page review']} hrefOf={(p) => `/${p.join('/')}`} now={now} />);
+  const own = await figuresOf('Page check');
+  expect(own.passingThrough).toEqual([{ workflow: 'Page review', step: 'Page check', cost: null }]);
+  const onItsOwn = renderToStaticMarkup(<WorkflowPage data={data} figures={{ data: { ...own, passingThrough: [{ ...own.passingThrough[0]!, cost }] }, error: null }} path={['Page review', 'Page check']} hrefOf={(p) => `/${p.join('/')}`} now={now} />);
+  const bar = '1 in progress, 1 failed, 3 done, 5 calls, 24 h';
+  expect({ onParent: callsBars(onParent), onItsOwn: callsBars(onItsOwn) }).toEqual({ onParent: [bar], onItsOwn: [bar] });
 });

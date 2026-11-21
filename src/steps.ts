@@ -55,7 +55,7 @@ import { AGENT_BEAT_MS, noSpend, type StepRecords, type StepScope, type StepSpen
 import type { InputRecords } from './storage/input-records';
 import type { StorageError } from './storage/storage-error';
 import type { SpendingHold } from './spending-limit';
-import { inPickOrder, listOf, queueOrder, type PendingWork, type TaskInputs, type TaskRef, type Tasks, type TaskSummary } from './tasks';
+import { inPickOrder, listOf, queueOrder, STOOD_DOWN_OUTCOME, type PendingWork, type TaskInputs, type TaskRef, type Tasks, type TaskSummary } from './tasks';
 
 export { A_STEP_FAILS, edgeDeclared, isRetry, RUN_ENDS, RUN_STARTS, type StepEdge } from './graph';
 
@@ -318,6 +318,16 @@ export const isMadeOfWorkflows = (d: { readonly steps: () => ReadonlyArray<Pick<
   const steps = d.steps();
   return steps.length > 0 && steps.every((s) => s.runsOnItsOwnTrigger === true);
 };
+
+/**
+ * WHETHER A WORKFLOW'S TASKS ARE ITS RUNS, one task a run (`tasks.ts` `runStarted`): it works on no item, has runs of its
+ * own (it is not made of workflows), and runs on its own trigger, never as a step another workflow's run starts, whose
+ * tasks are that workflow's passing through it. Alex, 2026-11-21: "a workflow is a workflow". Pure.
+ */
+export const tasksAreRuns = (
+  d: { readonly name: string; readonly item: string | null; readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'workflow' | 'runsOnItsOwnTrigger'>> },
+  declared: ReadonlyArray<{ readonly steps: () => ReadonlyArray<Pick<StepDeclaration, 'workflow' | 'runsOnItsOwnTrigger'>> }>,
+): boolean => d.item === null && !isMadeOfWorkflows(d) && !startedAsSteps(declared).has(d.name);
 
 /** An unfinished run of a workflow with an agent step. */
 export interface AssignedRun {
@@ -1177,10 +1187,13 @@ export const makeSteps = <R>(deps: {
       // Its start as a step of another workflow, which no run limit of its own gates (`defineSubWorkflow`).
       STARTS_AS_A_STEP.set(name, execute as (payload: unknown) => Effect.Effect<unknown, unknown, unknown>);
       Object.assign(workflow, { execute: gatedExecute });
-      // Every run of every workflow ends here: its items' outcomes are recorded, and the next run can start at once.
+      // Read when a run starts or ends, once every workflow is declared: whether this one's tasks are its runs.
+      const runsAreTasks = (): boolean => { const me = DECLARED.get(name); return me !== undefined && tasksAreRuns(me, [...DECLARED.values()]); };
+      // Every run of every workflow ends here: its items' outcomes are recorded, and the next run can start at once. A
+      // workflow whose tasks are its runs gets its run's task as the run starts, and its outcome as it ends.
       return Object.assign(workflow, {
         toLayer: (execute: WorkflowBody) =>
-          toLayer((payload, executionId) => Effect.onExit(execute(payload, executionId), (exit) => Effect.flatMap(
+          toLayer((payload, executionId) => Effect.andThen(runsAreTasks() ? Effect.tap(deps.tasks.runStarted({ workflow: name, run: executionId }), () => Effect.sync(() => deps.queueChanged(name))) : Effect.void, Effect.onExit(execute(payload, executionId), (exit) => Effect.flatMap(
             // ITS TASK'S INPUTS AS THE RUN LEFT THEM go on its outcome: a run that changed what it ran on (a Test's trials)
             // left nothing new for the next. Taken when it picked, 490 Tests ran on 107 functions in 41 minutes (2026-11-14).
             !Exit.isSuccess(exit) && Cause.hasInterrupts(exit.cause) || d.item === null ? Effect.succeed(null) : Effect.orElseSucceed(readTaskInputs(name), () => null),
@@ -1201,6 +1214,17 @@ export const makeSteps = <R>(deps: {
                 yield* deps.tasks.appendOutcome({ workflow: name, run: executionId, subject: null, outcome, finished: false, inputs: inputsLeft(null), blocked: null });
               }
             }
+            // A RUN'S OWN TASK: done when it succeeds; blocked when it fails or stands down, with why in words the page
+            // counts by (the step it failed at, or the stand-down's reason), the failure itself on the outcome note.
+            if (!interrupted && runsAreTasks()) {
+              const failure = Exit.isSuccess(exit) ? null : Cause.squash(exit.cause);
+              const stoodDown = failure !== null && isStoodDown(failure);
+              yield* deps.tasks.appendOutcome({
+                workflow: name, run: executionId, subject: executionId, finished: failure === null, inputs: null,
+                outcome: failure === null ? 'succeeded' : stoodDown ? STOOD_DOWN_OUTCOME : `failed: ${startAndEnd(describeFailure(failure), { cap: 1000, end: 400, what: 'the failure' })}`,
+                blocked: failure === null ? null : stoodDown ? String(failure) : `failed at ${lastStepRan.get(executionId)?.step ?? 'its first step'}`,
+              });
+            }
             // What it ran on gave this result, which stands until its inputs change. Only a run its trigger started on its
             // inputs has a record to end.
             if (d.inputs !== undefined) {
@@ -1216,7 +1240,7 @@ export const makeSteps = <R>(deps: {
             // Its claim and its item are free now for its workflow's other runs, once the engine has stored its end. Only its
             // own: about 25 short runs end a minute, and waking every Pick on each re-read every task twice each time.
             setTimeout(() => deps.wakes.wakePicksOf(name, 'one of its runs ended'), 1000);
-          })))),
+          }))))),
       });
     }) as typeof Workflow.make;
 

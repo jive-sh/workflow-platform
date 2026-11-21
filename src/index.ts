@@ -13,7 +13,7 @@ import type { WorkflowProject } from './project';
 import { makePickWakes } from './pick-wakes';
 import { makeStepFiles } from './step-files';
 import { makeStepUsage } from './step-usage';
-import { keptRunningByItsBudget, makeSteps, runLimitOf } from './steps';
+import { keptRunningByItsBudget, makeSteps, runLimitOf, tasksAreRuns } from './steps';
 import { blockedReasons, makeTasks, needsAgentReasons } from './tasks';
 import { buildWorkflowFigures, buildWorkflowsView, type WorkflowFigures, type WorkflowsView, type WorkflowView } from './views/workflows-view';
 import { makeQueueCounts } from './queue-counts';
@@ -109,9 +109,15 @@ export const createWorkflowPlatform = <R>(input: {
     queueChanged: (workflow) => queueCounts.changed(workflow),
     spendingHoldsAgents: spending.holdsAgents,
   });
+  /** Whether a workflow's tasks are its runs (`steps.ts` `tasksAreRuns`), among the workflows declared now. */
+  const runsAreTasks = (workflow: string): boolean => {
+    const declared = steps.declaredWorkflows();
+    const d = declared.find((x) => x.name === workflow);
+    return d !== undefined && tasksAreRuns(d, declared);
+  };
   const queueCounts = makeQueueCounts({
     store: storage.tasks, tasks, wakes,
-    withQueues: () => steps.declaredWorkflows().filter((d) => d.item !== null).map((d) => d.name),
+    withQueues: () => steps.declaredWorkflows().filter((d) => d.item !== null || runsAreTasks(d.name)).map((d) => d.name),
   });
   /**
    * Every workflow's limits now, by name, in one read: what a page's controls show. Every workflow has a run limit
@@ -150,9 +156,11 @@ export const createWorkflowPlatform = <R>(input: {
   /** One workflow's figures over the `hours` before `now`, read from its own records (`buildWorkflowFigures`); none for one not declared. */
   const figures = (r: { readonly workflow: string; readonly now: number; readonly hours: number }): Effect.Effect<WorkflowFigures | null, StorageError> => {
     const declaration = steps.declaredWorkflows().find((d) => d.name === r.workflow);
+    // The workflows whose runs start it as a step (`defineSubWorkflow`), and the step's name in each: their tasks pass through it.
+    const asAStepOf = steps.declaredWorkflows().flatMap((p) => p.steps().flatMap((s) => (s.workflow === r.workflow && s.runsOnItsOwnTrigger !== true ? [{ workflow: p.name, step: s.name }] : [])));
     return declaration === undefined ? Effect.succeed(null) : buildWorkflowFigures({
-      declaration, now: r.now, hours: r.hours, records: storage.stepRecords, engine: storage.engine, locate,
-      reasons: declaration.item === null
+      declaration, now: r.now, hours: r.hours, records: storage.stepRecords, engine: storage.engine, locate, asAStepOf,
+      reasons: declaration.item === null && !runsAreTasks(r.workflow)
         ? Effect.succeed({ blocked: [], needingAnAgent: { reasons: [], passedOverBecause: null } })
         : Effect.map(Effect.all({ summaries: tasks.taskSummaries({ workflow: r.workflow }), unavailable: steps.agentsUnavailable(r.workflow) }), ({ summaries, unavailable }) => ({
           blocked: blockedReasons(summaries),

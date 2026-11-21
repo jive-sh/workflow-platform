@@ -11,7 +11,7 @@
  * Built from the declarations and the stores alone, so any project's workflows read the same; a project adds its own
  * panels beside it. Where its runs are now (`runs-now.ts`) is read at each request too.
  */
-import { isMadeOfWorkflows, startedAsSteps, stepKindOf, stepUsesAnAgent, type SourceRef, type StepDeclaration, type StepKind, type StepRuns, type WorkflowDeclaration } from '../steps';
+import { isMadeOfWorkflows, startedAsSteps, stepKindOf, stepUsesAnAgent, tasksAreRuns, type SourceRef, type StepDeclaration, type StepKind, type StepRuns, type WorkflowDeclaration } from '../steps';
 
 /** A definition's link: its file and text, and the line that text is on now; none when the text is no longer in the file. */
 export interface SourceLink extends SourceRef {
@@ -191,7 +191,7 @@ export interface WorkflowView {
    * any other). None where no store is read.
    */
   readonly limits: { readonly agents: number | null; readonly runs: number | null; readonly runsSet: boolean } | null;
-  /** Its tasks by status, as last counted (`queue-counts.ts`); none for a workflow with no item. */
+  /** Its tasks by status, as last counted (`queue-counts.ts`); none for a workflow with no item whose tasks are not its runs (`steps.ts` `tasksAreRuns`). */
   readonly queue: Readonly<Record<TaskStatus, number>> | null;
   /**
    * How many of its queued tasks are marked as needing an agent, as last counted (`queue-counts.ts`, `QUEUED_NEEDING_AN_AGENT`);
@@ -240,6 +240,12 @@ export interface WorkflowFigures {
    * Pick passes over them now because no agent can be had, with why in words; none while one can.
    */
   readonly needingAnAgent: { readonly reasons: ReadonlyArray<BlockedReason>; readonly passedOverBecause: string | null };
+  /**
+   * FOR A WORKFLOW A RUN OF ANOTHER STARTS AS A STEP (`defineSubWorkflow`), THE TASKS OF EACH SUCH WORKFLOW PASSING THROUGH
+   * IT: that workflow's calls of the step in the window, from its own step records, each on its item (`StepCost`); none where
+   * the step was not called. Its tasks are those, counted once, under their own workflow. Empty for any other workflow.
+   */
+  readonly passingThrough: ReadonlyArray<{ readonly workflow: string; readonly step: string; readonly cost: StepCost | null }>;
 }
 
 const NO_COST: StepCost = { calls: 0, failed: 0, open: 0, seconds: 0, inputTokens: 0, outputTokens: 0, cpuSeconds: 0, compiles: 0, items: 0 };
@@ -355,7 +361,8 @@ export const buildWorkflowsView = (input: {
     usesAgents: d.steps().some(stepUsesAnAgent),
     // A workflow used as a step has no limit of its own to show: its starts are its parent's steps (`defineSubWorkflow`).
     limits: usedAsAStep.has(d.name) || isMadeOfWorkflows(d) ? null : input.limitsOf(d.name),
-    queue: d.item === null ? null : queues.get(d.name) ?? noTasks(),
+    // A workflow with no item has tasks where they are its runs (`steps.ts` `tasksAreRuns`): counted from its first run on.
+    queue: d.item === null && !tasksAreRuns(d, input.declared) ? null : queues.get(d.name) ?? noTasks(),
     queuedNeedingAnAgent: d.item === null || !d.steps().some(stepUsesAnAgent) ? null : needingAnAgent.get(d.name) ?? 0,
     startsOn: usedAsAStep.has(d.name) ? { kind: 'a step', of: input.declared.filter((p) => p.steps().some((s) => s.workflow === d.name)).map((p) => p.name) }
       : isMadeOfWorkflows(d) ? { kind: 'its steps' }
@@ -386,6 +393,8 @@ export const buildWorkflowFigures = (input: {
   readonly reasons: Effect.Effect<Pick<WorkflowFigures, 'blocked' | 'needingAnAgent'>, StorageError>;
   /** The line a definition's text is on now. */
   readonly locate: (source: SourceRef) => number | null;
+  /** The workflows whose runs start it as a step, and that step's name in each (`WorkflowFigures.passingThrough`). */
+  readonly asAStepOf?: ReadonlyArray<{ readonly workflow: string; readonly step: string }>;
 }): Effect.Effect<WorkflowFigures, StorageError> => Effect.gen(function* () {
   const d = input.declaration;
   const since = input.now - input.hours * 3600;
@@ -421,6 +430,7 @@ export const buildWorkflowFigures = (input: {
     funnel,
     runCosts: runCostsOf(runCosts),
     ...(yield* input.reasons),
+    passingThrough: yield* Effect.forEach(input.asAStepOf ?? [], (p) => Effect.map(input.records.stepRunsSince(since, p.workflow), (rows) => ({ ...p, cost: costOf(rows.filter((r) => r.step === p.step)) }))),
     yields: {
       now: yieldOf({ runs: funnel.runs, finished: finished(finishedNow), tokens: costNow.inputTokens + costNow.outputTokens, compiles: costNow.compiles }),
       before: yieldOf({
