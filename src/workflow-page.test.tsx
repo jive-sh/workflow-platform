@@ -109,3 +109,24 @@ test('3. a workflow run as a step of another shows that workflow\'s calls of it 
   const bar = '1 in progress, 1 failed, 3 done, 5 calls, 24 h';
   expect({ onParent: callsBars(onParent), onItsOwn: callsBars(onItsOwn) }).toEqual({ onParent: [bar], onItsOwn: [bar] });
 });
+
+/** Where a page says it is: its path's links and its last part, its title, and the other top-level workflows it names. */
+const whereItIs = async (at: ReadonlyArray<string>, workflow: string) => {
+  const { data, figuresOf } = await read();
+  const html = renderToStaticMarkup(<WorkflowPage data={data} figures={{ data: await figuresOf(workflow), error: null }} path={at} hrefOf={(p) => `/${p.join('/')}`} now={now} />);
+  const nav = /<nav class="wp-crumbs"[^>]*>(.*?)<\/nav>/.exec(html)?.[1] ?? '';
+  return {
+    links: [...nav.matchAll(/<a href="([^"]*)">([^<]*)<\/a>/g)].map((m) => `${m[2]} ${m[1]}`),
+    here: /<span class="wp-crumb-here"[^>]*>([^<]*)<\/span>/.exec(nav)?.[1] ?? null,
+    title: /<h2 class="wp-title">Workflow: <!-- -->([^<]*)/.exec(html)?.[1] ?? /<h2 class="wp-title">Workflow: ([^<]*)/.exec(html)?.[1] ?? null,
+    others: /<p class="wp-line wp-others">Other top-level workflows: (.*?)<\/p>/.exec(html)?.[1]?.replace(/<[^>]*>/g, '') ?? null,
+  };
+};
+
+test('4. every page says its path from the top, every part a link but its own, then its title, and names no other workflow but other top-level ones', async () => {
+  expect(await whereItIs([], 'Page project')).toEqual({ links: [], here: 'Page project', title: 'Page project', others: 'Page review' });
+  expect(await whereItIs(['Page part'], 'Page part')).toEqual({ links: ['Page project /'], here: 'Page part', title: 'Page part', others: null });
+  expect(await whereItIs(['Page part', 'Page writing'], 'Page writing')).toEqual({ links: ['Page project /', 'Page part /Page part'], here: 'Page writing', title: 'Page writing', others: null });
+  // Another top-level workflow's page names the project's top among the others, never itself.
+  expect(await whereItIs(['Page review'], 'Page review')).toEqual({ links: [], here: 'Page review', title: 'Page review', others: 'Page project' });
+});

@@ -53,11 +53,15 @@
 .wp-sum-total td { font-weight: 600; padding-top: 1px; }
 
 /* The drill-down: the breadcrumb of the workflows opened, then one workflow's own steps, each a row with its kind in words. */
-.wp-crumbs { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; margin: 12px 0 6px; font-size: 13px; }
+.wp-crumbs { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; margin: 12px 0 2px; font-size: 13px; }
+/* The path reads as navigation, labelled as the path, in the body's size: the title below names the page. */
+.wp-crumbs-label { color: var(--wp-dim); }
 .wp-crumbs a { color: var(--wp-fg); text-decoration: underline; padding: 6px 0; }
 .wp-crumb-sep { color: var(--wp-dim); }
-.wp-crumb-here { font-weight: 600; font-size: 17px; }
+.wp-crumb-here { color: var(--wp-fg); }
+.wp-title { font-size: 18px; font-weight: 600; margin: 4px 0 8px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
 .wp-drill-source { font-size: 11px; font-weight: normal; }
+.wp-others { font-size: 12.5px; }
 .wp-drill-status { margin: 6px 0 10px; font-size: 12px; }
 /* The kind is words in a plain outline: nothing about it is told by colour. */
 .wp-kind { border: 1px solid var(--wp-node-line); border-radius: 3px; padding: 0 5px; font-size: 11px; white-space: nowrap; }

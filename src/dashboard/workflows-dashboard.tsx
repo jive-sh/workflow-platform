@@ -20,7 +20,7 @@ import { compact, duration, localTime, whenAgo } from '../views/format';
 import { drillLevel, kindWords, type DrillLevel } from './drilldown';
 import { QueueBar } from './queue-bar';
 import { QueueChart } from './queue-chart';
-import { Breadcrumb } from './workflow-drilldown';
+import { Breadcrumb, WorkflowTitle } from './workflow-drilldown';
 import { WorkflowDag, type StepBox } from './workflow-dag';
 import { AgentUsageLine } from './agent-usage-line';
 import type { AgentUsage } from './agent-usage';
@@ -344,7 +344,7 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
   // The figures of the workflow opened before this one are never shown under this one's name.
   const withFigures = (show: (f: WorkflowFigures) => ReactNode): ReactNode => (figures !== null ? show(figures)
     : <p className={read.error === null ? 'wp-line wp-mut' : 'wp-line wp-bad'}>{read.error === null ? 'Reading its figures…' : `Its figures could not be read: ${read.error}`}</p>);
-  const outer = [data.view.top.name, ...data.view.outermost];
+  const others = [data.view.top.name, ...data.view.outermost].filter((name) => name !== level.name);
   const box = (f: WorkflowFigures) => (name: string): StepBox => {
     const step = level.steps.find((s) => s.name === name);
     const sub = step?.workflow === null || step?.workflow === undefined ? undefined : workflowOf(step.workflow);
@@ -359,11 +359,14 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
   };
   return (
     <section className="wp-drill">
-      {/* The breadcrumb is the title: its last part names the workflow opened. */}
-      <Breadcrumb crumbs={level.crumbs} hrefOf={hrefOf} after={w === null || sourceHref === undefined ? null : <a className="wp-mut wp-drill-source" href={sourceHref(w.source)}>source</a>} />
+      {/* Where it is, then what it is: the path from the top-level workflow, and the workflow this page shows. */}
+      <Breadcrumb crumbs={level.crumbs} hrefOf={hrefOf} />
+      <WorkflowTitle name={level.name} after={w === null || sourceHref === undefined ? null : <a className="wp-mut wp-drill-source" href={sourceHref(w.source)}>source</a>} />
       {level.notFound === null ? null : <p className="wp-line wp-bad">{level.name} has no sub-workflow step named {level.notFound}.</p>}
-      {/* The workflows no workflow has as a step, each a top of its own: the same line on every page. */}
-      <p className="wp-line">Outer workflows: {outer.map((name, i) => <Fragment key={name}>{i === 0 ? '' : ', '}<a href={hrefOf(i === 0 ? [] : [name])}>{name}</a></Fragment>)}</p>
+      {/* On a top-level workflow's page, the other top-level workflows: each a top of its own, never this one. */}
+      {level.crumbs.length !== 1 || others.length === 0 ? null : (
+        <p className="wp-line wp-others">Other top-level workflows: {others.map((name, i) => <Fragment key={name}>{i === 0 ? '' : ', '}<a href={hrefOf(name === data.view.top.name ? [] : [name])}>{name}</a></Fragment>)}</p>
+      )}
       <p className="wp-line">{level.description}</p>
       {w === null ? null : <p className="wp-line wp-mut">{startsLine(w)}</p>}
       <Section name="Tasks">
