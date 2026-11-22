@@ -11,8 +11,8 @@ items. The platform does the rest the same way for every workflow:
   follow it. Nothing else defines a step.
 - **Workflows all the way down.** A workflow is a step of another through `defineSubWorkflow`: the step starts it as a run
   of its own and waits for it, the engine suspending the run above until it ends. One record in the workflow above names
-  that run, its steps work on the item the run above works on, and its agent steps count against the agents' limit of the
-  workflow at the top. The top of a project is one workflow, which a page enters at and drills down from.
+  that run, its steps work on the item the run above works on, and its run's agent claim counts against the agents' limit
+  of the workflow at the top. The top of a project is one workflow, which a page enters at and drills down from.
 - **Every step is measured, never self-reported.** Time, tokens, CPU (its own and its child processes'), peak memory,
   files written and compiles go on one record per step run, per item.
 - **Every item is a task**, with an append-only log of notes and one of four statuses read from them: queued, in
@@ -27,31 +27,40 @@ items. The platform does the rest the same way for every workflow:
 - **A run limit on every workflow, and an agents' limit where it has agent steps.** Every start of every workflow, however it
   starts (a timer, its inputs changing, its queue, a request), passes its run limit (`steps.ts` `gatedExecute`): a new run
   starts only while fewer are going, 0 starts none, and none set is no limit, or for a workflow with an agent step and a list
-  of work its agents' limit. That kind of workflow also keeps its run limit's number of runs going, and at most its agents'
-  limit of them are in an agent step at once: a run at an agent step whose agents are all in use waits there, its task kept and its
-  record saying so, until one frees. At 0 agents nothing gets past a first agent step: a run with a task ends there, its task marked as needing an agent (below). Setting either limit
+  of work its agents' limit. That kind of workflow also keeps its run limit's number of runs going, and the runs under it
+  hold at most its agents' limit of agents at once (below). Setting either limit
   (`runPlanChanged`) has the run planner plan again at once. The run limit is the one way to stop a workflow: at 0 no run
   of it starts, and a run already going ends before it takes on more work (`steps.ts` `standDownIfSurplus`). In a workflow
   its budget keeps going that is before an agent step: the run still picks and tests with no agent, and ends at a Pick
   that finds nothing. In any other it is before a Pick, before an agent step, or at its first step when the engine
   resumes it after a restart. A step between those still runs, so what an agent step just made is checked and recorded.
   There is no pause beside it.
-- **A task that needs an agent no run can have gives its run slot up** (`steps.ts` `untilAgentSlot`). Where no agent
-  can be had (its workflow's agents' limit is 0, or the spending limit holds), a run with a task ends at its agent step
-  instead of waiting there: its task goes to the back of its queue, marked "needs an agent" with why in words, and its
-  slot goes to work that needs none. Its Pick passes over marked tasks while no agent can be had, and takes them in queue
-  order once one can. Something new from outside the workflow clears the mark (a return to its queue, a move to the
-  front, any note by a person or another workflow), and so do an agent step that ran on the task and its final check
-  passing. A run with no task, or one waiting for an agent another run holds, still waits. The status table's queued row
-  says how many need agent, "804 queued (12 need agent)", and an open workflow lists them by reason.
+- **A run claims its agents at its first agent step and holds them to its end** (`steps.ts` `claimAgentsOrEnd`; Alex, 2026-11-22: "a subworkflow write C
+  claims one on decompiles agents so while that task's own workflow is doing all these different things ... decompile is
+  down one agent"). A workflow with an agent step of its own claims 1 agent, or the number it declares (`agentsClaimed`),
+  at a run's first agent step, against the agents' limit of the workflow at the top of the run: Write C's against
+  Decompile's. Its steps before that (a Pick, a Test with no agent) run with none, so a run at 0 agents still does what
+  needs no agent and reaches its agent step with its task named. From then it holds the claim through every step, agent and deterministic, and through a handover or a restart, until the run ends, and its
+  agent steps never wait for or take an agent of their own. A run under a run that holds a claim takes none. Each claim is
+  a row of `agent_claims` (`storage/agent-claims.ts`: its start, end and outcome), and counts only while the run at its top
+  is unfinished in the engine, so a claim whose end was never written cannot hold an agent once that run is gone.
+- **A run that can have no agent never waits: it gives its task back and ends.** Where no claim is free (every agent the
+  limit allows is claimed, the limit is 0, or the spending limit holds), the run marks its task "needs an agent" with why
+  in words, which puts it at the back of its queue, and ends, giving its run slot to the next task. A run already holding a
+  claim does the same before its next agent call once the limit is set to 0 or the spending limit holds; a limit lowered
+  to above 0 ends no run. Its Pick passes over marked tasks while no agent is free, and takes them in queue order once a
+  claim ends, which wakes it. Something new from outside the workflow clears the mark (a return to its queue, a move to
+  the front, any note by a person or another workflow), and so do a run on the task taking an agent and its final check
+  passing. A run with no task ends the same way, unmarked, and its trigger tries again. The status table's queued row says
+  how many need agent, "804 queued (12 need agent)", and an open workflow lists them by reason.
 - **One spending limit for the whole account: "agents stop at X% of the week"** (`spending-limit.ts`, 95 when none is
-  set). While the newest good reading of the week is at or past X, every agent step of every workflow waits before its
-  agent call, as at an agents' limit of 0, its record saying "waits: the week's use is N%, at or past the spending limit of
-  X%", and goes on by itself once a reading is below X. It judges the account's week, not the step records' tokens,
+  set). While the newest good reading of the week is at or past X, no run of any workflow is given an agent claim, and a
+  run holding one ends before its next agent call, as at an agents' limit of 0, its task marked "needs an agent: the week's
+  use is N%, at or past the spending limit of X%"; runs claim again once a reading is below X. It judges the account's week, not the step records' tokens,
   because the week also counts what no workflow runs (agent threads run by hand). The project gives the reading
   (`WorkflowProject.weekUsage`) and tells the platform of each one it takes (`platform.spending.readingTaken`); a project
   that gives none has no spending limit. A failed or old reading never lifts it: the limit keeps the newest good reading's
-  verdict, however old, and the page says the reading is stale and why. An unreadable one holds every agent step.
+  verdict, however old, and the page says the reading is stale and why. An unreadable one holds the same way.
 - **Each queue's counts, kept current.** When a queue may have changed (a wake of its Picks, or a Pick claiming an item),
   the process that runs the workflows counts it within 5 seconds and stores each status's count where it moved
   (`queue-counts.ts`, `queue_counts`). A page reads the newest rows and their history and never counts.
@@ -150,9 +159,10 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `storage/step-records.ts` | The step records' interface: one record per step run, and every read of them | n/a | `StepRecords`, its row types, `noSpend`, `StepScope` |
 | `storage/task-store.ts` | The task store's interface: tasks, their append-only notes, their listing | n/a | `TaskStore`, `TaskNote`, `TaskRef`, `Listed` |
 | `storage/engine-records.ts` | Which runs the engine has not finished, from its `cluster_*` tables | the engine's file | `EngineRecords`, `sqliteEngineRecords`, `ensureEngineIndexes` |
-| `storage/budgets.ts` | Each workflow's two limits: runs going and agents in an agent step; and the one spending limit | the file with `workflow_budgets` and `spending_limit` | `LimitStore`, `runLimit`, the limit SQL |
+| `storage/budgets.ts` | Each workflow's two limits: runs going and agents its runs may hold; and the one spending limit | the file with `workflow_budgets` and `spending_limit` | `LimitStore`, `runLimit`, the limit SQL |
 | `spending-limit.ts` | The spending limit: the rule, its verdict for a page, its wake on a reading, the one way to set it | limits, the project's `WeekUsage`, wakes | `makeSpendingLimit` (also `platform.spending`), `judgeSpending`, `spendingWait` |
 | `storage/input-records.ts` | What each run ran on and how it ended; the check of re-runs on unchanged inputs | runs a trigger started | `InputRecords`, `rerunsOnUnchangedInputs` |
+| `storage/agent-claims.ts` | Each run's claim on its top workflow's agents: taken at its first agent step, ended as it ends, with its outcome | `agent_claims` in the platform's database | `AgentClaims`, `claimsCounting` |
 | `reasons.ts` | Why a step ended as it did, in a line, read from its result | a step's result | `standardReason`, `oneLine` |
 | `storage/sqlite-store.ts` | Step records, tasks and input runs in the project's database | its file, the project's processes, the file they moved from | `sqliteStore`, `applyStepRecordsSchema` |
 | `storage/move-store.ts` | The live move of the step records and tasks, and of the engine's records, from files of their own into the project's database | both files | `moveRecordsInto`, `catchUpMove`, `engineFileFree`, `moveEngineInto`, `movedInto` |
@@ -162,9 +172,10 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `step-usage.ts` | Which step a piece of code works for, so its processes' usage reaches it | the step-record variable | `CurrentStepUsage` |
 | `step-files.ts` | What an agent step changed in the tree, and taking it back | the project's tree | `StepFiles`, `filesChanged` |
 | `tasks.ts` | The task rules (the four statuses, first-in-first-out order and the reorder call, the blocking a Pick runs) and the task writes | task store, engine records, step records, wakes, texts | `Tasks`, `queueOrder`, `standardBlock`, `PendingWork` |
-| `settings.ts` | What a workflow tree inherits, set at its top and overridable on any workflow or step below: how long its runs' records are kept (7 days where nothing sets it) and its agent steps' model | declarations | `stepSetting`, `workflowSetting`, `InheritedSettings` |
+| `settings.ts` | What every workflow and step inherits, set once on the app (`WorkflowProject.settings`) and overridable on any workflow or step below: how long its runs' records are kept (7 days where nothing sets it) and its agent steps' model | declarations, the app's settings | `stepSetting`, `workflowSetting`, `appSetting`, `InheritedSettings` (also `platform.settings`) |
 | `steps.ts` | `defineWorkflow`, `defineStep`, `defineItemTest`: running and recording every step; an agent step's `AgentStep.model` | every store above | `Steps` |
-| `retention.ts` | Deletes each finished run's records, and each task that was a run, once past what its steps keep; a project runs `prune` as a step | declarations, step records, task store, engine records | `makeRetention` |
+| `retention.ts` | Deletes each finished run's records, and each task that was a run, once past what its steps keep; the platform's Retention runs it | declarations, the app's settings, step records, task store, engine records | `makeRetention` |
+| `system-workflows.ts` | The platform's own workflows, which every app has and none defines (Retention, hourly): defined before the app's, refused to the app to define or hold as a step, their schedules the app's | the definer, retention, the app's schedules | `makeSystemWorkflows` (also `platform.system`), `SYSTEM_WORKFLOW_SCHEDULES` |
 | `keep-running.ts` | The trigger's plan: how many runs of each budgeted workflow to start | declarations, budgets, runs going | `planRunStarts`, `oneTurnAtATime` |
 | `budget-states.ts` | Each budget against the runs it has, for a page | budgets, runs | `workflowBudgetStates` |
 | `failure.ts` | A failure as one line of text | any failure | `describeFailure`, `startAndEnd` |
@@ -194,9 +205,67 @@ SQL client it runs the engine on), and on a dashboard file importing anything bu
   (`relayTo`, then `wake` there).
 - A task's inputs changed by anything but a note, a listing or one of its workflow's runs ending (another workflow's write,
   say) wake no waiting Pick: the next of those events reads them.
-- A run waiting at an agent step for an agent another run holds keeps its task for as long as it waits; a lease the project keeps on the item itself can
-  run out meanwhile.
-- The scheduler's job ledger (which job turn is due) is still the first project's own.
+- A claim lasts one run: Write C's rounds are each a run of it, so between two rounds, while Decompile's Byte check runs,
+  the agent is free and another run can claim it first; the round after then gives its task back, as no try.
+- `agent_claims` is not in retention or the records export yet: its rows stay in the working database.
+- The scheduler's job ledger (which job turn is due) is still the first project's own, so an app starts the platform's own
+  workflows on their schedules itself (below).
+
+## Agents claimed by a run, held to its end (2026-11-22)
+
+A run of a workflow with an agent step claims its agents at its first agent step and holds them to its end, and a run that
+can claim none gives its task back and ends: nothing waits for an agent any more (above). What a consumer changes:
+
+- **`WorkflowStorage` has `claims`** (`storage/agent-claims.ts`): `sqliteStorage` gives it, in the `agent_claims` table the
+  store makes. `StepRecords` no longer has `runsInAgentStep` or `agentTakenUnder`.
+- **`runsNow` takes `claims`**, the claims that count now (`platform.steps.agentClaimsNow()`). Its `RunDoing` kinds are
+  `holding an agent`, `in a step`, `waiting at a step`, `between steps` and `not started`: `with an agent`, `waiting for an
+  agent` and `held by the spending limit` are gone, and so is `StepRunsNow.heldBySpendingLimit`. `onAgents` is the agents
+  its runs hold.
+- **The spending limit** gives `holdsAgents()` as why in words, or none; `SpendingHold`, `spendingWait`,
+  `isSpendingLimitWait`, `heldSteps` and `heldStepsWords` are gone, and `SpendingLimitControl` takes no `held`.
+- **An agent step under a sub-workflow** is how a workflow does its work with no agent while none is free: Decompile has
+  none of its own, and its Write C and Judge claim about another file runs claim one each.
+- **A mark clears** on the new note kind `a run took an agent for it` (`AGENT_TAKEN`); `an agent step ran` is read on
+  older notes. `defineWorkflow` takes `agentsClaimed` for a run that claims more than 1.
+
+## The platform's own workflows, and the app's settings (2026-11-22)
+
+Alex, 2026-11-22: "retention is supposed to be configurable at the platform layer and something configurable for all
+tasks. not a bespoke workflow that every implementation must define. perhaps there can be some notion of system workflows
+at the top level which can be configured but not amended without changing the platform itself".
+
+- **Every app has the platform's own workflows and defines none of them** (`system-workflows.ts`). `createWorkflowPlatform`
+  defines each before the app defines any of its own, so each is declared, measured, queued and shown like any workflow,
+  marked `system`. The first is **Retention**: one step, Prune, that runs `retention.prune` every hour and whose record
+  says what it deleted ("deleted 1,204 step records, 0 per-item parts of them, and 31 tasks that were runs with 62 notes").
+- **The app configures them, never amends them.** It sets each one's schedule (`WorkflowProject.systemSchedules`), its run
+  limit (the limits table and the page's − / +, as for any workflow) and the settings it inherits. A workflow of the app
+  named like one, or holding one as a step (`defineWorkflowStep`, `defineSubWorkflow`), fails the app's start; the definer
+  the app gets (`platform.steps`) has no way to define one. Changing their steps is changing the platform.
+- **The app's settings are the top level** (`WorkflowProject.settings`): `retentionDays`, `keepAtLeastRuns` and `model`, given
+  once, over the platform's defaults (7 days, 10,000 runs, no model), for every workflow and step, the platform's own
+  included. A workflow or step below still sets its own. A page says where each is set: "keeps 7 days, at least 10,000
+  runs (set on the app)".
+- **Retention keeps each step's newest runs however old** (Alex, 2026-11-22: "a project might complete or stall but we
+  shouldn't lose run data in that case", "10k runs"): a step's records of a run go only once the run ended more than
+  `retentionDays` ago and it is none of that step's newest `keepAtLeastRuns` runs; a workflow whose tasks are its runs
+  keeps its newest that many tasks the same way. There is no most it keeps.
+- **The retention settings are set while the app runs** (Alex: "like it needs to be configurable"): on the app, a workflow
+  or a step, from the page's − / + (`SetSetting`), stored with when (`workflow_settings`, `storage/budgets.ts`), a value
+  stored at a level winning over the code's value there, "default" putting it back. The model is set in code alone. The
+  project makes the table and serves the route, as for `workflow_budgets`; `platform.settings.changeRefusal` checks a change.
+- **What an app wires once**, for every system workflow there is or will be: its engine runs `platform.system.layer` beside
+  its own workflows' layers, and its scheduler starts each of `platform.system.workflows` every `everySeconds`, first
+  `firstAfterSeconds` after its start, with `run(turn)` (it waits for the run) or `start(turn)`.
+- **The page** shows them on each top-level page under "Platform workflows", after the workflow's own sections (every
+  workflow's page keeps the same sections), each said in words to be part of the platform, with its runs and its limits; a
+  system workflow's own page says the same under its title.
+- **Every workflow's page has a Runs section and a Limits section** (`dashboard/limits-and-runs.tsx`; Alex: "i really want
+  to see all this on separate lines. the set limits controls and the current runs status"): Runs, a line for each state its
+  runs are in and their total, laid out as its tasks are; Limits, a line each for its run limit, its agents' limit, the
+  days it keeps and the runs it keeps at least, each with its − / + and where its value is set. Each step's box has its own
+  retention lines, and the page's header the app's.
 
 ## The dashboard
 
@@ -231,8 +300,7 @@ limit with − and + (`setCpuLimit`, `cpu.threads`), the stop of everything and 
 
 On every level it draws the spending limit where the project reads its week (`view.spending`,
 `src/dashboard/spending-limit-control.tsx`): what it is set to with − and + (`setSpendingLimit`), the week's reading
-against it and whether it holds every agent step, why the reading is stale where it is, and which agent steps wait on it,
-each in words.
+against it and whether it withholds every agent, and why the reading is stale where it is, each in words.
 
 ```tsx
 import { usePolledJson, WorkflowsDashboard, type WorkflowsPageData } from '@jive-sh/workflow-platform/dashboard';

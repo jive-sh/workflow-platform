@@ -10,9 +10,13 @@
  *      task another task's note names.
  *   5. A note is still never deleted alone, and a task's delete takes its notes with SQLite's foreign keys on too.
  *   6. Records of a workflow no longer declared go after the platform's 7 days.
+ *   7. Where no workflow sets it, the app's retention holds, for a workflow no longer declared too.
+ *   8. Each step keeps its newest 10,000 runs however old: a stalled step whose runs are all old keeps its newest 10,000, and
+ *      a busy step past 10,000 runs still loses its old ones. A workflow whose tasks are its runs keeps its newest the same way.
+ *   9. A value set while the app runs wins over the code's: stored at a step, it is what that step keeps.
  */
 import { Database } from 'bun:sqlite';
-import { afterAll, beforeEach, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import { Effect } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -46,7 +50,9 @@ const declared: ReadonlyArray<RetentionDeclared> = [
 ];
 let unfinished: ReadonlyArray<string> = [];
 const queuesChanged: string[] = [];
+// Sections 1 to 7 test the days alone: no run is kept for being one of its step's newest.
 const retention = makeRetention({
+  app: { keepAtLeastRuns: 0 }, stored: () => Effect.succeed([]),
   declared: () => declared, records: store.stepRecords, tasks: store.tasks,
   engine: { unfinishedRuns: () => Effect.succeed(unfinished.map((r) => ({ workflow: 'Work', run: r }))) },
   queueChanged: (w) => { queuesChanged.push(w); },
@@ -153,4 +159,97 @@ test('6. a workflow no longer declared keeps its records the platform\'s 7 days'
   await record({ workflow: 'Retired', run: 'y', step: 'Old', daysAgo: 6 });
   await run(retention.prune(NOW));
   expect(recordsLeft()).toEqual(['y Old']);
+});
+
+test('7. where no workflow sets it, the app\'s retention holds, for a workflow no longer declared too', async () => {
+  // Nothing at the top: the app's 3 days are what Work's Pick and a retired workflow keep; Check still keeps its own 30.
+  const untopped = declared.map((d) => (d.name === 'Top' ? workflow('Top', { steps: d.steps() }) : d));
+  const appKeeps3 = makeRetention({
+    app: { retentionDays: 3, keepAtLeastRuns: 0 }, stored: () => Effect.succeed([]), declared: () => untopped, records: store.stepRecords, tasks: store.tasks,
+    engine: { unfinishedRuns: () => Effect.succeed([]) }, queueChanged: () => undefined,
+  });
+  await record({ workflow: 'Work', run: 'four', step: 'Pick', daysAgo: 4 });
+  await record({ workflow: 'Work', run: 'two', step: 'Pick', daysAgo: 2 });
+  await record({ workflow: 'Work', run: 'checked', step: 'Check', daysAgo: 4 });
+  await record({ workflow: 'Retired', run: 'gone', step: 'Old', daysAgo: 4 });
+  await run(appKeeps3.prune(NOW));
+  expect(recordsLeft()).toEqual(['two Pick', 'checked Check']);
+});
+
+/** `runs` ended runs of one step, `daysAgo` before now, each newer than the one before, written at once. */
+const manyRuns = async (r: { readonly workflow: string; readonly step: string; readonly prefix: string; readonly runs: number; readonly daysAgo: number }) => {
+  // The store makes its tables at its first write; this one closes no record.
+  await run(store.stepRecords.closeStepRunsLeftOpen(0));
+  const d = db();
+  try {
+    const insert = d.query('INSERT INTO step_runs (workflow, run, step, agent, started, ended, beat, outcome) VALUES (?, ?, ?, 0, ?, ?, ?, ?)');
+    d.transaction(() => {
+      for (let i = 0; i < r.runs; i += 1) {
+        const ended = NOW - r.daysAgo * DAY + i;
+        insert.run(r.workflow, `${r.prefix}${i}`, r.step, ended - 60, ended, ended, 'success');
+      }
+    })();
+  } finally {
+    d.close();
+  }
+};
+const countLeft = (sql: string, ...params: ReadonlyArray<string>): number => {
+  const d = db();
+  try {
+    return (d.query(sql).get(...params) as { n: number }).n;
+  } finally {
+    d.close();
+  }
+};
+
+describe('8. each step keeps its newest 10,000 runs however old', () => {
+  // The platform's defaults: 7 days, and each step's newest 10,000 runs.
+  const retention = makeRetention({ app: {}, stored: () => Effect.succeed([]), declared: () => declared, records: store.stepRecords, tasks: store.tasks, engine: { unfinishedRuns: () => Effect.succeed([]) }, queueChanged: () => undefined });
+  test('a stalled step whose runs are all old keeps its newest 10,000', async () => {
+    await manyRuns({ workflow: 'Work', step: 'Pick', prefix: 'stalled-', runs: 10_005, daysAgo: 30 });
+    const pass = await run(retention.prune(NOW));
+    expect(pass.records).toBe(5);
+    expect(countLeft("SELECT COUNT(*) AS n FROM step_runs WHERE run IN ('stalled-0', 'stalled-4')")).toBe(0);
+    expect(countLeft("SELECT COUNT(*) AS n FROM step_runs WHERE run IN ('stalled-5', 'stalled-10004')")).toBe(2);
+  });
+  test('a busy step past 10,000 runs still loses its old ones', async () => {
+    await manyRuns({ workflow: 'Work', step: 'Pick', prefix: 'old-', runs: 20, daysAgo: 9 });
+    await manyRuns({ workflow: 'Work', step: 'Pick', prefix: 'recent-', runs: 10_000, daysAgo: 1 });
+    const pass = await run(retention.prune(NOW));
+    expect({ records: pass.records, old: countLeft("SELECT COUNT(*) AS n FROM step_runs WHERE run LIKE 'old-%'"), recent: countLeft("SELECT COUNT(*) AS n FROM step_runs WHERE run LIKE 'recent-%'") })
+      .toEqual({ records: 20, old: 0, recent: 10_000 });
+  });
+  test('the floor is per step: a step with few runs keeps them all, while its busy sibling loses its old ones', async () => {
+    await manyRuns({ workflow: 'Work', step: 'Pick', prefix: 'pick-', runs: 10_003, daysAgo: 20 });
+    await record({ workflow: 'Work', run: 'checked', step: 'Check', daysAgo: 40 });
+    await run(retention.prune(NOW));
+    expect({ pick: countLeft("SELECT COUNT(*) AS n FROM step_runs WHERE step = 'Pick'"), check: countLeft("SELECT COUNT(*) AS n FROM step_runs WHERE step = 'Check'") }).toEqual({ pick: 10_000, check: 1 });
+  });
+  test('a workflow whose tasks are its runs keeps its newest 10,000 tasks however old', async () => {
+    const by = { workflow: 'Chores', run: null, step: null };
+    await run(store.tasks.append(Array.from({ length: 10_002 }, (_, i) => ({ task: { workflow: 'Chores', item: `chore-${i}` }, by, kind: 'outcome' as const, why: 'succeeded', finished: true }))));
+    const d = db();
+    d.exec('DROP TRIGGER task_notes_append_only_update');
+    d.query("UPDATE tasks SET created_at = ? + CAST(substr(item, 7) AS INTEGER) WHERE workflow = 'Chores'").run(NOW - 30 * DAY);
+    d.query("UPDATE task_notes SET at = ? WHERE task IN (SELECT id FROM tasks WHERE workflow = 'Chores')").run(NOW - 30 * DAY);
+    d.close();
+    const pass = await run(retention.prune(NOW));
+    expect({ runTasks: pass.runTasks, left: countLeft("SELECT COUNT(*) AS n FROM tasks WHERE workflow = 'Chores'"), oldestGone: countLeft("SELECT COUNT(*) AS n FROM tasks WHERE item IN ('chore-0', 'chore-1')") })
+      .toEqual({ runTasks: 2, left: 10_000, oldestGone: 0 });
+  });
+});
+
+test('9. a value set while the app runs wins over the code\'s: stored at a step, it is what that step keeps', async () => {
+  // Check keeps 30 days in code; stored, 1 day and 0 runs at least.
+  const storedForCheck = makeRetention({
+    app: {}, declared: () => declared, records: store.stepRecords, tasks: store.tasks, engine: { unfinishedRuns: () => Effect.succeed([]) }, queueChanged: () => undefined,
+    stored: () => Effect.succeed([
+      { level: { kind: 'step', workflow: 'Work', step: 'Check' }, name: 'retentionDays', value: 1, changedAt: NOW },
+      { level: { kind: 'step', workflow: 'Work', step: 'Check' }, name: 'keepAtLeastRuns', value: 0, changedAt: NOW },
+    ]),
+  });
+  await record({ workflow: 'Work', run: 'checked two days ago', step: 'Check', daysAgo: 2 });
+  await record({ workflow: 'Work', run: 'picked two days ago', step: 'Pick', daysAgo: 2 });
+  await run(storedForCheck.prune(NOW));
+  expect(recordsLeft()).toEqual(['picked two days ago Pick']);
 });

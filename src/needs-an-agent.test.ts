@@ -3,10 +3,10 @@
  * it needs an agent it should probably go to the back of the queue and the task gets marked for needing an agent such that
  * the workflow dequeuing logic can skip over functions which need an agent when the agentic budget is zero."
  *
- *   1. A run at an agent step no agent can be had for (an agents' limit of 0, the spending limit) ends, its task at the
- *      back of its queue, marked with why.
+ *   1. A run whose sub-workflow with an agent step can claim no agent (an agents' limit of 0, the spending limit) ends, its
+ *      task at the back of its queue, marked with why.
  *   2. Its Pick passes over marked tasks while no agent can be had, and takes them in queue order once one can.
- *   3. The mark clears on something new from outside the workflow, and after an agent step ran on the task.
+ *   3. The mark clears on something new from outside the workflow, and once a run on the task took an agent.
  *   4. The task's summary, the open workflow's figures and its status table say so in words.
  */
 import { Database } from 'bun:sqlite';
@@ -42,25 +42,34 @@ const platform = createWorkflowPlatform<never>({
   },
   storage: sqliteStorage({ stepRecordsFile: () => path.join(scratch, 'records.db'), engineFile: () => path.join(scratch, 'engine.db'), budgetsFile: () => budgetsFile, processes }),
 });
-const { defineStep, defineWorkflow, queueNow } = platform.steps;
+const { defineStep, defineSubWorkflow, defineWorkflow, queueNow } = platform.steps;
 
 const NAME = 'Needs test';
 const BY_HAND = { workflow: null, run: null, step: null };
 const agentRan: string[] = [];
-const PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Its queue\'s head.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null, subject: (item) => item });
+// The workflow with the agent step, which each workflow below runs as a step on the item its Pick took, as Decompile runs
+// Write C: its run claims one agent of the workflow above at its agent step, and holds it to its end.
+const WRITER = 'Needs writer';
 const AGENT = defineStep({ name: 'Write', runs: 'agentic', model: 'test-model', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+const Writer = defineWorkflow({
+  item: null, at: import.meta.path, description: 'An agent writes.', steps: () => [AGENT],
+  graph: () => [{ from: RUN_STARTS, to: AGENT.name, when: 'each run' }, { from: AGENT.name, to: RUN_ENDS, when: 'always' }],
+})(WRITER, { payload: { parent: Schema.String, item: Schema.String }, idempotencyKey: ({ parent }) => parent, success: Schema.String, error: Schema.String });
+const writerLive = Writer.toLayer(({ item }) => AGENT.run(Effect.sync(() => { agentRan.push(item); return `${item}: an agent wrote it`; })));
+const PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Its queue\'s head.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null, subject: (item) => item });
+const WRITE = defineSubWorkflow({ workflow: Writer, at: import.meta.path, success: Schema.String });
 const Flow = defineWorkflow({
-  item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [PICK, AGENT],
+  item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [PICK, WRITE],
   items: () => Effect.succeed(['a', 'b', 'c', 'd']),
   outcomes: (written: string) => [{ outcome: written, finished: false }],
-  graph: () => [{ from: RUN_STARTS, to: PICK.name, when: 'each run' }, { from: PICK.name, to: AGENT.name, when: 'it found an item' }, { from: AGENT.name, to: RUN_ENDS, when: 'always' }],
+  graph: () => [{ from: RUN_STARTS, to: PICK.name, when: 'each run' }, { from: PICK.name, to: WRITE.name, when: 'it found an item' }, { from: WRITE.name, to: RUN_ENDS, when: 'always' }],
 })(NAME, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.String, error: Schema.String });
 const live = Flow.toLayer(({ run }, executionId) => Effect.gen(function* () {
   const item = yield* PICK.run(Effect.map(queueNow({ workflow: NAME, run: executionId }), (queue) => queue[0]?.ref.item ?? null));
   if (item === null) return 'nothing';
-  return yield* AGENT.run(Effect.sync(() => { agentRan.push(item); return `${item}: an agent wrote it`; }));
+  return yield* WRITE.run({ parent: executionId, item });
 }).pipe(Effect.ensuring(Effect.flatMap(Flow.executionId({ run }), (id) => Effect.sync(() => { engineDb.query('UPDATE cluster_messages SET processed = 1 WHERE entity_id = ?').run(id); })))));
-const runtime = ManagedRuntime.make(pipe(live as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, Layer.provideMerge(WorkflowEngine.layerMemory)));
+const runtime = ManagedRuntime.make(pipe(Layer.mergeAll(live as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, writerLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>), Layer.provideMerge(WorkflowEngine.layerMemory)));
 afterAll(() => runtime.dispose());
 
 let started = 0;
@@ -81,13 +90,13 @@ const headOfQueue = async () => (await Effect.runPromise(queueNow({ workflow: NA
 const openAgentRecords = () => {
   const db = new Database(path.join(scratch, 'records.db'), { readonly: true });
   try {
-    return (db.query('SELECT COUNT(*) AS n FROM step_runs WHERE workflow = ? AND step = ? AND ended IS NULL').get(NAME, AGENT.name) as { n: number }).n;
+    return (db.query('SELECT COUNT(*) AS n FROM step_runs WHERE workflow = ? AND step = ? AND ended IS NULL').get(WRITER, AGENT.name) as { n: number }).n;
   } finally {
     db.close();
   }
 };
 
-test('1. at an agents\' limit of 0, a run at its agent step ends, its slot given up, and its task goes to the back of the queue, marked with why', async () => {
+test('1. at an agents\' limit of 0, a run that reaches its sub-workflow with an agent step ends, its slot given up, and its task goes to the back of the queue, marked with why', async () => {
   budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run(NAME, 4, Date.now() / 1000);
   setAgents(0);
   await Effect.runPromise(platform.tasks.recordListing({ workflow: NAME, work: { lines: [{ label: 'to write', items: ['a', 'b', 'c'] }], waits: [] }, everyItem: true }));
@@ -123,8 +132,8 @@ test('2. while no agent can be had its Pick passes over marked tasks, and takes 
   expect(await headOfQueue()).toEqual(['a', 'b', 'd', 'c']);
 }, 20_000);
 
-test('3. an agent step that ran on a marked task clears its mark', async () => {
-  // With an agent to be had, the queue's head is a, marked: a run takes it, its agent runs, and its mark clears; then b.
+test('3. a run that took an agent for a marked task clears its mark', async () => {
+  // With an agent to be had, the queue's head is a, marked: a run takes it, claims the agent, and its mark clears; then b.
   const ended = await oneRun('r4');
   expect(Exit.isSuccess(ended)).toBe(true);
   expect(agentRan).toEqual(['a']);
@@ -164,22 +173,25 @@ test('4. the open workflow\'s figures count marked tasks by reason, and its stat
 test('5. a run whose item is not a task its Pick reads is not marked: in a test the run fails saying so, so the mark never lands where no Pick passes over it', async () => {
   const OFF = 'Off its list test';
   const offPick = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Names an item its list does not hold.', at: import.meta.path, success: Schema.String, picked: () => true, subject: (item) => item });
-  const offAgent = defineStep({ name: 'Write', runs: 'agentic', model: 'test-model', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+  const offWrite = defineSubWorkflow({ workflow: Writer, at: import.meta.path, success: Schema.String });
   const OffFlow = defineWorkflow({
-    item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [offPick, offAgent],
+    item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [offPick, offWrite],
     items: () => Effect.succeed(['listed']),
     outcomes: (written: string) => [{ outcome: written, finished: false }],
-    graph: () => [{ from: RUN_STARTS, to: offPick.name, when: 'each run' }, { from: offPick.name, to: offAgent.name, when: 'it found an item' }, { from: offAgent.name, to: RUN_ENDS, when: 'always' }],
+    graph: () => [{ from: RUN_STARTS, to: offPick.name, when: 'each run' }, { from: offPick.name, to: offWrite.name, when: 'it found an item' }, { from: offWrite.name, to: RUN_ENDS, when: 'always' }],
   })(OFF, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.String, error: Schema.String });
-  const offLive = OffFlow.toLayer(() => Effect.gen(function* () {
+  const offLive = OffFlow.toLayer((_, executionId) => Effect.gen(function* () {
     yield* offPick.run(Effect.succeed('not on its list'));
-    return yield* offAgent.run(Effect.succeed('written'));
+    return yield* offWrite.run({ parent: executionId, item: 'not on its list' });
   }));
-  const offRuntime = ManagedRuntime.make(pipe(offLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, Layer.provideMerge(WorkflowEngine.layerMemory)));
+  const offRuntime = ManagedRuntime.make(pipe(Layer.mergeAll(offLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, writerLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>), Layer.provideMerge(WorkflowEngine.layerMemory)));
   try {
     budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run(OFF, 1, Date.now() / 1000);
     budgetsDb.query(SET_WORKFLOW_BUDGET_SQL).run(OFF, 0, Date.now() / 1000);
     await Effect.runPromise(platform.tasks.recordListing({ workflow: OFF, work: { lines: [{ label: 'to write', items: ['listed'] }], waits: [] }, everyItem: true }));
+    // Its run among the engine's unfinished ones, as the engine records it: its sub-workflow stands down with it otherwise.
+    started += 1;
+    engineDb.query("INSERT INTO cluster_messages VALUES (?, ?, ?, 'run', 0)").run(started, `Workflow/${OFF}`, await Effect.runPromise(OffFlow.executionId({ run: 'off1' })));
     const ended = await offRuntime.runPromiseExit(OffFlow.execute({ run: 'off1' }));
     expect(Exit.isFailure(ended) && String(Cause.squash(ended.cause))).toContain('not on its list, which is not a task its Pick reads');
     const marked = (await Effect.runPromise(platform.tasks.taskNotes({ workflow: OFF, item: 'not on its list' }))).filter((n) => n.kind === 'needs an agent');
@@ -193,20 +205,20 @@ test('5. a run whose item is not a task its Pick reads is not marked: in a test 
 const ASIDE = 'Stands aside test';
 const asideInputs = new Map<string, string>();
 const asidePick = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Its queue\'s head.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null, subject: (item) => item });
-const asideAgent = defineStep({ name: 'Write', runs: 'agentic', model: 'test-model', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+const asideWrite = defineSubWorkflow({ workflow: Writer, at: import.meta.path, success: Schema.String });
 const AsideFlow = defineWorkflow({
-  item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [asidePick, asideAgent],
+  item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [asidePick, asideWrite],
   items: () => Effect.succeed(['x', 'y']),
   taskInputs: () => Effect.sync(() => new Map([...asideInputs].map(([item, fingerprint]) => [item, { fingerprint }] as const))),
   outcomes: (written: string) => [{ outcome: written, finished: false }],
-  graph: () => [{ from: RUN_STARTS, to: asidePick.name, when: 'each run' }, { from: asidePick.name, to: asideAgent.name, when: 'it found an item' }, { from: asideAgent.name, to: RUN_ENDS, when: 'always' }],
+  graph: () => [{ from: RUN_STARTS, to: asidePick.name, when: 'each run' }, { from: asidePick.name, to: asideWrite.name, when: 'it found an item' }, { from: asideWrite.name, to: RUN_ENDS, when: 'always' }],
 })(ASIDE, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.String, error: Schema.String });
 const asideLive = AsideFlow.toLayer(({ run }, executionId) => Effect.gen(function* () {
   const item = yield* asidePick.run(Effect.map(queueNow({ workflow: ASIDE, run: executionId }), (queue) => queue[0]?.ref.item ?? null));
   if (item === null) return 'nothing';
-  return yield* asideAgent.run(Effect.succeed(`${item}: an agent wrote it`));
+  return yield* asideWrite.run({ parent: executionId, item });
 }).pipe(Effect.ensuring(Effect.flatMap(AsideFlow.executionId({ run }), (id) => Effect.sync(() => { engineDb.query('UPDATE cluster_messages SET processed = 1 WHERE entity_id = ?').run(id); })))));
-const asideRuntime = ManagedRuntime.make(pipe(asideLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, Layer.provideMerge(WorkflowEngine.layerMemory)));
+const asideRuntime = ManagedRuntime.make(pipe(Layer.mergeAll(asideLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, writerLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>), Layer.provideMerge(WorkflowEngine.layerMemory)));
 afterAll(() => asideRuntime.dispose());
 const asideRun = async (run: string) => {
   started += 1;
@@ -254,7 +266,7 @@ test('7. while no agent can be had, a task with nothing new since its last run i
   await Effect.runPromise(platform.tasks.moveToFront({ workflow: ASIDE, items: ['y'], by: BY_HAND, why: 'wanted first' }));
   asideInputs.set('x', 'x1').set('y', 'y1');
   expect(await asideQueue()).toEqual(['y']);
-  // Its run stops at the agent step: its outcome records y1, and its mark lands.
+  // Its run stops at its sub-workflow, which claims no agent: its outcome records y1, and its mark lands.
   const ended = await asideRun('s2');
   expect(Exit.isFailure(ended) && Cause.squash(ended.cause)).toBe(NEEDS_AN_AGENT_STOOD_DOWN);
   // Its mark cleared by hand, nothing new has reached it since that run: still passed over, and no run starts.

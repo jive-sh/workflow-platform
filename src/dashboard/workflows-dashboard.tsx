@@ -5,7 +5,7 @@
  * workflow and opens one sub-workflow step at a time, a breadcrumb saying where it is. Alex, 2026-11-21: "a workflow is a
  * workflow. stop building bespoke pages". So every workflow, at every depth, the top included, gets one page with the same
  * sections, in the same order, whatever kind of workflow it is (`WorkflowPage`): its tasks as an addition with its runs and
- * limits, its steps as a graph (`workflow-dag.tsx`), its tasks over time, why its tasks are blocked or wait for an agent,
+ * limits, its steps as a graph (`workflow-dag.tsx`), its tasks over time, why its tasks are blocked or need an agent,
  * what its runs gave and cost, and where its runs stopped. A section with nothing to show says so in a line.
  *
  * Above it, the same on every page: what the project gives of its machine and its agents' account (the CPU limit, the stop
@@ -28,8 +28,10 @@ import { AgentUsageLine } from './agent-usage-line';
 import type { AgentUsage } from './agent-usage';
 import { MachineControls } from './machine-controls';
 import { SpendingLimitControl } from './spending-limit-control';
-import { heldSteps } from './spending-words';
-import { modelWords, retentionWords } from './setting-words';
+import { modelWords } from './setting-words';
+import { LimitControl, LimitLines, RetentionLines, RunsLines, type LimitName, type SetLimit, type SetSetting } from './limits-and-runs';
+
+export type { LimitName, SetLimit, SetSetting };
 import { runsGoingWords } from './run-doing-words';
 
 /** What the page is given at each poll, all of it read at the request: every workflow, and where runs are now. */
@@ -49,11 +51,6 @@ export interface WorkflowsPageData {
 
 type WorkflowLimits = NonNullable<WorkflowView['limits']>;
 
-/** Which of a workflow's two limits a control sets. */
-export type LimitName = 'runs' | 'agents';
-
-/** Stores one of a workflow's limits: a whole number, or none for the run limit's default (its agents' limit). The project's own route. */
-export type SetLimit = (r: { readonly workflow: string; readonly limit: LimitName; readonly value: number | null }) => Promise<void>;
 /** What starts a workflow's runs, in words. */
 const startsLine = (w: WorkflowView): string =>
   w.startsOn.kind === 'a step' ? `Runs as a step of ${w.startsOn.of.join(', ')}.`
@@ -82,6 +79,8 @@ export interface WorkflowsDashboardProps {
   readonly header?: ReactNode;
   /** How the page sets a limit; with none the limits show without controls. */
   readonly setLimit?: SetLimit;
+  /** How the page sets a retention setting at a level; with none the settings show without controls. */
+  readonly setSetting?: SetSetting;
   /** Stores a new CPU limit; with none the limit shows without buttons (`machine-controls.tsx`). */
   readonly setCpuLimit?: (limit: number) => Promise<void>;
   /** Stops everything the project runs, and resumes it; with neither, no button shows. */
@@ -208,41 +207,6 @@ function FunnelTable({ funnel }: { readonly funnel: StepFunnel }) {
   );
 }
 
-/** What each limit sets, said on its control. */
-const LIMIT_WORDS: Readonly<Record<LimitName, { readonly unit: (n: number) => string; readonly says: string }>> = {
-  runs: { unit: (n) => `run${n === 1 ? '' : 's'}`, says: 'Run limit: how many runs of it may go at once, however they start; at 0 none starts. With none set: its agents\' limit where it has one, else no limit.' },
-  agents: { unit: (n) => `agent${n === 1 ? '' : 's'}`, says: 'Agents\' limit: how many of its runs may be in an agent step at once. A run at an agent step with none free waits there; at 0 none goes past its first agent step.' },
-};
-
-/**
- * ONE LIMIT AND ITS BUTTONS. A click shows at once, as asked, until the page's next reading says the same; a failed one says
- * why. A run limit set can go back to its default.
- */
-function LimitControl({ workflow, limit, value, isDefault, setLimit }: { readonly workflow: string; readonly limit: LimitName; readonly value: number | null; readonly isDefault: boolean; readonly setLimit: SetLimit | undefined }) {
-  const [asked, setAsked] = useState<{ readonly value: number | null } | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
-  useEffect(() => {
-    if (asked !== null && (asked.value === null ? isDefault : asked.value === value && !isDefault)) setAsked(null);
-  }, [asked, value, isDefault]);
-  const words = LIMIT_WORDS[limit];
-  const shown = asked === null || asked.value === null ? value : asked.value;
-  const set = (next: number | null) => {
-    if (setLimit === undefined) return;
-    setAsked({ value: next });
-    setFailed(null);
-    setLimit({ workflow, limit, value: next }).catch((e: unknown) => { setAsked(null); setFailed(e instanceof Error ? e.message : String(e)); });
-  };
-  return (
-    <span className="wp-limit" title={words.says} onClick={(e) => e.preventDefault()}>
-      {setLimit === undefined ? null : <button type="button" aria-label={`Lower the ${limit === 'runs' ? 'run limit' : 'agents\' limit'} of ${workflow}`} disabled={shown === 0} onClick={() => set(shown === null ? 0 : shown - 1)}>−</button>}
-      <span className={shown === 0 ? 'wp-bad' : 'wp-mut'}>{shown === null ? 'runs: no limit' : `${shown} ${words.unit(shown)}`}{limit === 'runs' && isDefault && shown !== null && asked === null ? ' (default)' : ''}</span>
-      {setLimit === undefined ? null : <button type="button" aria-label={`Raise the ${limit === 'runs' ? 'run limit' : 'agents\' limit'} of ${workflow}`} onClick={() => set(shown === null ? 1 : shown + 1)}>+</button>}
-      {setLimit === undefined || limit !== 'runs' || isDefault ? null : <button type="button" aria-label={`Put the run limit of ${workflow} back to its default`} onClick={() => set(null)}>default</button>}
-      {failed === null ? null : <span className="wp-bad">not saved: {failed}</span>}
-    </span>
-  );
-}
-
 /** A workflow's runs and agents now, and its limits with their controls: what its box shows below its tasks. */
 function WorkflowStatus({ workflow, runs, limits, setLimit }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly limits: WorkflowLimits | null; readonly setLimit: SetLimit | undefined }) {
   const going = runs?.runs ?? 0;
@@ -252,8 +216,8 @@ function WorkflowStatus({ workflow, runs, limits, setLimit }: { readonly workflo
       <span className={going === 0 ? 'wp-mut' : ''} title="Each run going counted once, by its newest step record, read through a sub-workflow step to the run it started">{words}</span>
       {limits === null ? null : (
         <>
-          <LimitControl workflow={workflow.name} limit="runs" value={limits.runs} isDefault={!limits.runsSet} setLimit={setLimit} />
-          {limits.agents === null ? null : <LimitControl workflow={workflow.name} limit="agents" value={limits.agents} isDefault={false} setLimit={setLimit} />}
+          <LimitControl workflow={workflow.name} limit="runs" value={limits.runs} isSet={limits.runsSet} setLimit={setLimit} />
+          {limits.agents === null ? null : <LimitControl workflow={workflow.name} limit="agents" value={limits.agents} isSet setLimit={setLimit} />}
         </>
       )}
     </div>
@@ -288,11 +252,11 @@ const needingAnAgentLine = (passedOverBecause: string | null): string =>
     : `Each ended a run at an agent step when no agent was free for it. Its Pick passes over them now, because ${passedOverBecause}, and takes them in their queue's order once an agent is free.`;
 
 /** One step's box under its heading: a step that is a workflow shows that workflow's tasks and status; any other, its own calls. */
-function StepBody({ workflow, step, sub, subRuns, view, runsNow, hours, now, setLimit, timing }: {
+function StepBody({ workflow, step, sub, subRuns, view, runsNow, hours, now, setLimit, setSetting, timing }: {
   /** The workflow whose page draws it. */
   readonly workflow: string;
   readonly step: StepSummary; readonly sub: WorkflowView | undefined; readonly subRuns: WorkflowRunsNow | undefined;
-  readonly view: StepView | undefined; readonly runsNow: StepRunsNow | undefined; readonly hours: number; readonly now: number; readonly setLimit: SetLimit | undefined;
+  readonly view: StepView | undefined; readonly runsNow: StepRunsNow | undefined; readonly hours: number; readonly now: number; readonly setLimit: SetLimit | undefined; readonly setSetting: SetSetting | undefined;
   /** Its time distribution (`StepTimesPart`); none until its times are read. */
   readonly timing: ReactNode;
 }) {
@@ -302,7 +266,7 @@ function StepBody({ workflow, step, sub, subRuns, view, runsNow, hours, now, set
   const here = { workflow, step: step.name };
   const settings = (
     <div className="wp-node-settings">
-      <div title="How long the records of its runs are kept once each run has ended; older ones are deleted by the step that applies retention (retention.ts).">{retentionWords(step.retentionDays, here)}</div>
+      <RetentionLines level={{ kind: 'step', workflow, step: step.name }} settings={step.retention} setSetting={setSetting} />
       {step.model === null ? null : <div className={step.model.value === null ? 'wp-bad' : undefined}>{modelWords(step.model, here)}</div>}
     </div>
   );
@@ -335,6 +299,28 @@ function StepBody({ workflow, step, sub, subRuns, view, runsNow, hours, now, set
   );
 }
 
+/** What one of the platform's own workflows is, in words (`system-workflows.ts`): what the app may change of it and what it may not. */
+export const SYSTEM_WORKFLOW_WORDS = 'Part of the platform: the app sets its schedule, its run limit and the settings it inherits; its steps change only with the platform.';
+
+/**
+ * THE PLATFORM'S OWN WORKFLOWS, on a top-level page, apart from the app's: each by name, said in words to be the
+ * platform's, with how long its steps' records are kept and where that is set, and its runs and run limit.
+ */
+function PlatformWorkflows({ workflows, runsOf, hrefOf, setLimit, setSetting }: { readonly workflows: ReadonlyArray<WorkflowView>; readonly runsOf: (name: string) => WorkflowRunsNow | undefined; readonly hrefOf: (path: ReadonlyArray<string>) => string; readonly setLimit: SetLimit | undefined; readonly setSetting: SetSetting | undefined }) {
+  return (
+    <>
+      {workflows.map((w) => (
+        <div key={w.name} className="wp-passing" data-system-workflow={w.name}>
+          <p className="wp-line"><a href={hrefOf([w.name])}>{w.name}</a>: {w.description}</p>
+          <p className="wp-line wp-mut">{SYSTEM_WORKFLOW_WORDS}</p>
+          <RunsLines workflow={w} runs={runsOf(w.name)} />
+          <LimitLines workflow={w} setLimit={setLimit} setSetting={setSetting} />
+        </div>
+      ))}
+    </>
+  );
+}
+
 /** One of the page's sections: a heading, and what it shows or a line saying why it shows nothing. */
 function Section({ name, children }: { readonly name: string; readonly children: ReactNode }) {
   return <section className="wp-section" data-section={name}><h3 className="wp-h3">{name}</h3>{children}</section>;
@@ -349,6 +335,7 @@ export interface WorkflowPageProps {
   readonly now: number;
   readonly sourceHref?: ((source: SourceLink) => string) | undefined;
   readonly setLimit?: SetLimit | undefined;
+  readonly setSetting?: SetSetting | undefined;
   /** Its steps' times as last read (`step-times.ts`), and why they could not be read; absent where the project gives none. */
   readonly times?: { readonly data: StepTimes | null; readonly error: string | null } | undefined;
 }
@@ -376,7 +363,7 @@ function StepTimesPart({ step, times, now }: { readonly step: string; readonly t
  * ONE WORKFLOW'S PAGE, THE SAME FOR EVERY WORKFLOW AT EVERY DEPTH: the breadcrumb, then the workflow opened and each of its
  * sections in one order. Nothing here asks what kind of workflow it is; what differs is only what its records hold.
  */
-export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHref, setLimit, times }: WorkflowPageProps) {
+export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHref, setLimit, setSetting, times }: WorkflowPageProps) {
   const level: DrillLevel = drillLevel(data.view, path);
   const all = data.view.workflows;
   const workflowOf = (name: string) => all.find((w) => w.name === name);
@@ -396,7 +383,7 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
       title: sub === undefined ? name : `Open ${sub.name}`,
       body: step === undefined ? null : (
         <StepBody workflow={level.name} step={step} sub={sub} subRuns={sub === undefined ? undefined : runsOf(sub.name)} view={f.steps.find((s) => s.name === name)}
-          runsNow={w === null ? undefined : runsOf(w.name)?.steps.find((s) => s.step === name)} hours={f.hours} now={now} setLimit={setLimit}
+          runsNow={w === null ? undefined : runsOf(w.name)?.steps.find((s) => s.step === name)} hours={f.hours} now={now} setLimit={setLimit} setSetting={setSetting}
           timing={times?.data === null || times?.data === undefined ? null : <StepTimesPart step={name} times={times.data} now={now} />} />
       ),
     };
@@ -412,6 +399,7 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
         <p className="wp-line wp-others">Other top-level workflows: {others.map((name, i) => <Fragment key={name}>{i === 0 ? '' : ', '}<a href={hrefOf(name === data.view.top.name ? [] : [name])}>{name}</a></Fragment>)}</p>
       )}
       <p className="wp-line">{level.description}</p>
+      {w === null || !w.system ? null : <p className="wp-line">{SYSTEM_WORKFLOW_WORDS}</p>}
       {w === null ? null : <p className="wp-line wp-mut">{startsLine(w)}</p>}
       <Section name="Tasks">
         {w === null ? <p className="wp-line wp-mut">It is not declared, so it records nothing.</p> : (
@@ -423,9 +411,14 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
                 {p.cost === null ? <p className="wp-line wp-mut">None reached it.</p> : <CallsBar cost={p.cost} hours={f.hours} />}
               </div>
             )))}
-            <WorkflowStatus workflow={w} runs={runsOf(w.name)} limits={w.limits} setLimit={setLimit} />
           </>
         )}
+      </Section>
+      <Section name="Runs">
+        {w === null ? <p className="wp-line wp-mut">It is not declared, so it has no runs.</p> : <RunsLines workflow={w} runs={runsOf(w.name)} />}
+      </Section>
+      <Section name="Limits">
+        {w === null ? <p className="wp-line wp-mut">It is not declared, so it has no limits.</p> : <LimitLines workflow={w} setLimit={setLimit} setSetting={setSetting} />}
       </Section>
       <Section name="Steps">
         {level.steps.length === 0 ? <p className="wp-line wp-mut">It declares no steps.</p> : withFigures((f) => (
@@ -469,6 +462,14 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
         ))}
       </Section>
       <Section name="Where runs stopped">{withFigures((f) => <FunnelTable funnel={f.funnel} />)}</Section>
+      {/* On an app's top-level page, the platform's own workflows, apart from the app's: like the other top-level
+          workflows' line, no section of the workflow's own page, so every workflow's page keeps the same sections. */}
+      {level.crumbs.length !== 1 || w?.system === true || data.view.system.length === 0 ? null : (
+        <div className="wp-section" data-platform-workflows="">
+          <h3 className="wp-h3">Platform workflows</h3>
+          <PlatformWorkflows workflows={data.view.system.flatMap((name) => all.filter((x) => x.name === name))} runsOf={runsOf} hrefOf={hrefOf} setLimit={setLimit} setSetting={setSetting} />
+        </div>
+      )}
     </section>
   );
 }
@@ -489,7 +490,7 @@ function PolledWorkflowPage(props: Omit<WorkflowPageProps, 'figures' | 'times'> 
   return <WorkflowPage {...props} figures={figures} {...(props.timesUrl === undefined ? {} : { times: own })} />;
 }
 
-export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHref, header, setLimit, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf }: WorkflowsDashboardProps) {
+export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHref, header, setLimit, setSetting, setCpuLimit, stopEverything, resume, setSpendingLimit, path, hrefOf }: WorkflowsDashboardProps) {
   const now = Date.now() / 1000;
   return (
     <div className="wp-page">
@@ -502,11 +503,16 @@ export function WorkflowsDashboard({ data, error, figuresUrl, timesUrl, sourceHr
         <>
           <p className={data.cpu.use !== null && data.cpu.use.cores > data.cpu.limit ? 'wp-line wp-bad' : 'wp-line'}>{cpuLine(data.cpu, now)}</p>
           {data.view.spending === null ? null : (
-            <SpendingLimitControl spending={data.view.spending} held={heldSteps(data.runsNow)} now={now} {...(setSpendingLimit === undefined ? {} : { setSpendingLimit })} />
+            <SpendingLimitControl spending={data.view.spending} now={now} {...(setSpendingLimit === undefined ? {} : { setSpendingLimit })} />
           )}
           <MachineControls cpu={data.cpu} stopped={data.stopped ?? null} now={now} {...(setCpuLimit === undefined ? {} : { setCpuLimit })} {...(stopEverything === undefined ? {} : { stopEverything })} {...(resume === undefined ? {} : { resume })} />
           {data.usage === undefined ? null : <AgentUsageLine usage={data.usage} now={now} />}
-          <PolledWorkflowPage data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} timesUrl={timesUrl} sourceHref={sourceHref} setLimit={setLimit} />
+          {/* The app's own retention settings, above every workflow's: the same on every page. */}
+          <div className="wp-app-settings" data-app-settings="">
+            <p className="wp-line">The app's records, for every workflow that sets none of its own:</p>
+            <RetentionLines level={{ kind: 'app' }} settings={data.view.appRetention} setSetting={setSetting} />
+          </div>
+          <PolledWorkflowPage data={data} path={path} hrefOf={hrefOf} now={now} figuresUrl={figuresUrl} timesUrl={timesUrl} sourceHref={sourceHref} setLimit={setLimit} setSetting={setSetting} />
         </>
       )}
     </div>

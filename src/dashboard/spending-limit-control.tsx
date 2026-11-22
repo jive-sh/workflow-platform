@@ -2,24 +2,23 @@
 
 /**
  * THE SPENDING LIMIT ON THE PAGE (`spending-limit.ts`): what it is set to with − and +, the week's reading against it, whether
- * it holds every agent step, whether the reading is stale, and which agent steps wait on it, each in words
- * (`spending-words.ts`). A click shows at once, as asked, until the page's next reading says the same; a failed one says why.
+ * it withholds every agent, and whether the reading is stale, each in words (`spending-words.ts`). A click shows at once, as
+ * asked, until the page's next reading says the same; a failed one says why.
  */
 import { useEffect, useState } from 'react';
 import type { SpendingLimitState } from '../spending-limit';
-import { heldStepsWords, spendingSettingWords, spendingStaleWords, spendingVerdictWords, type HeldStep } from './spending-words';
+import { spendingSettingWords, spendingStaleWords, spendingVerdictWords } from './spending-words';
 
 export interface SpendingLimitControlProps {
   readonly spending: SpendingLimitState;
-  readonly held: ReadonlyArray<HeldStep>;
   readonly now: number;
   /** Stores a new limit, a whole percent from 0 to 100; with none the limit shows without buttons. */
   readonly setSpendingLimit?: (weekPercent: number) => Promise<void>;
 }
 
-const WHY = 'While the newest good reading of the week is at or past this percent, every agent step of every workflow waits before its agent call. A failed or late reading never lifts it.';
+const WHY = 'While the newest good reading of the week is at or past this percent, no run of any workflow is given an agent, and a run holding one ends before its next agent call, its task back in its queue. A failed or late reading never lifts it.';
 
-export function SpendingLimitControl({ spending, held, now, setSpendingLimit }: SpendingLimitControlProps) {
+export function SpendingLimitControl({ spending, now, setSpendingLimit }: SpendingLimitControlProps) {
   const [asked, setAsked] = useState<number | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   useEffect(() => {
@@ -33,7 +32,6 @@ export function SpendingLimitControl({ spending, held, now, setSpendingLimit }: 
     setSpendingLimit(to).catch((e: unknown) => { setAsked(null); setFailed(e instanceof Error ? e.message : String(e)); });
   };
   const stale = spendingStaleWords(spending, now);
-  const waiting = heldStepsWords(spending, held);
   return (
     <div className="wp-spending">
       <span className="wp-limit" title={WHY}>
@@ -44,7 +42,6 @@ export function SpendingLimitControl({ spending, held, now, setSpendingLimit }: 
       </span>
       <p className={spending.holds ? 'wp-line wp-bad' : 'wp-line'}>{spendingVerdictWords(spending, now)}</p>
       {stale === null ? null : <p className="wp-line wp-bad">{stale}</p>}
-      {waiting === null ? null : <p className={held.length > 0 ? 'wp-line wp-bad' : 'wp-line wp-mut'}>{waiting}</p>}
     </div>
   );
 }

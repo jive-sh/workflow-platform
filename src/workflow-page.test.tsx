@@ -15,7 +15,7 @@ import path from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createWorkflowPlatform, RUN_ENDS, RUN_STARTS, sqliteStorage, type WorkflowFigures } from './index';
 import { layOut } from './dashboard/workflow-dag';
-import { WorkflowPage, type WorkflowsPageData } from './dashboard/workflows-dashboard';
+import { SYSTEM_WORKFLOW_WORDS, WorkflowPage, type WorkflowsPageData } from './dashboard/workflows-dashboard';
 
 const scratch = path.join(import.meta.dir, '..', '.scratch', `workflow-page-${process.pid}`);
 fs.mkdirSync(scratch, { recursive: true });
@@ -74,10 +74,27 @@ test('1. the top, a part and a leaf render the same sections in the same order, 
   const top = await page([], 'Page project');
   const part = await page(['Page part'], 'Page part');
   const leaf = await page(['Page part', 'Page writing'], 'Page writing');
-  const sections = ['Tasks', 'Steps', 'Tasks over time', 'Blocked, by reason', 'Queued, needing an agent', 'What its runs gave', 'Where runs stopped'];
+  const sections = ['Tasks', 'Runs', 'Limits', 'Steps', 'Tasks over time', 'Blocked, by reason', 'Queued, needing an agent', 'What its runs gave', 'Where runs stopped'];
   expect({ top: top.sections, part: part.sections, leaf: leaf.sections }).toEqual({ top: sections, part: sections, leaf: sections });
   expect({ top: top.boxes, part: part.boxes, leaf: leaf.boxes }).toEqual({ top: ['Page part'], part: ['Page writing'], leaf: ['Pick a page', 'Write the page'] });
   expect(leaf.descriptions).toEqual(['Takes the first page of its queue.', 'An agent writes the page it took.']);
+});
+
+test("1b. a top-level page shows the platform's own workflows apart, in words, with their run limits; a part's page does not; and one's own page says it is the platform's", async () => {
+  const { data, figuresOf } = await read();
+  const render = async (at: ReadonlyArray<string>, workflow: string) =>
+    renderToStaticMarkup(<WorkflowPage data={data} figures={{ data: await figuresOf(workflow), error: null }} path={at} hrefOf={(p) => `/${p.join('/')}`} now={now} />);
+  const top = await render([], 'Page project');
+  const block = top.slice(top.indexOf('data-platform-workflows'));
+  expect(block).toContain('<h3 class="wp-h3">Platform workflows</h3>');
+  expect(block).toContain('<a href="/Retention">Retention</a>');
+  expect(block).toContain(SYSTEM_WORKFLOW_WORDS);
+  expect(block).toContain('data-counts="runs"');
+  expect(block).toContain('no limit');
+  expect(block).toContain('10,000 runs');
+  expect(await render(['Page part'], 'Page part')).not.toContain('data-platform-workflows');
+  const own = await render(['Retention'], 'Retention');
+  expect({ words: own.includes(SYSTEM_WORKFLOW_WORDS), block: own.includes('data-platform-workflows') }).toEqual({ words: true, block: false });
 });
 
 test('2. a workflow that declares no graph has its steps in their declared order, and every edge of it is laid out', async () => {

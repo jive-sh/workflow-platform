@@ -4,6 +4,8 @@
  */
 import type { Effect } from 'effect';
 import type { StorageError } from './storage/storage-error';
+import type { InheritedSettings } from './settings';
+import type { SystemSchedule, SystemWorkflowName } from './system-workflows';
 
 /** A process, by its pid and the second it started (as `ps` reports it), so a reused pid is never taken for it. */
 export interface ProcessIdentity {
@@ -112,4 +114,14 @@ export interface WorkflowProject {
    * (`spending-limit.ts`). A project that gives none has no spending limit.
    */
   readonly weekUsage?: WeekUsage;
+  /**
+   * THE APP'S PLATFORM-WIDE SETTINGS: what every workflow and step inherits, the platform's own included, where nothing
+   * below sets its own (`settings.ts`), over the platform's defaults. Given once, here.
+   */
+  readonly settings?: InheritedSettings;
+  /**
+   * How often each of the platform's own workflows runs, where not its default (`system-workflows.ts`). Its steps are the
+   * platform's; its schedule here and its run limit in the limits table are the app's.
+   */
+  readonly systemSchedules?: Readonly<Partial<Record<SystemWorkflowName, SystemSchedule>>>;
 }

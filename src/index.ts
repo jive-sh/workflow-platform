@@ -20,12 +20,21 @@ import { makeQueueCounts } from './queue-counts';
 import { makeStepTimes } from './step-times';
 import { makeSpendingLimit } from './spending-limit';
 import { makeRetention } from './retention';
+import { checkedSettings, RUNTIME_SETTINGS, settingValueRefusal, stepSetting, workflowSetting, type Effective, type SettingLevel, type SettingName, type SettingsTree, type SettingValues } from './settings';
+
+/** Every setting as resolved at one moment (`platform.settings.now`). */
+export interface SettingsNow {
+  readonly ofStep: <N extends SettingName>(r: { readonly workflow: string; readonly step: string; readonly name: N }) => Effective<SettingValues[N]>;
+  readonly ofWorkflow: <N extends SettingName>(r: { readonly workflow: string; readonly name: N }) => Effective<SettingValues[N]>;
+}
+import { makeSystemWorkflows } from './system-workflows';
 import { sqliteBudgets, type LimitStore } from './storage/budgets';
 import { sqliteEngineRecords, type EngineRecords } from './storage/engine-records';
 import { sqliteStore } from './storage/sqlite-store';
 import type { StepRecords } from './storage/step-records';
 import type { TaskStore } from './storage/task-store';
 import type { InputRecords } from './storage/input-records';
+import type { AgentClaims } from './storage/agent-claims';
 
 export * from './failure';
 export * from './outside-failure';
@@ -46,6 +55,7 @@ export * from './storage/engine-records';
 export * from './storage/sqlite-store';
 export * from './storage/step-records';
 export * from './storage/input-records';
+export * from './storage/agent-claims';
 export * from './storage/storage-error';
 export * from './storage/move-store';
 export * from './storage/engine-storage';
@@ -57,6 +67,7 @@ export * from './views/step-graph';
 export * from './step-times';
 export * from './settings';
 export * from './retention';
+export * from './system-workflows';
 export * from './views/workflows-view';
 export type { NewNote, TaskStore, TextChange } from './storage/task-store';
 export type { AgentUsage, UsageLimit } from './dashboard/agent-usage';
@@ -68,6 +79,8 @@ export interface WorkflowStorage {
   readonly inputs: InputRecords;
   readonly engine: EngineRecords;
   readonly budgets: LimitStore;
+  /** Each run's claim on its top workflow's agents (`storage/agent-claims.ts`). */
+  readonly claims: AgentClaims;
 }
 
 /**
@@ -90,6 +103,7 @@ export const sqliteStorage = (options: {
     stepRecords: store.stepRecords,
     tasks: store.tasks,
     inputs: store.inputs,
+    claims: store.claims,
     engine: sqliteEngineRecords({ file: options.engineFile }),
     budgets: sqliteBudgets({ file: options.budgetsFile }),
   };
@@ -108,11 +122,15 @@ export const createWorkflowPlatform = <R>(input: {
   const stepUsage = makeStepUsage({ variable: project.stepRecordVariable, addStepCompile: (record) => { Effect.runFork(Effect.catchTag(storage.stepRecords.addStepCompile(record), 'StorageError', (e) => Effect.logError(`[step-runs] a compile of step record ${record}: ${e.reason}`))); } });
   const tasks = makeTasks({ store: storage.tasks, engine: storage.engine, stepRecords: storage.stepRecords, wakes, texts: project.texts });
   const spending = makeSpendingLimit({ store: storage.budgets, usage: project.weekUsage === undefined ? null : project.weekUsage, wakes });
-  const steps = makeSteps<R>({
+  // The app's platform-wide settings, checked where they enter: what every workflow and step inherits (`settings.ts`).
+  const appSettings = checkedSettings({ what: "the app's settings", ...(project.settings ?? {}) });
+  const { oneStepSystemWorkflow, ...steps } = makeSteps<R>({
     sourceRoot: project.sourceRoot, stepRecords: storage.stepRecords, engine: storage.engine, tasks, wakes, budgets: storage.budgets, stepFiles,
     CurrentStepUsage: stepUsage.CurrentStepUsage, isTransientFailure: project.isTransientFailure, thisProcess: project.processes.thisProcess, inputs: storage.inputs,
     queueChanged: (workflow) => queueCounts.changed(workflow),
     spendingHoldsAgents: spending.holdsAgents,
+    claims: storage.claims,
+    appSettings,
   });
   /** Whether a workflow's tasks are its runs (`steps.ts` `tasksAreRuns`), among the workflows declared now. */
   const runsAreTasks = (workflow: string): boolean => {
@@ -132,7 +150,7 @@ export const createWorkflowPlatform = <R>(input: {
   const limitsNow = (): Effect.Effect<Readonly<Record<string, NonNullable<WorkflowView['limits']>>>, StorageError> =>
     Effect.map(storage.budgets.storedLimits(), (stored) => (stored === null ? {} : Object.fromEntries(steps.declaredWorkflows().map((d) => {
       const limits = stored.get(d.name) ?? { agents: 0, runs: null };
-      return [d.name, { agents: keptRunningByItsBudget(d) ? limits.agents : null, runs: runLimitOf(d, limits), runsSet: limits.runs !== null }] as const;
+      return [d.name, { agents: keptRunningByItsBudget(d) ? limits.agents : null, runs: runLimitOf(d, limits), runsSet: limits.runs !== null, agentsSet: stored.has(d.name) }] as const;
     }))));
 
   /** Each source file's text, read again only when the file changed: a page's links name the line a definition is on now. */
@@ -155,7 +173,7 @@ export const createWorkflowPlatform = <R>(input: {
    */
   const view = (r: { readonly now: number; readonly top: string }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
     const limits = yield* limitsNow();
-    return yield* buildWorkflowsView({ declared: steps.declaredWorkflows(), top: r.top, now: r.now, taskStore: storage.tasks, locate, limitsOf: (name) => limits[name] ?? null, spending: yield* spending.state(r.now) });
+    return yield* buildWorkflowsView({ declared: steps.declaredWorkflows(), app: appSettings, stored: yield* storage.budgets.storedSettings(), top: r.top, now: r.now, taskStore: storage.tasks, locate, limitsOf: (name) => limits[name] ?? null, spending: yield* spending.state(r.now) });
   });
 
   /** One workflow's figures over the `hours` before `now`, read from its own records (`buildWorkflowFigures`); none for one not declared. */
@@ -178,12 +196,43 @@ export const createWorkflowPlatform = <R>(input: {
     records: storage.stepRecords, engine: storage.engine, versionOf: steps.versionOf,
     stepsOf: (workflow) => steps.declaredWorkflows().find((d) => d.name === workflow)?.steps().map((s) => s.name) ?? [],
   });
-  /** Retention (`retention.ts`): what a project's step runs to delete the records its workflows keep no longer. */
+  /** Retention (`retention.ts`): what the platform's own workflow Retention runs to delete the records its workflows keep no longer. */
   const retention = makeRetention({
-    declared: steps.declaredWorkflows, records: storage.stepRecords, tasks: storage.tasks, engine: storage.engine,
+    declared: steps.declaredWorkflows, app: appSettings, stored: storage.budgets.storedSettings, records: storage.stepRecords, tasks: storage.tasks, engine: storage.engine,
     queueChanged: (workflow) => queueCounts.changed(workflow),
   });
-  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts, spending, stepTimes, retention };
+  /**
+   * THE PLATFORM'S OWN WORKFLOWS (`system-workflows.ts`), defined here, before the app defines any of its own: the app's
+   * engine runs `system.layer`, and its scheduler starts each of `system.workflows` on its schedule.
+   */
+  const system = makeSystemWorkflows<R>({ define: oneStepSystemWorkflow, retention, schedules: project.systemSchedules });
+  /** The settings every workflow and step inherits (`settings.ts`), over every workflow declared now and the app's. */
+  const settings = {
+    /** An agent step's model and where it is set: set in code alone, so read at once. */
+    model: (r: { readonly workflow: string; readonly step: string }): Effective<string | null> =>
+      stepSetting({ declared: steps.declaredWorkflows(), app: appSettings, stored: [] }, { ...r, name: 'model' }),
+    /** Every setting now, the retention settings set while the app runs read from the store first. */
+    now: (): Effect.Effect<SettingsNow, StorageError> => Effect.map(storage.budgets.storedSettings(), (stored): SettingsNow => {
+      const tree: SettingsTree = { declared: steps.declaredWorkflows(), app: appSettings, stored };
+      return { ofStep: (r) => stepSetting(tree, r), ofWorkflow: (r) => workflowSetting(tree, r) };
+    }),
+    /**
+     * WHY A CHANGE A PAGE ASKS FOR IS REFUSED, none where the project may store it (`storage/budgets.ts`
+     * `SET_WORKFLOW_SETTING_SQL`): a retention setting, at a level declared now, to a good value or none (the code's).
+     */
+    changeRefusal: (c: { readonly level: SettingLevel; readonly name: string; readonly value: number | null }): string | null => {
+      const name = RUNTIME_SETTINGS.find((n) => n === c.name);
+      if (name === undefined) return `${c.name} is no setting a page sets: only ${RUNTIME_SETTINGS.join(' and ')}`;
+      if (c.level.kind !== 'app') {
+        const { level } = c;
+        const d = steps.declaredWorkflows().find((x) => x.name === level.workflow);
+        if (d === undefined) return `no workflow ${level.workflow} is declared`;
+        if (level.kind === 'step' && !d.steps().some((s) => s.name === level.step)) return `${d.name} has no step ${level.step}`;
+      }
+      return c.value === null ? null : settingValueRefusal(name, c.value);
+    },
+  };
+  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts, spending, stepTimes, retention, system, settings };
 };
 
 export type WorkflowPlatform<R> = ReturnType<typeof createWorkflowPlatform<R>>;

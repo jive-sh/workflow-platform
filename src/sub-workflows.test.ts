@@ -1,7 +1,7 @@
 /**
  * A WORKFLOW USED AS A STEP OF ANOTHER (`steps.ts` `defineSubWorkflow`), on the engine: its run is a run of its own that the
  * run above waits for, one record in the workflow above names it, its steps work on the item the run above works on, and
- * its agent steps count against the agents' limit of the workflow at the top.
+ * its run's agent claim counts against the agents' limit of the workflow at the top.
  */
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
@@ -9,7 +9,7 @@ import { Deferred, Effect, Fiber, Layer, ManagedRuntime, pipe, Schema } from 'ef
 import { WorkflowEngine } from 'effect/workflow';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ABOVE_ENDED, createWorkflowPlatform, keptRunningByItsBudget, RUN_ENDS, RUN_STARTS, sqliteStorage, stepKindOf, stepUsesAnAgent } from './index';
+import { ABOVE_ENDED, createWorkflowPlatform, keptRunningByItsBudget, NEEDS_AN_AGENT_STOOD_DOWN, RUN_ENDS, RUN_STARTS, sqliteStorage, stepKindOf, stepUsesAnAgent } from './index';
 import { SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL } from './storage/budgets';
 
 const scratch = path.join(import.meta.dir, '..', '.scratch', `sub-workflows-${process.pid}`);
@@ -144,33 +144,36 @@ test('a sub-workflow step says what it is: its kind, the workflow it runs, and w
   expect(keptRunningByItsBudget(declared)).toBe(true);
 });
 
-test("a sub-workflow step runs its workflow as a run of its own and waits for it; its agent steps are held to the agents' limit of the workflow at the top", async () => {
+test("a sub-workflow step runs its workflow as a run of its own and waits for it; its run claims one of the agents of the workflow at the top, and with none free the run above gives its task back", async () => {
   const now = Date.now() / 1000;
   budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run(MAKE, 2, now);
   budgetsDb.query(SET_WORKFLOW_BUDGET_SQL).run(MAKE, 1, now);
+  await Effect.runPromise(platform.tasks.recordListing({ workflow: MAKE, work: { lines: [{ label: 'to make', items: ['item of a', 'item of b', 'item of c'] }], waits: [] }, everyItem: true }));
   const first = await start('a');
-  const second = await start('b');
   await settle();
-
-  // One agent for the workflow above, so one of its two runs' sub-workflows drafts and the other waits for it.
-  expect(drafting.length).toBe(1);
+  // Its sub-workflow's run claimed the one agent of the workflow above, and drafts.
+  expect(drafting).toEqual(['a']);
   const drafts = records<{ workflow: string; subject: string | null; waiting: string | null }>('SELECT workflow, subject, waiting FROM step_runs WHERE step = ? AND ended IS NULL ORDER BY id', DRAFT.name);
-  expect(drafts.map((d) => d.workflow)).toEqual(['Write', 'Write']);
-  expect(drafts.map((d) => d.waiting).sort()).toEqual([null, 'waits for an agent: 1 of its 1 in use'].sort());
   // Its steps work on the item the run above works on, with no code naming it.
-  expect(drafts.map((d) => d.subject).sort()).toEqual(['item of a', 'item of b']);
-  // Each run above is in its sub-workflow step: one open record, naming the run it started.
+  expect(drafts).toEqual([{ workflow: 'Write', subject: 'item of a', waiting: null }]);
+  // The run above is in its sub-workflow step: one open record, naming the run it started.
   const childOf = async (run: string) => Effect.runPromise(Write.executionId({ parent: run }));
   const open = records<{ run: string; child_run: string | null }>('SELECT run, child_run FROM step_runs WHERE workflow = ? AND step = ? AND ended IS NULL ORDER BY id', MAKE, WRITE.name);
-  expect(open).toEqual([{ run: first.id, child_run: await childOf('a') }, { run: second.id, child_run: await childOf('b') }]);
+  expect(open).toEqual([{ run: first.id, child_run: await childOf('a') }]);
+
+  // A second run's sub-workflow finds no agent to claim: it never drafts or waits, and its task goes back, marked.
+  const second = await start('b');
+  const ended = await Effect.runPromise(Effect.exit(Fiber.join(second.fiber)));
+  expect(JSON.stringify(ended)).toContain(NEEDS_AN_AGENT_STOOD_DOWN);
+  expect(drafting).toEqual(['a']);
+  expect((await Effect.runPromise(platform.tasks.taskSummaries({ workflow: MAKE }))).find((t) => t.ref.item === 'item of b')!.needsAgent).toBe('its agent is in use');
 
   await Effect.runPromise(Deferred.succeed(letGo, undefined));
-  const [a, b] = await Promise.all([first.fiber, second.fiber].map((f) => Effect.runPromise(Fiber.join(f))));
-  expect([a, b]).toEqual([8, 8]);
-  expect(drafting.length).toBe(2);
-  // One record of the step for each run above, from its start to its workflow's end, and every step in the declared order.
+  expect(await Effect.runPromise(Fiber.join(first.fiber))).toBe(8);
+  // One record of the step for the run above, from its start to its workflow's end, and every step in the declared order.
   const steps = records<{ run: string; step: string; outcome: string }>('SELECT run, step, outcome FROM step_runs WHERE workflow = ? ORDER BY id', MAKE);
-  for (const id of [first.id, second.id]) expect(steps.filter((s) => s.run === id).map((s) => `${s.step}: ${s.outcome}`)).toEqual(['Start: success', 'Write: success', 'Final check: success']);
+  expect(steps.filter((s) => s.run === first.id).map((s) => `${s.step}: ${s.outcome}`)).toEqual(['Start: success', 'Write: success', 'Final check: success']);
+  expect(steps.filter((s) => s.run === second.id).map((s) => `${s.step}: ${s.outcome}`)).toEqual(['Start: success', 'Write: failure']);
 }, 20_000);
 
 test("a sub-workflow step's start is the step's: no run limit of the sub-workflow's own stops it, and its steps stand down only with the run at the top", async () => {

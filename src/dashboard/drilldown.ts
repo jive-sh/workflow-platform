@@ -31,12 +31,12 @@ export interface DrillLevel {
  * that begins with the top workflow's own name (`/workflows/Decompile game/Match the original`) opens what follows it, and
  * its links are the path without it: the top's address is `/`.
  */
-export const drillLevel = (view: Pick<WorkflowsView, 'top' | 'workflows' | 'outermost'>, asked: ReadonlyArray<string>): DrillLevel => {
+export const drillLevel = (view: Pick<WorkflowsView, 'top' | 'workflows' | 'outermost' | 'system'>, asked: ReadonlyArray<string>): DrillLevel => {
   const path = asked[0] === view.top.name && !view.top.steps.some((s) => s.name === asked[0]) ? asked.slice(1) : asked;
   const workflows = new Map(view.workflows.map((w) => [w.name, w]));
   let level: DrillLevel = { crumbs: [{ name: view.top.name, path: [] }], name: view.top.name, description: view.top.description, steps: view.top.steps, workflow: workflows.get(view.top.name) ?? null, notFound: null };
-  // A path may begin at one of the other workflows no workflow has as a step, a top of its own.
-  const otherTop = path[0] === undefined || level.steps.some((s) => s.name === path[0]) || !view.outermost.includes(path[0]) ? undefined : workflows.get(path[0]);
+  // A path may begin at one of the other workflows no workflow has as a step, a top of its own: the app's, or the platform's.
+  const otherTop = path[0] === undefined || level.steps.some((s) => s.name === path[0]) || ![...view.outermost, ...view.system].includes(path[0]) ? undefined : workflows.get(path[0]);
   if (otherTop !== undefined) level = { crumbs: [{ name: otherTop.name, path: [otherTop.name] }], name: otherTop.name, description: otherTop.description, steps: otherTop.steps, workflow: otherTop, notFound: null };
   for (const [i, part] of path.entries()) {
     if (i === 0 && otherTop !== undefined) continue;

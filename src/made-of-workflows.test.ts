@@ -69,7 +69,7 @@ test('2. the view enters at the declared top, lists the other outermost workflow
   expect({ top: view.top.name, steps: view.top.steps.map((s) => `${s.name}: ${s.kind}`), outermost: view.outermost }).toEqual({ top: 'Whole project', steps: ['Make pages: sub-workflow'], outermost: ['Upkeep'] });
   const w = (name: string) => view.workflows.find((x) => x.name === name)!;
   expect({ startsOn: w('Make pages').startsOn, limits: w('Make pages').limits }).toEqual({ startsOn: { kind: 'its steps' }, limits: null });
-  expect({ startsOn: w('Draft').startsOn, limits: w('Draft').limits }).toEqual({ startsOn: { kind: 'queue' }, limits: { agents: 2, runs: 3, runsSet: true } });
+  expect({ startsOn: w('Draft').startsOn, limits: w('Draft').limits }).toEqual({ startsOn: { kind: 'queue' }, limits: { agents: 2, runs: 3, runsSet: true, agentsSet: true } });
   const figures = await Effect.runPromise(platform.figures({ workflow: 'Whole project', now: Date.now() / 1000, hours: 1 }));
   expect(figures?.graph.edges.map((e) => `${e.from} > ${e.to}`)).toEqual([`${RUN_STARTS} > Make pages`, `Make pages > ${RUN_ENDS}`]);
 });
@@ -78,10 +78,11 @@ test('3. its runs and agents now are its steps\', added up at every depth', () =
   const unfinished = [{ workflow: 'Draft', run: 'd1' }, { workflow: 'Draft', run: 'd2' }, { workflow: 'Review', run: 'r1' }];
   const newest = [
     { run: 'd1', step: 'Write', agent: 1, ended: null, waiting: null },
-    { run: 'd2', step: 'Write', agent: 1, ended: null, waiting: 'waits for an agent: 2 of its 2 in use' },
+    { run: 'd2', step: 'Pick', agent: 0, ended: null, waiting: null },
     { run: 'r1', step: 'Check', agent: 0, ended: null, waiting: null },
   ];
-  const now = runsNow({ declared: platform.steps.declaredWorkflows(), unfinished, newest } as unknown as Parameters<typeof runsNow>[0]);
+  // Only d1 holds an agent claim: d2, at its Pick, has none yet.
+  const now = runsNow({ declared: platform.steps.declaredWorkflows(), unfinished, newest, claims: [{ run: 'd1', agents: 1 }] } as unknown as Parameters<typeof runsNow>[0]);
   const of = (name: string) => now.find((w) => w.workflow === name)!;
   expect({ runs: of('Make pages').runs, onAgents: of('Make pages').onAgents, steps: of('Make pages').steps.map((s) => `${s.step}: ${s.inStep}`) }).toEqual({ runs: 3, onAgents: 1, steps: ['Draft: 2', 'Review: 1'] });
   expect({ runs: of('Whole project').runs, onAgents: of('Whole project').onAgents }).toEqual({ runs: 3, onAgents: 1 });

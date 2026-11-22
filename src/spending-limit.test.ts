@@ -1,20 +1,19 @@
 /**
- * THE SPENDING LIMIT: while the newest good reading of the week is at or past it, every agent step waits before its agent
- * call, its record saying why, and goes on by itself once a reading is below it. A failed, old or unreadable reading never
- * lifts it, and a project that reads no week has none.
+ * THE SPENDING LIMIT: while the newest good reading of the week is at or past it, no run is given an agent claim, and a run
+ * holding one ends before its next agent call (`agent-claims.test.ts`); nothing waits. Once a reading is below it, runs claim
+ * again. A failed, old or unreadable reading never lifts it, and a project that reads no week has none.
  */
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
-import { Deferred, Effect, Fiber, Layer, Logger, ManagedRuntime, pipe, Schema } from 'effect';
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Logger, ManagedRuntime, pipe, Schema } from 'effect';
 import { WorkflowEngine } from 'effect/workflow';
 import fs from 'node:fs';
 import path from 'node:path';
-import { heldSteps, heldStepsWords, spendingStaleWords, spendingVerdictWords } from './dashboard/spending-words';
-import { createWorkflowPlatform, RUN_ENDS, RUN_STARTS, sqliteStorage, type WeekUsage, type WeekUsageNow } from './index';
-import { DEFAULT_SPENDING_LIMIT_PERCENT, isSpendingLimitWait, judgeSpending, spendingWait } from './spending-limit';
+import { spendingStaleWords, spendingVerdictWords } from './dashboard/spending-words';
+import { createWorkflowPlatform, NEEDS_AN_AGENT_STOOD_DOWN, RUN_ENDS, RUN_STARTS, sqliteStorage, type WeekUsage, type WeekUsageNow } from './index';
+import { DEFAULT_SPENDING_LIMIT_PERCENT, judgeSpending } from './spending-limit';
 import { SET_SPENDING_LIMIT_SQL } from './storage/budgets';
 import { StorageError } from './storage/storage-error';
-import { runsNow } from './views/runs-now';
 
 const NOW = 1_000_000;
 const STALE_AFTER = 750;
@@ -34,31 +33,16 @@ test.each([
   expect({ limitPercent: judged.limitPercent, holds: judged.holds, stale: judged.stale, setAt: judged.setAt }).toEqual({ limitPercent, holds, stale, setAt: limit === null ? null : limit.changedAt });
 });
 
-test('a step held by it says so in words, and the page counts it and names its step', () => {
-  const why = spendingWait({ usedPercent: 96.48, limitPercent: 95 });
-  expect(why).toBe("waits: the week's use is 96.4%, at or past the spending limit of 95%");
-  expect(isSpendingLimitWait(why)).toBe(true);
-  expect(isSpendingLimitWait("waits for an agent: its agents' limit is 0")).toBe(false);
-  const now = runsNow({
-    declared: [{ name: 'Decompile', steps: () => [{ name: 'Write C', runs: 'agentic' }] }],
-    unfinished: [{ workflow: 'Decompile', run: 'a' }, { workflow: 'Decompile', run: 'b' }, { workflow: 'Decompile', run: 'c' }],
-    newest: [
-      { run: 'a', step: 'Write C', agent: 1, started: 1, ended: null, waiting: why },
-      { run: 'b', step: 'Write C', agent: 1, started: 1, ended: null, waiting: why },
-      { run: 'c', step: 'Write C', agent: 1, started: 1, ended: null, waiting: "waits for an agent: 1 of its 1 in use" },
-    ],
-  });
-  expect(now[0]!.steps[0]!.heldBySpendingLimit).toBe(2);
-  expect(now[0]!.onAgents).toBe(0);
-  const held = heldSteps(now);
-  expect(heldStepsWords({ holds: true }, held)).toBe('Waiting on it: Decompile, step Write C (2 runs).');
-  expect(heldStepsWords({ holds: true }, [])).toBe('No agent step has reached it yet.');
-  expect(heldStepsWords({ holds: false }, [])).toBe(null);
+test('while it holds, the page says in words that no run is given an agent, and what a run holding one does', () => {
+  const holds = judgeSpending({ limit: null, usage: { good: reading(96.48), failedSince: null }, staleAfterSeconds: STALE_AFTER, now: NOW });
+  const words = spendingVerdictWords(holds, NOW);
+  expect(words).toStartWith("Withholding every agent: the week's use is 96.4%, read ");
+  expect(words).toEndWith('at or past the limit. No run is given one, and a run holding one ends before its next agent call, its task back in its queue, until a reading is below 95%.');
 });
 
 test('the page says a stale reading keeps the last good verdict, and why it is stale', () => {
   const failed = judgeSpending({ limit: null, usage: { good: reading(96), failedSince: { at: NOW - 5, error: '401 Unauthorized' } }, staleAfterSeconds: STALE_AFTER, now: NOW });
-  expect(spendingVerdictWords(failed, NOW)).toStartWith("Holding every agent step: the week's use is 96%, read ");
+  expect(spendingVerdictWords(failed, NOW)).toStartWith("Withholding every agent: the week's use is 96%, read ");
   expect(spendingStaleWords(failed, NOW)).toContain("(401 Unauthorized). The limit keeps the last good reading's verdict until a read succeeds.");
   const old = judgeSpending({ limit: null, usage: { good: reading(40, NOW - 3600), failedSince: null }, staleAfterSeconds: STALE_AFTER, now: NOW });
   expect(spendingVerdictWords(old, NOW)).toStartWith("Holds nothing: the week's use is 40%, read ");
@@ -119,16 +103,16 @@ const platformWith = (r: { readonly name: string; readonly weekUsage: WeekUsage 
   }));
   const runtime = ManagedRuntime.make(pipe(live as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, Layer.provideMerge(WorkflowEngine.layerMemory)));
   afterAll(() => runtime.dispose());
-  /** What its open agent-step records wait on. */
-  const waiting = () => {
+  /** Each of its runs' records, in order: a run given no agent has none. */
+  const steps = () => {
     const db = new Database(path.join(scratch, 'records.db'), { readonly: true });
     try {
-      return (db.query('SELECT waiting FROM step_runs WHERE workflow = ? AND step = ? AND ended IS NULL').all(r.name, AGENT.name) as ReadonlyArray<{ waiting: string | null }>).map((x) => x.waiting);
+      return (db.query('SELECT step FROM step_runs WHERE workflow = ? ORDER BY id').all(r.name) as ReadonlyArray<{ step: string }>).map((x) => x.step);
     } finally {
       db.close();
     }
   };
-  return { platform, agentBegun, release, start: (run: string) => runtime.runFork(Flow.execute({ run })), waiting };
+  return { platform, agentBegun, release, start: (run: string) => runtime.runFork(Flow.execute({ run })), steps };
 };
 const settle = () => new Promise((r) => setTimeout(r, 50));
 const view = (platform: ReturnType<typeof platformWith>['platform']) => Effect.runPromise(platform.view({ now: Date.now() / 1000, top: 'Test' }));
@@ -162,52 +146,49 @@ test('the route sets the limit, says in the log where the change came from, and 
   expect((await view(held.platform)).spending).toMatchObject({ limitPercent: 90, holds: false, reading: null });
 });
 
-test('at or past the limit an agent step waits before its agent call, a stale, failed or unreadable reading keeps it waiting, and a reading below lets it go', async () => {
+/** A run's end, in words. */
+const endOf = async (run: Fiber.Fiber<number, unknown>) => {
+  const exit = await Effect.runPromise(Fiber.await(run));
+  return Exit.isSuccess(exit) ? 'ran' : String(Cause.squash(exit.cause));
+};
+
+test('at or past the limit a run is given no agent and ends at its agent step, before its call; a stale, failed or unreadable reading keeps it so; a reading below lets the next run claim one', async () => {
   week = { good: { usedPercent: 92, readAt: Date.now() / 1000, resetsAt: null }, failedSince: null };
   await Effect.runPromise(held.platform.spending.readingTaken());
-  const run = held.start('held-1');
-  await settle();
+  expect(await endOf(held.start('held-1'))).toBe(NEEDS_AN_AGENT_STOOD_DOWN);
   expect(held.agentBegun).toEqual([]);
-  expect(held.waiting()).toEqual(["waits: the week's use is 92%, at or past the spending limit of 90%"]);
+  expect(held.steps()).toEqual(['Code', 'Agent']);
   expect((await view(held.platform)).spending).toMatchObject({ holds: true, stale: false });
 
   // The read fails, and the reading it rests on grows old: it still holds.
   week = { good: { usedPercent: 92, readAt: Date.now() / 1000 - 3600, resetsAt: null }, failedSince: { at: Date.now() / 1000, error: '401 Unauthorized' } };
   await Effect.runPromise(held.platform.spending.readingTaken());
-  held.platform.wakes.wakeEveryPick('a test');
-  await settle();
-  expect(held.agentBegun).toEqual([]);
+  expect(await endOf(held.start('held-2'))).toBe(NEEDS_AN_AGENT_STOOD_DOWN);
   expect((await view(held.platform)).spending).toMatchObject({ holds: true, stale: true });
 
-  // The week cannot be read at all: it holds, and says so.
+  // The week cannot be read at all: it holds too.
   unreadable = 'database is locked';
-  held.platform.wakes.wakeEveryPick('a test');
-  await settle();
+  expect(await endOf(held.start('held-3'))).toBe(NEEDS_AN_AGENT_STOOD_DOWN);
   expect(held.agentBegun).toEqual([]);
-  expect(held.waiting()).toEqual(["waits: the week's use could not be read (database is locked), so the spending limit holds every agent step"]);
 
-  // A reading below the limit is the event: the step takes its agent with no other wake.
+  // A reading below the limit: the next run claims its agent and runs.
   unreadable = null;
   week = { good: { usedPercent: 3, readAt: Date.now() / 1000, resetsAt: null }, failedSince: null };
   await Effect.runPromise(held.platform.spending.readingTaken());
+  const run = held.start('held-4');
   await settle();
-  expect(held.agentBegun).toEqual(['held-1']);
-  expect(held.waiting()).toEqual([null]);
+  expect(held.agentBegun).toEqual(['held-4']);
   await Effect.runPromise(Deferred.succeed(held.release, undefined));
-  await Effect.runPromise(Fiber.await(run));
+  expect(await endOf(run)).toBe('ran');
 }, 20_000);
 
-test('a limit raised past the reading lets a waiting step go at once', async () => {
+test('a limit raised past the reading lets the next run claim at once', async () => {
   week = { good: { usedPercent: 92, readAt: Date.now() / 1000, resetsAt: null }, failedSince: null };
   await Effect.runPromise(held.platform.spending.readingTaken());
-  const begun = held.agentBegun.length;
-  const run = held.start('held-2');
-  await settle();
-  expect(held.agentBegun.length).toBe(begun);
+  expect(await endOf(held.start('held-5'))).toBe(NEEDS_AN_AGENT_STOOD_DOWN);
   await setByTheRoute(held.platform, 93, 'this machine');
-  await settle();
-  expect(held.agentBegun.length).toBe(begun + 1);
-  await Effect.runPromise(Fiber.await(run));
+  expect(await endOf(held.start('held-6'))).toBe('ran');
+  expect(held.agentBegun.at(-1)).toBe('held-6');
 }, 20_000);
 
 test('a project that reads no week has no spending limit: its agent steps run at a limit of 0', async () => {

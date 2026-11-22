@@ -12,8 +12,9 @@ import {
   type StepFileCount, type RecordsSelection, type StepRecords, type StepRunRow, type TimedPart, type TimedRecord, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
 } from './step-records';
 import { OUTSIDE_FAILURE_PATTERNS } from '../outside-failure';
-import { AGENT_STEP_RAN, LISTED_AGAIN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, UNBLOCKED_INPUTS_CHANGED, type Listed, type NewNote, type QueueCount, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
+import { AGENT_STEP_RAN, AGENT_TAKEN, LISTED_AGAIN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, UNBLOCKED_INPUTS_CHANGED, type Listed, type NewNote, type QueueCount, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
 import type { InputRecords, InputRun } from './input-records';
+import type { AgentClaim, AgentClaims } from './agent-claims';
 import { storeCall, storeCalls } from './storage-error';
 
 const STEP_RUNS_SCHEMA = `
@@ -207,11 +208,39 @@ CREATE TABLE IF NOT EXISTS queue_counts (
 CREATE INDEX IF NOT EXISTS queue_counts_by_at ON queue_counts (at);`;
 
 /**
+ * EACH RUN'S CLAIM ON ITS TOP WORKFLOW'S AGENTS (`agent-claims.ts`): taken as the run starts, ended as it ends. `top_run`
+ * and `top_workflow` are the run at the top of its run, whose agents' limit it counts against.
+ */
+const AGENT_CLAIMS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS agent_claims (
+  id           INTEGER PRIMARY KEY,
+  run          TEXT NOT NULL,
+  workflow     TEXT NOT NULL,
+  top_run      TEXT NOT NULL,
+  top_workflow TEXT NOT NULL,
+  agents       INTEGER NOT NULL,
+  started      REAL NOT NULL,
+  ended        REAL,
+  outcome      TEXT
+);
+CREATE INDEX IF NOT EXISTS agent_claims_open ON agent_claims (top_workflow) WHERE ended IS NULL;
+CREATE INDEX IF NOT EXISTS agent_claims_by_run ON agent_claims (run);
+CREATE INDEX IF NOT EXISTS agent_claims_by_start ON agent_claims (started);`;
+
+/** A claim's row as `agent_claims` holds it. */
+interface ClaimRow {
+  readonly run: string; readonly workflow: string; readonly top_run: string; readonly top_workflow: string;
+  readonly agents: number; readonly started: number; readonly ended: number | null; readonly outcome: string | null;
+}
+const CLAIM_COLUMNS = 'run, workflow, top_run, top_workflow, agents, started, ended, outcome';
+const claimOf = (r: ClaimRow): AgentClaim => ({ run: r.run, workflow: r.workflow, top: { run: r.top_run, workflow: r.top_workflow }, agents: r.agents, started: r.started, ended: r.ended, outcome: r.outcome });
+
+/**
  * Whether a records file has the schema this code reads: every table and index the newest change to it added. A project
  * that applies the schema only when it must (a write takes the lock) asks this first.
  */
 export const stepRecordsSchemaApplied = (db: Database): boolean => {
-  const newest = ['step_runs', 'queue_counts', 'step_runs_by_workflow', 'step_runs_by_child', 'step_runs_by_version', 'version_backfills', 'task_notes_go_only_with_their_task', 'tasks_take_their_notes'];
+  const newest = ['step_runs', 'queue_counts', 'agent_claims_by_start', 'step_runs_by_workflow', 'step_runs_by_child', 'step_runs_by_version', 'version_backfills', 'task_notes_go_only_with_their_task', 'tasks_take_their_notes'];
   const present = new Set((db.query('SELECT name FROM sqlite_master').all() as Array<{ name: string }>).map((r) => r.name));
   return newest.every((name) => present.has(name));
 };
@@ -256,6 +285,7 @@ export const applyStepRecordsSchema = (db: Database): void => {
   // On an outcome, the fingerprint of the task's inputs as its run left them (`tasks.ts` `TaskInputs`).
   if (!noteColumns.includes('inputs')) db.exec('ALTER TABLE task_notes ADD COLUMN inputs TEXT');
   db.exec(QUEUE_COUNTS_SCHEMA);
+  db.exec(AGENT_CLAIMS_SCHEMA);
   db.exec(RUN_OUTCOMES_VIEW);
   // After the columns it reads.
   db.exec(FUNCTION_COSTS_VIEW);
@@ -321,11 +351,11 @@ const keyOf = (item: string) => item.toLowerCase();
 /** Rows retention deletes a transaction, so no writer waits on it for long. */
 const RETENTION_CHUNK = 5_000;
 
-/** A records selection (`RecordsSelection`) as SQL over `step_runs` aliased `s`, its parameters from `?3` on. Pure. */
-const selectionSql = (select: RecordsSelection): { readonly where: string; readonly params: ReadonlyArray<string> } =>
-  'step' in select ? { where: 's.workflow = ?3 AND s.step = ?4', params: [select.workflow, select.step] }
-    : 'stepsOtherThan' in select ? { where: 's.workflow = ?3 AND s.step NOT IN (SELECT value FROM json_each(?4))', params: [select.workflow, JSON.stringify(select.stepsOtherThan)] }
-      : { where: 's.workflow NOT IN (SELECT value FROM json_each(?3))', params: [JSON.stringify(select.workflowsOtherThan)] };
+/** A records selection (`RecordsSelection`) as SQL over `step_runs` aliased `s`, its parameters numbered from `first` on. Pure. */
+const selectionSql = (select: RecordsSelection, first: number): { readonly where: string; readonly params: ReadonlyArray<string> } =>
+  'step' in select ? { where: `s.workflow = ?${first} AND s.step = ?${first + 1}`, params: [select.workflow, select.step] }
+    : 'stepsOtherThan' in select ? { where: `s.workflow = ?${first} AND s.step NOT IN (SELECT value FROM json_each(?${first + 1}))`, params: [select.workflow, JSON.stringify(select.stepsOtherThan)] }
+      : { where: `s.workflow NOT IN (SELECT value FROM json_each(?${first}))`, params: [JSON.stringify(select.workflowsOtherThan)] };
 
 /** Deletes, a chunk a transaction, the rows whose ids `next` gives until it gives fewer than a chunk; `remove` deletes one chunk's and counts it. */
 const inChunks = <C extends Record<string, number>>(db: Database, r: { readonly next: () => ReadonlyArray<number>; readonly remove: (ids: string) => C; readonly none: C }): C => {
@@ -378,10 +408,10 @@ const IS_OUTSIDE_FAILURE = `(${OUTSIDE_FAILURE_PATTERNS.map((p) => `o.why LIKE '
 const STARTS_TRIES_AGAIN = `((n.kind = 'outcome' AND n.finished = 1) OR n.kind IN (${quoted(TRIES_START_AGAIN_KINDS)}))`;
 /**
  * A note `c` that clears task `t`'s `needs an agent` mark (`task-store.ts` `TaskState.needsAgent`): something new from outside
- * its workflow (a return to its queue, a move to the front, any note by a person or by another workflow), an agent step that
- * ran on it, or its final check passing.
+ * its workflow (a return to its queue, a move to the front, any note by a person or by another workflow), a run on it
+ * that took an agent (an agent step that ran on it, on notes written before 2026-11-22), or its final check passing.
  */
-const CLEARS_NEEDS_AN_AGENT = `(c.kind IN (${quoted([...TRIES_START_AGAIN_KINDS, MOVED_TO_FRONT, AGENT_STEP_RAN])}) OR (c.kind = 'outcome' AND c.finished = 1)
+const CLEARS_NEEDS_AN_AGENT = `(c.kind IN (${quoted([...TRIES_START_AGAIN_KINDS, MOVED_TO_FRONT, AGENT_TAKEN, AGENT_STEP_RAN])}) OR (c.kind = 'outcome' AND c.finished = 1)
   OR c.by_workflow IS NULL OR c.by_workflow <> t.workflow)`;
 
 /**
@@ -481,7 +511,7 @@ export const sqliteStore = (options: {
    * its exported records when it is missing, and would see a file this made as present.
    */
   readonly creates?: (file: string) => boolean;
-}): { readonly stepRecords: StepRecords; readonly tasks: TaskStore; readonly inputs: InputRecords } => {
+}): { readonly stepRecords: StepRecords; readonly tasks: TaskStore; readonly inputs: InputRecords; readonly claims: AgentClaims } => {
   const writers = new Map<string, Database>();
   const migrated = new Set<string>();
   /** The workflows whose unversioned records this process has filled (`fillUnversionedRecords`). */
@@ -660,16 +690,22 @@ export const sqliteStore = (options: {
         }
       })());
     },
-    deleteRecordsOfRunsEndedBefore: ({ select, before, keepRuns }) => tryWrite((db) => {
-      const { where, params } = selectionSql(select);
+    deleteRecordsOfRunsEndedBefore: ({ select, before, keepRuns, keepNewest }) => tryWrite((db) => {
+      const { where, params } = selectionSql(select, 4);
+      // Each step's newest runs, by when each started there, read once before any delete: each record of them stays. A run
+      // is one text of its workflow, step and run, a unit separator between, which no name holds.
+      const mine = selectionSql(select, 1);
+      const newest = (db.query(`SELECT k FROM (SELECT s.workflow || char(31) || s.step || char(31) || s.run AS k, ROW_NUMBER() OVER (PARTITION BY s.workflow, s.step ORDER BY MAX(s.started) DESC) AS n
+          FROM step_runs s WHERE ${mine.where} GROUP BY s.workflow, s.step, s.run) WHERE n <= ${Math.max(0, Math.floor(keepNewest))}`).all(...mine.params) as ReadonlyArray<{ k: string }>).map((x) => x.k);
       // A record of a run any record of which is open, or ended since `before`, stays: retention takes whole ended runs.
       const candidates = db.query(`SELECT s.id FROM step_runs s WHERE s.started < ?1 AND s.ended IS NOT NULL AND ${where}
           AND s.run NOT IN (SELECT value FROM json_each(?2))
+          AND s.workflow || char(31) || s.step || char(31) || s.run NOT IN (SELECT value FROM json_each(?3))
           AND NOT EXISTS (SELECT 1 FROM step_runs o WHERE o.run = s.run AND (o.ended IS NULL OR o.ended >= ?1)) LIMIT ${RETENTION_CHUNK}`);
       const parts = db.query('DELETE FROM step_functions WHERE step_run IN (SELECT value FROM json_each(?))');
       const records = db.query('DELETE FROM step_runs WHERE id IN (SELECT value FROM json_each(?))');
       return inChunks(db, {
-        next: () => (candidates.all(before, JSON.stringify(keepRuns), ...params) as ReadonlyArray<{ id: number }>).map((x) => x.id),
+        next: () => (candidates.all(before, JSON.stringify(keepRuns), JSON.stringify(newest), ...params) as ReadonlyArray<{ id: number }>).map((x) => x.id),
         remove: (ids) => ({ parts: parts.run(ids).changes, records: records.run(ids).changes }),
         none: { records: 0, parts: 0 },
       });
@@ -695,22 +731,6 @@ export const sqliteStore = (options: {
            UNION SELECT p.run, p.workflow, u.depth + 1 FROM up u JOIN step_runs p ON p.child_run = u.run WHERE u.depth < 32)
          SELECT run, workflow FROM up ORDER BY depth DESC LIMIT 1`,
       ).get(run) as { run: string; workflow: string } | null, null),
-    runsInAgentStep: (workflow) =>
-      // Each open agent step, then the run that started its run as a sub-workflow, and so on up: every one of them that is a
-      // run of this workflow has an agent working for it.
-      read((db) => (db.query(
-        `WITH RECURSIVE up(run, depth) AS (
-           SELECT s.run, 0 FROM step_runs s WHERE s.ended IS NULL AND s.agent = 1 AND s.waiting IS NULL
-           UNION SELECT p.run, u.depth + 1 FROM up u JOIN step_runs p ON p.child_run = u.run WHERE u.depth < 32)
-         SELECT DISTINCT u.run AS run FROM up u WHERE EXISTS (SELECT 1 FROM step_runs r WHERE r.run = u.run AND r.workflow = ?)`,
-      ).all(workflow) as ReadonlyArray<{ run: string }>).map((r) => r.run), []),
-    agentTakenUnder: (r) =>
-      read((db) => (db.query(
-        `WITH RECURSIVE down(run, depth) AS (
-           SELECT ?1, 0
-           UNION SELECT s.child_run, d.depth + 1 FROM down d JOIN step_runs s ON s.run = d.run WHERE s.child_run IS NOT NULL AND d.depth < 32)
-         SELECT EXISTS (SELECT 1 FROM down d JOIN step_runs s ON s.run = d.run WHERE s.agent = 1 AND s.waiting IS NULL AND s.id IS NOT ?2) AS taken`,
-      ).get(r.run, r.besides) as { taken: number }).taken === 1, false),
     stepOfRun: (run) =>
       read((db) => db.query('SELECT step, subject, (SELECT MIN(started) FROM step_runs s WHERE s.run = ?1) AS started FROM step_runs WHERE run = ?1 ORDER BY id DESC LIMIT 1').get(run) as { step: string; subject: string | null; started: number } | null, null),
     subjectOfRun: (run) =>
@@ -943,10 +963,11 @@ export const sqliteStore = (options: {
           ORDER BY at`,
       ).all(since) as ReadonlyArray<QueueCount>, [])),
     writable: () => options.file() !== null,
-    deleteRunTasksEndedBefore: ({ workflow, before, keepItems }) => storeCall('tasks: deleteRunTasksEndedBefore', () => tryWrite((db) => {
+    deleteRunTasksEndedBefore: ({ workflow, before, keepItems, keepNewest }) => storeCall('tasks: deleteRunTasksEndedBefore', () => tryWrite((db) => {
       const candidates = db.query(`SELECT t.id FROM tasks t WHERE t.workflow = ?1 AND t.created_at < ?2 AND t.item NOT IN (SELECT value FROM json_each(?3))
           AND NOT EXISTS (SELECT 1 FROM task_notes n WHERE n.task = t.id AND n.at >= ?2)
-          AND NOT EXISTS (SELECT 1 FROM task_notes a WHERE a.about = t.id AND a.task <> t.id) LIMIT ${RETENTION_CHUNK}`);
+          AND NOT EXISTS (SELECT 1 FROM task_notes a WHERE a.about = t.id AND a.task <> t.id)
+          AND t.id NOT IN (SELECT n.id FROM tasks n WHERE n.workflow = ?1 ORDER BY n.created_at DESC, n.id DESC LIMIT ${Math.max(0, Math.floor(keepNewest))}) LIMIT ${RETENTION_CHUNK}`);
       const notes = db.query('SELECT COUNT(*) AS n FROM task_notes WHERE task IN (SELECT value FROM json_each(?))');
       // Its notes go with it (`tasks_take_their_notes`).
       const tasks = db.query('DELETE FROM tasks WHERE id IN (SELECT value FROM json_each(?))');
@@ -973,5 +994,26 @@ export const sqliteStore = (options: {
       read((db) => db.query('SELECT workflow, inputs, run, at, outcome, result FROM input_runs WHERE at >= ? ORDER BY at').all(since) as ReadonlyArray<InputRun>, [])),
   };
 
-  return { stepRecords, tasks, inputs };
+  const claims: AgentClaims = storeCalls<AgentClaims>('agent claims', {
+    // One statement, so the count and the insert see the same claims: two processes taking at once cannot both fit.
+    takeAgentClaim: (r) => tryWrite((db) => (db.query(
+      `INSERT INTO agent_claims (run, workflow, top_run, top_workflow, agents, started)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6
+        WHERE ?7 IS NULL OR ?5 + COALESCE((SELECT SUM(c.agents) FROM agent_claims c
+          WHERE c.ended IS NULL AND c.top_workflow = ?4 AND c.run <> ?1 AND c.top_run IN (SELECT value FROM json_each(?8))), 0) <= ?7`,
+    ).run(r.run, r.workflow, r.top.run, r.top.workflow, r.agents, Date.now() / 1000, r.limit, JSON.stringify(r.liveTopRuns)).changes === 1 ? 'taken' : 'no room')) ?? 'not recorded',
+    claimHeldAtOrAbove: (run) =>
+      read((db) => (db.query(
+        `WITH RECURSIVE up(run, depth) AS (
+           SELECT ?1, 0
+           UNION SELECT p.run, u.depth + 1 FROM up u JOIN step_runs p ON p.child_run = u.run WHERE u.depth < 32)
+         SELECT EXISTS (SELECT 1 FROM up u JOIN agent_claims c ON c.run = u.run WHERE c.ended IS NULL) AS held`,
+      ).get(run) as { held: number }).held === 1, false),
+    endAgentClaims: (r) => tryWrite((db) => (db.query(`UPDATE agent_claims SET ended = ?, outcome = ? WHERE run = ? AND ended IS NULL RETURNING ${CLAIM_COLUMNS}`)
+      .all(Date.now() / 1000, r.outcome, r.run) as ReadonlyArray<ClaimRow>).map(claimOf)) ?? [],
+    openAgentClaims: () => read((db) => (db.query(`SELECT ${CLAIM_COLUMNS} FROM agent_claims WHERE ended IS NULL ORDER BY id`).all() as ReadonlyArray<ClaimRow>).map(claimOf), []),
+    agentClaimsSince: (since) => read((db) => (db.query(`SELECT ${CLAIM_COLUMNS} FROM agent_claims WHERE started >= ? OR ended IS NULL ORDER BY id`).all(since) as ReadonlyArray<ClaimRow>).map(claimOf), []),
+  });
+
+  return { stepRecords, tasks, inputs, claims };
 };

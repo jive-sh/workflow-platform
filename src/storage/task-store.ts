@@ -77,15 +77,17 @@ export type Listed =
 export type NotedStatus = 'queued' | 'blocked' | 'done' | 'removed';
 
 /**
- * THE KIND THE ENGINE WRITES WHEN A RUN ENDS AT AN AGENT STEP NO AGENT IS FREE FOR (`steps.ts` `untilAgentSlot`): its task
- * goes to the back of its queue, marked as needing an agent, with why in words. Alex, 2026-11-20: "if a workflow run is
- * paused because it needs an agent it should probably go to the back of the queue and the task gets marked for needing an
- * agent such that the workflow dequeuing logic can skip over functions which need an agent when the agentic budget is zero."
- * And 2026-11-21, of runs waiting for agents in use: "we mark the task as needing an agent and put it back so the next one
- * can start."
+ * THE KIND THE ENGINE WRITES WHEN A RUN ON A TASK FINDS NO AGENT IT CAN CLAIM (`steps.ts` `claimAgentsOrEnd`), or holds one
+ * while the agents can no longer be had (`beforeAgentCall`): its task goes to the back of its queue, marked as needing an
+ * agent, with why in words, and the run ends. Alex, 2026-11-20: "if a workflow run is paused because it needs an agent it
+ * should probably go to the back of the queue and the task gets marked for needing an agent such that the workflow
+ * dequeuing logic can skip over functions which need an agent when the agentic budget is zero." And 2026-11-21, of runs
+ * waiting for agents in use: "we mark the task as needing an agent and put it back so the next one can start."
  */
 export const NEEDS_AN_AGENT = 'needs an agent';
-/** The kind the engine writes on a marked task after an agent step ran on it: it may need no agent now, so the mark clears. */
+/** The kind the engine writes on a marked task once a run on it took an agent: its mark has done its work, so it clears. */
+export const AGENT_TAKEN = 'a run took an agent for it';
+/** What cleared a mark until 2026-11-22, when an agent took an agent step rather than a run claiming one: read on old notes. */
 export const AGENT_STEP_RAN = 'an agent step ran';
 
 /** The note kinds a status is read from, and what each leaves a task as. A run that stood down wrote no such note. */
@@ -144,7 +146,7 @@ export interface TaskState {
   /**
    * WHY IT NEEDS AN AGENT, from its newest `needs an agent` note, while that mark stands; none otherwise. Something new from
    * outside its workflow clears it (a return to its queue, a move to the front, any note by a person or another workflow),
-   * and so do an agent step that ran on it and its final check passing (`AGENT_STEP_RAN`, a finished outcome).
+   * and so do a run on it that took an agent and its final check passing (`AGENT_TAKEN`, a finished outcome).
    */
   readonly needsAgent: string | null;
   /**
@@ -225,8 +227,9 @@ export interface TaskStore {
   readonly writable: () => boolean;
   /**
    * DELETES A WORKFLOW'S TASKS THAT ARE ITS RUNS (`steps.ts` `tasksAreRuns`), with their notes, where the task's newest note is
-   * before `before`, its item (its run) is none of `keepItems`, and no other task's note names it. Only for such a workflow:
+   * before `before`, its item (its run) is none of `keepItems`, it is none of the workflow's `keepNewest` newest such tasks,
+   * and no other task's note names it. Only for such a workflow:
    * an item's task is the work's state, never deleted by retention (`retention.ts`). How many tasks and notes went.
    */
-  readonly deleteRunTasksEndedBefore: (r: { readonly workflow: string; readonly before: number; readonly keepItems: ReadonlyArray<string> }) => Effect.Effect<{ readonly tasks: number; readonly notes: number }, StorageError>;
+  readonly deleteRunTasksEndedBefore: (r: { readonly workflow: string; readonly before: number; readonly keepItems: ReadonlyArray<string>; readonly keepNewest: number }) => Effect.Effect<{ readonly tasks: number; readonly notes: number }, StorageError>;
 }

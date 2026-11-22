@@ -47,6 +47,7 @@ Each part below is marked **decided**, **proposed** or **replaced**.
 | The engine's runs, activities and replies (`cluster_*`) | `local/db/decomp.db` (`workflows.db` until 2026-11-17), 325 MB | effect/cluster's `SqlMessageStorage`, in the job runner |
 | Step records, per-item parts, undeclared writes, step files | `local/db/step-runs.db`, 64 MB | every process that runs a step, and the processes those start (`DECOMP_STEP_RECORD`) |
 | Tasks and their notes | `local/db/step-runs.db` | the job runner and the API worker's routes |
+| Agent claims (`agent_claims`), added 2026-11-22: one row per run that claims agents, its run and the run at its top, how many, when it started and ended, how it ended | `local/db/decomp.db`, beside the step records | every process that runs a workflow, as a run starts and as it ends (`steps.ts` `claimAgentsOrEnd`, `endClaims`) |
 | Input runs (feature 3) | `local/db/step-runs.db` | the trigger |
 | The CPU limit's pool: slots, line, use samples, settings, work outside a step | `local/db/decomp.db` (`cpu-slots.db` until 2026-11-17), 0.4 MB | every process of the project, tests and an agent's shell commands included, from before anything is installed |
 | Each workflow's two limits (`workflow_budgets`) and its pause (`workflow_pauses`) | inside `decomp.db` | the API worker's routes, the stop button |
@@ -184,6 +185,7 @@ platform's files have 19. Row counts are from then.
 | `tasks` | 17,632 | every task: a workflow and its item; where its list puts it (`listed`, `listed_at`) is left out, since every reading of the list rewrites it, the first after a start included | generic | proposed |
 | `task_notes` | 33,345 | every task's append-only notes: outcomes, reopens, new input, holds, releases | generic | proposed |
 | `workflow_budgets` | 8 | each workflow's agents' limit and run limit, as Alex set them | generic | proposed |
+| `workflow_settings` | 0 | the retention settings set on the page, on the app, a workflow or a step, with when | generic | proposed |
 | `workflow_pauses` | 0 | each workflow's pause and why | generic | proposed |
 | `settings` (cpu-slots) | 4 | `cpu_limit`, and Stop everything's `stopped` and `last_stop`; `service_group` and `project_use` are regenerated | generic | proposed |
 | `requests` | 8 | what Alex has asked of the system, with each one's check | generic | proposed |
@@ -320,12 +322,18 @@ Two of the sizes the Command Thread named are not large values:
 - **Needed**, kept whole: every table under "Restored from git: items, checks, limits and requests", but for the tasks
   that are runs (below); and `trials` (an agent is shown a function's earlier trials), `funnel_history` (the funnel's
   chart, 793 rows) and `migrations`.
-- **A run's records**, kept as long as its workflow keeps them, set at the top workflow and overridable on any workflow or
-  step below it, 7 days where nothing sets it (decided by Alex, 2026-11-21: "time based retention is a good idea ... i think
-  7 days sounds reasonable"; `src/settings.ts`, `src/retention.ts`): `step_runs` and `step_functions` of each finished run,
-  and the task, with its notes, of each run of a workflow whose tasks are its runs. An item's task is the work's state and
-  is never deleted. A project runs the deletion as a step (the first project's Prune logs, hourly), and the export drops
-  what the database no longer has. Records from before versions were kept take their workflow's first recorded version
+- **A run's records**, kept as long as its steps keep them: set once on the app (`WorkflowProject.settings`), over the
+  platform's 7 days, and overridable on any workflow or step below it (decided by Alex, 2026-11-21: "time based retention
+  is a good idea ... i think 7 days sounds reasonable"; `src/settings.ts`, `src/retention.ts`): `step_runs` and
+  `step_functions` of each finished run, and the task, with its notes, of each run of a workflow whose tasks are its runs,
+  but each step's newest runs however old, 10,000 where nothing sets it (`keepAtLeastRuns`; Alex, 2026-11-22: "we
+  shouldn't lose run data in that case", "10k runs"), and each such workflow's newest tasks the same way. Both are also set
+  on the page while the app runs, on the app, a workflow or a step, in `workflow_settings` (one row a level and setting,
+  its value and `changed_at`; the project's table, restored from git with `workflow_budgets`), a stored value winning over
+  the code's at its level. An item's task is the work's state and is never deleted. No app runs the deletion: the platform's own workflow
+  Retention does, hourly unless the app sets its schedule, its one step recording what it deleted
+  (`src/system-workflows.ts`; Alex, 2026-11-22: "not a bespoke workflow that every implementation must define"). The
+  export drops what the database no longer has. Records from before versions were kept take their workflow's first recorded version
   (`version_backfills` records each fill).
 - **Log**, pruned after 30 days in the working copy and in git, the newest row of each subject kept whatever its age:
   `job_runs`, `agents`, `agent_requests`, `agent_transcripts`, `round_token_splits`, `usage_readings`, `use_samples`,
@@ -339,6 +347,10 @@ Two of the sizes the Command Thread named are not large values:
   `windows_case_answers`, `windows_case_unanswerable`.
 - **Derived**, needed while the service runs, never exported: the rest of "Regenerated".
 - **Runtime**, needed only while a process holds it: `slots`, `slot_line`, `claims`, `cluster_locks`, `cluster_runners`.
+- **Agent claims** (`agent_claims`, proposed: history while its run goes, then a run's record): an open row is a run holding
+  an agent, counted only while the run at its top is unfinished in the engine, so a clone with no run in flight starts with
+  none counting; an ended row is a run's record like its step records. Neither retention nor the export takes it yet: its
+  rows stay in the working database. (`decomp.db`'s `claims` above is another thing: the project's lease on a function.)
 - **Dead**: the 4 tables to drop.
 
 ### What follows, not yet decided

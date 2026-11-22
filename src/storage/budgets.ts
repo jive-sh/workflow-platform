@@ -18,6 +18,7 @@ import { Database } from 'bun:sqlite';
 import type { Effect } from 'effect';
 import fs from 'node:fs';
 import { storeCall, type StorageError } from './storage-error';
+import { RUNTIME_SETTINGS, type RuntimeSettingName, type SettingLevel, type StoredSetting } from '../settings';
 
 export const WORKFLOW_BUDGETS_SQL = 'SELECT workflow, budget, runs, changed_at FROM workflow_budgets';
 export const WORKFLOW_BUDGET_SQL = 'SELECT budget, runs FROM workflow_budgets WHERE workflow = ?';
@@ -38,6 +39,30 @@ export const SPENDING_LIMIT_SQL = 'SELECT week_percent, changed_at FROM spending
 /** Sets the spending limit: the percent of the week at which agents stop. */
 export const SET_SPENDING_LIMIT_SQL =
   'INSERT INTO spending_limit(id, week_percent, changed_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET week_percent = excluded.week_percent, changed_at = excluded.changed_at';
+
+/**
+ * THE RETENTION SETTINGS SET WHILE THE APP RUNS (`settings.ts` `StoredSetting`): a table beside `workflow_budgets`, one row
+ * a level and setting, `workflow_settings(workflow TEXT NOT NULL, step TEXT NOT NULL, setting TEXT NOT NULL, value REAL,
+ * changed_at REAL NOT NULL, PRIMARY KEY (workflow, step, setting))`. The app's level is `workflow = ''` and a workflow's
+ * `step = ''`, names no workflow or step has. A value of NULL puts its level back to the code's value, as a run limit
+ * of NULL puts it back to its default; `changed_at` is when it was last set. As with `workflow_budgets`, the project makes
+ * the table and writes it through the statement below.
+ */
+export const WORKFLOW_SETTINGS_SQL = 'SELECT workflow, step, setting, value, changed_at FROM workflow_settings';
+/** Sets one setting at one level (`settingRow`): a value, or none for the code's. */
+export const SET_WORKFLOW_SETTING_SQL =
+  'INSERT INTO workflow_settings(workflow, step, setting, value, changed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(workflow, step, setting) DO UPDATE SET value = excluded.value, changed_at = excluded.changed_at';
+
+/** A level as the table keys it. Pure. */
+export const settingRow = (level: SettingLevel): { readonly workflow: string; readonly step: string } =>
+  level.kind === 'app' ? { workflow: '', step: '' } : level.kind === 'workflow' ? { workflow: level.workflow, step: '' } : { workflow: level.workflow, step: level.step };
+
+/** A row as the setting it stores; none for a setting no page sets (a row a newer version wrote). Pure. */
+const storedOf = (r: { readonly workflow: string; readonly step: string; readonly setting: string; readonly value: number | null; readonly changed_at: number }): StoredSetting | null => {
+  if (!(RUNTIME_SETTINGS as ReadonlyArray<string>).includes(r.setting)) return null;
+  const level: SettingLevel = r.workflow === '' ? { kind: 'app' } : r.step === '' ? { kind: 'workflow', workflow: r.workflow } : { kind: 'step', workflow: r.workflow, step: r.step };
+  return { level, name: r.setting as RuntimeSettingName, value: r.value, changedAt: r.changed_at };
+};
 
 /** The spending limit as stored: the percent of the week at which agents stop, and when it was set, unix seconds. */
 export interface StoredSpendingLimit {
@@ -67,6 +92,8 @@ export interface LimitStore {
   readonly storedLimits: () => Effect.Effect<ReadonlyMap<string, WorkflowLimits> | null, StorageError>;
   /** The spending limit as set; none where none was set or there is no store, which is the default. */
   readonly spendingLimit: () => Effect.Effect<StoredSpendingLimit | null, StorageError>;
+  /** Every retention setting set while the app runs; none stored is empty, and so is no store. */
+  readonly storedSettings: () => Effect.Effect<ReadonlyArray<StoredSetting>, StorageError>;
 }
 
 /**
@@ -95,6 +122,17 @@ export const sqliteBudgets = (options: { readonly file: () => string }): LimitSt
     try {
       if (db.query(`SELECT 1 FROM sqlite_master WHERE name = 'workflow_budgets'`).get() === null) return null;
       return new Map((db.query(WORKFLOW_BUDGETS_SQL).all() as ReadonlyArray<WorkflowBudgetRow>).map((r) => [r.workflow, { agents: r.budget, runs: r.runs }]));
+    } finally {
+      db.close();
+    }
+  }),
+  storedSettings: () => storeCall('limits: storedSettings', () => {
+    const file = options.file();
+    if (!fs.existsSync(file)) return [];
+    const db = new Database(file, { readonly: true });
+    try {
+      if (db.query(`SELECT 1 FROM sqlite_master WHERE name = 'workflow_settings'`).get() === null) return [];
+      return (db.query(WORKFLOW_SETTINGS_SQL).all() as ReadonlyArray<Parameters<typeof storedOf>[0]>).flatMap((r) => { const s = storedOf(r); return s === null ? [] : [s]; });
     } finally {
       db.close();
     }

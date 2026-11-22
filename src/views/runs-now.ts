@@ -1,14 +1,14 @@
 /**
  * THE RUNS GOING NOW, by workflow and step: each unfinished run counted once, on the step its newest record names.
- * Pure, so it is tested alone; its inputs are the engine's unfinished runs (`EngineRecords.unfinishedRuns`) and their newest
- * step records (`StepRecords.newestStepRecords`).
+ * Pure, so it is tested alone; its inputs are the engine's unfinished runs (`EngineRecords.unfinishedRuns`), their newest
+ * step records (`StepRecords.newestStepRecords`) and the agent claims that count now (`steps.ts` `agentClaimsNow`).
  *
  * Alex, 2026-11-06: "showing current run counts for each phase and workflow and step, and then this implies a certain
- * number of agents running based on how many of the running steps involve agentic work". So a run is on an agent only
- * while the step it is in is an agent step and that step's record is still open; between steps it waits after the step
- * it last ended, and uses no agent. What was a phase is a workflow made of workflows, counted like any other.
+ * number of agents running". A run holds its agents from its first agent step to its end (`steps.ts` `claimAgentsOrEnd`; Alex, 2026-11-22:
+ * "decompile is down one agent"), so a run holding a claim, or in a sub-workflow step whose run holds one, is holding an
+ * agent whatever step it is in. What was a phase is a workflow made of workflows, counted like any other.
  */
-import { isSpendingLimitWait } from '../spending-limit';
+import type { AgentClaim } from '../storage/agent-claims';
 import type { UnfinishedRun } from '../storage/engine-records';
 import type { NewestStepRecord } from '../storage/step-records';
 import { isMadeOfWorkflows, type StepDeclaration } from '../steps';
@@ -24,23 +24,17 @@ export interface StepRunsNow {
   readonly waitingSince: number | null;
   /** What a run in it waits on, in the step's own words (a Pick with nothing it can claim); none while each works. */
   readonly waitingOn: string | null;
-  /** Runs in it that the spending limit holds before their agent call (`spending-limit.ts`). */
-  readonly heldBySpendingLimit: number;
 }
 
 /**
- * What one going run is doing now, read from its newest record, and where that is an open sub-workflow step, from the newest
- * record of the run it started, at any depth. Alex, 2026-11-21, on Decompile's "4 runs going · 1 on agents", its 4 runs
- * all inside its sub-workflow step: "how can it be possible that we've been at 4 concurrent non agentic runs going on for
- * hours". Three of them waited for its one agent, which the page did not say.
+ * What one going run is doing now: holding an agent where it, or the run its open sub-workflow step started, at any depth,
+ * holds a claim; otherwise read from its newest record, and where that is an open sub-workflow step, from the newest record
+ * of the run it started. Alex, 2026-11-21, on Decompile's "4 runs going · 1 on agents", its 4 runs all inside its
+ * sub-workflow step: "how can it be possible that we've been at 4 concurrent non agentic runs going on for hours".
  */
 export type RunDoing =
-  /** An open agent record that waits on nothing. */
-  | { readonly kind: 'with an agent' }
-  /** An open agent record that says what it waits on: a free agent. */
-  | { readonly kind: 'waiting for an agent' }
-  /** An open agent record that the spending limit holds before its agent call (`spending-limit.ts`). */
-  | { readonly kind: 'held by the spending limit' }
+  /** It, or the run under it, holds an agent claim: in an agent step or not. */
+  | { readonly kind: 'holding an agent' }
   /** Any other open record that waits on nothing, by its step's name. */
   | { readonly kind: 'in a step'; readonly step: string }
   /** Any other open record that says what it waits on (a Pick with nothing it can claim), by its step's name. */
@@ -62,7 +56,7 @@ export interface WorkflowRunsNow {
   readonly runs: number;
   /** What its going runs are doing, each counted once, adding up to `runs`, most engaged first (`RUN_DOING_ORDER`). */
   readonly doing: ReadonlyArray<RunsDoing>;
-  /** Runs an agent is working for now: `doing`'s runs with an agent (a run waiting at an agent step for a free agent is on none). */
+  /** The agents its runs hold now: what the claims of `doing`'s runs holding an agent claim. */
   readonly onAgents: number;
   /** Runs with no step record yet. */
   readonly notStarted: number;
@@ -74,16 +68,27 @@ type Declared = { readonly name: string; readonly steps: () => ReadonlyArray<Pic
 
 const sum = <T>(xs: ReadonlyArray<T>, f: (x: T) => number) => xs.reduce((a, x) => a + f(x), 0);
 
-/** The order `doing` lists its kinds in: an agent's work first, then waits for one, then other steps, then no step. */
-export const RUN_DOING_ORDER: ReadonlyArray<RunDoing['kind']> = ['with an agent', 'waiting for an agent', 'held by the spending limit', 'in a step', 'waiting at a step', 'between steps', 'not started'];
+/** The order `doing` lists its kinds in: runs holding an agent first, then other steps, then no step. */
+export const RUN_DOING_ORDER: ReadonlyArray<RunDoing['kind']> = ['holding an agent', 'in a step', 'waiting at a step', 'between steps', 'not started'];
 
 /**
- * What a run whose newest record is `r` is doing (`RunDoing`). A sub-workflow step's record is read through to the run it
- * started: a run inside a sub-workflow's agent step read as on no agent, on the page of the workflow above (2026-11-19).
+ * The agents a run holds: its own claim, the claims of the runs under it (each names the run at its top, which reaches a run
+ * whose sub-workflow step's record a restart closed while it waited), or the run its open sub-workflow step started, at any
+ * depth; 0 for none.
+ */
+const agentsHeld = (run: string, newest: ReadonlyMap<string, NewestStepRecord>, claimed: ReadonlyMap<string, number>, depth = 0): number => {
+  const own = claimed.get(run);
+  if (own !== undefined) return own;
+  const r = newest.get(run);
+  return r === undefined || r.ended !== null || r.childRun === undefined || r.childRun === null || depth > 8 ? 0 : agentsHeld(r.childRun, newest, claimed, depth + 1);
+};
+
+/**
+ * What a run whose newest record is `r` is doing (`RunDoing`), once it holds no agent. A sub-workflow step's record is read
+ * through to the run it started: a run inside a sub-workflow's step read as in that step, on the page of the workflow above.
  */
 const doingOf = (r: NewestStepRecord, newest: ReadonlyMap<string, NewestStepRecord>, depth = 0): RunDoing => {
   if (r.ended !== null) return { kind: 'between steps' };
-  if (r.agent === 1) return r.waiting === null ? { kind: 'with an agent' } : isSpendingLimitWait(r.waiting) ? { kind: 'held by the spending limit' } : { kind: 'waiting for an agent' };
   const under = r.childRun === undefined || r.childRun === null || depth > 8 ? undefined : newest.get(r.childRun);
   if (under !== undefined) return doingOf(under, newest, depth + 1);
   return r.waiting === null ? { kind: 'in a step', step: r.step } : { kind: 'waiting at a step', step: r.step };
@@ -97,14 +102,18 @@ const addUpDoing = (counts: ReadonlyArray<RunsDoing>): ReadonlyArray<RunsDoing> 
   return [...added.values()].filter((c) => c.runs > 0).sort((a, b) => RUN_DOING_ORDER.indexOf(a.doing.kind) - RUN_DOING_ORDER.indexOf(b.doing.kind));
 };
 
-const withAnAgent = (doing: ReadonlyArray<RunsDoing>): number => sum(doing, (c) => (c.doing.kind === 'with an agent' ? c.runs : 0));
-
-const workflowRunsNow = (d: Declared, runs: ReadonlyArray<string>, newest: ReadonlyMap<string, NewestStepRecord>): WorkflowRunsNow => {
+const workflowRunsNow = (d: Declared, runs: ReadonlyArray<string>, newest: ReadonlyMap<string, NewestStepRecord>, claimed: ReadonlyMap<string, number>): WorkflowRunsNow => {
   const records = runs.flatMap((run) => {
     const r = newest.get(run);
     return r === undefined ? [] : [r];
   });
-  const doing = addUpDoing([...records.map((r) => ({ doing: doingOf(r, newest), runs: 1 })), { doing: { kind: 'not started' }, runs: runs.length - records.length }]);
+  const held = runs.map((run) => agentsHeld(run, newest, claimed));
+  const doing = addUpDoing([
+    ...runs.map((run, i): RunsDoing => {
+      const r = newest.get(run);
+      return { doing: held[i]! > 0 ? { kind: 'holding an agent' } : r === undefined ? { kind: 'not started' } : doingOf(r, newest), runs: 1 };
+    }),
+  ]);
   const declared = d.steps().map((s) => ({ name: s.name, agent: s.runs === 'agentic' }));
   const undeclared = [...new Set(records.map((r) => r.step))].filter((name) => !declared.some((s) => s.name === name))
     .map((name) => ({ name, agent: records.some((r) => r.step === name && r.agent === 1) }));
@@ -117,14 +126,13 @@ const workflowRunsNow = (d: Declared, runs: ReadonlyArray<string>, newest: Reado
       waitingAfter: waiting.length,
       waitingSince: waiting.length === 0 ? null : Math.min(...waiting),
       waitingOn: on.find((r) => r.ended === null && r.waiting !== null)?.waiting ?? null,
-      heldBySpendingLimit: on.filter((r) => r.ended === null && r.waiting !== null && isSpendingLimitWait(r.waiting)).length,
     };
   });
   return {
     workflow: d.name,
     runs: runs.length,
     doing,
-    onAgents: withAnAgent(doing),
+    onAgents: sum(held, (n) => n),
     notStarted: runs.length - records.length,
     steps,
   };
@@ -139,8 +147,15 @@ export const runsNow = (input: {
   readonly declared: ReadonlyArray<Declared>;
   readonly unfinished: ReadonlyArray<UnfinishedRun>;
   readonly newest: ReadonlyArray<NewestStepRecord>;
+  readonly claims: ReadonlyArray<Pick<AgentClaim, 'run' | 'agents'> & { readonly top?: { readonly run: string } }>;
 }): ReadonlyArray<WorkflowRunsNow> => {
   const newest = new Map(input.newest.map((r) => [r.run, r]));
+  // Each claim counts for its own run and for the run at its top, which holds it for the work below it.
+  const claimed = new Map<string, number>();
+  for (const c of input.claims) {
+    claimed.set(c.run, (claimed.get(c.run) ?? 0) + c.agents);
+    if (c.top !== undefined && c.top.run !== c.run) claimed.set(c.top.run, (claimed.get(c.top.run) ?? 0) + c.agents);
+  }
   const names = new Set(input.declared.map((d) => d.name));
   const all: ReadonlyArray<Declared> = [
     ...input.declared,
@@ -152,7 +167,7 @@ export const runsNow = (input: {
     const known = counted.get(d.name);
     if (known !== undefined) return known;
     if (!isMadeOfWorkflows(d) || depth > 8) {
-      const own = workflowRunsNow(d, input.unfinished.filter((u) => u.workflow === d.name).map((u) => u.run), newest);
+      const own = workflowRunsNow(d, input.unfinished.filter((u) => u.workflow === d.name).map((u) => u.run), newest, claimed);
       counted.set(d.name, own);
       return own;
     }
@@ -162,10 +177,9 @@ export const runsNow = (input: {
       workflow: d.name,
       runs: sum(under, (u) => u.runs?.runs ?? 0),
       doing,
-      onAgents: withAnAgent(doing),
+      onAgents: sum(under, (u) => u.runs?.onAgents ?? 0),
       notStarted: 0,
-      // Its spending-limit holds are its steps' own, said once, on them.
-      steps: under.map((u): StepRunsNow => ({ step: u.step, agent: false, inStep: u.runs?.runs ?? 0, waitingAfter: 0, waitingSince: null, waitingOn: null, heldBySpendingLimit: 0 })),
+      steps: under.map((u): StepRunsNow => ({ step: u.step, agent: false, inStep: u.runs?.runs ?? 0, waitingAfter: 0, waitingSince: null, waitingOn: null })),
     };
     counted.set(d.name, made);
     return made;

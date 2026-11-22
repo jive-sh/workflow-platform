@@ -2,17 +2,20 @@ import { describe, expect, it } from 'bun:test';
 import type { StepSummary, WorkflowView, WorkflowsView } from './views/workflows-view';
 import { drillLevel, kindWords, workflowsUnder } from './dashboard/drilldown';
 
-const step = (s: Partial<StepSummary> & Pick<StepSummary, 'name' | 'kind'>): StepSummary => ({ runs: s.kind === 'sub-workflow' ? null : 'deterministic', description: `${s.name} described`, workflow: null, retentionDays: { value: 7, setOn: { kind: 'platform default' } }, model: null, ...s });
+const step = (s: Partial<StepSummary> & Pick<StepSummary, 'name' | 'kind'>): StepSummary => ({ runs: s.kind === 'sub-workflow' ? null : 'deterministic', description: `${s.name} described`, workflow: null, retention: { days: { value: 7, setOn: { kind: 'platform default' } }, atLeastRuns: { value: 10_000, setOn: { kind: 'platform default' } }, storedHere: { days: false, atLeastRuns: false } }, model: null, ...s });
 const workflow = (name: string, steps: ReadonlyArray<StepSummary>): WorkflowView => ({
   name, steps, description: `${name} described`, source: { path: 'a.ts', anchor: name, line: 1 }, item: null, finishedWord: null, usesAgents: false,
-  limits: null, queue: null, queuedNeedingAnAgent: null, startsOn: { kind: 'timer or request' },
+  limits: null, queue: null, queuedNeedingAnAgent: null, startsOn: { kind: 'timer or request' }, system: false,
+  retention: { days: { value: 7, setOn: { kind: 'platform default' } }, atLeastRuns: { value: 10_000, setOn: { kind: 'platform default' } }, storedHere: { days: false, atLeastRuns: false } },
 });
 
 const topSteps = [step({ name: 'Make', kind: 'sub-workflow', workflow: 'Make' }), step({ name: 'Ship', kind: 'sub-workflow', workflow: 'Ship' })];
-const view: Pick<WorkflowsView, 'top' | 'workflows' | 'outermost'> = {
+const view: Pick<WorkflowsView, 'top' | 'workflows' | 'outermost' | 'system'> = {
   top: { name: 'Whole project', description: 'Everything.', steps: topSteps },
   outermost: ['Upkeep'],
+  system: ['Retention'],
   workflows: [
+      { ...workflow('Retention', [step({ name: 'Prune', kind: 'step' })]), system: true },
       workflow('Whole project', topSteps),
       workflow('Upkeep', [step({ name: 'Tidy', kind: 'sub-workflow', workflow: 'Tidy' })]),
       workflow('Tidy', []),
@@ -33,6 +36,12 @@ describe('the drill-down level a path opens', () => {
     const level = drillLevel(view, ['Upkeep']);
     expect({ name: level.name, workflow: level.workflow?.name, crumbs: level.crumbs, notFound: level.notFound }).toEqual({ name: 'Upkeep', workflow: 'Upkeep', crumbs: [{ name: 'Upkeep', path: ['Upkeep'] }], notFound: null });
     expect(drillLevel(view, ['Upkeep', 'Tidy']).crumbs.map((c) => c.name)).toEqual(['Upkeep', 'Tidy']);
+  });
+
+  it("opens one of the platform's own workflows at its own name, a top of its own", () => {
+    const level = drillLevel(view, ['Retention']);
+    expect({ name: level.name, system: level.workflow?.system, steps: level.steps.map((s) => s.name), crumbs: level.crumbs, notFound: level.notFound })
+      .toEqual({ name: 'Retention', system: true, steps: ['Prune'], crumbs: [{ name: 'Retention', path: ['Retention'] }], notFound: null });
   });
 
   it("is a sub-workflow's own steps only, at any depth, with every level above it in the breadcrumb", () => {

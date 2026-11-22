@@ -266,26 +266,17 @@ export interface StepRecords {
   readonly closeStepRunsLeftOpen: (serviceStartedAt: number) => Effect.Effect<number, StorageError>;
   /**
    * DELETES THE RECORDS `select` NAMES OF RUNS THAT ENDED BEFORE `before`, each batch record's parts with it: a record goes
-   * once every record of its run has ended before then, and its run is none of `keepRuns` (the engine's runs not finished).
-   * Retention's one delete (`retention.ts`). How many records and parts went.
+   * once every record of its run has ended before then, its run is none of `keepRuns` (the engine's runs not finished),
+   * and it is not of one of the `keepNewest` newest runs of its step (by when each started there), however old: a project that
+   * finished or stalled keeps each step's last runs. Retention's one delete (`retention.ts`). How many records and parts went.
    */
-  readonly deleteRecordsOfRunsEndedBefore: (r: { readonly select: RecordsSelection; readonly before: number; readonly keepRuns: ReadonlyArray<string> }) => Effect.Effect<{ readonly records: number; readonly parts: number }, StorageError>;
+  readonly deleteRecordsOfRunsEndedBefore: (r: { readonly select: RecordsSelection; readonly before: number; readonly keepRuns: ReadonlyArray<string>; readonly keepNewest: number }) => Effect.Effect<{ readonly records: number; readonly parts: number }, StorageError>;
 
   // ------------------------------------------------------------------ read
   /** The file record of a run's newest try at a step. */
   readonly stepFilesOf: (r: { readonly run: string; readonly step: string }) => Effect.Effect<string | null, StorageError>;
   /** The step a run did last, and whether it failed; none before its first. A step a restart interrupted is not one. */
   readonly lastStepOf: (run: string) => Effect.Effect<{ readonly step: string; readonly failed: boolean; readonly owner: ProcessIdentity | null } | null, StorageError>;
-  /**
-   * The runs of a workflow an agent works for now: each with an agent step's record open and not waiting, its own or that
-   * of a run under it (one a sub-workflow step of it started, at any depth). The agents it has in use.
-   */
-  readonly runsInAgentStep: (workflow: string) => Effect.Effect<ReadonlyArray<string>, StorageError>;
-  /**
-   * Whether an agent step of this run, or of a run under it at any depth, has had an agent: a record of one that is not
-   * waiting for its agent, open or ended, the record `besides` left out. A step that waited and stood down keeps its wait.
-   */
-  readonly agentTakenUnder: (r: { readonly run: string; readonly besides: number | null }) => Effect.Effect<boolean, StorageError>;
   /** The step a run is on now, and what it works on. */
   readonly stepOfRun: (run: string) => Effect.Effect<{ readonly step: string; readonly subject: string | null; readonly started: number } | null, StorageError>;
   /** The run's newest named item. */

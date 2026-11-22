@@ -23,6 +23,11 @@
 .wp-limit { display: inline-flex; gap: 4px; align-items: baseline; }
 .wp-limit button { background: none; color: var(--wp-fg); border: 1px solid var(--wp-line); border-radius: 3px; padding: 0 6px; cursor: pointer; font: inherit; }
 .wp-limit button:disabled { color: var(--wp-dim); cursor: default; }
+.wp-limits { width: auto; border-collapse: collapse; margin-top: 4px; font-size: 11.5px; line-height: 1.6; }
+.wp-limits td { padding: 0 10px 0 0; border: 0; background: none; vertical-align: baseline; }
+.wp-limits td:last-child { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
+.wp-limits .wp-limits-label { white-space: nowrap; color: var(--wp-dim); }
+.wp-app-settings { margin: 4px 0; }
 
 .wp-h3 { font-size: 13px; margin: 4px 0; }
 /* The queues' chart: small type, thin lines. */

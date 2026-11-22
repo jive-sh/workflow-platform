@@ -12,7 +12,15 @@
  * panels beside it. Where its runs are now (`runs-now.ts`) is read at each request too.
  */
 import { isMadeOfWorkflows, startedAsSteps, stepKindOf, stepUsesAnAgent, tasksAreRuns, type SourceRef, type StepDeclaration, type StepKind, type StepRuns, type WorkflowDeclaration } from '../steps';
-import { stepSetting, workflowSetting, type Effective, type SettingName, type SettingValues } from '../settings';
+import { appSetting, stepSetting, storedAt, workflowSetting, type Effective, type InheritedSettings, type SettingLevel, type SettingName, type SettingsTree, type SettingValues, type StoredSetting } from '../settings';
+
+/** How long records are kept and the fewest runs kept however old, each with where it is set (`settings.ts`). */
+export interface RetentionSettings {
+  readonly days: Effective<number>;
+  readonly atLeastRuns: Effective<number>;
+  /** Whether a value of each is set at this level while the app runs, so a page can put it back to the code's. */
+  readonly storedHere: { readonly days: boolean; readonly atLeastRuns: boolean };
+}
 
 /** A definition's link: its file and text, and the line that text is on now; none when the text is no longer in the file. */
 export interface SourceLink extends SourceRef {
@@ -164,7 +172,7 @@ export interface StepSummary {
   /** For a sub-workflow: the workflow it runs, by name; none for any other kind. */
   readonly workflow: string | null;
   /** How many days its records are kept, and where that is set (`settings.ts`); for a sub-workflow, its workflow's. */
-  readonly retentionDays: Effective<number>;
+  readonly retention: RetentionSettings;
   /** The model it runs on, and where that is set; for a sub-workflow, its workflow's; none for a step that uses no agent. */
   readonly model: Effective<string | null> | null;
 }
@@ -195,7 +203,7 @@ export interface WorkflowView {
    * and, for a workflow its budget keeps going, how many of its runs may be in an agent step at once (`agents`, none for
    * any other). None where no store is read.
    */
-  readonly limits: { readonly agents: number | null; readonly runs: number | null; readonly runsSet: boolean } | null;
+  readonly limits: { readonly agents: number | null; readonly runs: number | null; readonly runsSet: boolean; readonly agentsSet: boolean } | null;
   /** Its tasks by status, as last counted (`queue-counts.ts`); none for a workflow with no item whose tasks are not its runs (`steps.ts` `tasksAreRuns`). */
   readonly queue: Readonly<Record<TaskStatus, number>> | null;
   /**
@@ -205,6 +213,10 @@ export interface WorkflowView {
   readonly queuedNeedingAnAgent: number | null;
   /** What starts its runs. */
   readonly startsOn: StartsOn;
+  /** Whether it is one of the platform's own workflows (`system-workflows.ts`): its settings are the app's, its steps the platform's. */
+  readonly system: boolean;
+  /** Its own retention settings, as every step under it that sets none inherits them. */
+  readonly retention: RetentionSettings;
 }
 
 /** Every workflow, read at the request: nothing here is stored for the page. */
@@ -212,14 +224,18 @@ export interface WorkflowsView {
   /** When it was read, unix seconds. */
   readonly at: number;
   readonly top: TopWorkflowView;
-  /** The other workflows no workflow has as a step, by name: each is a top of its own, beside the project's. */
+  /** The app's other workflows no workflow has as a step, by name: each is a top of its own, beside the project's. */
   readonly outermost: ReadonlyArray<string>;
+  /** The platform's own workflows, by name (`system-workflows.ts`): each a top of its own, shown apart from the app's. */
+  readonly system: ReadonlyArray<string>;
   /** Every workflow, in the order defined: the top's steps and theirs, at every depth, each one view. */
   readonly workflows: ReadonlyArray<WorkflowView>;
   /** Each queue's counts by status over the last `QUEUE_HISTORY_DAYS` (`historyByStatus`), a row where one changed, oldest first. */
   readonly queueHistory: ReadonlyArray<QueueCount>;
   /** The spending limit against the newest reading of the week (`spending-limit.ts`); none for a project that reads no week. */
   readonly spending: SpendingLimitState | null;
+  /** The app's retention settings, above every workflow (`settings.ts`). */
+  readonly appRetention: RetentionSettings;
 }
 
 /** One workflow's figures over a window, read from its own records when it is opened. */
@@ -275,7 +291,7 @@ export const costOf = (rows: ReadonlyArray<StepRunRow>): StepCost | null =>
     items: new Set(rows.flatMap((r) => (r.subject === null ? [] : [r.subject.toLowerCase()]))).size,
   };
 
-type Declared = Pick<WorkflowDeclaration<unknown>, 'name' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'items' | 'inputs' | 'retentionDays' | 'model'> & {
+type Declared = Pick<WorkflowDeclaration<unknown>, 'name' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'items' | 'inputs' | 'retentionDays' | 'model' | 'system'> & {
   readonly steps: () => ReadonlyArray<StepDeclaration>;
 };
 
@@ -342,6 +358,10 @@ export const queuesNow = (history: ReadonlyArray<QueueCount>): ReadonlyMap<strin
  */
 export const buildWorkflowsView = (input: {
   readonly declared: ReadonlyArray<Declared>;
+  /** What the app sets above every workflow (`WorkflowProject.settings`). */
+  readonly app: InheritedSettings;
+  /** The retention settings set while the app runs (`LimitStore.storedSettings`). */
+  readonly stored: ReadonlyArray<StoredSetting>;
   readonly now: number;
   /** The queues' history, from the task store. */
   readonly taskStore: Pick<TaskStore, 'queueCountsSince'>;
@@ -353,11 +373,13 @@ export const buildWorkflowsView = (input: {
   readonly spending: SpendingLimitState | null;
 }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
   // A step's settings as its workflow `of` holds it; a sub-workflow's are what its workflow's own steps inherit.
+  const tree: SettingsTree = { declared: input.declared, app: input.app, stored: input.stored };
+  const storedHere = (level: SettingLevel): RetentionSettings['storedHere'] => ({ days: storedAt(input.stored, level, 'retentionDays') !== null, atLeastRuns: storedAt(input.stored, level, 'keepAtLeastRuns') !== null });
   const settingOf = <N extends SettingName>(of: string, s: StepDeclaration, name: N): Effective<SettingValues[N]> =>
-    (s.workflow === undefined ? stepSetting(input.declared, { workflow: of, step: s.name, name }) : workflowSetting(input.declared, { workflow: s.workflow, name }));
+    (s.workflow === undefined ? stepSetting(tree, { workflow: of, step: s.name, name }) : workflowSetting(tree, { workflow: s.workflow, name }));
   const stepSummary = (of: string) => (s: StepDeclaration): StepSummary => ({
     name: s.name, kind: stepKindOf(s), runs: s.runs, description: s.description, workflow: s.workflow ?? null,
-    retentionDays: settingOf(of, s, 'retentionDays'),
+    retention: { days: settingOf(of, s, 'retentionDays'), atLeastRuns: settingOf(of, s, 'keepAtLeastRuns'), storedHere: storedHere({ kind: 'step', workflow: of, step: s.name }) },
     model: stepUsesAnAgent(s) ? settingOf(of, s, 'model') : null,
   });
   // A workflow a run of another starts as a step has no runs or limits of its own; one on its own trigger has both.
@@ -379,14 +401,18 @@ export const buildWorkflowsView = (input: {
     startsOn: usedAsAStep.has(d.name) ? { kind: 'a step', of: input.declared.filter((p) => p.steps().some((s) => s.workflow === d.name)).map((p) => p.name) }
       : isMadeOfWorkflows(d) ? { kind: 'its steps' }
       : d.pending !== undefined || d.items !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
+    system: d.system === true,
+    retention: { days: workflowSetting(tree, { workflow: d.name, name: 'retentionDays' }), atLeastRuns: workflowSetting(tree, { workflow: d.name, name: 'keepAtLeastRuns' }), storedHere: storedHere({ kind: 'workflow', workflow: d.name }) },
   });
   return {
     at: input.now,
     top: ((top) => ({ name: input.top, description: top?.description ?? `${input.top} is not declared`, steps: top?.steps().map(stepSummary(input.top)) ?? [] }))(input.declared.find((d) => d.name === input.top)),
-    outermost: input.declared.filter((d) => d.name !== input.top && !anyStep.has(d.name)).map((d) => d.name),
+    outermost: input.declared.filter((d) => d.name !== input.top && !anyStep.has(d.name) && d.system !== true).map((d) => d.name),
+    system: input.declared.filter((d) => d.system === true).map((d) => d.name),
     workflows: input.declared.map(workflowView),
     queueHistory,
     spending: input.spending,
+    appRetention: { days: appSetting(tree, 'retentionDays'), atLeastRuns: appSetting(tree, 'keepAtLeastRuns'), storedHere: storedHere({ kind: 'app' }) },
   };
 });
 

@@ -54,7 +54,7 @@ const going = async (run: string, request: number) =>
 test('with no run limit set, a timer workflow starts as before', async () => {
   await runtime.runPromise(Timer.execute({ run: 'a' }));
   expect(ran).toEqual(['a']);
-  expect((await Effect.runPromise(platform.limitsNow()))[NAME]).toEqual({ agents: null, runs: null, runsSet: false });
+  expect((await Effect.runPromise(platform.limitsNow()))[NAME]).toEqual({ agents: null, runs: null, runsSet: false, agentsSet: false });
 });
 
 test('at 0 nothing starts: a discarded start starts nothing, and one waiting for its result fails with the limit', async () => {
@@ -63,7 +63,7 @@ test('at 0 nothing starts: a discarded start starts nothing, and one waiting for
   const waited = await runtime.runPromiseExit(Timer.execute({ run: 'c' }));
   expect(ran).toEqual(['a']);
   expect(Exit.isFailure(waited) && Cause.squash(waited.cause)).toBeInstanceOf(RunLimitReached);
-  expect((await Effect.runPromise(platform.limitsNow()))[NAME]).toEqual({ agents: null, runs: 0, runsSet: true });
+  expect((await Effect.runPromise(platform.limitsNow()))[NAME]).toEqual({ agents: null, runs: 0, runsSet: true, agentsSet: true });
 });
 
 test('at 1 a second run does not start while one is going, the one going is joined, and back at no limit all start', async () => {

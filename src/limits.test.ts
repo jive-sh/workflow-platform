@@ -1,16 +1,16 @@
 /**
- * EACH WORKFLOW'S TWO LIMITS: the run limit alone says how many runs are going, and the agents' limit alone how many of them
- * may be in an agent step. A run at an agent step with no agent free waits there for a limit to change, and neither ends nor
- * gives its work back.
+ * EACH WORKFLOW'S TWO LIMITS: the run limit alone says how many runs are going, and the agents' limit alone how many agents
+ * the runs under it may hold, each claimed by a run at its first agent step and held to its end (`steps.ts` `claimAgentsOrEnd`).
+ * No run waits for one.
  */
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
-import { Cause, Deferred, Effect, Exit, Fiber, Layer, ManagedRuntime, pipe, Schema } from 'effect';
+import { Cause, Deferred, Effect, Exit, Layer, ManagedRuntime, pipe, Schema } from 'effect';
 import { WorkflowEngine } from 'effect/workflow';
 import fs from 'node:fs';
 import path from 'node:path';
 import { belowBudget, startedAboveBudget, workflowBudgetStates } from './budget-states';
-import { createWorkflowPlatform, HANDED_OVER, isStoodDown, RUN_ENDS, RUN_STARTS, sqliteStorage } from './index';
+import { createWorkflowPlatform, NEEDS_AN_AGENT_STOOD_DOWN, RUN_ENDS, RUN_STARTS, sqliteStorage } from './index';
 import { planRunStarts } from './keep-running';
 import { runLimit, SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL } from './storage/budgets';
 
@@ -107,71 +107,46 @@ const agentRecords = () => {
 };
 const settle = () => new Promise((r) => setTimeout(r, 50));
 
-test('at 0 agents and a run limit of 3, 3 runs go, all wait at their agent step, and none starts or ends over many turns; 1 agent moves exactly one on', async () => {
+test('at 0 agents runs do their steps with no agent and end at their agent step, calling none; at 1 agent the run that claims it holds it to its end, and the others that reach their agent step meanwhile end there', async () => {
   const now = Date.now() / 1000;
   budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run(NAME, 3, now);
   budgetsDb.query(SET_WORKFLOW_BUDGET_SQL).run(NAME, 0, now);
-  const planned: Array<() => void> = [];
-  platform.wakes.onRunPlanChanged((workflow) => { if (workflow === NAME) for (const p of planned) p(); });
-  const runs: Fiber.Fiber<unknown, unknown>[] = [];
+  const runs: Array<Promise<Exit.Exit<number, unknown>>> = [];
   let started = 0;
-  /** One turn of the trigger: the platform's plan, against the runs this test started and not yet ended. */
-  const turn = async () => {
-    const limits = (await Effect.runPromise(platform.storage.budgets.limitsOf(NAME)))!;
-    const [plan] = planRunStarts({ declared: platform.steps.declaredWorkflows().filter((d) => d.name === NAME), limitsOf: () => limits, runningRuns: () => started - ended.length, noWork: () => null });
-    for (let i = 0; i < plan!.start; i += 1) {
-      started += 1;
-      const run = `run-${started}`;
-      const id = await Effect.runPromise(Flow.executionId({ run }));
-      engineDb.query('INSERT INTO cluster_messages VALUES (?, ?, ?, \x27run\x27, 0)').run(started, `Workflow/${NAME}`, id);
-      runs.push(runtime.runFork(Flow.execute({ run })));
-    }
-    return plan!.start;
+  const startOne = async () => {
+    started += 1;
+    const run = `run-${started}`;
+    const id = await Effect.runPromise(Flow.executionId({ run }));
+    engineDb.query('INSERT INTO cluster_messages VALUES (?, ?, ?, \x27run\x27, 0)').run(started, `Workflow/${NAME}`, id);
+    const exit = runtime.runPromiseExit(Flow.execute({ run }));
+    runs.push(exit);
+    return { exit };
   };
-  planned.push(() => { void turn(); });
+  const endedHow = (e: Exit.Exit<number, unknown>) => (Exit.isSuccess(e) ? 'ended' : String(Cause.squash(e.cause)));
 
-  expect(await turn()).toBe(3);
-  await settle();
-  for (let t = 0; t < 20; t += 1) expect(await turn()).toBe(0);
-  await settle();
-  expect(started).toBe(3);
+  // Its queue is empty and no agent can be had: the trigger's plan starts none.
+  const limits = (await Effect.runPromise(platform.storage.budgets.limitsOf(NAME)))!;
+  const noWork = await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(NAME));
+  expect(noWork).toBe("no agent can be had (its agents' limit is 0), and its queue is empty");
+  expect(planRunStarts({ declared: platform.steps.declaredWorkflows().filter((d) => d.name === NAME), limitsOf: () => limits, runningRuns: () => 0, noWork: () => noWork })[0]!.start).toBe(0);
+  // One started anyway does its code, and ends at its agent step, calling no agent and waiting for none.
+  expect(endedHow(await (await startOne()).exit)).toBe(NEEDS_AN_AGENT_STOOD_DOWN);
   expect(agentBegun).toEqual([]);
-  expect(ended).toEqual([]);
-  expect(agentRecords().map((r) => r.waiting)).toEqual(Array(3).fill("waits for an agent: its agents' limit is 0"));
+  expect(agentRecords()).toEqual([]);
 
-  // Raising the agents' limit is the event: no turn of the trigger runs, and exactly one run takes the agent.
+  // One agent: of three runs, the first to its agent step claims it, and the others end there.
   budgetsDb.query(SET_WORKFLOW_BUDGET_SQL).run(NAME, 1, Date.now() / 1000);
-  platform.wakes.runPlanChanged({ workflow: NAME, source: 'its agents\' limit set' });
+  for (let i = 0; i < 3; i += 1) await startOne();
   await settle();
+  const outcomes = await Promise.all(runs.slice(1).map((r) => Promise.race([r.then(endedHow), new Promise<string>((res) => setTimeout(() => res('going'), 300))])));
+  expect(outcomes.sort()).toEqual(['going', NEEDS_AN_AGENT_STOOD_DOWN, NEEDS_AN_AGENT_STOOD_DOWN].sort());
   expect(agentBegun.length).toBe(1);
-  expect(agentRecords().filter((r) => r.waiting === null).length).toBe(1);
-  expect(started).toBe(3);
+  expect(agentRecords().map((r) => r.waiting)).toEqual([null]);
+  expect(await Effect.runPromise(platform.steps.whyNoAgentIsFree(NAME))).toBe('its agent is in use');
 
-  // Its agent ends, and each waiting run takes the one agent in turn.
+  // Its agent call ends, and so do its run and its claim: an agent is free again.
   await Effect.runPromise(Deferred.succeed(release, undefined));
-  await Promise.all(runs.slice(0, 3).map((f) => Effect.runPromise(Fiber.await(f))));
-  expect(ended.length).toBe(3);
-  expect(agentBegun.length).toBe(3);
-}, 20_000);
-
-// Last in this file: once a process hands its runs over, none of its steps waits again.
-test('a run waiting for an agent when its process hands its runs over stands down untried: no agent starts, and it is no failed step of the engine', async () => {
-  budgetsDb.query(SET_WORKFLOW_BUDGET_SQL).run(NAME, 0, Date.now() / 1000);
-  const run = 'run-handed-over';
-  const id = await Effect.runPromise(Flow.executionId({ run }));
-  engineDb.query('INSERT INTO cluster_messages VALUES (?, ?, ?, \x27run\x27, 0)').run(99, `Workflow/${NAME}`, id);
-  const begunBefore = agentBegun.length;
-  const fiber = runtime.runFork(Flow.execute({ run }));
-  await settle();
-  expect(agentRecords().map((r) => r.waiting)).toEqual(["waits for an agent: its agents' limit is 0"]);
-
-  platform.wakes.releaseWaiting();
-  const exit = await Effect.runPromise(Fiber.await(fiber));
-  expect(Exit.isFailure(exit) && isStoodDown(Cause.squash(exit.cause))).toBe(true);
-  expect(agentBegun.length).toBe(begunBefore);
-  // Its step's record says why it ended, in the platform's own words, and no record is left open.
-  const db = new Database(path.join(scratch, 'records.db'), { readonly: true });
-  const records = db.query('SELECT outcome, error FROM step_runs WHERE workflow = ? AND run = ? AND step = ?').all(NAME, id, AGENT.name) as ReadonlyArray<{ outcome: string; error: string | null }>;
-  db.close();
-  expect(records).toEqual([{ outcome: 'failure', error: HANDED_OVER }]);
+  await Promise.all(runs);
+  expect(ended.length).toBe(1);
+  expect(await Effect.runPromise(platform.steps.whyNoAgentIsFree(NAME))).toBeNull();
 }, 20_000);
