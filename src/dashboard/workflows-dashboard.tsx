@@ -29,6 +29,8 @@ import type { AgentUsage } from './agent-usage';
 import { MachineControls } from './machine-controls';
 import { SpendingLimitControl } from './spending-limit-control';
 import { heldSteps } from './spending-words';
+import { modelWords, retentionWords } from './setting-words';
+import { runsGoingWords } from './run-doing-words';
 
 /** What the page is given at each poll, all of it read at the request: every workflow, and where runs are now. */
 export interface WorkflowsPageData {
@@ -244,10 +246,10 @@ function LimitControl({ workflow, limit, value, isDefault, setLimit }: { readonl
 /** A workflow's runs and agents now, and its limits with their controls: what its box shows below its tasks. */
 function WorkflowStatus({ workflow, runs, limits, setLimit }: { readonly workflow: WorkflowView; readonly runs: WorkflowRunsNow | undefined; readonly limits: WorkflowLimits | null; readonly setLimit: SetLimit | undefined }) {
   const going = runs?.runs ?? 0;
+  const words = runsGoingWords({ runs: going, doing: runs?.doing ?? [], usesAgents: workflow.usesAgents, agentsLimit: limits?.agents ?? null });
   return (
     <div className="wp-node-status">
-      <span className={going === 0 ? 'wp-mut' : ''}>{going === 0 ? 'no run going' : `${going} run${going === 1 ? '' : 's'} going`}</span>
-      {workflow.usesAgents ? <span className="wp-count" title="Its runs in an agent step now">{runs?.onAgents ?? 0} on agents</span> : null}
+      <span className={going === 0 ? 'wp-mut' : ''} title="Each run going counted once, by its newest step record, read through a sub-workflow step to the run it started">{words}</span>
       {limits === null ? null : (
         <>
           <LimitControl workflow={workflow.name} limit="runs" value={limits.runs} isDefault={!limits.runsSet} setLimit={setLimit} />
@@ -282,11 +284,13 @@ export function CallsBar({ cost, hours }: { readonly cost: StepCost; readonly ho
 /** What its Pick does with its tasks marked as needing an agent, in words. */
 const needingAnAgentLine = (passedOverBecause: string | null): string =>
   passedOverBecause === null
-    ? 'Each ended a run at an agent step when no agent could be had. An agent can be had now, so its Pick takes them in their queue\'s order again.'
-    : `Each ended a run at an agent step when no agent could be had. Its Pick passes over them now, because ${passedOverBecause}, and takes them in their queue's order once an agent can be had.`;
+    ? 'Each ended a run at an agent step when no agent was free for it. An agent is free now, so its Pick takes them in their queue\'s order again.'
+    : `Each ended a run at an agent step when no agent was free for it. Its Pick passes over them now, because ${passedOverBecause}, and takes them in their queue's order once an agent is free.`;
 
 /** One step's box under its heading: a step that is a workflow shows that workflow's tasks and status; any other, its own calls. */
-function StepBody({ step, sub, subRuns, view, runsNow, hours, now, setLimit, timing }: {
+function StepBody({ workflow, step, sub, subRuns, view, runsNow, hours, now, setLimit, timing }: {
+  /** The workflow whose page draws it. */
+  readonly workflow: string;
   readonly step: StepSummary; readonly sub: WorkflowView | undefined; readonly subRuns: WorkflowRunsNow | undefined;
   readonly view: StepView | undefined; readonly runsNow: StepRunsNow | undefined; readonly hours: number; readonly now: number; readonly setLimit: SetLimit | undefined;
   /** Its time distribution (`StepTimesPart`); none until its times are read. */
@@ -294,6 +298,14 @@ function StepBody({ step, sub, subRuns, view, runsNow, hours, now, setLimit, tim
 }) {
   // What it is and what it does, in words a phone shows: its kind, then its description, never only a hover.
   const kind = <><span className="wp-kind">{kindWords(step)}</span><p className="wp-node-what">{step.description}</p></>;
+  // What it inherits or sets (`settings.ts`): how long its records are kept and, where it uses an agent, the model, each with where it is set.
+  const here = { workflow, step: step.name };
+  const settings = (
+    <div className="wp-node-settings">
+      <div title="How long the records of its runs are kept once each run has ended; older ones are deleted by the step that applies retention (retention.ts).">{retentionWords(step.retentionDays, here)}</div>
+      {step.model === null ? null : <div className={step.model.value === null ? 'wp-bad' : undefined}>{modelWords(step.model, here)}</div>}
+    </div>
+  );
   const cost = view?.cost ?? null;
   const at = nowWords(runsNow, now);
   // The bar: a workflow step's own tasks where its workflow records them; otherwise this workflow's calls of the step, from
@@ -304,6 +316,7 @@ function StepBody({ step, sub, subRuns, view, runsNow, hours, now, setLimit, tim
   return (
     <>
       {kind}
+      {settings}
       {bar}
       {sub !== undefined ? <WorkflowStatus workflow={sub} runs={subRuns} limits={sub.limits} setLimit={setLimit} /> : (
         <div className="wp-node-status">
@@ -382,7 +395,7 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
       href: sub === undefined ? null : hrefOf([...here, name]),
       title: sub === undefined ? name : `Open ${sub.name}`,
       body: step === undefined ? null : (
-        <StepBody step={step} sub={sub} subRuns={sub === undefined ? undefined : runsOf(sub.name)} view={f.steps.find((s) => s.name === name)}
+        <StepBody workflow={level.name} step={step} sub={sub} subRuns={sub === undefined ? undefined : runsOf(sub.name)} view={f.steps.find((s) => s.name === name)}
           runsNow={w === null ? undefined : runsOf(w.name)?.steps.find((s) => s.step === name)} hours={f.hours} now={now} setLimit={setLimit}
           timing={times?.data === null || times?.data === undefined ? null : <StepTimesPart step={name} times={times.data} now={now} />} />
       ),

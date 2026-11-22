@@ -19,6 +19,7 @@ import { buildWorkflowFigures, buildWorkflowsView, type WorkflowFigures, type Wo
 import { makeQueueCounts } from './queue-counts';
 import { makeStepTimes } from './step-times';
 import { makeSpendingLimit } from './spending-limit';
+import { makeRetention } from './retention';
 import { sqliteBudgets, type LimitStore } from './storage/budgets';
 import { sqliteEngineRecords, type EngineRecords } from './storage/engine-records';
 import { sqliteStore } from './storage/sqlite-store';
@@ -54,6 +55,8 @@ export * from './views/runs-now';
 export * from './views/step-funnel';
 export * from './views/step-graph';
 export * from './step-times';
+export * from './settings';
+export * from './retention';
 export * from './views/workflows-view';
 export type { NewNote, TaskStore, TextChange } from './storage/task-store';
 export type { AgentUsage, UsageLimit } from './dashboard/agent-usage';
@@ -164,9 +167,9 @@ export const createWorkflowPlatform = <R>(input: {
       declaration, now: r.now, hours: r.hours, records: storage.stepRecords, engine: storage.engine, locate, asAStepOf,
       reasons: declaration.item === null && !runsAreTasks(r.workflow)
         ? Effect.succeed({ blocked: [], needingAnAgent: { reasons: [], passedOverBecause: null } })
-        : Effect.map(Effect.all({ summaries: tasks.taskSummaries({ workflow: r.workflow }), unavailable: steps.agentsUnavailable(r.workflow) }), ({ summaries, unavailable }) => ({
+        : Effect.map(Effect.all({ summaries: tasks.taskSummaries({ workflow: r.workflow }), noAgentFree: steps.whyNoAgentIsFree(r.workflow) }), ({ summaries, noAgentFree }) => ({
           blocked: blockedReasons(summaries),
-          needingAnAgent: { reasons: needsAgentReasons(summaries), passedOverBecause: unavailable },
+          needingAnAgent: { reasons: needsAgentReasons(summaries), passedOverBecause: noAgentFree },
         })),
     });
   };
@@ -175,7 +178,12 @@ export const createWorkflowPlatform = <R>(input: {
     records: storage.stepRecords, engine: storage.engine, versionOf: steps.versionOf,
     stepsOf: (workflow) => steps.declaredWorkflows().find((d) => d.name === workflow)?.steps().map((s) => s.name) ?? [],
   });
-  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts, spending, stepTimes };
+  /** Retention (`retention.ts`): what a project's step runs to delete the records its workflows keep no longer. */
+  const retention = makeRetention({
+    declared: steps.declaredWorkflows, records: storage.stepRecords, tasks: storage.tasks, engine: storage.engine,
+    queueChanged: (workflow) => queueCounts.changed(workflow),
+  });
+  return { project, storage, wakes, stepFiles, stepUsage, tasks, steps, view, figures, limitsNow, queueCounts, spending, stepTimes, retention };
 };
 
 export type WorkflowPlatform<R> = ReturnType<typeof createWorkflowPlatform<R>>;

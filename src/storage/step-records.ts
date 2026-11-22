@@ -209,6 +209,15 @@ export interface StepEdgeTaken {
   readonly runs: number;
 }
 
+/**
+ * WHICH RECORDS RETENTION DELETES IN ONE CALL (`retention.ts`): one step's of a workflow, a workflow's other steps' (those no
+ * longer declared included), or those of every workflow not named (none declared now).
+ */
+export type RecordsSelection =
+  | { readonly workflow: string; readonly step: string }
+  | { readonly workflow: string; readonly stepsOtherThan: ReadonlyArray<string> }
+  | { readonly workflowsOtherThan: ReadonlyArray<string> };
+
 /** A run's last step so far, for its runs that worked in the window. */
 export interface LastStepNow {
   readonly workflow: string;
@@ -255,6 +264,12 @@ export interface StepRecords {
    * owners were kept is closed only if it was opened before `serviceStartedAt`. Returns how many it closed.
    */
   readonly closeStepRunsLeftOpen: (serviceStartedAt: number) => Effect.Effect<number, StorageError>;
+  /**
+   * DELETES THE RECORDS `select` NAMES OF RUNS THAT ENDED BEFORE `before`, each batch record's parts with it: a record goes
+   * once every record of its run has ended before then, and its run is none of `keepRuns` (the engine's runs not finished).
+   * Retention's one delete (`retention.ts`). How many records and parts went.
+   */
+  readonly deleteRecordsOfRunsEndedBefore: (r: { readonly select: RecordsSelection; readonly before: number; readonly keepRuns: ReadonlyArray<string> }) => Effect.Effect<{ readonly records: number; readonly parts: number }, StorageError>;
 
   // ------------------------------------------------------------------ read
   /** The file record of a run's newest try at a step. */
@@ -266,6 +281,11 @@ export interface StepRecords {
    * of a run under it (one a sub-workflow step of it started, at any depth). The agents it has in use.
    */
   readonly runsInAgentStep: (workflow: string) => Effect.Effect<ReadonlyArray<string>, StorageError>;
+  /**
+   * Whether an agent step of this run, or of a run under it at any depth, has had an agent: a record of one that is not
+   * waiting for its agent, open or ended, the record `besides` left out. A step that waited and stood down keeps its wait.
+   */
+  readonly agentTakenUnder: (r: { readonly run: string; readonly besides: number | null }) => Effect.Effect<boolean, StorageError>;
   /** The step a run is on now, and what it works on. */
   readonly stepOfRun: (run: string) => Effect.Effect<{ readonly step: string; readonly subject: string | null; readonly started: number } | null, StorageError>;
   /** The run's newest named item. */

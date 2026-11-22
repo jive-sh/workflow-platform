@@ -76,7 +76,7 @@ const budgetsDb = new Database(budgetsFile, { create: true });
 budgetsDb.exec('CREATE TABLE workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
 budgetsDb.exec('CREATE TABLE spending_limit (id INTEGER PRIMARY KEY CHECK (id = 1), week_percent INTEGER NOT NULL CHECK (week_percent BETWEEN 0 AND 100), changed_at REAL NOT NULL)');
 const engineDb = new Database(path.join(scratch, 'engine.db'), { create: true });
-engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
+engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER, payload TEXT);');
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
 
 /** What the project reads of its week now, as each test sets it; a reason in `unreadable` fails the read. */
@@ -103,7 +103,7 @@ const platformWith = (r: { readonly name: string; readonly weekUsage: WeekUsage 
   const agentBegun: string[] = [];
   const release = Effect.runSync(Deferred.make<void>());
   const CODE = defineStep({ name: 'Code', runs: 'deterministic', shared: true, description: 'Code before the agent.', at: import.meta.path, success: Schema.Number });
-  const AGENT = defineStep({ name: 'Agent', runs: 'agentic', shared: true, description: 'An agent call.', at: import.meta.path, success: Schema.Number });
+  const AGENT = defineStep({ name: 'Agent', runs: 'agentic', model: 'test-model', shared: true, description: 'An agent call.', at: import.meta.path, success: Schema.Number });
   const Flow = defineWorkflow({
     item: null, at: import.meta.path, description: 'Test.', steps: () => [CODE, AGENT],
     graph: () => [{ from: RUN_STARTS, to: CODE.name, when: 'each run' }, { from: CODE.name, to: AGENT.name, when: 'always' }, { from: AGENT.name, to: RUN_ENDS, when: 'always' }],

@@ -13,7 +13,9 @@
  * in its queue (`steps.ts` `whyNoRunCanTakeWork`), it starts none, and a run waiting in its Pick ends. Alex, relayed on 2026-11-20:
  * "if the number of queued tasks that require agents is all of them, and if there is no remaining agentic budget or all
  * agents are in use, then the workflow runner doesn't just continually cycle picking up tasks and moving them to the back
- * of the queue again". The next turn after an agent can be had, a mark clears or new input lands starts runs again.
+ * of the queue again". The next turn after an agent can be had, a mark clears or new input lands starts runs again. While
+ * its agents are only all in use, runs start: a Pick passes over the marked tasks and waits, with nothing it can take,
+ * until an agent step ends (`steps.ts` `whyNoAgentIsFree`), so no run cycles through them either.
  */
 import { keptRunningByItsBudget, type WorkflowDeclaration } from './steps';
 import { runLimit, type WorkflowLimits } from './storage/budgets';
@@ -31,7 +33,7 @@ export const budgetedWorkflows = <D extends Pick<WorkflowDeclaration<unknown>, '
 
 /**
  * How many runs of one workflow to start now: the runs its run limit keeps above the runs going. Its agents' limit plays
- * no part: at 0 agents its runs wait at their first agent step. Pure.
+ * no part: a run with a task that finds no agent free at its first agent step gives its task back and ends. Pure.
  */
 export const runsToStart = (w: { readonly kept: number; readonly running: number }): number => Math.max(w.kept - w.running, 0);
 

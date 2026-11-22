@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import type { StepSummary, WorkflowView, WorkflowsView } from './views/workflows-view';
 import { drillLevel, kindWords, workflowsUnder } from './dashboard/drilldown';
 
-const step = (s: Partial<StepSummary> & Pick<StepSummary, 'name' | 'kind'>): StepSummary => ({ runs: s.kind === 'sub-workflow' ? null : 'deterministic', description: `${s.name} described`, workflow: null, ...s });
+const step = (s: Partial<StepSummary> & Pick<StepSummary, 'name' | 'kind'>): StepSummary => ({ runs: s.kind === 'sub-workflow' ? null : 'deterministic', description: `${s.name} described`, workflow: null, retentionDays: { value: 7, setOn: { kind: 'platform default' } }, model: null, ...s });
 const workflow = (name: string, steps: ReadonlyArray<StepSummary>): WorkflowView => ({
   name, steps, description: `${name} described`, source: { path: 'a.ts', anchor: name, line: 1 }, item: null, finishedWord: null, usesAgents: false,
   limits: null, queue: null, queuedNeedingAnAgent: null, startsOn: { kind: 'timer or request' },

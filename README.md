@@ -162,7 +162,9 @@ Each module's inputs come from `createWorkflowPlatform` (`src/index.ts`), which 
 | `step-usage.ts` | Which step a piece of code works for, so its processes' usage reaches it | the step-record variable | `CurrentStepUsage` |
 | `step-files.ts` | What an agent step changed in the tree, and taking it back | the project's tree | `StepFiles`, `filesChanged` |
 | `tasks.ts` | The task rules (the four statuses, first-in-first-out order and the reorder call, the blocking a Pick runs) and the task writes | task store, engine records, step records, wakes, texts | `Tasks`, `queueOrder`, `standardBlock`, `PendingWork` |
-| `steps.ts` | `defineWorkflow`, `defineStep`, `defineItemTest`: running and recording every step | every store above | `Steps` |
+| `settings.ts` | What a workflow tree inherits, set at its top and overridable on any workflow or step below: how long its runs' records are kept (7 days where nothing sets it) and its agent steps' model | declarations | `stepSetting`, `workflowSetting`, `InheritedSettings` |
+| `steps.ts` | `defineWorkflow`, `defineStep`, `defineItemTest`: running and recording every step; an agent step's `AgentStep.model` | every store above | `Steps` |
+| `retention.ts` | Deletes each finished run's records, and each task that was a run, once past what its steps keep; a project runs `prune` as a step | declarations, step records, task store, engine records | `makeRetention` |
 | `keep-running.ts` | The trigger's plan: how many runs of each budgeted workflow to start | declarations, budgets, runs going | `planRunStarts`, `oneTurnAtATime` |
 | `budget-states.ts` | Each budget against the runs it has, for a page | budgets, runs | `workflowBudgetStates` |
 | `failure.ts` | A failure as one line of text | any failure | `describeFailure`, `startAndEnd` |

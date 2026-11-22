@@ -27,7 +27,7 @@ const budgetsFile = path.join(scratch, 'budgets.db');
 const budgetsDb = new Database(budgetsFile, { create: true });
 budgetsDb.exec('CREATE TABLE workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
 const engineDb = new Database(path.join(scratch, 'engine.db'), { create: true });
-engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
+engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER, payload TEXT);');
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
 
 /** The project's week, as each test sets it: below the default limit until a test says otherwise. */
@@ -48,7 +48,7 @@ const NAME = 'Needs test';
 const BY_HAND = { workflow: null, run: null, step: null };
 const agentRan: string[] = [];
 const PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Its queue\'s head.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null, subject: (item) => item });
-const AGENT = defineStep({ name: 'Write', runs: 'agentic', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+const AGENT = defineStep({ name: 'Write', runs: 'agentic', model: 'test-model', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
 const Flow = defineWorkflow({
   item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [PICK, AGENT],
   items: () => Effect.succeed(['a', 'b', 'c', 'd']),
@@ -164,7 +164,7 @@ test('4. the open workflow\'s figures count marked tasks by reason, and its stat
 test('5. a run whose item is not a task its Pick reads is not marked: in a test the run fails saying so, so the mark never lands where no Pick passes over it', async () => {
   const OFF = 'Off its list test';
   const offPick = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Names an item its list does not hold.', at: import.meta.path, success: Schema.String, picked: () => true, subject: (item) => item });
-  const offAgent = defineStep({ name: 'Write', runs: 'agentic', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+  const offAgent = defineStep({ name: 'Write', runs: 'agentic', model: 'test-model', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
   const OffFlow = defineWorkflow({
     item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [offPick, offAgent],
     items: () => Effect.succeed(['listed']),
@@ -193,7 +193,7 @@ test('5. a run whose item is not a task its Pick reads is not marked: in a test 
 const ASIDE = 'Stands aside test';
 const asideInputs = new Map<string, string>();
 const asidePick = defineStep({ name: 'Pick', runs: 'deterministic', description: 'Its queue\'s head.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null, subject: (item) => item });
-const asideAgent = defineStep({ name: 'Write', runs: 'agentic', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+const asideAgent = defineStep({ name: 'Write', runs: 'agentic', model: 'test-model', description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
 const AsideFlow = defineWorkflow({
   item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Test.', steps: () => [asidePick, asideAgent],
   items: () => Effect.succeed(['x', 'y']),

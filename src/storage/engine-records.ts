@@ -11,7 +11,7 @@ import type { Effect } from 'effect';
 import fs from 'node:fs';
 import { storeCall, type StorageError } from './storage-error';
 
-/** A run the engine has not finished: asked for, with no reply yet. */
+/** A run the engine has not finished: asked for, with no reply yet, or suspended (its reply `Suspended`, until it resumes). */
 export interface UnfinishedRun {
   readonly workflow: string;
   readonly run: string;
@@ -50,6 +50,9 @@ export const readEngineFile = <A>(file: string, read: (db: Database) => A): A | 
   }
 };
 
+/** The SQL condition for a reply, its payload in column `payload`, that says its run is suspended: `Success` with a `Suspended` result. */
+const suspendedReply = (payload: string) => `json_extract(${payload}, '$.value._tag') = 'Suspended'`;
+
 /**
  * THE INDEXES THE ENGINE'S QUERIES NEED, which its file does not have. Every poll, mailbox read and run count scanned all
  * 62,000 messages, 16 to 38 ms each, about 30 times a minute (2026-11-04). Partial, so each stays the size of the few it is for.
@@ -62,6 +65,8 @@ const ENGINE_INDEXES = [
   // The runs not finished, which every Pick, start and count reads. Without it each read walked all 82,738 run messages,
   // 250 ms, and a waiting Pick read it on every wake (2026-11-12).
   "CREATE INDEX IF NOT EXISTS cluster_messages_unfinished_runs ON cluster_messages (entity_type, request_id) WHERE tag = 'run' AND processed = 0",
+  // The runs suspended, the other half of those not finished: 2 of the 222,092 replies, one of them a run's (2026-11-21).
+  `CREATE INDEX IF NOT EXISTS cluster_replies_suspended ON cluster_replies (request_id) WHERE ${suspendedReply('payload')}`,
 ];
 
 /** Makes them once the engine has made its tables; with them there, this writes nothing. */
@@ -77,26 +82,38 @@ export const ensureEngineIndexes = (file: string): void => {
   }
 };
 
-/** The SQL condition for a run message with no reply: the partial index's terms, so the read uses it. */
-const UNFINISHED = `m.tag = 'run' AND m.processed = 0
-        AND NOT EXISTS (SELECT 1 FROM cluster_replies p WHERE p.request_id = m.request_id)`;
+/**
+ * THE RUNS NOT FINISHED, as a table of their run messages (`entity_type`, `entity_id`, `request_id`): each with no reply, and
+ * each whose reply is `Suspended`. A suspended run is not finished: the engine stores that reply as it suspends (a durable
+ * clock or deferred it waits on, a handover, `steps.ts` `handedOverBeforeStep`), and deletes it as the run resumes
+ * (`ClusterWorkflowEngine` `resume`). Read as finished, a run handed over at a reload had "ended", so the runs its
+ * sub-workflow steps started stood down and its run limit let more start (2026-11-21). Each half has the terms of its
+ * partial index, so the read uses it. The suspended half reads its index first (`CROSS JOIN` keeps that order): read from
+ * the messages first, it walked every run message of the workflows asked about, 64 ms for all of them (2026-11-21).
+ */
+const UNFINISHED_RUNS = `(
+        SELECT m.entity_type, m.entity_id, m.request_id FROM cluster_messages m
+         WHERE m.tag = 'run' AND m.processed = 0 AND NOT EXISTS (SELECT 1 FROM cluster_replies p WHERE p.request_id = m.request_id)
+        UNION ALL
+        SELECT m.entity_type, m.entity_id, m.request_id FROM cluster_replies s CROSS JOIN cluster_messages m ON m.request_id = s.request_id
+         WHERE ${suspendedReply('s.payload')} AND m.tag = 'run')`;
 
 /** The engine's records in its SQLite file, at the file `file` names when each call is made. */
 export const sqliteEngineRecords = (options: { readonly file: () => string }): EngineRecords => ({
   unfinishedRuns: () => storeCall('engine records: unfinishedRuns', () =>
     readEngineFile(options.file(), (db) => db.query(
-      `SELECT substr(m.entity_type, ${entityTypeOf('').length + 1}) AS workflow, m.entity_id AS run FROM cluster_messages m
-        WHERE m.entity_type GLOB '${entityTypeOf('')}*' AND ${UNFINISHED}
-        ORDER BY m.request_id`,
+      `SELECT substr(u.entity_type, ${entityTypeOf('').length + 1}) AS workflow, u.entity_id AS run FROM ${UNFINISHED_RUNS} u
+        WHERE u.entity_type GLOB '${entityTypeOf('')}*'
+        ORDER BY u.request_id`,
     ).all() as Array<UnfinishedRun>) ?? []),
   runsOldestFirst: (workflows) => storeCall('engine records: runsOldestFirst', () =>
     readEngineFile(options.file(), (db) => (db.query(
-      `SELECT m.entity_id AS id FROM cluster_messages m
-        WHERE m.entity_type IN (SELECT value FROM json_each(?)) AND ${UNFINISHED}
-        ORDER BY m.request_id`,
+      `SELECT u.entity_id AS id FROM ${UNFINISHED_RUNS} u
+        WHERE u.entity_type IN (SELECT value FROM json_each(?))
+        ORDER BY u.request_id`,
     ).all(JSON.stringify(workflows.map(entityTypeOf))) as Array<{ id: string }>).map((r) => r.id)) ?? []),
   runningRuns: (workflow) => storeCall('engine records: runningRuns', () =>
     readEngineFile(options.file(), (db) => Number((db.query(
-      `SELECT COUNT(*) AS n FROM cluster_messages m WHERE m.entity_type = ? AND ${UNFINISHED}`,
+      `SELECT COUNT(*) AS n FROM ${UNFINISHED_RUNS} u WHERE u.entity_type = ?`,
     ).get(entityTypeOf(workflow)) as { n: number }).n)) ?? 0),
 });

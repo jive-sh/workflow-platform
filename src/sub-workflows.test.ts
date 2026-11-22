@@ -20,7 +20,7 @@ const budgetsDb = new Database(budgetsFile, { create: true });
 budgetsDb.exec('CREATE TABLE workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
 // The engine's records of its runs, as `effect/cluster` keeps them: the in-memory engine this test runs keeps none.
 const engineDb = new Database(path.join(scratch, 'engine.db'), { create: true });
-engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
+engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER, payload TEXT);');
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
 const platform = createWorkflowPlatform<never>({
   project: {
@@ -36,7 +36,7 @@ const { defineStep, defineSubWorkflow, defineWorkflow } = platform.steps;
 // The workflow used as a step: one agent step, which waits to be let go so a test sees it at work.
 const drafting: string[] = [];
 const letGo = Effect.runSync(Deferred.make<void>());
-const DRAFT = defineStep({ name: 'Draft', runs: 'agentic', description: 'An agent drafts.', at: import.meta.path, success: Schema.Number });
+const DRAFT = defineStep({ name: 'Draft', runs: 'agentic', model: 'test-model', description: 'An agent drafts.', at: import.meta.path, success: Schema.Number });
 const Write = defineWorkflow({
   item: null, at: import.meta.path, description: 'Writes a draft.', steps: () => [DRAFT],
   graph: () => [{ from: RUN_STARTS, to: DRAFT.name, when: 'each run' }, { from: DRAFT.name, to: RUN_ENDS, when: 'always' }],
@@ -92,7 +92,7 @@ const overLive = Over.toLayer(({ run }) => ELSEWHERE.run({ parent: run }));
 const hold = Effect.runSync(Deferred.make<void>());
 const lateDrafts: string[] = [];
 const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', description: 'Waits to be let go.', at: import.meta.path, success: Schema.Number });
-const LATE_DRAFT = defineStep({ name: 'Late draft', runs: 'agentic', description: 'An agent drafts.', at: import.meta.path, success: Schema.Number });
+const LATE_DRAFT = defineStep({ name: 'Late draft', runs: 'agentic', model: 'test-model', description: 'An agent drafts.', at: import.meta.path, success: Schema.Number });
 const Late = defineWorkflow({
   item: null, at: import.meta.path, description: 'Prepares, then drafts.', steps: () => [PREPARE, LATE_DRAFT],
   graph: () => [{ from: RUN_STARTS, to: PREPARE.name, when: 'each run' }, { from: PREPARE.name, to: LATE_DRAFT.name, when: 'always' }, { from: LATE_DRAFT.name, to: RUN_ENDS, when: 'always' }],

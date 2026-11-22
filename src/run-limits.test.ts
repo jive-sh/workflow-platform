@@ -22,7 +22,7 @@ const budgetsDb = new Database(budgetsFile, { create: true });
 budgetsDb.exec('CREATE TABLE workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
 // The engine's records of its runs, as `effect/cluster` keeps them: the in-memory engine this test runs keeps none.
 const engineDb = new Database(path.join(scratch, 'engine.db'), { create: true });
-engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
+engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER, payload TEXT);');
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
 const platform = createWorkflowPlatform<never>({
   project: {
@@ -132,7 +132,7 @@ const keptQueue = ['x', 'y'];
 const kept = { picked: [] as string[], checked: [] as string[], written: [] as string[] };
 const KEPT_PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: 'The next item.', at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null });
 const KEPT_CHECK = defineStep({ name: 'Check', runs: 'deterministic', shared: true, description: 'Checks it with no agent.', at: import.meta.path, success: Schema.String });
-const KEPT_WRITE = defineStep({ name: 'Write', runs: 'agentic', shared: true, description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
+const KEPT_WRITE = defineStep({ name: 'Write', runs: 'agentic', model: 'test-model', shared: true, description: 'An agent works on it.', at: import.meta.path, success: Schema.String });
 const Kept = defineWorkflow({
   item: null, at: import.meta.path, description: 'Test.', steps: () => [KEPT_PICK, KEPT_CHECK, KEPT_WRITE],
   pending: () => Effect.succeed({ lines: [{ label: 'to do', items: keptQueue }], waits: [] }),

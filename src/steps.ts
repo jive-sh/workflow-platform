@@ -42,8 +42,8 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Cause, Context, Data, Effect, Exit, pipe, Result, Schedule, Schema, Semaphore } from 'effect';
-import { Activity, Workflow, WorkflowEngine } from 'effect/workflow';
+import { Cause, Context, Data, Duration, Effect, Exit, pipe, Result, Schedule, Schema, Semaphore } from 'effect';
+import { Activity, DurableClock, Workflow, WorkflowEngine } from 'effect/workflow';
 import { describeFailure, startAndEnd } from './failure';
 import { oneLine, standardReason } from './reasons';
 import type { ProcessIdentity, UsageSink } from './project';
@@ -57,6 +57,7 @@ import { AGENT_BEAT_MS, noSpend, type StepRecords, type StepScope, type StepSpen
 import type { InputRecords } from './storage/input-records';
 import type { StorageError } from './storage/storage-error';
 import type { SpendingHold } from './spending-limit';
+import { checkedSettings, stepSetting, type InheritedSettings } from './settings';
 import { inPickOrder, listOf, queueOrder, STOOD_DOWN_OUTCOME, type PendingWork, type TaskInputs, type TaskRef, type Tasks, type TaskSummary } from './tasks';
 
 export { A_STEP_FAILS, edgeDeclared, isRetry, RUN_ENDS, RUN_STARTS, type StepEdge } from './graph';
@@ -83,6 +84,8 @@ export class AgentStep extends Context.Service<AgentStep, {
   readonly report: (spent: Partial<StepSpend>) => void;
   /** What the agent asked its tools to do, which attributes the files it changed. */
   readonly touched: (toolInputs: ReadonlyArray<string>) => void;
+  /** The model it runs on: its own, or what its workflows above set (`settings.ts`). */
+  readonly model: string;
   /** What the step waits on that is not its agent, on its record; null once it no longer waits. */
   readonly waiting: (why: string | null) => void;
 }>()('AgentStep') {}
@@ -104,22 +107,30 @@ export const HANDED_OVER = 'stood down: its process is handing its runs to the n
  */
 export const ABOVE_ENDED = 'stood down: the run above it has ended';
 /**
- * What an agent step of a run with a task fails with where no agent can be had (`untilAgentSlot`): its task went to the
+ * What an agent step of a run with a task fails with where no agent is free for it (`untilAgentSlot`): its task went to the
  * back of its queue, marked as needing an agent, and the run gives its slot up untried.
  */
-export const NEEDS_AN_AGENT_STOOD_DOWN = 'stood down: no agent can be had, so its task went to the back of its queue, marked as needing one';
+export const NEEDS_AN_AGENT_STOOD_DOWN = 'stood down: no agent was free, so its task went to the back of its queue, marked as needing one';
+/**
+ * What an agent step fails with where no model is set on it or on any workflow above it (`settings.ts`): a fault in the
+ * declarations, not in its item, so its run stands down untried, and its task is neither charged a failed try nor blocked.
+ * As a plain failure it blocked three Decompile tasks for good (2026-11-21, 22:13 to 22:35 UTC): their inputs never change
+ * when a model is set, so "nothing new since its last failed try" never lapsed.
+ */
+export const NO_MODEL_STOOD_DOWN = 'stood down: no model is set on its agent step or on any workflow above it, so it took no agent';
 export const isStoodDown = (failure: unknown): boolean =>
-  failure === STOOD_DOWN || failure === HANDED_OVER || failure === ABOVE_ENDED || failure === NEEDS_AN_AGENT_STOOD_DOWN;
+  failure === STOOD_DOWN || failure === HANDED_OVER || failure === ABOVE_ENDED || failure === NEEDS_AN_AGENT_STOOD_DOWN || failure === NO_MODEL_STOOD_DOWN;
 
 /** Why no agent can be had at an agents' limit of 0, in words. */
 export const AGENTS_LIMIT_ZERO = "its agents' limit is 0";
 
 /**
- * Whether an agent step may take an agent now. Where not, `why` is what its record says, and `unavailable`, in words, is why
- * none can be had until a limit or a reading changes (an agents' limit of 0, the spending limit); none where one may free
- * when another run's agent step ends, or the limits could not be read.
+ * Whether an agent step may take an agent now. Where not, `why` is what its record says, and in words one of two reasons, or
+ * neither where the limits could not be read: `unavailable`, why none can be had until a limit or a reading changes (an
+ * agents' limit of 0, the spending limit); `inUse`, that every agent its limit allows is in use by its workflow's other
+ * runs, so one frees when one of their agent steps ends.
  */
-export type AgentSlot = { readonly free: true } | { readonly free: false; readonly why: string; readonly unavailable: string | null };
+export type AgentSlot = { readonly free: true } | { readonly free: false; readonly why: string; readonly unavailable: string | null; readonly inUse: string | null };
 
 /** Whether a run is surplus: it is past the budget in the workflow's runs, oldest first. A run not listed is not counted. Pure. */
 export const surplusRun = (oldestFirst: ReadonlyArray<string>, run: string, budget: number): boolean => oldestFirst.indexOf(run) >= budget;
@@ -152,7 +163,11 @@ export type StepRuns = (typeof STEP_RUNS)[number];
 /** A step's kind, from its declaration: the kind it states, a check where it is its workflow's test, a step otherwise. Pure. */
 export const stepKindOf = (s: Pick<StepDeclaration, 'test' | 'kind'>): StepKind => s.kind ?? (s.test === true ? 'check' : 'step');
 
-export interface StepDeclaration {
+/**
+ * A STEP AS IT STATES ITSELF. What it sets of the settings a workflow tree inherits (`settings.ts`) is its own: an agent
+ * step's model, how long its records are kept, and, for a sub-workflow step, what every step under it inherits.
+ */
+export interface StepDeclaration extends InheritedSettings {
   readonly name: string;
   /** How it runs; none for a sub-workflow step. */
   readonly runs: StepRuns | null;
@@ -239,8 +254,11 @@ export interface WorkflowInputs<R> {
   readonly read: () => Effect.Effect<string, unknown, R>;
 }
 
-/** A workflow as it states itself. `R` is what its list of work runs under. */
-export interface WorkflowDeclaration<R = never> {
+/**
+ * A workflow as it states itself. `R` is what its list of work runs under. What it sets of the settings a workflow tree
+ * inherits (`settings.ts`), every step under it inherits, unless a step sets its own.
+ */
+export interface WorkflowDeclaration<R = never> extends InheritedSettings {
   readonly name: string;
   readonly description: string;
   readonly source: SourceRef;
@@ -362,8 +380,11 @@ const CurrentMeter = Context.Reference<StepMeter | null>('CurrentStepMeter', { d
 export interface AgentBudgetRules {
   readonly standsDown: (workflow: string, run: string) => Effect.Effect<boolean>;
   readonly waitsForWork: (workflow: string, run: string) => Effect.Effect<boolean>;
-  /** Its workflow's other runs in an agent step now are fewer than its agents' limit; why not, when they are not. */
-  readonly agentSlot: (workflow: string, run: string) => Effect.Effect<AgentSlot>;
+  /**
+   * Its workflow's other runs in an agent step now are fewer than its agents' limit; why not, when they are not. With no run
+   * (`null`), whether a run of the workflow not in an agent step, such as one at its Pick, could take one.
+   */
+  readonly agentSlot: (workflow: string, run: string | null) => Effect.Effect<AgentSlot>;
 }
 
 /** A workflow: what it states about itself, then `Workflow.make`'s own name and options. */
@@ -568,18 +589,18 @@ export const makeSteps = <R>(deps: {
       // The other runs of the workflow at its top that an agent works for, a waiting one not counted, against that
       // workflow's agents' limit: at 0 none is ever free, which no agent ending changes.
       agentSlot: (workflow, run) => pipe(
-        topOf(workflow, run),
-        Effect.flatMap((top) => Effect.flatMap(limitsOf(top.workflow), (w): Effect.Effect<AgentSlot, StorageError> => {
+        run === null ? Effect.succeed({ run: null, workflow }) : topOf(workflow, run),
+        Effect.flatMap((top: { readonly run: string | null; readonly workflow: string }) => Effect.flatMap(limitsOf(top.workflow), (w): Effect.Effect<AgentSlot, StorageError> => {
           const agents = w === null ? null : w.agents;
           if (agents === null) return Effect.succeed({ free: true });
-          if (agents === 0) return Effect.succeed({ free: false, why: `waits for an agent: ${AGENTS_LIMIT_ZERO}`, unavailable: AGENTS_LIMIT_ZERO });
+          if (agents === 0) return Effect.succeed({ free: false, why: `waits for an agent: ${AGENTS_LIMIT_ZERO}`, unavailable: AGENTS_LIMIT_ZERO, inUse: null });
           return Effect.map(Effect.all({ runs: runsOldestFirst([top.workflow]), inAgentStep: records.runsInAgentStep(top.workflow) }), ({ runs, inAgentStep }): AgentSlot => {
             const going = new Set(runs);
             const busy = inAgentStep.filter((r) => r !== top.run && going.has(r)).length;
-            return busy < agents ? { free: true } : { free: false, why: `waits for an agent: ${busy} of its ${agents} in use`, unavailable: null };
+            return busy < agents ? { free: true } : { free: false, why: `waits for an agent: ${busy} of its ${agents} in use`, unavailable: null, inUse: `its ${agents === 1 ? 'agent is' : `${agents} agents are`} in use` };
           });
         })),
-        Effect.catchTag('StorageError', unreadLimits(workflow, (why): AgentSlot => ({ free: false, why: `waits for an agent: its limits could not be read (${why})`, unavailable: null }))),
+        Effect.catchTag('StorageError', unreadLimits(workflow, (why): AgentSlot => ({ free: false, why: `waits for an agent: its limits could not be read (${why})`, unavailable: null, inUse: null }))),
       ),
     }),
   });
@@ -616,10 +637,9 @@ export const makeSteps = <R>(deps: {
     });
 
   /**
-   * WHY NO AGENT CAN BE HAD FOR A WORKFLOW'S RUNS NOW, in words; none where one can: the spending limit holds, or its
-   * agents' limit is 0. While it says so, its Pick passes over its tasks marked as needing an agent, and those with nothing
-   * new since their last run (`queueNow`, `pickOrder`, `tasks.ts` `passedOverWithoutAnAgent`), and takes them in their
-   * queue's order again once an agent can be had. A limit that cannot be read passes over none.
+   * WHY NO AGENT CAN BE HAD FOR A WORKFLOW'S RUNS NOW, until a limit or a reading changes, in words; none where one can: the
+   * spending limit holds, or its agents' limit is 0. While it says so and its Pick would pass over every task in its queue,
+   * no run of it starts, and a Pick that finds nothing ends its run (`whyNoRunCanTakeWork`).
    */
   const agentsUnavailable = (workflow: string): Effect.Effect<string | null> => Effect.gen(function* () {
     const held = yield* deps.spendingHoldsAgents();
@@ -628,6 +648,32 @@ export const makeSteps = <R>(deps: {
     return limits !== null && limits.agents === 0 ? AGENTS_LIMIT_ZERO : null;
   });
 
+  /** Whether a run of a workflow may take an agent now (`AgentSlot`): the spending limit first, then its workflow's agents. */
+  const agentSlotNow = (workflow: string, run: string | null): Effect.Effect<AgentSlot> => Effect.gen(function* () {
+    const held = yield* deps.spendingHoldsAgents();
+    if (held !== null) return { free: false, why: held.why, unavailable: held.unavailable, inUse: null };
+    return yield* (yield* AgentBudgets).agentSlot(workflow, run);
+  });
+
+  /**
+   * WHY NO AGENT IS FREE FOR A WORKFLOW'S PICK NOW, in words; none where one is, or its limits could not be read: none can be
+   * had (`agentsUnavailable`), or every agent its agents' limit allows is in use. While it says so, its Pick passes over its
+   * tasks marked as needing an agent, and those with nothing new since their last run (`queueNow`, `pickOrder`, `tasks.ts`
+   * `passedOverWithoutAnAgent`): a run on one would only stop at its agent step again. It takes them in their queue's order
+   * once an agent is free, woken by an agent step ending (`measured`). Taken while every agent was in use, a marked task
+   * would be picked, marked and put back again at once, as Fix conflicts' 3 tasks were 907 times in 75 minutes (2026-11-20).
+   */
+  const whyNoAgentIsFree = (workflow: string): Effect.Effect<string | null> =>
+    Effect.map(agentSlotNow(workflow, null), (slot) => (slot.free ? null : slot.unavailable !== null ? slot.unavailable : slot.inUse));
+
+  /**
+   * WHETHER THE RUN AT THE TOP HAS HAD AN AGENT: an agent step of it, or of a run under it, took one before the record
+   * `besides`, as the records say (`StepRecords.agentTakenUnder`), so a run resumed in another process answers the same.
+   * Where the records cannot be read, it has, and its agent step waits as it always did.
+   */
+  const hadAnAgent = (top: { readonly run: string }, besides: number | null): Effect.Effect<boolean> =>
+    Effect.orElseSucceed(records.agentTakenUnder({ run: top.run, besides }), () => true);
+
   /**
    * AN AGENT STEP TAKES AN AGENT SLOT FIRST: with its workflow's agents' limit in use by its other runs it waits, its record
    * saying so, until an agent step ends or a limit changes (`pick-wakes.ts`), and never polls. Its record starts again when
@@ -635,11 +681,17 @@ export const makeSteps = <R>(deps: {
    * While the spending limit holds (`spending-limit.ts`) every agent step waits the same way, in every workflow, until a
    * reading below it or a new limit wakes it.
    *
-   * A RUN WITH A TASK DOES NOT WAIT WHERE NO AGENT CAN BE HAD (its workflow's agents' limit is 0, or the spending limit
-   * holds): it marks its task as needing an agent, which puts it at the back of its queue (`tasks.ts` `markNeedsAgent`),
-   * and ends, giving its run slot to work that needs none. Its Pick passes over such tasks while no agent is available
-   * (`agentsUnavailable`). Waiting, a few such runs filled every run slot of Decompile and nothing behind them moved
-   * (2026-11-20). A run with no task, or one waiting for an agent another run holds, still waits here.
+   * A RUN WITH A TASK DOES NOT WAIT FOR AN AGENT IT CANNOT HAVE: where none can be had (its workflow's agents' limit is 0,
+   * or the spending limit holds), and, at its run's first agent call, where every agent its limit allows is in use. It marks
+   * its task as needing an agent, which puts it at the back of its queue (`tasks.ts` `markNeedsAgent`), and ends, giving its
+   * run slot to the next task. Its Pick passes over such tasks while no agent is free (`whyNoAgentIsFree`). Waiting, a few
+   * such runs filled every run slot of Decompile and nothing behind them moved: at 0 agents on 2026-11-20, and on
+   * 2026-11-21 with 4 runs allowed and 1 agent, 3 runs waited inside Write C for hours. Alex, 2026-11-21: "we mark the task
+   * as needing an agent and put it back so the next one can start."
+   *
+   * A RUN PAST ITS FIRST AGENT CALL WAITS for an agent its workflow's other runs hold (`hadAnAgent`): whether a run in its
+   * loop keeps the agent across its compiles, or goes back to its queue too, is Alex's to decide (2026-11-21). A run with no
+   * task waits too.
    *
    * A step that gets past it took an agent, and clears its task's mark when it ends (`measured`, `agentStepRan`).
    */
@@ -653,8 +705,7 @@ export const makeSteps = <R>(deps: {
     for (;;) {
       const wakes = deps.wakes.pickWakesSoFar(heardOn);
       if (yield* rules.standsDown(workflow, instance.executionId)) return yield* Effect.fail(STOOD_DOWN);
-      const spendingHeld = yield* deps.spendingHoldsAgents();
-      const slot: AgentSlot = spendingHeld !== null ? { free: false, why: spendingHeld.why, unavailable: spendingHeld.unavailable } : yield* rules.agentSlot(workflow, instance.executionId);
+      const slot = yield* agentSlotNow(workflow, instance.executionId);
       const id = record();
       if (slot.free) {
         if (waited && id !== null) {
@@ -663,8 +714,10 @@ export const makeSteps = <R>(deps: {
         }
         return;
       }
-      if (slot.unavailable !== null && (yield* markedAsNeedingAnAgent(top, step, slot.unavailable))) {
-        console.log(`[agents] ${workflow} run ${instance.executionId} ended at its agent step: no agent can be had (${slot.unavailable}); its task goes to the back of its queue, marked as needing one`);
+      // Why its run gives its slot up rather than wait; none where it waits.
+      const givesItsSlotUp = slot.unavailable !== null ? slot.unavailable : slot.inUse !== null && !(yield* hadAnAgent(top, id)) ? slot.inUse : null;
+      if (givesItsSlotUp !== null && (yield* markedAsNeedingAnAgent(top, step, givesItsSlotUp))) {
+        console.log(`[agents] ${workflow} run ${instance.executionId} ended at its agent step: no agent was free (${givesItsSlotUp}); its task goes to the back of its queue, marked as needing one`);
         return yield* Effect.fail(NEEDS_AN_AGENT_STOOD_DOWN);
       }
       if (id !== null) yield* recorded('say what it waits on', records.setStepWaiting({ id, waiting: slot.why }));
@@ -700,6 +753,9 @@ export const makeSteps = <R>(deps: {
     if (Result.isFailure(read)) return yield* Effect.logError(`[steps] ${workflow}: the move to ${step} was not checked: ${read.failure.reason}`);
     const last = read.success;
     if (edgeDeclared(graph, last, step)) return;
+    // A sub-workflow step run again as its workflow ends, after its run above was suspended, takes its own open record up
+    // again (`defineSubWorkflow`): that is no move. Read as one, every such resume of Decompile's Write C was said to be undeclared.
+    if (last !== null && !last.failed && last.step === step && DECLARED.get(workflow)?.steps().some((s) => s.name === step && s.kind === 'sub-workflow') === true) return;
     const move = `${workflow}: ${last === null ? RUN_STARTS : `${last.step}${last.failed ? ' (failed)' : ''}`} to ${step}`;
     if (process.env.NODE_ENV === 'test') throw new Error(`a run took an edge its workflow does not declare: ${move}`);
     if (!undeclaredSaid.has(move)) {
@@ -744,6 +800,8 @@ export const makeSteps = <R>(deps: {
       let meter = new StepMeter(null, (step.runs === 'agentic'), [], null);
       /** Whether this agent step took an agent: past its slot, its task's mark as needing one clears when it ends. */
       let tookAnAgent = false;
+      // Its model, where it runs on one: its own, or what its workflows above set (`settings.ts`).
+      const model = step.runs === 'agentic' ? stepSetting([...DECLARED.values()], { workflow: instance.workflow._tag, step: step.name, name: 'model' }).value : null;
       return Effect.acquireUseRelease(
         Effect.flatMap(Effect.gen(function* () {
           yield* checkEdge(instance.workflow._tag, instance.executionId, step.name);
@@ -767,7 +825,9 @@ export const makeSteps = <R>(deps: {
             return opened;
           }))),
         () => pipe(
-          (step.runs === 'agentic') ? Effect.andThen(untilAgentSlot(instance, step.name, () => recordId), Effect.andThen(Effect.sync(() => { tookAnAgent = true; }), execute)) : execute,
+          // An agent step with no model set on it or above it stands down before it takes an agent (`NO_MODEL_STOOD_DOWN`).
+          (step.runs === 'agentic') && model === null ? Effect.andThen(Effect.logError(`[settings] ${instance.workflow._tag}: its agent step ${step.name} has no model set on it or on any workflow above it: set one with \`model\``), Effect.fail(NO_MODEL_STOOD_DOWN as never))
+            : (step.runs === 'agentic') ? Effect.andThen(untilAgentSlot(instance, step.name, () => recordId), Effect.andThen(Effect.sync(() => { tookAnAgent = true; }), execute)) : execute,
           // What it changed, on its record, and a change it named outside where it may write refuses the step.
           Effect.tap(() => Effect.suspend(() => {
             const earlier = before;
@@ -784,9 +844,9 @@ export const makeSteps = <R>(deps: {
           })),
           Effect.provideService(CurrentMeter, meter),
           Effect.provideService(deps.CurrentStepUsage, meter),
-          (step.runs === 'agentic') ? Effect.provideService(AgentStep, { usage, report, touched: (inputs) => { toolInputs.push(...inputs); }, waiting: (why) => { if (recordId !== null) recordNow('say what it waits on', records.setStepWaiting({ id: recordId, waiting: why })); } }) : (e) => e,
+          (step.runs === 'agentic' && model !== null) ? Effect.provideService(AgentStep, { usage, report, model, touched: (inputs) => { toolInputs.push(...inputs); }, waiting: (why) => { if (recordId !== null) recordNow('say what it waits on', records.setStepWaiting({ id: recordId, waiting: why })); } }) : (e) => e,
         ) as Effect.Effect<A, E, Exclude<R2, AgentStep>>,
-        ({ id, beat }, exit) => Effect.gen(function* () {
+        ({ id, beat }, exit) => Effect.ensuring(Effect.gen(function* () {
           if (beat !== null) clearInterval(beat);
           // An agent step that ran on a task marked as needing an agent clears the mark: it may need none now.
           if (tookAnAgent && (Exit.isSuccess(exit) || !Cause.hasInterrupts(exit.cause))) {
@@ -794,8 +854,6 @@ export const makeSteps = <R>(deps: {
             const task = yield* taskOfTop(top);
             if (task !== null) yield* deps.tasks.agentStepRan({ task, by: { workflow: top.workflow, run: top.run, step: step.name } });
           }
-          // Its agent slot is free for its workflow's next run waiting on one.
-          if ((step.runs === 'agentic')) deps.wakes.wakePicksOf(TOPS.get(instance.executionId)?.workflow ?? instance.workflow._tag, 'an agent step ended');
           // An interrupted step is no move: the run does it again.
           if (Exit.isSuccess(exit) || !Cause.hasInterrupts(exit.cause)) lastStepRan.set(instance.executionId, { step: step.name, failed: !Exit.isSuccess(exit) });
           meterClosed(meter);
@@ -812,7 +870,11 @@ export const makeSteps = <R>(deps: {
           else if (Cause.hasInterrupts(exit.cause) && childRun !== null && instance.suspended) yield* Effect.void;
           else if (Cause.hasInterrupts(exit.cause)) yield* recorded('close its record', records.closeStepRun({ id, outcome: 'interrupted', reason: 'interrupted', error: null, spend, subject: null, used, scope }));
           else yield* recorded('close its record', records.closeStepRun({ id, outcome: 'failure', reason: oneLine(describeFailure(Cause.squash(exit.cause))), error: describeFailure(Cause.squash(exit.cause)), spend, subject: null, used, scope }));
-        }),
+        }), Effect.sync(() => {
+          // Its agent slot is free for its workflow's next run waiting on one, and for its Pick passing over tasks that need
+          // one: woken once its record is closed, either reads the agent as free.
+          if (step.runs === 'agentic') deps.wakes.wakePicksOf(TOPS.get(instance.executionId)?.workflow ?? instance.workflow._tag, 'an agent step ended');
+        })),
       );
     });
 
@@ -862,6 +924,25 @@ export const makeSteps = <R>(deps: {
       },
     )));
 
+  /**
+   * A RUN STARTS NO STEP IN A PROCESS HANDING ITS RUNS TO THE NEXT (`pick-wakes.ts` `releaseWaiting`): it suspends on a
+   * durable clock, which the process that takes its shard next delivers, and that process replays it from its records and
+   * runs the step. A step already running finishes where it is, an agent's call included. Left to the engine, the run was
+   * abandoned without a reply, and the wake its sub-workflow step's workflow had sent it waited on that reply for ever: the
+   * run's entity, and its shard, stayed in the old process until it was killed. Four runs of Decompile sat between steps so
+   * for 13 minutes after the reload at 22:10 UTC on 2026-11-21 (`handover.test.ts`). The clock's name is this process's, so
+   * a later handover at the same step suspends the run again. What it gives keeps the activity's name, which a workflow's
+   * graph may name the step by.
+   */
+  const handedOverBeforeStep = <S extends Schema.Constraint, E extends Schema.Constraint, R2>(activity: Activity.Activity<S, E, R2>) => Object.assign(Effect.andThen(Effect.suspend(() => {
+    if (!deps.wakes.handingOver()) return Effect.void;
+    const self = deps.thisProcess();
+    return Effect.flatMap(WorkflowEngine.WorkflowInstance, (instance) => Effect.andThen(
+      Effect.sync(() => console.log(`[handover] ${instance.workflow._tag} run ${instance.executionId} suspended before ${activity.name}: the next process runs it`)),
+      DurableClock.sleep({ name: `handed over by pid ${self.pid} started at ${self.startedAt}, before ${activity.name}`, duration: Duration.seconds(1), inMemoryThreshold: Duration.zero }),
+    ));
+  }), activity), { name: activity.name });
+
   /** One run of a workflow picks at a time: its choice is on its step record before the next reads what is taken. */
   const pickingOneAtATime = <A, E, R2>(workflow: string, pick: Effect.Effect<A, E, R2>): Effect.Effect<A, E, R2> => {
     const lock = PICKING.get(workflow) ?? Semaphore.makeUnsafe(1);
@@ -878,7 +959,7 @@ export const makeSteps = <R>(deps: {
       return `${queued.length} queued${queued.length === 0 ? '' : ', none it can claim now'}${needAnAgent === 0 ? '' : `, ${needAnAgent} of them passed over as needing an agent or with nothing new since their last run`}`;
     }),
     Effect.catchTag('StorageError', (e) => Effect.succeed(`its tasks could not be read: ${e.reason}`)),
-    Effect.map((queued) => `no task it can claim (${queued}); it waits for a task returned to its queue, a new item, a run ending or a limit change`),
+    Effect.map((queued) => `no task it can claim (${queued}); it waits for a task returned to its queue, a new item, an agent step ending, a run ending or a limit change`),
   );
 
   /**
@@ -951,17 +1032,23 @@ export const makeSteps = <R>(deps: {
     readonly picked?: (a: A) => boolean;
     /** Why it ended as it did, from its result, in a line: what its outcomes are counted by. `standardReason` where absent. */
     readonly reason?: (a: A) => string | null;
+    /** How many days its records are kept, where not what its workflow keeps (`settings.ts`). */
+    readonly retentionDays?: number;
+    /** For an agent step: the model it runs on, where not its workflow's (`settings.ts`). */
+    readonly model?: string;
   }) => {
+    if (d.model !== undefined && d.runs !== 'agentic') throw new Error(`${d.name} sets a model, and runs ${d.runs}: only an agent step runs on a model`);
     const writes = [...(d.mayWrite ?? []), ...(d.writes ?? [])];
     const declaration: StepDeclaration = {
       name: d.name, runs: d.runs, description: d.description, ...(d.kind === undefined ? {} : { kind: d.kind }), ...(d.test === undefined ? {} : { test: true }), ...(d.shared === undefined ? {} : { shared: true }), ...(d.perItem === undefined ? {} : { perItem: true }), ...(d.picked === undefined ? {} : { picks: true }), ...(d.subject === undefined ? {} : { namesItem: true }),
       ...(writes.length === 0 ? {} : { writes }),
+      ...checkedSettings({ what: d.name, ...(d.retentionDays === undefined ? {} : { retentionDays: d.retentionDays }), ...(d.model === undefined ? {} : { model: d.model }) }),
       source: d.prompt ?? { path: sourcePath(d.at), anchor: `'${d.name}'` },
     };
     const step = {
       ...declaration,
       run: <E, R2>(execute: Effect.Effect<A, E, R2>, options?: { readonly call?: number; readonly subject?: string }) =>
-        Activity.make({
+        handedOverBeforeStep(Activity.make({
           name: options?.call === undefined ? d.name : `${d.name} ${options.call}`,
           success: d.success,
           error: Schema.String,
@@ -971,7 +1058,7 @@ export const makeSteps = <R>(deps: {
             Effect.retry({ while: deps.isTransientFailure, times: 10, schedule: Schedule.spaced('3 seconds') }),
             Effect.mapError(describeFailure),
           ),
-        }),
+        })),
     };
     // Its code as loaded now, for its workflow's version (`versionOf`): its file, and an agent step's prompt file.
     STEP_CODE.set(step, [codeOf(d.at), ...(d.prompt === undefined ? [] : [codeOf(path.join(deps.sourceRoot, d.prompt.path))])]);
@@ -1029,6 +1116,10 @@ export const makeSteps = <R>(deps: {
     /** `import.meta.path`, for its link where its workflow is not defined yet. */
     readonly at: string;
     readonly success: Schema.Codec<A, unknown>;
+    /** How many days the records of this step and of every step under it are kept, where not this workflow's (`settings.ts`). */
+    readonly retentionDays?: number;
+    /** The model every agent step under it runs on, where not this workflow's (`settings.ts`). */
+    readonly model?: string;
   }) => {
     const child = d.workflow._tag;
     // What its workflow gave is what the step declares, or the step fails saying so: no result is taken on trust.
@@ -1052,6 +1143,7 @@ export const makeSteps = <R>(deps: {
     );
     const declaration: StepDeclaration = {
       name, runs: null, kind: 'sub-workflow', workflow: child,
+      ...checkedSettings({ what: name, ...(d.retentionDays === undefined ? {} : { retentionDays: d.retentionDays }), ...(d.model === undefined ? {} : { model: d.model }) }),
       description: DECLARED.get(child)?.description ?? `Runs ${child}.`,
       source: DECLARED.get(child)?.source ?? { path: sourcePath(d.at), anchor: `'${child}'` },
       agentUnder: () => {
@@ -1067,7 +1159,7 @@ export const makeSteps = <R>(deps: {
     return {
       ...declaration,
       run: (payload: P, options?: { readonly call?: number }) =>
-        Activity.make({
+        handedOverBeforeStep(Activity.make({
           name: options?.call === undefined ? name : `${name} ${options.call}`,
           success: d.success,
           error: Schema.String,
@@ -1077,7 +1169,7 @@ export const makeSteps = <R>(deps: {
               measured(declaration, options?.call ?? null, null, undefined, undefined, undefined, Effect.flatMap(startedAndWaitedFor(payload), given), childRun))),
             Effect.mapError(describeFailure),
           ),
-        }),
+        })),
     };
   };
 
@@ -1153,8 +1245,8 @@ export const makeSteps = <R>(deps: {
   const queueNow = (input: { readonly workflow: string; readonly run: string }): Effect.Effect<ReadonlyArray<TaskSummary>, unknown, R> => Effect.gen(function* () {
     yield* readTaskInputs(input.workflow);
     const queue = queueOrder(yield* deps.tasks.settleQueue({ workflow: input.workflow, excludingRun: input.run, by: pickedBy(input) }));
-    // While no agent can be had, a task marked as needing one is passed over (`agentsUnavailable`).
-    return (yield* agentsUnavailable(input.workflow)) === null ? queue : queue.filter((t) => deps.tasks.passedOverNow(t) === null);
+    // While no agent is free, a task marked as needing one is passed over (`whyNoAgentIsFree`).
+    return (yield* whyNoAgentIsFree(input.workflow)) === null ? queue : queue.filter((t) => deps.tasks.passedOverNow(t) === null);
   });
 
   /**
@@ -1164,7 +1256,8 @@ export const makeSteps = <R>(deps: {
    * as running: its trigger starts none (`keep-running.ts` `planRunStarts`), and a Pick that found nothing ends its run
    * rather than wait (`untilPicked`). An agent to be had (a limit lifted, the spending limit no longer holding), a mark
    * cleared, new input or a new item lets runs start again. Only a workflow with a list and an agent step: one with no agent
-   * step needs none. Read where it cannot be, it says nothing, and runs start and wait as before.
+   * step needs none. Read where it cannot be, it says nothing, and runs start and wait as before. Every agent merely in use
+   * is not this: one frees within minutes, so runs start, and a Pick with nothing it can take waits for an agent step to end.
    */
   const whyNoRunCanTakeWork = (workflow: string): Effect.Effect<string | null, never, R> => Effect.gen(function* () {
     // Its tasks' inputs, a read of every task's, are read again only where the inputs its last Pick read leave no work.
@@ -1209,6 +1302,10 @@ export const makeSteps = <R>(deps: {
     readonly inputs?: WorkflowInputs<R>;
     /** What each of its tasks runs on (`WorkflowDeclaration.taskInputs`); its Pick reads its queue with them (`queueNow`). */
     readonly taskInputs?: () => Effect.Effect<ReadonlyMap<string, TaskInputs>, unknown, R>;
+    /** How many days its runs' records are kept, for every step under it that sets none (`settings.ts`); 7 at the top where none is set. */
+    readonly retentionDays?: number;
+    /** The model every agent step under it runs on, where the step sets none (`settings.ts`). */
+    readonly model?: string;
   } & WorkflowItem<Result>): typeof Workflow.make =>
     ((name: string, options: Parameters<typeof Workflow.make>[1]) => {
       // The one place a workflow's own types do not matter: every workflow passes through here the same way.
@@ -1246,6 +1343,7 @@ export const makeSteps = <R>(deps: {
         ...(d.fedBy === undefined ? {} : { fedBy: d.fedBy }),
         ...(d.inputs === undefined ? {} : { inputs: d.inputs }),
         ...(d.taskInputs === undefined ? {} : { taskInputs: d.taskInputs }),
+        ...checkedSettings({ what: name, ...(d.retentionDays === undefined ? {} : { retentionDays: d.retentionDays }), ...(d.model === undefined ? {} : { model: d.model }) }),
         item: d.item,
         finishedWord: d.item === null ? null : d.finishedWord,
         gate: d.item === null ? null : (d.gate ?? null),
@@ -1346,11 +1444,11 @@ export const makeSteps = <R>(deps: {
    * returned to the queue that the candidates do not hold.
    */
   const pickOrder = <C>(input: { readonly workflow: string; readonly run: string; readonly candidates: ReadonlyArray<C>; readonly subjectOf: (c: C) => string; readonly fromItem?: (item: string) => C | null }): Effect.Effect<ReadonlyArray<C>, StorageError> =>
-    Effect.map(Effect.all({ tasks: deps.tasks.settleQueue({ workflow: input.workflow, excludingRun: input.run, by: pickedBy(input) }), unavailable: agentsUnavailable(input.workflow) }), ({ tasks, unavailable }) =>
+    Effect.map(Effect.all({ tasks: deps.tasks.settleQueue({ workflow: input.workflow, excludingRun: input.run, by: pickedBy(input) }), noAgentFree: whyNoAgentIsFree(input.workflow) }), ({ tasks, noAgentFree }) =>
       inPickOrder({
         candidates: input.candidates, subjectOf: input.subjectOf, tasks, ...(input.fromItem === undefined ? {} : { fromItem: input.fromItem }),
-        // While no agent can be had, a task marked as needing one is passed over (`agentsUnavailable`).
-        ...(unavailable === null ? {} : { alsoLeaveOut: new Set(tasks.filter((t) => deps.tasks.passedOverNow(t) !== null).map((t) => t.ref.item)) }),
+        // While no agent is free, a task marked as needing one is passed over (`whyNoAgentIsFree`).
+        ...(noAgentFree === null ? {} : { alsoLeaveOut: new Set(tasks.filter((t) => deps.tasks.passedOverNow(t) !== null).map((t) => t.ref.item)) }),
       }));
 
   /**
@@ -1381,7 +1479,7 @@ export const makeSteps = <R>(deps: {
   return {
     defineStep, defineItemTest, defineSubWorkflow, defineWorkflowStep, graphOfFeeds, defineWorkflow, oneStepWorkflow, declaredWorkflows, onRunEnded,
     eachItem, undoAgentStep, AgentBudgets, pickingOneAtATime, pickOrder, itemsOfOtherRuns,
-    runsOldestFirst, runningRunIds, runningRuns, sourcePath, runIfInputsChanged, queueNow, readTaskInputs, agentsUnavailable, whyNoRunCanTakeWork, versionOf,
+    runsOldestFirst, runningRunIds, runningRuns, sourcePath, runIfInputsChanged, queueNow, readTaskInputs, whyNoAgentIsFree, whyNoRunCanTakeWork, versionOf,
   };
 };
 

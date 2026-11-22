@@ -317,9 +317,16 @@ Two of the sizes the Command Thread named are not large values:
 
 ### Rows: needed, log or cache (proposed)
 
-- **Needed**, kept whole: every table under "Restored from git: items, checks, limits and requests"; and `step_runs` and
-  `step_functions` (every cost and funnel figure is a query of them), `trials` (an agent is shown a function's earlier
-  trials), `funnel_history` (the funnel's chart, 793 rows) and `migrations`.
+- **Needed**, kept whole: every table under "Restored from git: items, checks, limits and requests", but for the tasks
+  that are runs (below); and `trials` (an agent is shown a function's earlier trials), `funnel_history` (the funnel's
+  chart, 793 rows) and `migrations`.
+- **A run's records**, kept as long as its workflow keeps them, set at the top workflow and overridable on any workflow or
+  step below it, 7 days where nothing sets it (decided by Alex, 2026-11-21: "time based retention is a good idea ... i think
+  7 days sounds reasonable"; `src/settings.ts`, `src/retention.ts`): `step_runs` and `step_functions` of each finished run,
+  and the task, with its notes, of each run of a workflow whose tasks are its runs. An item's task is the work's state and
+  is never deleted. A project runs the deletion as a step (the first project's Prune logs, hourly), and the export drops
+  what the database no longer has. Records from before versions were kept take their workflow's first recorded version
+  (`version_backfills` records each fill).
 - **Log**, pruned after 30 days in the working copy and in git, the newest row of each subject kept whatever its age:
   `job_runs`, `agents`, `agent_requests`, `agent_transcripts`, `round_token_splits`, `usage_readings`, `use_samples`,
   `outside_steps`, `undeclared_writes`, `cleared_but_listed`, `disk_sizes`, `disk_owned`, `request_checks`,
@@ -337,7 +344,7 @@ Two of the sizes the Command Thread named are not large values:
 ### What follows, not yet decided
 
 - The 30 days a log keeps is a proposal: with it, git holds about a month of each; without it, every row. The largest
-  kept whole are `step_runs` (24 MB stored) and `task_notes` (14 MB).
+  kept whole is `task_notes` (14 MB); `step_runs` keeps its runs' 7 days.
 - The Fresh clone check asserts it once the list is approved: each git table's rows equal the export's manifest after
   the rebuild, and each regenerated table is filled by its job after the first start. Records commits owns the check's
   clone step; its assertions are agreed with it then.

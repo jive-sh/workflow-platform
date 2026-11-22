@@ -24,7 +24,7 @@ const budgetsFile = path.join(scratch, 'budgets.db');
 const budgetsDb = new Database(budgetsFile, { create: true });
 budgetsDb.exec('CREATE TABLE workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
 const engineDb = new Database(path.join(scratch, 'engine.db'), { create: true });
-engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
+engineDb.exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER, payload TEXT);');
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
 const platform = createWorkflowPlatform<never>({
   project: {
@@ -39,7 +39,7 @@ const { defineStep, defineWorkflow, defineWorkflowStep, graphOfFeeds, oneStepWor
 const run = { payload: { run: Schema.String }, idempotencyKey: ({ run: r }: { readonly run: string }) => r, success: Schema.Void, error: Schema.String };
 
 // Two workflows on their queues, the second fed by the first, and one on a timer.
-const WRITE = defineStep({ name: 'Write', runs: 'agentic', description: 'An agent writes.', at: import.meta.path, success: Schema.String });
+const WRITE = defineStep({ name: 'Write', runs: 'agentic', model: 'test-model', description: 'An agent writes.', at: import.meta.path, success: Schema.String });
 const CHECK = defineStep({ name: 'Check', runs: 'deterministic', description: 'Checks it.', at: import.meta.path, success: Schema.String });
 for (const { name, step, fedBy } of [{ name: 'Draft', step: WRITE, fedBy: [] }, { name: 'Review', step: CHECK, fedBy: ['Draft'] }, { name: 'Publish', step: CHECK, fedBy: ['Review'] }]) {
   defineWorkflow({

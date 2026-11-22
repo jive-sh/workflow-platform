@@ -12,6 +12,7 @@
  * panels beside it. Where its runs are now (`runs-now.ts`) is read at each request too.
  */
 import { isMadeOfWorkflows, startedAsSteps, stepKindOf, stepUsesAnAgent, tasksAreRuns, type SourceRef, type StepDeclaration, type StepKind, type StepRuns, type WorkflowDeclaration } from '../steps';
+import { stepSetting, workflowSetting, type Effective, type SettingName, type SettingValues } from '../settings';
 
 /** A definition's link: its file and text, and the line that text is on now; none when the text is no longer in the file. */
 export interface SourceLink extends SourceRef {
@@ -162,6 +163,10 @@ export interface StepSummary {
   readonly description: string;
   /** For a sub-workflow: the workflow it runs, by name; none for any other kind. */
   readonly workflow: string | null;
+  /** How many days its records are kept, and where that is set (`settings.ts`); for a sub-workflow, its workflow's. */
+  readonly retentionDays: Effective<number>;
+  /** The model it runs on, and where that is set; for a sub-workflow, its workflow's; none for a step that uses no agent. */
+  readonly model: Effective<string | null> | null;
 }
 
 /**
@@ -270,7 +275,7 @@ export const costOf = (rows: ReadonlyArray<StepRunRow>): StepCost | null =>
     items: new Set(rows.flatMap((r) => (r.subject === null ? [] : [r.subject.toLowerCase()]))).size,
   };
 
-type Declared = Pick<WorkflowDeclaration<unknown>, 'name' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'items' | 'inputs'> & {
+type Declared = Pick<WorkflowDeclaration<unknown>, 'name' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'items' | 'inputs' | 'retentionDays' | 'model'> & {
   readonly steps: () => ReadonlyArray<StepDeclaration>;
 };
 
@@ -347,7 +352,14 @@ export const buildWorkflowsView = (input: {
   readonly top: string;
   readonly spending: SpendingLimitState | null;
 }): Effect.Effect<WorkflowsView, StorageError> => Effect.gen(function* () {
-  const stepSummary = (s: StepDeclaration): StepSummary => ({ name: s.name, kind: stepKindOf(s), runs: s.runs, description: s.description, workflow: s.workflow ?? null });
+  // A step's settings as its workflow `of` holds it; a sub-workflow's are what its workflow's own steps inherit.
+  const settingOf = <N extends SettingName>(of: string, s: StepDeclaration, name: N): Effective<SettingValues[N]> =>
+    (s.workflow === undefined ? stepSetting(input.declared, { workflow: of, step: s.name, name }) : workflowSetting(input.declared, { workflow: s.workflow, name }));
+  const stepSummary = (of: string) => (s: StepDeclaration): StepSummary => ({
+    name: s.name, kind: stepKindOf(s), runs: s.runs, description: s.description, workflow: s.workflow ?? null,
+    retentionDays: settingOf(of, s, 'retentionDays'),
+    model: stepUsesAnAgent(s) ? settingOf(of, s, 'model') : null,
+  });
   // A workflow a run of another starts as a step has no runs or limits of its own; one on its own trigger has both.
   const usedAsAStep = startedAsSteps(input.declared);
   const anyStep = new Set(input.declared.flatMap((d) => d.steps().flatMap((s) => (s.workflow === undefined ? [] : [s.workflow]))));
@@ -356,7 +368,7 @@ export const buildWorkflowsView = (input: {
   const queues = queuesNow(queueHistory);
   const needingAnAgent = queuedNeedingAnAgentNow(recordedCounts);
   const workflowView = (d: Declared): WorkflowView => ({
-    name: d.name, steps: d.steps().map(stepSummary),
+    name: d.name, steps: d.steps().map(stepSummary(d.name)),
     description: d.description, source: { ...d.source, line: input.locate(d.source) }, item: d.item, finishedWord: d.finishedWord,
     usesAgents: d.steps().some(stepUsesAnAgent),
     // A workflow used as a step has no limit of its own to show: its starts are its parent's steps (`defineSubWorkflow`).
@@ -370,7 +382,7 @@ export const buildWorkflowsView = (input: {
   });
   return {
     at: input.now,
-    top: ((top) => ({ name: input.top, description: top?.description ?? `${input.top} is not declared`, steps: top?.steps().map(stepSummary) ?? [] }))(input.declared.find((d) => d.name === input.top)),
+    top: ((top) => ({ name: input.top, description: top?.description ?? `${input.top} is not declared`, steps: top?.steps().map(stepSummary(input.top)) ?? [] }))(input.declared.find((d) => d.name === input.top)),
     outermost: input.declared.filter((d) => d.name !== input.top && !anyStep.has(d.name)).map((d) => d.name),
     workflows: input.declared.map(workflowView),
     queueHistory,

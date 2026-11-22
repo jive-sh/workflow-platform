@@ -21,7 +21,7 @@ const scratch = path.join(import.meta.dir, '..', '.scratch', `run-tasks-${proces
 fs.mkdirSync(scratch, { recursive: true });
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 new Database(path.join(scratch, 'engine.db'), { create: true })
-  .exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER);');
+  .exec('CREATE TABLE cluster_messages (request_id INTEGER, entity_type TEXT, entity_id TEXT, tag TEXT, processed INTEGER NOT NULL DEFAULT 0); CREATE TABLE cluster_replies (request_id INTEGER, payload TEXT);');
 const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
 const platform = createWorkflowPlatform<never>({
   project: {

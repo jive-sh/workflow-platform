@@ -2,8 +2,8 @@
  * WHAT WAKES A PICK THAT FOUND NOTHING IT CAN CLAIM (`steps.ts` `untilPicked`), never a timer. A wake is any event that can
  * change what a Pick can claim: a note on one of its workflow's tasks (new input, a reopen, a release, a hold, an outcome:
  * `tasks.ts`), an item new to its list (`recordListing`), its limits set (which also has the run planner plan
- * again: `runPlanChanged`), or one of its runs ending, which lets that run's
- * claim go. A claim held outside its workflow's runs ending, or a lease running out, wakes nothing: the next of these events
+ * again: `runPlanChanged`), an agent step of its runs ending, which frees an agent for a task marked as needing one
+ * (`steps.ts` `whyNoAgentIsFree`), or one of its runs ending, which lets that run's claim go. A claim held outside its workflow's runs ending, or a lease running out, wakes nothing: the next of these events
  * re-checks it. Before 2026-11-11 a Pick with nothing picked again each minute, and at budget 0 it ended its run at once:
  * the first project's main workflow then ran Pick and Finish about once a second, 17,844 times in 6 hours.
  *

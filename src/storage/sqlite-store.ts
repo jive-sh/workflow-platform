@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import type { ProcessIdentity } from '../project';
 import {
   stepErrorKept, type FunnelStepRecord, type ItemCost, type ItemHistoryRow, type LastStepNow, type NewestStepRecord, type RunCost, type RunOutcomeRow, type StepEdgeTaken,
-  type StepFileCount, type StepRecords, type StepRunRow, type TimedPart, type TimedRecord, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
+  type StepFileCount, type RecordsSelection, type StepRecords, type StepRunRow, type TimedPart, type TimedRecord, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
 } from './step-records';
 import { OUTSIDE_FAILURE_PATTERNS } from '../outside-failure';
 import { AGENT_STEP_RAN, LISTED_AGAIN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, UNBLOCKED_INPUTS_CHANGED, type Listed, type NewNote, type QueueCount, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
@@ -89,7 +89,52 @@ CREATE INDEX IF NOT EXISTS task_notes_by_kind ON task_notes (kind, at);
 CREATE INDEX IF NOT EXISTS task_notes_by_about ON task_notes (about) WHERE about IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS task_notes_one_outcome_per_run ON task_notes (task, by_run) WHERE kind = 'outcome';
 CREATE TRIGGER IF NOT EXISTS task_notes_append_only_update BEFORE UPDATE ON task_notes BEGIN SELECT RAISE(ABORT, 'task notes are append-only'); END;
-CREATE TRIGGER IF NOT EXISTS task_notes_append_only_delete BEFORE DELETE ON task_notes BEGIN SELECT RAISE(ABORT, 'task notes are append-only'); END;`;
+CREATE TRIGGER IF NOT EXISTS task_notes_go_only_with_their_task BEFORE DELETE ON task_notes
+  WHEN EXISTS (SELECT 1 FROM tasks t WHERE t.id = OLD.task) BEGIN SELECT RAISE(ABORT, 'task notes are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS tasks_take_their_notes AFTER DELETE ON tasks BEGIN DELETE FROM task_notes WHERE task = OLD.id; END;`;
+
+/**
+ * A NOTE IS DELETED ONLY WITH ITS TASK, which only retention deletes (`TaskStore.deleteRunTasksEndedBefore`): the notes
+ * stay append-only while their task is there. The guard this replaces refused every delete.
+ */
+const NOTES_GUARD_REPLACED = 'task_notes_append_only_delete';
+
+/**
+ * WHICH VERSION A RECORD FROM BEFORE VERSIONS WERE KEPT COUNTS AS (Alex, 2026-11-21: "just treat them all as the initial
+ * version"): its workflow's first recorded version, the version of its earliest record that has one. Each fill is
+ * recorded here: the workflow, the version given, how many records took it, and when. A workflow with no versioned record
+ * yet keeps its records unversioned until its first is written, and they take that one (`openStepRun`).
+ */
+const VERSION_BACKFILLS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS version_backfills (
+  workflow TEXT NOT NULL,
+  version  TEXT NOT NULL,
+  records  INTEGER NOT NULL,
+  at       REAL NOT NULL,
+  PRIMARY KEY (workflow, at)
+);`;
+
+/**
+ * GIVES EVERY UNVERSIONED RECORD ITS WORKFLOW'S FIRST RECORDED VERSION, `workflow`'s alone where it is named, and records
+ * each fill (`version_backfills`). Repeatable: a record that has a version is never changed. Returns the records filled.
+ */
+export const fillUnversionedRecords = (db: Database, workflow?: string): number => {
+  const unversioned = (workflow === undefined
+    ? db.query('SELECT DISTINCT workflow FROM step_runs WHERE version IS NULL').all()
+    : db.query('SELECT workflow FROM step_runs WHERE workflow = ? AND version IS NULL LIMIT 1').all(workflow)) as ReadonlyArray<{ workflow: string }>;
+  const firstVersion = db.query('SELECT version FROM step_runs WHERE workflow = ? AND version IS NOT NULL ORDER BY id LIMIT 1');
+  const fill = db.query('UPDATE step_runs SET version = ? WHERE workflow = ? AND version IS NULL');
+  const record = db.query('INSERT OR REPLACE INTO version_backfills (workflow, version, records, at) VALUES (?, ?, ?, ?)');
+  return unversioned.reduce((filled, { workflow: w }) => {
+    const first = firstVersion.get(w) as { version: string } | null;
+    if (first === null) return filled;
+    return filled + db.transaction(() => {
+      const n = fill.run(first.version, w).changes;
+      if (n > 0) record.run(w, first.version, n, Date.now() / 1000);
+      return n;
+    })();
+  }, 0);
+};
 
 /** Every run's outcome on its item, as the step records and the page read it: the outcome notes of every task. */
 const RUN_OUTCOMES_VIEW = `
@@ -166,7 +211,7 @@ CREATE INDEX IF NOT EXISTS queue_counts_by_at ON queue_counts (at);`;
  * that applies the schema only when it must (a write takes the lock) asks this first.
  */
 export const stepRecordsSchemaApplied = (db: Database): boolean => {
-  const newest = ['step_runs', 'queue_counts', 'step_runs_by_workflow', 'step_runs_by_child', 'step_runs_by_version'];
+  const newest = ['step_runs', 'queue_counts', 'step_runs_by_workflow', 'step_runs_by_child', 'step_runs_by_version', 'version_backfills', 'task_notes_go_only_with_their_task', 'tasks_take_their_notes'];
   const present = new Set((db.query('SELECT name FROM sqlite_master').all() as Array<{ name: string }>).map((r) => r.name));
   return newest.every((name) => present.has(name));
 };
@@ -203,6 +248,7 @@ export const applyStepRecordsSchema = (db: Database): void => {
   db.exec(STEP_ITEMS_SCHEMA);
   db.exec(UNDECLARED_WRITES_SCHEMA);
   db.exec(INPUT_RUNS_SCHEMA);
+  if (db.query(`SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?`).get(NOTES_GUARD_REPLACED) !== null) db.exec(`DROP TRIGGER ${NOTES_GUARD_REPLACED}`);
   db.exec(TASKS_SCHEMA);
   // New input another workflow or step gave a task, stored by hash (`tasks.ts` `giveNewInput`).
   const noteColumns = (db.query('PRAGMA table_info(task_notes)').all() as Array<{ name: string }>).map((c) => c.name);
@@ -214,6 +260,8 @@ export const applyStepRecordsSchema = (db: Database): void => {
   // After the columns it reads.
   db.exec(FUNCTION_COSTS_VIEW);
   db.exec('CREATE INDEX IF NOT EXISTS step_runs_by_subject ON step_runs (subject)');
+  db.exec(VERSION_BACKFILLS_SCHEMA);
+  fillUnversionedRecords(db);
 };
 
 const isoTime = (seconds: number): string => new Date(seconds * 1000).toISOString();
@@ -269,6 +317,27 @@ export const closeStepRunsOfEndedProcesses = (
 };
 
 const keyOf = (item: string) => item.toLowerCase();
+
+/** Rows retention deletes a transaction, so no writer waits on it for long. */
+const RETENTION_CHUNK = 5_000;
+
+/** A records selection (`RecordsSelection`) as SQL over `step_runs` aliased `s`, its parameters from `?3` on. Pure. */
+const selectionSql = (select: RecordsSelection): { readonly where: string; readonly params: ReadonlyArray<string> } =>
+  'step' in select ? { where: 's.workflow = ?3 AND s.step = ?4', params: [select.workflow, select.step] }
+    : 'stepsOtherThan' in select ? { where: 's.workflow = ?3 AND s.step NOT IN (SELECT value FROM json_each(?4))', params: [select.workflow, JSON.stringify(select.stepsOtherThan)] }
+      : { where: 's.workflow NOT IN (SELECT value FROM json_each(?3))', params: [JSON.stringify(select.workflowsOtherThan)] };
+
+/** Deletes, a chunk a transaction, the rows whose ids `next` gives until it gives fewer than a chunk; `remove` deletes one chunk's and counts it. */
+const inChunks = <C extends Record<string, number>>(db: Database, r: { readonly next: () => ReadonlyArray<number>; readonly remove: (ids: string) => C; readonly none: C }): C => {
+  let total = r.none;
+  for (;;) {
+    const ids = r.next();
+    if (ids.length === 0) return total;
+    const gone = db.transaction(() => r.remove(JSON.stringify(ids)))();
+    total = Object.fromEntries(Object.entries(total).map(([k, v]) => [k, v + (gone[k] ?? 0)])) as C;
+    if (ids.length < RETENTION_CHUNK) return total;
+  }
+};
 
 interface NoteRow {
   readonly id: number; readonly task_id: number; readonly at: number; readonly kind: string; readonly why: string;
@@ -415,6 +484,8 @@ export const sqliteStore = (options: {
 }): { readonly stepRecords: StepRecords; readonly tasks: TaskStore; readonly inputs: InputRecords } => {
   const writers = new Map<string, Database>();
   const migrated = new Set<string>();
+  /** The workflows whose unversioned records this process has filled (`fillUnversionedRecords`). */
+  const filledFor = new Set<string>();
   const movedInto = new Set<string>();
   /** When each file was last found not yet moved into: read again only after `NOT_MOVED_READ_AGAIN_MS`. */
   const notMovedAt = new Map<string, number>();
@@ -521,10 +592,22 @@ export const sqliteStore = (options: {
         ?? (db.query('SELECT subject FROM step_runs WHERE child_run = ? AND subject IS NOT NULL ORDER BY id DESC LIMIT 1').get(r.run) as { subject: string } | null)?.subject
         ?? null;
       const owner = ownerOfNewRecords();
-      return Number(db.query(
+      const id = Number(db.query(
         // Its run's version, from the run's first record: a run resumed under newer code keeps the version it started on.
         'INSERT INTO step_runs (workflow, run, step, call, agent, started, beat, subject, owner_pid, owner_started_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT v.version FROM step_runs v WHERE v.run = ? AND v.version IS NOT NULL ORDER BY v.id LIMIT 1), ?))',
       ).run(r.workflow, r.run, r.step, r.call, r.agent ? 1 : 0, now, now, inherited, owner === null ? null : owner.pid, owner === null ? null : owner.startedAt, r.run, r.version).lastInsertRowid);
+      // Its workflow's records from before versions were kept take its first recorded version, which it may have just
+      // written: once a process, after its first record of the workflow (`fillUnversionedRecords`). A fill that meets a held
+      // lock is tried again at the workflow's next record, never by failing this one: retried, the record would be written twice.
+      if (!filledFor.has(r.workflow)) {
+        try {
+          fillUnversionedRecords(db, r.workflow);
+          filledFor.add(r.workflow);
+        } catch {
+          // Tried again at the next record.
+        }
+      }
+      return id;
     }),
     beatStepRun: (id) => {
       tryWrite((db) => db.query('UPDATE step_runs SET beat = ? WHERE id = ?').run(Date.now() / 1000, id));
@@ -577,6 +660,20 @@ export const sqliteStore = (options: {
         }
       })());
     },
+    deleteRecordsOfRunsEndedBefore: ({ select, before, keepRuns }) => tryWrite((db) => {
+      const { where, params } = selectionSql(select);
+      // A record of a run any record of which is open, or ended since `before`, stays: retention takes whole ended runs.
+      const candidates = db.query(`SELECT s.id FROM step_runs s WHERE s.started < ?1 AND s.ended IS NOT NULL AND ${where}
+          AND s.run NOT IN (SELECT value FROM json_each(?2))
+          AND NOT EXISTS (SELECT 1 FROM step_runs o WHERE o.run = s.run AND (o.ended IS NULL OR o.ended >= ?1)) LIMIT ${RETENTION_CHUNK}`);
+      const parts = db.query('DELETE FROM step_functions WHERE step_run IN (SELECT value FROM json_each(?))');
+      const records = db.query('DELETE FROM step_runs WHERE id IN (SELECT value FROM json_each(?))');
+      return inChunks(db, {
+        next: () => (candidates.all(before, JSON.stringify(keepRuns), ...params) as ReadonlyArray<{ id: number }>).map((x) => x.id),
+        remove: (ids) => ({ parts: parts.run(ids).changes, records: records.run(ids).changes }),
+        none: { records: 0, parts: 0 },
+      });
+    }) ?? { records: 0, parts: 0 },
     closeStepRunsLeftOpen: (serviceStartedAt) =>
       tryWrite((db) => closeStepRunsOfEndedProcesses(db, { self: options.processes.thisProcess(), serviceStartedAt, isAlive: options.processes.isAlive })) ?? 0,
 
@@ -607,6 +704,13 @@ export const sqliteStore = (options: {
            UNION SELECT p.run, u.depth + 1 FROM up u JOIN step_runs p ON p.child_run = u.run WHERE u.depth < 32)
          SELECT DISTINCT u.run AS run FROM up u WHERE EXISTS (SELECT 1 FROM step_runs r WHERE r.run = u.run AND r.workflow = ?)`,
       ).all(workflow) as ReadonlyArray<{ run: string }>).map((r) => r.run), []),
+    agentTakenUnder: (r) =>
+      read((db) => (db.query(
+        `WITH RECURSIVE down(run, depth) AS (
+           SELECT ?1, 0
+           UNION SELECT s.child_run, d.depth + 1 FROM down d JOIN step_runs s ON s.run = d.run WHERE s.child_run IS NOT NULL AND d.depth < 32)
+         SELECT EXISTS (SELECT 1 FROM down d JOIN step_runs s ON s.run = d.run WHERE s.agent = 1 AND s.waiting IS NULL AND s.id IS NOT ?2) AS taken`,
+      ).get(r.run, r.besides) as { taken: number }).taken === 1, false),
     stepOfRun: (run) =>
       read((db) => db.query('SELECT step, subject, (SELECT MIN(started) FROM step_runs s WHERE s.run = ?1) AS started FROM step_runs WHERE run = ?1 ORDER BY id DESC LIMIT 1').get(run) as { step: string; subject: string | null; started: number } | null, null),
     subjectOfRun: (run) =>
@@ -839,6 +943,19 @@ export const sqliteStore = (options: {
           ORDER BY at`,
       ).all(since) as ReadonlyArray<QueueCount>, [])),
     writable: () => options.file() !== null,
+    deleteRunTasksEndedBefore: ({ workflow, before, keepItems }) => storeCall('tasks: deleteRunTasksEndedBefore', () => tryWrite((db) => {
+      const candidates = db.query(`SELECT t.id FROM tasks t WHERE t.workflow = ?1 AND t.created_at < ?2 AND t.item NOT IN (SELECT value FROM json_each(?3))
+          AND NOT EXISTS (SELECT 1 FROM task_notes n WHERE n.task = t.id AND n.at >= ?2)
+          AND NOT EXISTS (SELECT 1 FROM task_notes a WHERE a.about = t.id AND a.task <> t.id) LIMIT ${RETENTION_CHUNK}`);
+      const notes = db.query('SELECT COUNT(*) AS n FROM task_notes WHERE task IN (SELECT value FROM json_each(?))');
+      // Its notes go with it (`tasks_take_their_notes`).
+      const tasks = db.query('DELETE FROM tasks WHERE id IN (SELECT value FROM json_each(?))');
+      return inChunks(db, {
+        next: () => (candidates.all(workflow, before, JSON.stringify(keepItems)) as ReadonlyArray<{ id: number }>).map((x) => x.id),
+        remove: (ids) => ({ notes: (notes.get(ids) as { n: number }).n, tasks: tasks.run(ids).changes }),
+        none: { tasks: 0, notes: 0 },
+      });
+    }) ?? { tasks: 0, notes: 0 }),
   };
 
   const inputs: InputRecords = {

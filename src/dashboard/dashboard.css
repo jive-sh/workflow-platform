@@ -110,7 +110,14 @@
 
 /* A workflow's steps: laid out by ELK, its boxes placed where it says, scrolled sideways inside its own box where it is wider than the page. */
 .wp-dag-wrap { margin: 6px 0 14px; }
-.wp-dag-scroll { overflow-x: auto; overflow-y: hidden; max-width: 100%; border: 1px solid var(--wp-line); border-radius: 6px; }
+.wp-dag-scroll { overflow-x: auto; overflow-y: hidden; max-width: 100%; border: 1px solid var(--wp-line); border-radius: 6px; cursor: grab; }
+.wp-dag-scroll .wp-node { cursor: auto; }
+.wp-dag-scroll:focus-visible { outline: 2px solid var(--wp-fg); outline-offset: 2px; }
+/* Its scrollbar always drawn, so a frame wider than the page shows it scrolls: an overlay one is hidden until one scrolls. */
+.wp-dag-scroll::-webkit-scrollbar { height: 12px; }
+.wp-dag-scroll::-webkit-scrollbar-track { background: var(--wp-band); }
+.wp-dag-scroll::-webkit-scrollbar-thumb { background: var(--wp-node-line); border-radius: 6px; border: 2px solid var(--wp-band); }
+@supports not selector(::-webkit-scrollbar) { .wp-dag-scroll { scrollbar-width: auto; scrollbar-color: var(--wp-node-line) var(--wp-band); } }
 .wp-dag { position: relative; min-height: 40px; }
 .wp-dag-edges { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 0; }
 .wp-node { box-sizing: border-box; position: relative; z-index: 1; background: var(--wp-node); border: 1px solid var(--wp-node-line); border-radius: 6px; padding: 7px 9px; width: 250px; font-size: 12px; color: var(--wp-fg); }
@@ -129,3 +136,5 @@ a.wp-node-name { text-decoration: underline; }
 .wp-times svg { display: block; overflow: visible; }
 .wp-times-axis { font-size: 10.5px; color: var(--wp-dim); }
 @media (max-width: 620px), (pointer: coarse) { a.wp-node-name { min-height: 44px; display: inline-flex; align-items: center; } }
+/* What a step keeps and runs on (`setting-words.ts`): a line each, in words, with where it is set. */
+.wp-node-settings { margin: 3px 0 2px; font-size: 11px; line-height: 1.35; color: var(--wp-dim); overflow-wrap: anywhere; }

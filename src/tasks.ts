@@ -115,7 +115,7 @@ export interface TaskSummary {
   readonly returned: boolean;
   /**
    * Why it needs an agent, in words, while it is marked so (`TaskState.needsAgent`): its Pick passes over it while no agent
-   * is available to its workflow. None otherwise.
+   * is free for its workflow. None otherwise.
    */
   readonly needsAgent: string | null;
   readonly listed: Listed | null;
@@ -193,7 +193,7 @@ export const summarize = (input: { readonly state: TaskState; readonly running: 
   if (state.status === 'done') return { ...base, status: 'done', why: state.why ?? 'its final check passed' };
   if (state.status === 'blocked') return { ...base, status: 'blocked', why: state.why ?? 'blocked by a step' };
   const said = state.kind === null ? 'not tried yet' : state.kind === 'outcome' ? `tried ${state.tries} time${state.tries === 1 ? '' : 's'}; the last: ${state.why}` : `${state.kind}: ${state.why}`;
-  // A mark a later note of its own workflow left standing is said too: its Pick passes over it while no agent is available.
+  // A mark a later note of its own workflow left standing is said too: its Pick passes over it while no agent is free.
   const marked = state.needsAgent === null || state.kind === NEEDS_AN_AGENT ? said : `${said}; ${NEEDS_AN_AGENT}: ${state.needsAgent}`;
   return { ...base, status: 'queued', why: state.front === null ? marked : `moved to the front by hand; ${marked}` };
 };
@@ -225,11 +225,12 @@ export const standardBlock = (task: TaskSummary, inputs: TaskInputs | undefined)
   return null;
 };
 
-/** Why a Pick passes over a task nothing new has reached since its last run, while no agent can be had. */
+/** Why a Pick passes over a task nothing new has reached since its last run, while no agent is free. */
 export const NOTHING_NEW_SINCE_ITS_LAST_RUN = 'nothing new since its last run, which no agent could finish';
 
 /**
- * WHY A PICK PASSES OVER A QUEUED TASK WHILE NO AGENT CAN BE HAD, none where it takes it: it is marked as needing an agent
+ * WHY A PICK PASSES OVER A QUEUED TASK WHILE NO AGENT IS FREE (`steps.ts` `whyNoAgentIsFree`: none can be had, or every one
+ * is in use), none where it takes it: it is marked as needing an agent
  * (`TaskSummary.needsAgent`), or nothing new has reached it since its last run (its inputs now are those its newest run's
  * outcome recorded, and no note has brought it new input since: `TaskState.lastRunInputs`). A run on it could only repeat
  * the steps that need no agent on what they already ran on, and stop at its agent step again. A task whose workflow
@@ -553,8 +554,8 @@ export const makeTasks = (deps: {
   const notesForAgent = (task: TaskRef): Effect.Effect<string, StorageError> => (store.writable() ? Effect.map(store.notes(task), (notes) => notesText(notes)) : Effect.succeed(''));
 
   /**
-   * MARKS A TASK AS NEEDING AN AGENT, by the run that stopped at an agent step no agent could be had for (`steps.ts`
-   * `untilAgentSlot`): the note puts it at the back of its queue, and its Pick passes over it while no agent is available.
+   * MARKS A TASK AS NEEDING AN AGENT, by the run that stopped at an agent step no agent was free for (`steps.ts`
+   * `untilAgentSlot`): the note puts it at the back of its queue, and its Pick passes over it while no agent is free.
    * Whether it was written: with no store, or a write that failed, the run waits at its step as before.
    */
   const markNeedsAgent = (input: { readonly task: TaskRef; readonly by: NoteBy; readonly why: string }): Effect.Effect<boolean> =>

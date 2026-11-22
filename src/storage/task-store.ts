@@ -77,10 +77,12 @@ export type Listed =
 export type NotedStatus = 'queued' | 'blocked' | 'done' | 'removed';
 
 /**
- * THE KIND THE ENGINE WRITES WHEN A RUN ENDS AT AN AGENT STEP NO AGENT CAN BE HAD FOR (`steps.ts` `untilAgentSlot`): its task
+ * THE KIND THE ENGINE WRITES WHEN A RUN ENDS AT AN AGENT STEP NO AGENT IS FREE FOR (`steps.ts` `untilAgentSlot`): its task
  * goes to the back of its queue, marked as needing an agent, with why in words. Alex, 2026-11-20: "if a workflow run is
  * paused because it needs an agent it should probably go to the back of the queue and the task gets marked for needing an
  * agent such that the workflow dequeuing logic can skip over functions which need an agent when the agentic budget is zero."
+ * And 2026-11-21, of runs waiting for agents in use: "we mark the task as needing an agent and put it back so the next one
+ * can start."
  */
 export const NEEDS_AN_AGENT = 'needs an agent';
 /** The kind the engine writes on a marked task after an agent step ran on it: it may need no agent now, so the mark clears. */
@@ -221,4 +223,10 @@ export interface TaskStore {
   readonly queueCountsSince: (since: number) => Effect.Effect<ReadonlyArray<QueueCount>, StorageError>;
   /** Whether the store can be written: false in a test that named no store. */
   readonly writable: () => boolean;
+  /**
+   * DELETES A WORKFLOW'S TASKS THAT ARE ITS RUNS (`steps.ts` `tasksAreRuns`), with their notes, where the task's newest note is
+   * before `before`, its item (its run) is none of `keepItems`, and no other task's note names it. Only for such a workflow:
+   * an item's task is the work's state, never deleted by retention (`retention.ts`). How many tasks and notes went.
+   */
+  readonly deleteRunTasksEndedBefore: (r: { readonly workflow: string; readonly before: number; readonly keepItems: ReadonlyArray<string> }) => Effect.Effect<{ readonly tasks: number; readonly notes: number }, StorageError>;
 }

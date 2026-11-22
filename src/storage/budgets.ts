@@ -2,10 +2,11 @@
  * EACH WORKFLOW'S TWO LIMITS, for a workflow with an agent step and a list of work (`steps.ts` `keptRunningByItsBudget`):
  *
  *   runs    how many runs it keeps going, and nothing else does. None stored means the default: its agents' limit.
- *   agents  how many of its runs may be in an agent step at once: its budget, as its owner sets it. A run at an agent step
- *           whose agents are all in use waits there for one (`steps.ts` `agentSlot`), its task kept and no CPU used.
- *           0 is the owner's decision and no fault: nothing gets past a first agent step, and a run with a task ends there,
- *           its task marked as needing an agent (`steps.ts` `untilAgentSlot`).
+ *   agents  how many of its runs may be in an agent step at once: its budget, as its owner sets it. A run with a task whose
+ *           first agent call finds them all in use ends there, its task marked as needing an agent, at the back of its
+ *           queue (`steps.ts` `untilAgentSlot`); a run past its first agent call, or with no task, waits for one, no CPU
+ *           used. 0 is the owner's decision and no fault: nothing gets past a first agent step, and a run with a task
+ *           ends there the same way.
  *
  * Alex, 2026-11-14: "there was supposed to be a number of runs concurrently allowed setting per workflow and also a number
  * of concurrent agents allowed per workflow setting". One number did both until 2026-11-12; until 2026-11-14 the default

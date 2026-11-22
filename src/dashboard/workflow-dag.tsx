@@ -177,11 +177,43 @@ export function WorkflowDag({ graph, box }: WorkflowDagProps) {
     opened.current = true;
     if (el.clientWidth < laid.width) el.scrollLeft = Math.max(0, start.x + END_WIDTH / 2 - el.clientWidth / 2);
   }, [laid]);
+  // The frame's width, so a graph wider than it says so in words: Upkeep's 28 steps are 6,146 px wide in a 1,026 px frame.
+  const [frameWidth, setFrameWidth] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const el = scrollBox.current;
+    if (el === null) return;
+    const measure = () => setFrameWidth(el.clientWidth);
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, []);
+  const wider = laid !== null && frameWidth !== null && frameWidth < laid.width;
+  /**
+   * EVERY BOX REACHABLE WITH ANY POINTER: the frame scrolls sideways inside itself, but a mouse wheel scrolls only down and
+   * an overlay scrollbar is hidden until one scrolls, so a mouse drag on its background (not on a box, whose text can be
+   * selected) scrolls it too. A touch scrolls it natively.
+   */
+  const drag = useRef<{ readonly pointer: number; readonly x: number; readonly scrollLeft: number } | null>(null);
+  const onBackground = (target: EventTarget | null): boolean => target instanceof Element && target.closest('.wp-node') === null;
 
   return (
     <div className="wp-dag-wrap">
       {failed === null ? null : <p className="wp-line wp-bad">The steps could not be laid out: {failed}</p>}
-      <div ref={scrollBox} className="wp-dag-scroll">
+      {wider ? <p className="wp-line wp-mut">Wider than this frame: scroll it sideways, drag its background, or click it and use the arrow keys.</p> : null}
+      <div ref={scrollBox} className="wp-dag-scroll" tabIndex={0} role="region" aria-label="The workflow's steps"
+        onPointerDown={(e) => {
+          if (e.pointerType !== 'mouse' || e.button !== 0 || !onBackground(e.target)) return;
+          drag.current = { pointer: e.pointerId, x: e.clientX, scrollLeft: e.currentTarget.scrollLeft };
+          e.currentTarget.setPointerCapture(e.pointerId);
+          e.preventDefault();
+        }}
+        onPointerMove={(e) => {
+          const d = drag.current;
+          if (d !== null && d.pointer === e.pointerId) e.currentTarget.scrollLeft = d.scrollLeft - (e.clientX - d.x);
+        }}
+        onPointerUp={(e) => { if (drag.current?.pointer === e.pointerId) drag.current = null; }}
+        onPointerCancel={() => { drag.current = null; }}>
         <div ref={map} className="wp-dag" style={{ width: laid === null ? undefined : laid.width, height: laid === null ? undefined : laid.height }}>
           {laid === null ? null : (
             <svg className="wp-dag-edges" width={laid.width} height={laid.height} aria-hidden="true">
