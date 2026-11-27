@@ -26,6 +26,7 @@ import type { TaskStore } from './storage/task-store';
 import type { InputRecords } from './storage/input-records';
 
 export * from './failure';
+export * from './outside-failure';
 export * from './project';
 export * from './budget-states';
 export * from './keep-running';

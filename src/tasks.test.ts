@@ -10,6 +10,8 @@ import path from 'node:path';
 import { makePickWakes } from './pick-wakes';
 import type { EngineRecords } from './storage/engine-records';
 import { sqliteStore } from './storage/sqlite-store';
+import { describeFailure } from './failure';
+import { OutsideServiceUnavailable } from './outside-failure';
 import { BLOCK_AFTER_TRIES, BLOCKED_FLIPPING, BLOCKED_NOTHING_NEW, blockedAfterTries, blockedReasons, inPickOrder, makeTasks, notesText, queueOrder, statusCounts, STOOD_DOWN_OUTCOME, TASK_STATUSES, type PendingWork, type TaskRef } from './tasks';
 
 const scratch = path.join(import.meta.dir, '..', '.scratch', `tasks-${process.pid}`);
@@ -182,6 +184,21 @@ describe('blocking is the logic of the step that picks', () => {
     await p.ended('a', {});
     await p.settle();
     expect(await p.statuses()).toEqual({ a: 'queued' });
+  });
+
+  it('never counts a run an outside service failed, so a task with 9 tries and 2 such runs gets a tenth', async () => {
+    await p.listed(lines('a'));
+    for (let i = 0; i < BLOCK_AFTER_TRIES - 1; i += 1) await p.ended('a', {});
+    // As skill-sync's skill refinement workflow recorded them before `OutsideServiceUnavailable` existed, and as it is now.
+    await p.ended('a', { outcome: "failed: WriterError: reason=claude failed: You've hit your weekly limit · resets 6am (UTC)" });
+    await p.ended('a', { outcome: `failed: ${describeFailure(new OutsideServiceUnavailable({ service: 'claude', reason: 'usage limit' }))}` });
+    await p.settle();
+    expect(await p.statuses()).toEqual({ a: 'queued' });
+    const [a] = await run(p.tasks.taskSummaries({ workflow: WORKFLOW }));
+    expect(a!.tries).toBe(BLOCK_AFTER_TRIES - 1);
+    await p.ended('a', {});
+    await p.settle();
+    expect(await p.statuses()).toEqual({ a: 'blocked' });
   });
 
   it('blocks a task nothing new has reached since its last failed try, and returns it when something has', async () => {

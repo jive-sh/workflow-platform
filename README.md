@@ -19,6 +19,9 @@ items. The platform does the rest the same way for every workflow:
   progress, blocked or done (`src/tasks.ts`). Done means its workflow's final check passed. A queue is first in, first out,
   and one call reorders it by hand (`moveToFront`). Blocking is the logic of the step that picks: 10 failed tries, flipping
   between two versions, nothing new since its last failed try, or a reason of the workflow's own, each in words on the task.
+  A failed try is a run that did its work and ended without success: a run that stood down, or one an outside service
+  failed (a step failing with `OutsideServiceUnavailable`, or Claude's own usage-limit or rate-limit words), is none
+  (`src/outside-failure.ts`).
 - **Waiting is event-driven.** A Pick with nothing to claim waits for an event that can change that (a note, a new item,
   a run ending, a budget change) and never polls.
 - **A run limit on every workflow, and an agents' limit where it has agent steps.** Every start of every workflow, however it
@@ -235,6 +238,14 @@ release exports the main entry only, so a host names the dashboard's two files b
 `@jive-sh/workflow-platform/dashboard/dashboard.css` to `.../src/dashboard/dashboard.css`, in the bundler and in
 `tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` and `elkjs/lib/elk.bundled.js` to the
 app's copies (`aoe2-in-browser/decomp-dashboard/next.config.ts` does this).
+
+## A run an outside service failed is no try (0.6.2, 2026-11-28)
+
+A task is blocked after 10 failed tries, and only a run that did its work and ended without success is one now. A step
+that fails because a service outside it could not do the work fails with `OutsideServiceUnavailable` ({ service, reason }),
+and its outcome is no try. Claude's own usage-limit and rate-limit words in a failure are read the same way whatever
+error carries them, so outcomes recorded before 0.6.2 count right too: a task that had 9 tries and 2 such failures, and
+so was blocked, gets its tenth try without being returned to its queue. Nothing stored changes shape.
 
 ## The spending limit, and tasks that need an agent (0.6.0, 2026-11-20)
 

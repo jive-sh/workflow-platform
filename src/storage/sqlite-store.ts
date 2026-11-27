@@ -11,6 +11,7 @@ import {
   stepErrorKept, type FunnelStepRecord, type ItemCost, type ItemHistoryRow, type LastStepNow, type NewestStepRecord, type RunCost, type RunOutcomeRow, type StepEdgeTaken,
   type StepFileCount, type StepRecords, type StepRunRow, type UndeclaredWrites, type WorkStep, AGENT_LIVE_SECONDS,
 } from './step-records';
+import { OUTSIDE_FAILURE_PATTERNS } from '../outside-failure';
 import { AGENT_STEP_RAN, LISTED_AGAIN, MOVED_TO_FRONT, NEEDS_AN_AGENT, STATUS_KINDS, STOOD_DOWN_OUTCOME, TRIES_START_AGAIN_KINDS, type Listed, type ListedWait, type NewNote, type QueueCount, type ReturnedBetween, type TaskNote, type TaskRef, type TaskState, type TaskStore } from './task-store';
 import type { InputRecords, InputRun } from './input-records';
 import { storeCall, storeCalls } from './storage-error';
@@ -289,6 +290,8 @@ const noteOf = (r: NoteRow): TaskNote => ({
 const quoted = (kinds: ReadonlyArray<string>): string => kinds.map((k) => `'${k.replace(/'/g, "''")}'`).join(', ');
 /** A note a task's status is read from (`task-store.ts` `STATUS_KINDS`): an outcome of a run that did not stand down, or one of the kinds. */
 const IS_STATUS_NOTE = `((n.kind = 'outcome' AND n.why <> '${STOOD_DOWN_OUTCOME}') OR n.kind IN (${quoted(Object.keys(STATUS_KINDS))}))`;
+/** An outcome `o` of a run an outside service failed (`outside-failure.ts`): no try. */
+const IS_OUTSIDE_FAILURE = `(${OUTSIDE_FAILURE_PATTERNS.map((p) => `o.why LIKE '${p.replace(/'/g, "''")}'`).join(' OR ')})`;
 /** A note after which a task's failed tries are counted again: its final check passing, or a return to its queue. */
 const STARTS_TRIES_AGAIN = `((n.kind = 'outcome' AND n.finished = 1) OR n.kind IN (${quoted(TRIES_START_AGAIN_KINDS)}))`;
 /**
@@ -327,7 +330,7 @@ const statesWhere = (db: Database, where: string, params: ReadonlyArray<string |
                 ELSE (SELECT m.why FROM task_notes m WHERE m.id = s.mark) END AS needs_agent,
            CASE WHEN s.last_run IS NULL OR EXISTS (SELECT 1 FROM task_notes i WHERE i.task = t.id AND i.id > s.last_run AND i.input_sha IS NOT NULL) THEN NULL
                 ELSE (SELECT o.inputs FROM task_notes o WHERE o.id = s.last_run) END AS last_run_inputs,
-           (SELECT COUNT(*) FROM task_notes o WHERE o.task = t.id AND o.kind = 'outcome' AND o.finished = 0 AND o.why <> '${STOOD_DOWN_OUTCOME}' AND o.id > COALESCE(s.start, 0)) AS tries,
+           (SELECT COUNT(*) FROM task_notes o WHERE o.task = t.id AND o.kind = 'outcome' AND o.finished = 0 AND o.why <> '${STOOD_DOWN_OUTCOME}' AND NOT ${IS_OUTSIDE_FAILURE} AND o.id > COALESCE(s.start, 0)) AS tries,
            (SELECT COUNT(*) FROM task_notes c WHERE c.task = t.id AND c.before_sha IS NOT NULL) AS changes,
            (SELECT k.kind FROM task_notes k WHERE k.id = s.start) AS start_kind
       FROM s JOIN tasks t ON t.id = s.id LEFT JOIN task_notes n ON n.id = s.note LEFT JOIN tasks a ON a.id = n.about
