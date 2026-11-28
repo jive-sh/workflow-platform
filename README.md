@@ -239,6 +239,13 @@ release exports the main entry only, so a host names the dashboard's two files b
 `tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` and `elkjs/lib/elk.bundled.js` to the
 app's copies (`aoe2-in-browser/decomp-dashboard/next.config.ts` does this).
 
+## A block for failed tries lapses once fewer count (0.6.3, 2026-11-28)
+
+A Pick returns a task it blocked for its failed tries to the queue once fewer than 10 count, as it returns one blocked for
+nothing new once something new reaches it: the note is `unblocked`, "fewer than 10 failed tries count now". Its count
+stands, so its next failed try blocks it again. 0.6.2 stopped counting a run an outside service failed, but a task 0.6.1
+had already blocked for 11 tries, 2 of them weekly limits, stayed blocked with 9.
+
 ## A run an outside service failed is no try (0.6.2, 2026-11-28)
 
 A task is blocked after 10 failed tries, and only a run that did its work and ended without success is one now. A step

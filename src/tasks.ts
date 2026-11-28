@@ -63,6 +63,12 @@ export const BLOCKED_FLIPPING = 'it keeps flipping between two versions';
 export const blockedAfterTries = (tries: number): string => `${tries} failed tries`;
 /** Why a task blocked for nothing new went back to its queue. */
 export const UNBLOCKED_INPUTS_CHANGED = 'something new since its last failed try';
+/**
+ * Why a task blocked for its failed tries went back to its queue: fewer count now, as when a release stops counting a kind
+ * of run (0.6.2, a run an outside service failed). Its count stands, so the next failed try that brings it to
+ * `BLOCK_AFTER_TRIES` blocks it again.
+ */
+export const UNBLOCKED_FEWER_TRIES = `fewer than ${BLOCK_AFTER_TRIES} failed tries count now`;
 
 /**
  * WHAT A TASK RUNS ON NOW, as its workflow reads it (`WorkflowDeclaration.taskInputs`). Each outcome records the fingerprint
@@ -230,9 +236,16 @@ export const passedOverWithoutAnAgent = (task: TaskSummary, inputs: TaskInputs |
   return null;
 };
 
-/** Whether a blocked task's reason has lapsed: it was blocked for nothing new, and its inputs now are not those it was blocked with. Pure. */
-export const blockLapsed = (task: TaskSummary, inputs: TaskInputs | undefined): boolean =>
-  task.noted.status === 'blocked' && task.noted.why === BLOCKED_NOTHING_NEW && (inputs === undefined || inputs.fingerprint !== task.noted.inputs);
+/**
+ * Why a blocked task's reason has lapsed, none where it still holds: it was blocked for nothing new, and its inputs now are
+ * not those it was blocked with; or for its failed tries, and fewer than `BLOCK_AFTER_TRIES` count now. Pure.
+ */
+export const blockLapsed = (task: TaskSummary, inputs: TaskInputs | undefined): string | null => {
+  if (task.noted.status !== 'blocked') return null;
+  if (task.noted.why === BLOCKED_NOTHING_NEW && (inputs === undefined || inputs.fingerprint !== task.noted.inputs)) return UNBLOCKED_INPUTS_CHANGED;
+  if (task.noted.why !== null && /^\d+ failed tries$/.test(task.noted.why) && task.tries < BLOCK_AFTER_TRIES) return UNBLOCKED_FEWER_TRIES;
+  return null;
+};
 
 /**
  * THE ORDER A PICK TAKES ITS OWN CANDIDATES IN, given in the workflow's own order: none blocked or in progress; those in
@@ -491,9 +504,10 @@ export const makeTasks = (deps: {
           continue;
         }
       }
-      if (t.status === 'blocked' && blockLapsed(t, own)) {
-        notes.push({ task: t.ref, by: input.by, kind: 'unblocked', why: UNBLOCKED_INPUTS_CHANGED });
-        settled.push({ ...t, status: 'queued', why: UNBLOCKED_INPUTS_CHANGED, since: Date.now() / 1000 });
+      const lapsed = t.status === 'blocked' ? blockLapsed(t, own) : null;
+      if (lapsed !== null) {
+        notes.push({ task: t.ref, by: input.by, kind: 'unblocked', why: lapsed });
+        settled.push({ ...t, status: 'queued', why: lapsed, since: Date.now() / 1000 });
         continue;
       }
       settled.push(t);

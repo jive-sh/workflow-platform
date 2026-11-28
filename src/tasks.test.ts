@@ -12,7 +12,7 @@ import type { EngineRecords } from './storage/engine-records';
 import { sqliteStore } from './storage/sqlite-store';
 import { describeFailure } from './failure';
 import { OutsideServiceUnavailable } from './outside-failure';
-import { BLOCK_AFTER_TRIES, BLOCKED_FLIPPING, BLOCKED_NOTHING_NEW, blockedAfterTries, blockedReasons, inPickOrder, makeTasks, notesText, queueOrder, statusCounts, STOOD_DOWN_OUTCOME, TASK_STATUSES, type PendingWork, type TaskRef } from './tasks';
+import { BLOCK_AFTER_TRIES, BLOCKED_FLIPPING, BLOCKED_NOTHING_NEW, blockedAfterTries, blockedReasons, inPickOrder, makeTasks, notesText, queueOrder, statusCounts, STOOD_DOWN_OUTCOME, TASK_STATUSES, UNBLOCKED_FEWER_TRIES, type PendingWork, type TaskRef } from './tasks';
 
 const scratch = path.join(import.meta.dir, '..', '.scratch', `tasks-${process.pid}`);
 fs.mkdirSync(scratch, { recursive: true });
@@ -197,6 +197,29 @@ describe('blocking is the logic of the step that picks', () => {
     const [a] = await run(p.tasks.taskSummaries({ workflow: WORKFLOW }));
     expect(a!.tries).toBe(BLOCK_AFTER_TRIES - 1);
     await p.ended('a', {});
+    await p.settle();
+    expect(await p.statuses()).toEqual({ a: 'blocked' });
+  });
+
+  it('returns a task blocked for its failed tries once fewer count, and blocks it again on its next failed try', async () => {
+    // skill-sync's blockers-as-own-threads, 2026-11-28: blocked for 11 failed tries by 0.6.1, 2 of them weekly limits.
+    await p.listed(lines('a'));
+    for (let i = 0; i < BLOCK_AFTER_TRIES - 1; i += 1) await p.ended('a', {});
+    await p.ended('a', { outcome: "failed: WriterError: reason=claude failed: You've hit your weekly limit · resets 6am (UTC)" });
+    await p.ended('a', { outcome: "failed: WriterError: reason=claude failed: You've hit your weekly limit · resets 6am (UTC)" });
+    await run(p.tasks.block({ task: task('a'), by: BY, why: blockedAfterTries(BLOCK_AFTER_TRIES + 1) }));
+    const settled = await p.settle();
+    expect(settled.find((t) => t.ref.item === 'a')).toMatchObject({ status: 'queued', why: UNBLOCKED_FEWER_TRIES });
+    expect(await p.statuses()).toEqual({ a: 'queued' });
+    await p.ended('a', {});
+    await p.settle();
+    expect(await p.statuses()).toEqual({ a: 'blocked' });
+  });
+
+  it('keeps a task blocked for its failed tries while that many still count', async () => {
+    await p.listed(lines('a'));
+    for (let i = 0; i < BLOCK_AFTER_TRIES; i += 1) await p.ended('a', {});
+    await p.settle();
     await p.settle();
     expect(await p.statuses()).toEqual({ a: 'blocked' });
   });
