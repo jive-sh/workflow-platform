@@ -1,0 +1,755 @@
+import { Effect, Option } from "effect"
+import {
+  budgetOfStepKind,
+  type Budgets,
+  createsTasks,
+  everySubWorkflowTaskEnded,
+  endStateOfPlace,
+  type GraphLine,
+  type GraphStep,
+  inputPlacesOf,
+  lineFrom,
+  type LineStart,
+  placeAtEndOf,
+  problemsOf,
+  stepOfPlace,
+  type SkippedOther,
+  type StepMeasurements,
+  type TaskFile,
+  type TaskNote,
+  type WorkflowGraph,
+} from "../src/graph"
+import type { Id } from "./_generated/dataModel"
+import {
+  type EngineError,
+  InvalidGraph,
+  InvalidTaskFields,
+  StepNotFound,
+  StepRunNotRunning,
+  TaskInProgress,
+  TaskNotFound,
+  UnknownEndState,
+  UnknownEvent,
+  WorkflowNotRegistered,
+} from "./errors"
+import { type FlowRow, type TaskRow, type WorkflowRow, WorkflowStore } from "./store"
+import type { ParentRef, WorkforceHooks } from "../src/graph"
+
+/**
+ * The workflow engine: every decision about where a task goes next. Code and agent steps are run by workers, which
+ * take a task through `take` and report through `complete` or `fail`; sub-workflow steps run here, inside Convex.
+ */
+
+type Run<A> = Effect.fn.Return<A, EngineError, WorkflowStore>
+
+const stepPlace = (step: string) => `step:${step}`
+
+const workflowNamed = function* (name: string): Run<WorkflowRow> {
+  const store = yield* WorkflowStore
+  const maybeWorkflow = yield* store.getWorkflow(name)
+  if (Option.isNone(maybeWorkflow)) return yield* Effect.fail(new WorkflowNotRegistered({ workflow: name }))
+  return maybeWorkflow.value
+}
+
+const stepNamed = function* (input: { readonly workflow: WorkflowRow; readonly step: string }): Run<GraphStep> {
+  const step = input.workflow.graph.steps.find((candidate) => candidate.id === input.step)
+  if (step === undefined) return yield* Effect.fail(new StepNotFound({ workflow: input.workflow.name, step: input.step }))
+  return step
+}
+
+const taskWithId = function* (id: Id<"tasks">): Run<TaskRow> {
+  const store = yield* WorkflowStore
+  const maybeTask = yield* store.getTask(id)
+  if (Option.isNone(maybeTask)) return yield* Effect.fail(new TaskNotFound({ task: id }))
+  return maybeTask.value
+}
+
+const flowWithId = function* (id: Id<"flows">): Run<FlowRow> {
+  const store = yield* WorkflowStore
+  const maybeFlow = yield* store.getFlow(id)
+  if (Option.isNone(maybeFlow)) return yield* Effect.die(new Error(`flow ${id} is referenced but missing`))
+  return maybeFlow.value
+}
+
+const lineOutOf = function* (input: { readonly workflow: WorkflowRow; readonly start: LineStart }): Run<GraphLine> {
+  const maybeLine = lineFrom(input.workflow.graph, input.start)
+  if (Option.isNone(maybeLine)) {
+    return yield* Effect.fail(new InvalidGraph({ workflow: input.workflow.name, problems: [`no line leaves ${JSON.stringify(input.start)}`] }))
+  }
+  return maybeLine.value
+}
+
+/** How deep a step looks past tasks its workflow's in-progress limit holds back for the first it may start. */
+const ADMISSION_DEPTH = 50
+
+/**
+ * Which flows waiting in front of a step may go in, by the workflow's in-progress limit (`inProgress` in `graph.ts`): a
+ * flow on a line an event started may start its task only while fewer than `limit` tasks (of its `per` value) are past
+ * such a line and not ended. Any other flow's task is in progress already. Absent a limit, every flow may.
+ */
+const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<(flow: FlowRow) => Run<boolean>>> {
+  const store = yield* WorkflowStore
+  const inProgress = workflow.graph.inProgress
+  if (inProgress === undefined) return Option.none()
+  const graph = workflow.graph
+  const arrivalEvents = new Set(graph.events.filter(createsTasks).map((event) => event.id))
+  const arrivalPlaces = new Set(graph.lines.filter((line) => "event" in line.from).map((line) => `line:${line.id}`))
+  const progressPlaces = [
+    ...graph.steps.map((step) => `step:${step.id}`),
+    ...graph.lines.filter((line) => !("event" in line.from) && "step" in line.to).map((line) => `line:${line.id}`),
+    ...graph.endStates.filter((end) => Option.isSome(lineFrom(graph, { end }))).map((end) => `end:${end}`),
+  ]
+  const keyOf = function* (task: Id<"tasks">): Run<string> {
+    if (inProgress.per === undefined) return ""
+    const row = yield* taskWithId(task)
+    return JSON.stringify((row.fields as Record<string, unknown>)[inProgress.per])
+  }
+  const counts = new Map<string, number>()
+  const counted = new Set<string>()
+  for (const place of progressPlaces) {
+    for (const flow of yield* store.flowsAt({ workflow: workflow.name, place })) {
+      if (!arrivalEvents.has(flow.startedBy) || counted.has(flow.task)) continue
+      counted.add(flow.task)
+      const key = yield* keyOf(flow.task)
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+  }
+  return Option.some(function* (flow: FlowRow) {
+    if (!arrivalPlaces.has(flow.place)) return true
+    return (counts.get(yield* keyOf(flow.task)) ?? 0) < inProgress.limit
+  })
+}
+
+/**
+ * The head of the queue in front of a step: the task that has waited longest across every line into it, among those
+ * its workflow's in-progress limit lets start.
+ */
+const headInFrontOf = function* (input: { readonly workflow: WorkflowRow; readonly step: string }): Run<Option.Option<FlowRow>> {
+  const store = yield* WorkflowStore
+  const maybeAdmits = yield* admissionOf(input.workflow)
+  let maybeOldest: Option.Option<FlowRow> = Option.none()
+  for (const place of inputPlacesOf(input.workflow.graph, input.step)) {
+    let maybeHead: Option.Option<FlowRow> = Option.none()
+    if (Option.isNone(maybeAdmits)) maybeHead = yield* store.headOf({ workflow: input.workflow.name, place })
+    else {
+      for (const candidate of yield* store.headsOf({ workflow: input.workflow.name, place, upTo: ADMISSION_DEPTH })) {
+        if (!(yield* maybeAdmits.value(candidate))) continue
+        maybeHead = Option.some(candidate)
+        break
+      }
+    }
+    if (Option.isNone(maybeHead)) continue
+    const head = maybeHead.value
+    if (
+      Option.isNone(maybeOldest) ||
+      head.enteredAt < maybeOldest.value.enteredAt ||
+      (head.enteredAt === maybeOldest.value.enteredAt && head._creationTime < maybeOldest.value._creationTime)
+    ) {
+      maybeOldest = maybeHead
+    }
+  }
+  return maybeOldest
+}
+
+/** Puts a flow on the line that starts at `start`, or straight into the end state that line leads to. */
+const sendAlong = function* (input: { readonly workflow: WorkflowRow; readonly flow: FlowRow; readonly start: LineStart }): Run<void> {
+  const store = yield* WorkflowStore
+  const line = yield* lineOutOf({ workflow: input.workflow, start: input.start })
+  const moved = yield* store.moveFlow({ flow: input.flow._id, place: placeAtEndOf(line), enteredAt: store.now })
+  yield* afterArriving({ workflow: input.workflow, flow: moved })
+}
+
+const startFlow = function* (input: { readonly workflow: WorkflowRow; readonly task: TaskRow; readonly event: string }): Run<void> {
+  const store = yield* WorkflowStore
+  const line = yield* lineOutOf({ workflow: input.workflow, start: { event: input.event } })
+  const flow = yield* store.insertFlow({ workflow: input.workflow.name, task: input.task._id, startedBy: input.event, place: placeAtEndOf(line) })
+  yield* afterArriving({ workflow: input.workflow, flow })
+}
+
+/**
+ * A flow that reached an end state no step consumes has ended. When it is the flow that brought its task in and the
+ * task belongs to a parent's sub-workflow step, the parent hears of it.
+ */
+const afterArriving = function* (input: { readonly workflow: WorkflowRow; readonly flow: FlowRow }): Run<void> {
+  const store = yield* WorkflowStore
+  const maybeEndState = endStateOfPlace(input.flow.place)
+  if (Option.isNone(maybeEndState)) return
+  const endState = maybeEndState.value
+  if (Option.isSome(lineFrom(input.workflow.graph, { end: endState }))) return
+  const startedBy = input.workflow.graph.events.find((event) => event.id === input.flow.startedBy)
+  if (startedBy === undefined || !createsTasks(startedBy)) return
+  yield* store.markTaskEnded({ task: input.flow.task, endState })
+  const task = yield* taskWithId(input.flow.task)
+  if (task.parent === undefined) return
+  const hooks = yield* workforceHooksOf(input.workflow)
+  yield* store.scheduleHook({
+    hook: hooks.subWorkflowTaskEnded,
+    args: { parent: task.parent, task: task._id, workflow: input.workflow.name, endState, fields: task.fields },
+  })
+}
+
+/** The workforce mutations that carry tasks between workflows; a workflow gets them when a workforce registers it. */
+const workforceHooksOf = function* (workflow: WorkflowRow): Run<WorkforceHooks> {
+  if (workflow.hooks === undefined) {
+    return yield* Effect.fail(new InvalidGraph({ workflow: workflow.name, problems: ["it has sub-workflow tasks but was not registered by a workforce"] }))
+  }
+  return workflow.hooks
+}
+
+/**
+ * A task this workflow's sub-workflow step created in another workflow has ended there (the workforce relays it). Its
+ * fields are collected when the step asks for them; once every such task of the step has ended, the step ends.
+ */
+export const subWorkflowTaskEnded = function* (input: {
+  readonly flow: Id<"flows">
+  readonly entryIndex: number
+  readonly endState: string
+  readonly fields: unknown
+}): Run<void> {
+  const store = yield* WorkflowStore
+  const parentFlow = yield* flowWithId(input.flow)
+  const parentWorkflow = yield* workflowNamed(parentFlow.workflow)
+  const maybeStep = stepOfPlace(parentFlow.place)
+  if (Option.isNone(maybeStep)) return yield* Effect.die(new Error(`flow ${parentFlow._id} waits on sub-workflow tasks but is at ${parentFlow.place}`))
+  const step = yield* stepNamed({ workflow: parentWorkflow, step: maybeStep.value })
+  const subWorkflow = step.workflow
+  if (subWorkflow === undefined) return yield* Effect.die(new Error(`step ${step.id} has sub-workflow tasks but no sub-workflow`))
+  yield* store.markSubWorkflowTaskEnded({ flow: parentFlow._id, entryIndex: input.entryIndex, endState: input.endState })
+
+  if (subWorkflow.collect !== undefined && subWorkflow.collect.endState === input.endState) {
+    const parentTask = yield* taskWithId(parentFlow.task)
+    const into = subWorkflow.collect.into
+    const collected: ReadonlyArray<unknown> = Array.isArray(parentTask.fields[into]) ? parentTask.fields[into] : []
+    yield* changeTask({
+      workflow: parentWorkflow,
+      task: parentTask,
+      fields: { ...parentTask.fields, [into]: [...collected, input.fields] },
+      files: parentTask.files,
+    })
+  }
+
+  const subWorkflowTasks = yield* store.subWorkflowTasksOf(parentFlow._id)
+  if (subWorkflowTasks.some((subWorkflowTask) => subWorkflowTask.endedAs === undefined)) return
+  const endState = subWorkflow.each !== undefined ? everySubWorkflowTaskEnded : input.endState
+  yield* leaveStep({ workflow: parentWorkflow, flow: parentFlow, step, endState, measurements: Option.none(), note: Option.none() })
+  yield* advance(parentWorkflow.name)
+}
+
+/** The workforce created the sub-workflow task for one entry; recorded so the parent can show its sub-workflow tasks. */
+export const recordSubWorkflowTask = function* (input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly task: string }): Run<void> {
+  const store = yield* WorkflowStore
+  yield* store.setSubWorkflowTask(input)
+}
+
+const leaveStep = function* (input: {
+  readonly workflow: WorkflowRow
+  readonly flow: FlowRow
+  readonly step: GraphStep
+  readonly endState: string
+  readonly measurements: Option.Option<StepMeasurements>
+  /** What the step said about the task, kept on its run. */
+  readonly note: Option.Option<string>
+}): Run<void> {
+  const store = yield* WorkflowStore
+  if (!input.step.endStates.includes(input.endState)) {
+    return yield* Effect.fail(new UnknownEndState({ workflow: input.workflow.name, step: input.step.id, endState: input.endState }))
+  }
+  const maybeRun = yield* store.runningStepRunOf(input.flow._id)
+  if (Option.isSome(maybeRun)) {
+    yield* store.finishStepRun({ run: maybeRun.value._id, status: "ended", endState: Option.some(input.endState), error: Option.none(), measurements: input.measurements, note: input.note })
+  }
+  if (input.step.workflow !== undefined) yield* store.clearSubWorkflowTasks(input.flow._id)
+  yield* sendAlong({ workflow: input.workflow, flow: input.flow, start: { step: input.step.id, endState: input.endState } })
+}
+
+/**
+ * Writes a task's fields and files, then starts a flow from every change event watching a field that changed. A change
+ * event already waiting on its first line for this task is not started twice: that flow will see the latest fields. A
+ * change event that resumes an end state moves the task's flows waiting there onto its line instead, and starts none
+ * when no flow waits there.
+ */
+const changeTask = function* (input: { readonly workflow: WorkflowRow; readonly task: TaskRow; readonly fields: Record<string, unknown>; readonly files: ReadonlyArray<TaskFile> }): Run<void> {
+  const store = yield* WorkflowStore
+  const changed = new Set(
+    [...new Set([...Object.keys(input.task.fields), ...Object.keys(input.fields)])].filter(
+      (field) => JSON.stringify(input.task.fields[field]) !== JSON.stringify(input.fields[field]),
+    ),
+  )
+  yield* store.setTaskData({ task: input.task._id, fields: input.fields, files: input.files })
+  const task: TaskRow = { ...input.task, fields: input.fields, files: [...input.files] }
+  for (const event of input.workflow.graph.events) {
+    if (event.kind !== "change" || !changed.has(event.field)) continue
+    if (event.resumes !== undefined) {
+      const waiting = (yield* store.flowsOfTask(task._id)).filter((flow) => flow.place === `end:${event.resumes}`)
+      if (waiting.length === 0) continue
+      const line = yield* lineOutOf({ workflow: input.workflow, start: { event: event.id } })
+      yield* store.markTaskResumed(task._id)
+      for (const flow of waiting) {
+        const moved = yield* store.moveFlow({ flow: flow._id, place: placeAtEndOf(line), enteredAt: store.now })
+        yield* afterArriving({ workflow: input.workflow, flow: moved })
+      }
+      continue
+    }
+    const flows = yield* store.flowsOfTaskStartedBy({ task: task._id, startedBy: event.id })
+    if (flows.some((flow) => flow.place.startsWith("line:"))) continue
+    yield* startFlow({ workflow: input.workflow, task, event: event.id })
+  }
+}
+
+/** Moves every task waiting in front of a sub-workflow step into it, creating its sub-workflow tasks. */
+const advance = function* (workflowName: string): Run<void> {
+  const workflow = yield* workflowNamed(workflowName)
+  for (const step of workflow.graph.steps) {
+    if (step.workflow === undefined) continue
+    while (true) {
+      const maybeHead = yield* headInFrontOf({ workflow, step: step.id })
+      if (Option.isNone(maybeHead)) break
+      yield* enterSubWorkflowStep({ workflow, step, flow: maybeHead.value })
+    }
+  }
+}
+
+const enterSubWorkflowStep = function* (input: { readonly workflow: WorkflowRow; readonly step: GraphStep; readonly flow: FlowRow }): Run<void> {
+  const store = yield* WorkflowStore
+  const subWorkflow = input.step.workflow
+  if (subWorkflow === undefined) return
+  yield* store.insertStepRun({ flow: input.flow, step: input.step.id, version: input.workflow.version, budget: "none", worker: Option.none(), leaseMs: Option.none() })
+  const flow = yield* store.moveFlow({ flow: input.flow._id, place: stepPlace(input.step.id), enteredAt: store.now })
+  const task = yield* taskWithId(flow.task)
+
+  const list: unknown = subWorkflow.each === undefined ? undefined : task.fields[subWorkflow.each]
+  if (subWorkflow.each !== undefined && !Array.isArray(list)) {
+    return yield* Effect.fail(new InvalidTaskFields({ task: task._id, problem: `field ${subWorkflow.each} is not a list` }))
+  }
+  const entries: ReadonlyArray<{ readonly fields: unknown; readonly files: ReadonlyArray<TaskFile> }> = Array.isArray(list)
+    ? list.map((entry: unknown) => ({ fields: entry, files: [] }))
+    : [{ fields: task.fields, files: task.files }]
+  if (entries.length === 0) {
+    return yield* leaveStep({ workflow: input.workflow, flow, step: input.step, endState: everySubWorkflowTaskEnded, measurements: Option.none(), note: Option.none() })
+  }
+  const hooks = yield* workforceHooksOf(input.workflow)
+  for (const [entryIndex] of entries.entries()) {
+    yield* store.insertSubWorkflowTask({ flow: flow._id, entryIndex, workflow: subWorkflow.name })
+  }
+  yield* store.scheduleHook({
+    hook: hooks.startSubWorkflowTasks,
+    args: {
+      parent: { workflow: input.workflow.name, step: input.step.id, task: task._id, flow: flow._id },
+      workflow: subWorkflow.name,
+      entries: entries.map((entry, entryIndex) => ({ entryIndex, fields: entry.fields, files: [...entry.files] })),
+    },
+  })
+}
+
+export const register = function* (input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }): Run<void> {
+  const store = yield* WorkflowStore
+  const graph = input.graph
+  const problems = problemsOf(graph)
+  if (problems.length > 0) return yield* Effect.fail(new InvalidGraph({ workflow: graph.name, problems }))
+  const maybeExisting = yield* store.getWorkflow(graph.name)
+  const workflow = Option.isSome(maybeExisting)
+    ? yield* store.replaceGraph({ workflow: maybeExisting.value, graph, hooks: input.hooks })
+    : yield* store.insertWorkflow({ graph, hooks: input.hooks })
+  yield* store.startTimers({ workflow })
+  yield* advance(graph.name)
+}
+
+export const setBudgets = function* (input: { readonly workflow: string; readonly budgets: Budgets }): Run<void> {
+  const store = yield* WorkflowStore
+  const workflow = yield* workflowNamed(input.workflow)
+  yield* store.setBudgets({ workflow, budgets: input.budgets })
+}
+
+export const createTask = function* (input: {
+  readonly workflow: string
+  readonly event: Option.Option<string>
+  readonly fields: unknown
+  readonly files: ReadonlyArray<TaskFile>
+  /** Set when a sub-workflow step of another workflow made this task. */
+  readonly parent: Option.Option<ParentRef>
+}): Run<Id<"tasks">> {
+  const store = yield* WorkflowStore
+  const workflow = yield* workflowNamed(input.workflow)
+  const maybeEventId = input.event
+  const event = Option.isSome(maybeEventId)
+    ? workflow.graph.events.find((candidate) => candidate.id === maybeEventId.value && createsTasks(candidate))
+    : workflow.graph.events.find((candidate) => candidate.kind === "task")
+  if (event === undefined || event.kind === "list") {
+    return yield* Effect.fail(new UnknownEvent({ workflow: input.workflow, event: Option.getOrElse(input.event, () => "task") }))
+  }
+  const task = yield* store.insertTask({ workflow: workflow.name, fields: input.fields, files: input.files, parent: input.parent, listedAs: Option.none() })
+  yield* startFlow({ workflow, task, event: event.id })
+  yield* advance(workflow.name)
+  return task._id
+}
+
+export const timerFired = function* (input: { readonly workflow: string; readonly event: string; readonly generation?: number | undefined }): Run<void> {
+  const store = yield* WorkflowStore
+  // A tick of a workflow since removed, or of a registration since replaced, ends its line of ticks here.
+  const maybeWorkflow = yield* store.getWorkflow(input.workflow)
+  if (Option.isNone(maybeWorkflow) || maybeWorkflow.value.timerGeneration !== input.generation) return
+  const workflow = maybeWorkflow.value
+  const event = workflow.graph.events.find((candidate) => candidate.id === input.event)
+  if (event === undefined || event.kind !== "timer") return
+  yield* store.rescheduleTimer({ workflow, event: event.id, everyMs: event.everyMs })
+  const task = yield* store.insertTask({ workflow: workflow.name, fields: event.fields, files: [], parent: Option.none(), listedAs: Option.none() })
+  yield* startFlow({ workflow, task, event: event.id })
+  yield* advance(workflow.name)
+}
+
+export const setTaskFields = function* (input: { readonly task: Id<"tasks">; readonly fields: Record<string, unknown>; readonly files: Option.Option<ReadonlyArray<TaskFile>> }): Run<void> {
+  const task = yield* taskWithId(input.task)
+  const workflow = yield* workflowNamed(task.workflow)
+  yield* changeTask({ workflow, task, fields: input.fields, files: Option.getOrElse(input.files, () => task.files) })
+  yield* advance(workflow.name)
+}
+
+/**
+ * Sends a task back through one of its workflow's task or request events: the task's flow that ended at an end state
+ * moves onto that event's line, with `fields` when given and `note` kept as why. A task still waiting on a line keeps its
+ * place and gets the fields and the note. A task in a step now is refused, so no step's run is overtaken.
+ */
+export const requeue = function* (input: {
+  readonly task: Id<"tasks">
+  readonly event: string
+  readonly fields: Option.Option<Record<string, unknown>>
+  readonly note: string
+}): Run<void> {
+  const store = yield* WorkflowStore
+  const task = yield* taskWithId(input.task)
+  const workflow = yield* workflowNamed(task.workflow)
+  const event = workflow.graph.events.find((candidate) => candidate.id === input.event && createsTasks(candidate))
+  if (event === undefined) return yield* Effect.fail(new UnknownEvent({ workflow: workflow.name, event: input.event }))
+  const arrivals = (yield* store.flowsOfTask(task._id)).filter((flow) =>
+    workflow.graph.events.some((candidate) => candidate.id === flow.startedBy && createsTasks(candidate)),
+  )
+  const inStep = arrivals.find((flow) => Option.isSome(stepOfPlace(flow.place)))
+  if (inStep !== undefined) return yield* Effect.fail(new TaskInProgress({ task: task._id, step: Option.getOrElse(stepOfPlace(inStep.place), () => "") }))
+  yield* store.insertTaskNote({ task: task._id, note: input.note })
+  if (Option.isSome(input.fields)) yield* changeTask({ workflow, task, fields: input.fields.value, files: task.files })
+  const ended = (yield* store.flowsOfTask(task._id)).filter(
+    (flow) => arrivals.some((arrival) => arrival._id === flow._id) && Option.isSome(endStateOfPlace(flow.place)),
+  )
+  if (ended.length > 0) {
+    const line = yield* lineOutOf({ workflow, start: { event: event.id } })
+    yield* store.markTaskResumed(task._id)
+    for (const flow of ended) {
+      const moved = yield* store.moveFlow({ flow: flow._id, place: placeAtEndOf(line), enteredAt: store.now })
+      yield* afterArriving({ workflow, flow: moved })
+    }
+  }
+  yield* advance(workflow.name)
+}
+
+/**
+ * THE ESCAPE HATCH: moves tasks waiting in a queue to its front, in the order given, ahead of every task moved before,
+ * with `note` kept on each as why. A task's flow waiting on a line, or at an end state a step consumes, moves; a retry
+ * delay it was waiting out is dropped, since a person asked for it now. A task in a step or ended is named as not waiting,
+ * and so is an id that is no task of this workflow.
+ */
+export const moveToFront = function* (input: {
+  readonly workflow: string
+  readonly tasks: ReadonlyArray<{ readonly id: string; readonly task: Option.Option<Id<"tasks">> }>
+  readonly note: string
+}): Run<{ readonly moved: ReadonlyArray<string>; readonly notWaiting: ReadonlyArray<string> }> {
+  const store = yield* WorkflowStore
+  const workflow = yield* workflowNamed(input.workflow)
+  const queues = new Set([
+    ...workflow.graph.lines.filter((line) => "step" in line.to && !("end" in line.from)).map((line) => `line:${line.id}`),
+    ...workflow.graph.endStates.filter((end) => Option.isSome(lineFrom(workflow.graph, { end }))).map((end) => `end:${end}`),
+  ])
+  const waiting: Array<{ readonly id: string; readonly flows: ReadonlyArray<FlowRow> }> = []
+  const notWaiting: Array<string> = []
+  for (const entry of input.tasks) {
+    const maybeTask = Option.isNone(entry.task) ? Option.none() : yield* store.getTask(entry.task.value)
+    const flows = Option.isSome(maybeTask) && maybeTask.value.workflow === workflow.name ? (yield* store.flowsOfTask(maybeTask.value._id)).filter((flow) => queues.has(flow.place)) : []
+    if (flows.length === 0) notWaiting.push(entry.id)
+    else waiting.push({ id: entry.id, flows })
+  }
+  // Ahead of the oldest flow now waiting at any of these places, the first named first.
+  let front = Number.POSITIVE_INFINITY
+  for (const place of new Set(waiting.flatMap((entry) => entry.flows.map((flow) => flow.place)))) {
+    const maybeFirst = yield* store.firstAt({ workflow: workflow.name, place })
+    if (Option.isSome(maybeFirst)) front = Math.min(front, maybeFirst.value.enteredAt)
+  }
+  for (const [index, entry] of waiting.entries()) {
+    for (const flow of entry.flows) yield* store.moveFlow({ flow: flow._id, place: flow.place, enteredAt: front - (waiting.length - index) })
+    yield* store.insertTaskNote({ task: entry.flows[0]!.task, note: `moved to the front of its queue: ${input.note}` })
+  }
+  yield* advance(workflow.name)
+  return { moved: waiting.map((entry) => entry.id), notWaiting }
+}
+
+export interface TakenStep {
+  readonly run: Id<"stepRuns">
+  readonly workflow: string
+  readonly step: string
+  /** The task with everything said about it so far, oldest first. */
+  readonly task: { readonly id: Id<"tasks">; readonly fields: unknown; readonly files: Array<TaskFile>; readonly notes: Array<TaskNote> }
+  /** For an inputs gate: the fingerprint its last settled turn recorded, absent when none has. */
+  readonly lastFingerprint?: string
+}
+
+/**
+ * Gives a worker the task that has waited longest in front of any step it can run whose workflow budget has a unit
+ * free. One transaction reads the queue head and the budget and moves the task, so no two workers take the same task.
+ */
+export const take = function* (input: {
+  readonly worker: string
+  readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>
+  readonly leaseMs: number
+}): Run<Option.Option<TakenStep>> {
+  const store = yield* WorkflowStore
+  const maybeChoice = yield* nextTakeable(input.steps)
+  if (Option.isNone(maybeChoice)) return Option.none()
+  const choice = maybeChoice.value
+  const run = yield* store.insertStepRun({ flow: choice.flow, step: choice.step.id, version: choice.workflow.version, budget: choice.budget, worker: Option.some(input.worker), leaseMs: Option.some(input.leaseMs) })
+  yield* store.moveFlow({ flow: choice.flow._id, place: stepPlace(choice.step.id), enteredAt: store.now })
+  yield* store.scheduleLeaseCheck({ run: run._id, at: store.now + input.leaseMs })
+  const task = yield* taskWithId(choice.flow.task)
+  const notes = yield* store.notesOfTask(task)
+  const settledBy = choice.step.inputsSettledBy
+  const maybeFingerprint =
+    settledBy === undefined ? Option.none() : yield* store.lastFingerprintOf({ workflow: choice.workflow.name, step: choice.step.id, settledBy })
+  return Option.some({
+    run: run._id,
+    workflow: choice.workflow.name,
+    step: choice.step.id,
+    task: { id: task._id, fields: task.fields, files: [...task.files], notes: [...notes] },
+    ...(Option.isSome(maybeFingerprint) ? { lastFingerprint: maybeFingerprint.value } : {}),
+  })
+}
+
+/**
+ * When the task `take` would give for these steps entered its queue, so a workforce running several workflow
+ * components can take from whichever has waited longest. Read in the same transaction as the `take` that follows.
+ */
+export const oldestTakeable = function* (input: { readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> }): Run<Option.Option<number>> {
+  const maybeChoice = yield* nextTakeable(input.steps)
+  return Option.map(maybeChoice, (choice) => choice.flow.enteredAt)
+}
+
+const nextTakeable = function* (
+  steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>,
+): Run<Option.Option<{ readonly workflow: WorkflowRow; readonly step: GraphStep; readonly budget: keyof Budgets; readonly flow: FlowRow }>> {
+  const store = yield* WorkflowStore
+  let maybeChoice: Option.Option<{ readonly workflow: WorkflowRow; readonly step: GraphStep; readonly budget: keyof Budgets; readonly flow: FlowRow }> = Option.none()
+  for (const wanted of steps) {
+    const workflow = yield* workflowNamed(wanted.workflow)
+    const step = yield* stepNamed({ workflow, step: wanted.step })
+    const budget = budgetOfStepKind(step.kind)
+    if (budget === "none") continue
+    const running = yield* store.countRunning({ workflow: workflow.name, budget, upTo: workflow.budgets[budget] })
+    if (running >= workflow.budgets[budget]) continue
+    const maybeHead = yield* headInFrontOf({ workflow, step: step.id })
+    if (Option.isNone(maybeHead)) continue
+    const head = maybeHead.value
+    if (
+      Option.isNone(maybeChoice) ||
+      head.enteredAt < maybeChoice.value.flow.enteredAt ||
+      (head.enteredAt === maybeChoice.value.flow.enteredAt && head._creationTime < maybeChoice.value.flow._creationTime)
+    ) {
+      maybeChoice = Option.some({ workflow, step, budget, flow: head })
+    }
+  }
+  return maybeChoice
+}
+
+const runningRun = function* (run: Id<"stepRuns">) {
+  const store = yield* WorkflowStore
+  const maybeRun = yield* store.getStepRun(run)
+  if (Option.isNone(maybeRun)) return yield* Effect.fail(new StepRunNotRunning({ run, status: "missing" }))
+  if (maybeRun.value.status !== "running") return yield* Effect.fail(new StepRunNotRunning({ run, status: maybeRun.value.status }))
+  return maybeRun.value
+}
+
+/** `workflow` is the one the worker checked the fields against; a run of another workflow is refused. */
+export const complete = function* (input: {
+  readonly run: Id<"stepRuns">
+  readonly workflow: string
+  readonly endState: string
+  readonly fields: Option.Option<Record<string, unknown>>
+  readonly files: Option.Option<ReadonlyArray<TaskFile>>
+  readonly measurements: Option.Option<StepMeasurements>
+  readonly note: Option.Option<string>
+  /** From a step that syncs a declared item list: every item on it, each as its task's encoded fields. */
+  readonly listed: Option.Option<ReadonlyArray<unknown>>
+  /** Writes to other tasks the workforce could not apply, each with why; kept on the run. */
+  readonly skippedOthers: ReadonlyArray<SkippedOther>
+}): Run<void> {
+  const store = yield* WorkflowStore
+  const run = yield* runningRun(input.run)
+  if (run.workflow !== input.workflow) {
+    return yield* Effect.fail(new InvalidTaskFields({ task: run.task, problem: `checked against workflow ${input.workflow}, but the run is in ${run.workflow}` }))
+  }
+  const workflow = yield* workflowNamed(run.workflow)
+  const step = yield* stepNamed({ workflow, step: run.step })
+  if (!step.endStates.includes(input.endState)) {
+    return yield* Effect.fail(new UnknownEndState({ workflow: workflow.name, step: step.id, endState: input.endState }))
+  }
+  if ((step.syncs !== undefined) !== Option.isSome(input.listed)) {
+    const problem = step.syncs !== undefined ? `step ${step.id} syncs a list but reported none` : `step ${step.id} reported a list but syncs none`
+    return yield* Effect.fail(new InvalidTaskFields({ task: run.task, problem }))
+  }
+  const synced = step.syncs !== undefined && Option.isSome(input.listed)
+    ? Option.some(yield* syncList({ workflow, event: step.syncs, step: step.id, task: run.task, listed: input.listed.value }))
+    : Option.none<string>()
+  const task = yield* taskWithId(run.task)
+  if (Option.isSome(input.fields) || Option.isSome(input.files)) {
+    yield* changeTask({
+      workflow,
+      task,
+      fields: Option.getOrElse(input.fields, () => task.fields),
+      files: Option.getOrElse(input.files, () => task.files),
+    })
+  }
+  if (input.skippedOthers.length > 0) yield* store.recordSkippedOthers({ run: run._id, skipped: input.skippedOthers })
+  const flow = yield* flowWithId(run.flow)
+  yield* leaveStep({ workflow, flow, step, endState: input.endState, measurements: input.measurements, note: Option.orElse(input.note, () => synced) })
+  yield* advance(workflow.name)
+}
+
+/**
+ * Another task's run writes to this task (`StepOutcome.others`), in the transaction that completes that run: the note,
+ * saying whose run wrote it, then the fields and files, which start this task's change events as any change does. A task
+ * in a step now is left alone, so no step's run is overtaken; the reason is returned for the writing run to record.
+ */
+export const writeOther = function* (input: {
+  readonly task: Id<"tasks">
+  readonly fields: Option.Option<Record<string, unknown>>
+  readonly files: Option.Option<ReadonlyArray<TaskFile>>
+  readonly note: string
+  /** The run that wrote it, in words: its step, its workflow and its task. */
+  readonly by: string
+}): Run<Option.Option<string>> {
+  const store = yield* WorkflowStore
+  const task = yield* taskWithId(input.task)
+  const workflow = yield* workflowNamed(task.workflow)
+  const inStep = (yield* store.flowsOfTask(task._id)).find((flow) => Option.isSome(stepOfPlace(flow.place)))
+  if (inStep !== undefined) return Option.some(`it was in step ${Option.getOrElse(stepOfPlace(inStep.place), () => "")} when the run ended`)
+  yield* store.insertTaskNote({ task: task._id, note: `${input.note} (written by ${input.by})` })
+  if (Option.isSome(input.fields) || Option.isSome(input.files)) {
+    yield* changeTask({
+      workflow,
+      task,
+      fields: Option.getOrElse(input.fields, () => task.fields),
+      files: Option.getOrElse(input.files, () => task.files),
+    })
+  }
+  yield* advance(workflow.name)
+  return Option.none()
+}
+
+/**
+ * Keeps a list event's tasks in step with the list a sync step read: an item with no task gets one, arriving on the
+ * event's line; a task whose item left the list before it ended ends in the event's `leftAs`, with a note saying so.
+ * An ended task whose item left the list and comes back is requeued onto the event's line, with a note: a list holds
+ * what needs work, so an item back on it needs work again. A task that ended and stayed listed stays as it ended. A task in a step now is left to its step, and the next sync ends it if its item is still gone.
+ * Returns what changed, in words, for the sync step's run.
+ */
+const syncList = function* (input: { readonly workflow: WorkflowRow; readonly event: string; readonly step: string; readonly task: Id<"tasks">; readonly listed: ReadonlyArray<unknown> }): Run<string> {
+  const store = yield* WorkflowStore
+  const event = input.workflow.graph.events.find((candidate) => candidate.id === input.event)
+  if (event === undefined || event.kind !== "list") return yield* Effect.fail(new UnknownEvent({ workflow: input.workflow.name, event: input.event }))
+  const listed = new Map<string, unknown>()
+  for (const fields of input.listed) {
+    const key: unknown = typeof fields === "object" && fields !== null ? (fields as Record<string, unknown>)[event.key] : undefined
+    if (typeof key !== "string") {
+      return yield* Effect.fail(new InvalidTaskFields({ task: input.task, problem: ` listed an item of list ${event.id} has no string field ${event.key}` }))
+    }
+    listed.set(key, fields)
+  }
+  const existing = new Map((yield* store.listedTasksOf({ workflow: input.workflow.name, event: event.id })).map((task) => [task.listedAs?.key ?? "", task]))
+  let made = 0
+  let left = 0
+  let back = 0
+  let stillInAStep = 0
+  for (const [key, fields] of listed) {
+    if (existing.has(key)) continue
+    const task = yield* store.insertTask({ workflow: input.workflow.name, fields, files: [], parent: Option.none(), listedAs: Option.some({ event: event.id, key }) })
+    yield* startFlow({ workflow: input.workflow, task, event: event.id })
+    made += 1
+  }
+  for (const [key, task] of existing) {
+    const arrivals = (yield* store.flowsOfTask(task._id)).filter((flow) => flow.startedBy === event.id)
+    const leftWhileEnded = task.listedAs?.leftWhileEnded === true
+    if (listed.has(key)) {
+      if (task.endedAs === undefined || (task.endedAs !== event.leftAs && !leftWhileEnded)) continue
+      // Back on a list of work to do: it needs work again (a function that regressed), however it ended.
+      if (leftWhileEnded) yield* store.setLeftWhileEnded({ task: task._id, left: false })
+      yield* requeue({ task: task._id, event: event.id, fields: Option.none(), note: `${input.step} found ${key} on list ${event.id} again, so it needs work again` })
+      back += 1
+      continue
+    }
+    if (task.endedAs !== undefined) {
+      if (task.endedAs !== event.leftAs && !leftWhileEnded) yield* store.setLeftWhileEnded({ task: task._id, left: true })
+      continue
+    }
+    if (arrivals.some((flow) => Option.isSome(stepOfPlace(flow.place)))) {
+      stillInAStep += 1
+      continue
+    }
+    yield* store.insertTaskNote({ task: task._id, note: `${input.step} no longer found ${key} on list ${event.id}` })
+    for (const flow of arrivals) {
+      const moved = yield* store.moveFlow({ flow: flow._id, place: `end:${event.leftAs}`, enteredAt: store.now })
+      yield* afterArriving({ workflow: input.workflow, flow: moved })
+    }
+    left += 1
+  }
+  const inAStep = stillInAStep === 0 ? "" : `; ${stillInAStep} gone from it are in a step, so a later sync ends them`
+  return `${listed.size} listed: ${made} new, ${left} left, ${back} back${inAStep}`
+}
+
+/**
+ * Records the failure and puts the task back at the front of the queue it was taken from, to be taken again: at once,
+ * or after the step's `retries.delayMs`. At the step's `retries.limit` of failed runs in a row it leaves through
+ * `retries.giveUp` instead.
+ */
+export const fail = function* (input: { readonly run: Id<"stepRuns">; readonly error: string; readonly measurements: Option.Option<StepMeasurements> }): Run<void> {
+  const store = yield* WorkflowStore
+  const run = yield* runningRun(input.run)
+  yield* store.finishStepRun({ run: run._id, status: "failed", endState: Option.none(), error: Option.some(input.error), measurements: input.measurements, note: Option.none() })
+  const workflow = yield* workflowNamed(run.workflow)
+  const step = yield* stepNamed({ workflow, step: run.step })
+  const retries = step.retries
+  if (retries === undefined) {
+    yield* store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt })
+    return yield* advance(run.workflow)
+  }
+  // The failed runs in a row of this flow in this step, this one included.
+  const runs = (yield* store.stepRunsOfTask(run.task)).filter((candidate) => candidate.flow === run.flow && candidate.step === run.step)
+  const inARow = [...runs].sort((a, b) => b.startedAt - a.startedAt || b._creationTime - a._creationTime).findIndex((candidate) => candidate.status !== "failed")
+  const failures = inARow === -1 ? runs.length : inARow
+  if (failures >= retries.limit) {
+    yield* store.insertTaskNote({ task: run.task, note: `${step.id} gave up after ${failures} failed runs in a row; the last: ${input.error.slice(0, 500)}` })
+    yield* leaveStep({ workflow, flow: yield* flowWithId(run.flow), step, endState: retries.giveUp, measurements: Option.none(), note: Option.none() })
+    return yield* advance(run.workflow)
+  }
+  yield* store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt, notBefore: store.now + retries.delayMs })
+  yield* advance(run.workflow)
+}
+
+export const heartbeat = function* (input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }): Run<void> {
+  const store = yield* WorkflowStore
+  const run = yield* runningRun(input.run)
+  yield* store.extendLease({ run: run._id, leaseMs: input.leaseMs })
+}
+
+/** A worker that stops heartbeating loses its task: the run fails and the task goes back to the front of its queue. */
+export const expireLease = function* (input: { readonly run: Id<"stepRuns"> }): Run<void> {
+  const store = yield* WorkflowStore
+  const maybeRun = yield* store.getStepRun(input.run)
+  if (Option.isNone(maybeRun) || maybeRun.value.status !== "running") return
+  const run = maybeRun.value
+  const maybeExpiry = yield* store.leaseExpiryOf(run._id)
+  if (Option.isNone(maybeExpiry)) return
+  if (maybeExpiry.value > store.now) return yield* store.scheduleLeaseCheck({ run: run._id, at: maybeExpiry.value })
+  yield* fail({ run: run._id, error: `lease expired: worker ${run.worker ?? "unknown"} stopped reporting`, measurements: Option.none() })
+}
+
+/** Retires a workflow: it and everything in it are deleted. */
+export const remove = function* (input: { readonly workflow: string }): Run<void> {
+  const store = yield* WorkflowStore
+  const maybeWorkflow = yield* store.getWorkflow(input.workflow)
+  if (Option.isSome(maybeWorkflow)) yield* store.deleteWorkflow(maybeWorkflow.value)
+}

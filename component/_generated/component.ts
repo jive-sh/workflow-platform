@@ -1,0 +1,621 @@
+/* eslint-disable */
+/**
+ * Generated `ComponentApi` utility.
+ *
+ * THIS CODE IS AUTOMATICALLY GENERATED.
+ *
+ * To regenerate, run `npx convex dev`.
+ * @module
+ */
+
+import type { FunctionReference } from "convex/server";
+
+/**
+ * A utility for referencing a Convex component's exposed API.
+ *
+ * Useful when expecting a parameter like `components.myComponent`.
+ * Usage:
+ * ```ts
+ * async function myFunction(ctx: QueryCtx, component: ComponentApi) {
+ *   return ctx.runQuery(component.someFile.someQuery, { ...args });
+ * }
+ * ```
+ */
+export type ComponentApi<Name extends string | undefined = string | undefined> =
+  {
+    places: {
+      tasksAt: FunctionReference<
+        "query",
+        "internal",
+        {
+          paginationOpts: {
+            cursor: string | null;
+            endCursor?: string | null;
+            id?: number;
+            maximumBytesRead?: number;
+            maximumRowsRead?: number;
+            numItems: number;
+          };
+          place:
+            | { line: string }
+            | { step: string }
+            | { end: string }
+            | { inFrontOf: string };
+          workflow: string;
+        },
+        {
+          continueCursor: string;
+          isDone: boolean;
+          page: Array<{
+            enteredAt: number;
+            fields: any;
+            note?: string;
+            run?: {
+              call: number;
+              heartbeatAt?: number;
+              startedAt: number;
+              worker?: string;
+            };
+            startedBy: string;
+            task: string;
+          }>;
+        },
+        Name
+      >;
+    };
+    retention: {
+      pruneNow: FunctionReference<
+        "action",
+        "internal",
+        { now?: number; workflow: string },
+        { runs: number; turnTasks: number },
+        Name
+      >;
+    };
+    steps: {
+      stepRuns: FunctionReference<
+        "query",
+        "internal",
+        {
+          paginationOpts: {
+            cursor: string | null;
+            endCursor?: string | null;
+            id?: number;
+            maximumBytesRead?: number;
+            maximumRowsRead?: number;
+            numItems: number;
+          };
+          since?: number;
+          step: string;
+          workflow: string;
+        },
+        {
+          continueCursor: string;
+          isDone: boolean;
+          page: Array<{
+            agent?: string;
+            call: number;
+            endState?: string;
+            endedAt?: number;
+            error?: string;
+            skippedOthers?: Array<{
+              reason: string;
+              task: string;
+              workflow: string;
+            }>;
+            spend: {
+              cacheRead: number;
+              cacheWrite: number;
+              compiles: number;
+              costUsd: number;
+              fresh: number;
+              output: number;
+              requests: number;
+            };
+            startedAt: number;
+            status: string;
+            task: string;
+            transcripts: Array<{ name: string; ref: string }>;
+          }>;
+        },
+        Name
+      >;
+      stepStats: FunctionReference<
+        "query",
+        "internal",
+        { since: number; step: string; until?: number; workflow: string },
+        {
+          agents: Array<{ agent: string; runs: number }>;
+          calls: number;
+          cpuSeconds: { child: number; own: number };
+          endStates: Array<{ endState: string; runs: number }>;
+          failed: number;
+          filesWritten: number;
+          peakMemoryMb: number;
+          perTask: {
+            cpuSeconds: { median: number; p90: number };
+            tokens: { median: number; p90: number };
+            wallSeconds: { median: number; p90: number };
+          };
+          running: number;
+          spend: {
+            cacheRead: number;
+            cacheWrite: number;
+            compiles: number;
+            costUsd: number;
+            fresh: number;
+            output: number;
+            requests: number;
+          };
+          tasks: number;
+          wallSeconds: number;
+        },
+        Name
+      >;
+      subWorkflowSpend: FunctionReference<
+        "query",
+        "internal",
+        {
+          parent: { step: string; workflow: string };
+          since: number;
+          until?: number;
+        },
+        {
+          parentTasks: number;
+          perParentTaskTokens: { median: number; p90: number };
+          spend: {
+            cacheRead: number;
+            cacheWrite: number;
+            compiles: number;
+            costUsd: number;
+            fresh: number;
+            output: number;
+            requests: number;
+          };
+        },
+        Name
+      >;
+    };
+    tasks: {
+      create: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          event?: string;
+          fields: any;
+          files?: Array<{ name: string; ref: string }>;
+          parent?: {
+            entryIndex: number;
+            flow: string;
+            step: string;
+            task: string;
+            workflow: string;
+          };
+          workflow: string;
+        },
+        string,
+        Name
+      >;
+      find: FunctionReference<
+        "query",
+        "internal",
+        {
+          at?:
+            | { line: string }
+            | { step: string }
+            | { end: string }
+            | { inFrontOf: string };
+          limit: number;
+          where?: any;
+          workflow: string;
+        },
+        Array<{
+          at: { line: string } | { step: string } | { end: string };
+          fields: any;
+          files: Array<{ name: string; ref: string }>;
+          notes: Array<{
+            at: number;
+            note: string;
+            step?: string;
+            workflow: string;
+          }>;
+          taskId: string;
+        }>,
+        Name
+      >;
+      get: FunctionReference<
+        "query",
+        "internal",
+        { task: string },
+        null | {
+          endedAs?: string;
+          fields: any;
+          files: Array<{ name: string; ref: string }>;
+          id: string;
+          parent?: {
+            entryIndex: number;
+            flow: string;
+            step: string;
+            task: string;
+            workflow: string;
+          };
+          places: Array<{ place: string; startedBy: string }>;
+          stepRuns: Array<{
+            agent?: string;
+            call: number;
+            endState?: string;
+            endedAt?: number;
+            error?: string;
+            files: Array<string>;
+            note?: string;
+            skippedOthers?: Array<{
+              reason: string;
+              task: string;
+              workflow: string;
+            }>;
+            spend: {
+              cacheRead: number;
+              cacheWrite: number;
+              compiles: number;
+              costUsd: number;
+              fresh: number;
+              output: number;
+              requests: number;
+            };
+            startedAt: number;
+            status: string;
+            step: string;
+            transcripts: Array<{ name: string; ref: string }>;
+            used: {
+              childCpuSeconds: number;
+              filesWritten: number;
+              ownCpuSeconds: number;
+              peakMemoryMb: number;
+            };
+            version: string;
+            worker?: string;
+          }>;
+          workflow: string;
+        },
+        Name
+      >;
+      moveToFront: FunctionReference<
+        "mutation",
+        "internal",
+        { note: string; tasks: Array<string>; workflow: string },
+        { moved: Array<string>; notWaiting: Array<string> },
+        Name
+      >;
+      notes: FunctionReference<
+        "query",
+        "internal",
+        { task: string },
+        Array<{ at: number; note: string; step?: string; workflow: string }>,
+        Name
+      >;
+      recordSubWorkflowTask: FunctionReference<
+        "mutation",
+        "internal",
+        { entryIndex: number; flow: string; task: string },
+        null,
+        Name
+      >;
+      requeue: FunctionReference<
+        "mutation",
+        "internal",
+        { event: string; fields?: any; note: string; task: string },
+        null,
+        Name
+      >;
+      setFields: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          fields: any;
+          files?: Array<{ name: string; ref: string }>;
+          task: string;
+        },
+        null,
+        Name
+      >;
+      subWorkflowTaskEnded: FunctionReference<
+        "mutation",
+        "internal",
+        { endState: string; entryIndex: number; fields: any; flow: string },
+        null,
+        Name
+      >;
+      subWorkflowTasks: FunctionReference<
+        "query",
+        "internal",
+        { task: string },
+        Array<{
+          endedAs?: string;
+          entryIndex: number;
+          task?: string;
+          workflow: string;
+        }>,
+        Name
+      >;
+      writeOther: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          by: string;
+          fields?: any;
+          files?: Array<{ name: string; ref: string }>;
+          note: string;
+          task: string;
+        },
+        null | string,
+        Name
+      >;
+    };
+    worker: {
+      complete: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          endState: string;
+          fields?: any;
+          files?: Array<{ name: string; ref: string }>;
+          listed?: Array<any>;
+          measurements?: {
+            agent?: string;
+            files: Array<string>;
+            fingerprint?: string;
+            spend: {
+              cacheRead: number;
+              cacheWrite: number;
+              compiles: number;
+              costUsd: number;
+              fresh: number;
+              output: number;
+              requests: number;
+            };
+            transcripts: Array<{ name: string; ref: string }>;
+            used: {
+              childCpuSeconds: number;
+              filesWritten: number;
+              ownCpuSeconds: number;
+              peakMemoryMb: number;
+            };
+          };
+          note?: string;
+          run: string;
+          skippedOthers?: Array<{
+            reason: string;
+            task: string;
+            workflow: string;
+          }>;
+          workflow: string;
+        },
+        null,
+        Name
+      >;
+      fail: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          error: string;
+          measurements?: {
+            agent?: string;
+            files: Array<string>;
+            fingerprint?: string;
+            spend: {
+              cacheRead: number;
+              cacheWrite: number;
+              compiles: number;
+              costUsd: number;
+              fresh: number;
+              output: number;
+              requests: number;
+            };
+            transcripts: Array<{ name: string; ref: string }>;
+            used: {
+              childCpuSeconds: number;
+              filesWritten: number;
+              ownCpuSeconds: number;
+              peakMemoryMb: number;
+            };
+          };
+          run: string;
+        },
+        null,
+        Name
+      >;
+      heartbeat: FunctionReference<
+        "mutation",
+        "internal",
+        { leaseMs: number; run: string },
+        null,
+        Name
+      >;
+      oldestTakeable: FunctionReference<
+        "mutation",
+        "internal",
+        { steps: Array<{ step: string; workflow: string }> },
+        null | number,
+        Name
+      >;
+      runOf: FunctionReference<
+        "query",
+        "internal",
+        { run: string },
+        null | { status: string; step: string; task: string; workflow: string },
+        Name
+      >;
+      take: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          leaseMs: number;
+          steps: Array<{ step: string; workflow: string }>;
+          worker: string;
+        },
+        null | {
+          lastFingerprint?: string;
+          run: string;
+          step: string;
+          task: {
+            fields: any;
+            files: Array<{ name: string; ref: string }>;
+            id: string;
+            notes: Array<{
+              at: number;
+              note: string;
+              step?: string;
+              workflow: string;
+            }>;
+          };
+          workflow: string;
+        },
+        Name
+      >;
+    };
+    workflows: {
+      counts: FunctionReference<
+        "query",
+        "internal",
+        { workflow: string },
+        {
+          budgets: {
+            agents: { inUse: number; limit: number };
+            cpu: { inUse: number; limit: number };
+          };
+          ends: Array<{ end: string; tasks: number }>;
+          lines: Array<{ line: string; tasks: number }>;
+          steps: Array<{ step: string; tasks: number }>;
+        },
+        Name
+      >;
+      get: FunctionReference<
+        "query",
+        "internal",
+        { workflow: string },
+        null | {
+          budgets: { agents: number; cpu: number };
+          graph: {
+            budgets: { agents: number; cpu: number };
+            endStates: Array<string>;
+            events: Array<
+              | { id: string; kind: "task" }
+              | { field: string; id: string; kind: "change"; resumes?: string }
+              | {
+                  everyMs: number;
+                  fields?: any;
+                  fieldsProblem?: string;
+                  id: string;
+                  kind: "timer";
+                }
+              | { id: string; kind: "request" }
+              | { id: string; key: string; kind: "list"; leftAs: string }
+            >;
+            inProgress?: { limit: number; per?: string };
+            lines: Array<{
+              from:
+                | { event: string }
+                | { endState: string; step: string }
+                | { end: string };
+              id: string;
+              to: { step: string } | { end: string };
+            }>;
+            name: string;
+            retention?: { days?: number; keepAtLeastRuns?: number };
+            steps: Array<{
+              access?: {
+                services: Array<string>;
+                tasks?: { read: Array<string>; write: Array<string> };
+              };
+              endStates: Array<string>;
+              id: string;
+              inputsSettledBy?: Array<string>;
+              kind: "code" | "agent" | "workflow";
+              retention?: { days?: number; keepAtLeastRuns?: number };
+              retries?: { delayMs: number; giveUp: string; limit: number };
+              syncs?: string;
+              workflow?: {
+                collect?: { endState: string; into: string };
+                each?: string;
+                name: string;
+              };
+            }>;
+          };
+          version: string;
+        },
+        Name
+      >;
+      register: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          graph: {
+            budgets: { agents: number; cpu: number };
+            endStates: Array<string>;
+            events: Array<
+              | { id: string; kind: "task" }
+              | { field: string; id: string; kind: "change"; resumes?: string }
+              | {
+                  everyMs: number;
+                  fields?: any;
+                  fieldsProblem?: string;
+                  id: string;
+                  kind: "timer";
+                }
+              | { id: string; kind: "request" }
+              | { id: string; key: string; kind: "list"; leftAs: string }
+            >;
+            inProgress?: { limit: number; per?: string };
+            lines: Array<{
+              from:
+                | { event: string }
+                | { endState: string; step: string }
+                | { end: string };
+              id: string;
+              to: { step: string } | { end: string };
+            }>;
+            name: string;
+            retention?: { days?: number; keepAtLeastRuns?: number };
+            steps: Array<{
+              access?: {
+                services: Array<string>;
+                tasks?: { read: Array<string>; write: Array<string> };
+              };
+              endStates: Array<string>;
+              id: string;
+              inputsSettledBy?: Array<string>;
+              kind: "code" | "agent" | "workflow";
+              retention?: { days?: number; keepAtLeastRuns?: number };
+              retries?: { delayMs: number; giveUp: string; limit: number };
+              syncs?: string;
+              workflow?: {
+                collect?: { endState: string; into: string };
+                each?: string;
+                name: string;
+              };
+            }>;
+          };
+          hooks?: {
+            startSubWorkflowTasks: string;
+            subWorkflowTaskEnded: string;
+          };
+        },
+        null,
+        Name
+      >;
+      remove: FunctionReference<
+        "mutation",
+        "internal",
+        { workflow: string },
+        null,
+        Name
+      >;
+      setBudgets: FunctionReference<
+        "mutation",
+        "internal",
+        { budgets: { agents: number; cpu: number }; workflow: string },
+        null,
+        Name
+      >;
+    };
+  };

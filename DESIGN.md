@@ -1,0 +1,217 @@
+# One workflow primitive (redesign, started 2026-11-27)
+
+The platform today has three kinds of workflow, and code branches on the kind everywhere: one that works on items and
+has a task queue, one whose tasks are its runs (`steps.ts` `tasksAreRuns`), and one made of other workflows
+(`isMadeOfWorkflows`) that has no queue, runs or limits of its own. This redesign replaces them with one.
+
+Alex, 2026-11-27: "a workflow is a workflow. there's no "type" of workflow", and "time to rip the bandaid off and build
+the workflow platform right".
+
+Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, with the recommendation).
+
+## The model
+
+- **Decided: every workflow is the same primitive, drawn as one diagram.** UML activity is the base; BPMN parts are
+  added as they make sense. Events are circles, steps are boxes, and each step has an icon in its upper-left corner for
+  what kind of step it is: code, an agent, or a sub-workflow. The icon changes nothing about how the step is queued,
+  counted or budgeted. ("I've actually landed on a BPMN diagram as the way workflows are modelled. I think we'll have UML
+  activity actually be the entrypoint and then we'll bolt on things from BPMN as it makes sense.")
+- **Decided: a workflow has a task schema**: the file or files a task carries, plus attributes stored directly in the
+  database. ("A workflow has a schema for a task probably some combo of a file or files for a task plus some attributes
+  that can be stored directly in a db.")
+- **Decided: tasks are counted at every place.** Every step and every connecting line shows the number of tasks at
+  that place. ("Every step or connector in the diagram might have some green icon with a number representing the
+  number of tasks at that place.")
+- **Decided: budgets belong to the workflow**: an agent budget and a CPU budget. Every connecting line can be a queue,
+  because tasks wait behind a step their workflow's budget limits. ("There could be an agentic budget or a cpu budget
+  placed at the workflow level. a consequence is that every joining line can become a queue since tasks can be queued
+  behind a task that's limited.")
+- **Decided: an agent step takes an agent from its workflow's budget** when a task enters it, and tasks about to enter
+  it wait on the line into it. ("an agent step takes an agent from the workflow. which would queue up tasks about to
+  enter into the workflow.")
+- **Decided: no concurrent-runs limit.** ("i think we get rid of the concurrent runs limit it doesn't quite make sense")
+- **Decided: no "blocked" status in the platform.** A workflow defines its own end states. A step added later that
+  consumes one of them turns that end state into a queue feeding the new step. ("blocked is now no longer a platform
+  concept. rather a workflow can have different terminal states it defines. overtime someone can add a new workflow
+  step which consumes one of the states and then that state becomes a queue feeding into the new step")
+- **Decided: a workflow's tasks can come from the task schema of the workflow above.** Where the outer workflow's task
+  is the whole program, its schema lists the functions, and each becomes a task of an inner workflow whose task is a
+  function. ("there'll have to be a workflow where the task is functions and these come from the task schema of the
+  outer workflow where the task is the entire program.") Whole-program checks (Byte coverage, Composition proof, Full
+  byte check, Bank closest trials) are steps on the program's task.
+- **Decided (2026-11-28, replacing PlantUML): BPMN 2.0 XML is the contract that defines a workflow, written by a heavily
+  customized bpmn-js editor.** ("seems like bpmn is the better option here. we'll need to customize stuff heavily but
+  we'll get there", after "maybe human readability isn't as important as i thought ... I'm moreso concerned with having
+  the UX we talked about".) People write the steps as Effect code, and `jive-abstract-agentic-workflow` validates the
+  diagram against them and compiles both into the Convex workflow ("the abstract agentic workflow library knows how to
+  validate and compile this into the resulting convex workflow ... people will write effect code and then we have this
+  in between step which generates valid convex from it"). Layout is automatic for now ("auto layout is how we'll do
+  things for now").
+- **Decided: the diagrams look like classic activity diagrams**: vertical layout, clean lines, plain decision diamonds
+  rather than BPMN's X gateways. ("i do like the look and feel of the classic activity diagrams better (vertical layout,
+  the lines look cleaner, the gates are less confusing. the bpmn gates are weird)") bpmn-js's renderers are replaced to
+  draw that look.
+- **Default in effect: the editor offers only the platform's types**: its palette, its change-type menu and its rules
+  are replaced so only our step kinds, event types, decisions and end states can be placed, each with its icon, and the
+  compiler's checks are enforced live as rules while drawing.
+- **Decided: a workflow package's deploy only publishes a library** (the next point replaces its "workforce is a Convex
+  server"). `jive-abstract-agentic-workflow` packages publish their compiled Convex component as a library. Each Jive
+  account spins up a workforce, hosted locally or in the cloud. ("the deploy of a workflow
+  just publishes a library. there should be an abstract-agentic-workforce which is an actual convex server which pulls
+  in specific workflows. When someone creates an account on jive they spin up a workforce and that can be hosted
+  locally or in the cloud.") Decomp's workflows run in a workforce of their own.
+- **Decided (2026-11-28, replacing "a workforce is a Convex server"): a workforce is a Convex component too, and
+  `jive-abstract-organization` is the Convex server.** The organization initializes the Convex deployment, is where people
+  define their connectors (Jive's resource providers) and repos, and provides implementations of the standard pieces
+  to a workforce. ("i want workforce to also be a convex component and then abstract-organization is what initializes
+  a convex server. it's where people define their connectors and repos too. and then they provide implementations of
+  the standard things to a workforce") So: workflow component (library) inside a workforce component (library) inside
+  an organization (the Convex app, hosted locally or in the cloud).
+- **Decided: a workflow takes interfaces, the organization provides the implementations.** ("as in a workflow takes an
+  interface for saving files and running agents and then the organization provides the implementation") A workflow
+  declares the standard interfaces it uses; the workforce passes the organization's implementations down to each
+  workflow it installs. Default set: saving files, running agents, and the workers (machines) that run steps.
+- **Decided (2026-11-28): an organization is a repo, and its deploy gets its Convex server from the Jive server.** It is
+  a package extending `jive-abstract-organization`; on deploy, `@jive-sh/server` either provisions a new Convex
+  deployment itself or uses a self-hosted one the person provides. ("that's a repo like i said and then on deploy the
+  jive server provisions either a new convex server itself or someone provides the self hosted one.") This follows the
+  jive skill's rule that every deploy provisions what it deploys to, through `@jive-sh/server`.
+- **Decided: the workflow executes and is durable in Convex**; its tasks are rows in Convex. ("the workflow should
+  execute in convex, so the task entries are entries within convex and the workflow is durable within convex.")
+- **Decided: where a task's files are stored is configurable**, so files don't drive up the Convex bill. ("where files
+  are stored can be a bit more configurable so people don't blow up their convex costs")
+- **Decided: no feature is stripped to fit the format**; the renderer is extended so diagrams show everything above:
+  typed start-event circles, step-kind icons, counts on every step and line. ("we need to get to a point where it has
+  everything we want. so no stripping out features here.") The PlantUML fork built for this (jive-sh/plantuml,
+  /Users/alex/github.com/open-empires/plantuml-fork) is no longer used since the switch to BPMN.
+
+- **Decided: a change to a task is an event** that can start steps of the workflow it belongs to: linking, supplying
+  Windows calls and running in the browser start when the program's built functions change, not after every function's
+  task has ended. ("there'll be an event for when a task changes in some kind of way that can kick off other steps in
+  the outer program as a whole workflow")
+- **Decided: built beside the old platform, then everything moves at once.** ("build in parallel then migrate everything
+  over once it's ready")
+- **Decided: it runs on Convex, as a Convex component the agentic-workflow abstract builds, from standard building
+  blocks.** ("it's probably time to make this run on convex. Can confect work here? Like ideally the abstract agentic
+  workflow builds a convex component and then we provide the standard building blocks to create this") This changes the
+  rule that only `jive-resource-*` packages are Convex components.
+
+- **Decided (2026-11-28): clicking a step or a queue opens its tasks and its stats.** A step shows the tasks in it and
+  its stats, at least token spend and time; a queue (a line) shows the tasks waiting on it. Every stat today's page
+  shows per step (calls, cost, time per task, endings) stays available this way. ("we probably want the ability to
+  click on a step or queue to get all the tasks in it plus stats like for steps the token spend and time.")
+- **Decided (2026-11-28): each workflow diagram has a metric picker** (tasks, time, tokens, cost), and the chosen
+  metric shows on every step and every queue where it applies: tokens and cost only on agent steps and on
+  sub-workflows that contain them. A pie chart beside the task list splits the chosen metric across the workflow's
+  steps. ("each workflow should have a dropdown for what metric we want to focus on like tokens or time and then that
+  selected metric shows in each box and queue. tokens would only show on the agentic workflows for example. and then we
+  could get a pie chart to the side above or below the task list which shows the breakdown of the metric by" step,
+  corrected to "by step i meant".) Default in effect: on a queue, time is how long its tasks have waited.
+- **Decided (2026-11-28): a step takes one task, but may read related tasks and record work on them.** There is no
+  step that takes several tasks at once. A step reads related tasks that are waiting (for Learn from blocked, the
+  functions with the same blocking mechanism) and may write fields and a note on them. When one of those tasks comes
+  off the queue later, its step sees the work was already done and ends early. ("one task is dequeued, as part of that
+  step it reads some other nearby or related functions it marks its own tasks and other tasks as being modified in some
+  way then when those other blocked functions get dequeued the step sees work was already done on them and thus it can
+  end sooner".) Its purpose is general: "to keep the workflow platform simple while giving the step logic more
+  flexibility in what it can access. like imagining a sdlc workflow i bet a step working on one ticket might want to
+  read and refine other related tickets".
+  - A step's code can find any task of its own workflow, whatever its state, and return changes to others with its
+    result. Which tasks count as related is the step's logic, never the platform's.
+  - The writes to other tasks land in the same transaction as the step's own result. A failed run writes nothing, and a
+    task in a step at that moment is skipped and listed on the run.
+  - A field written on another task fires that task's change events, like any other change.
+  - Default in effect: the service is named `Tasks`.
+- **Decided (2026-11-28): each step declares what its logic can access**, and gets nothing else. ("when configuring a
+  step it should be possible to configure what the logic on the step does or doesn't have access to".)
+  - A step's definition lists the services it can use (agents, files, program build, tasks) and which workflows of its
+    workforce it can read and change tasks in. A step that declares nothing sees only its own task.
+  - The rule is enforced twice: a step whose code uses an undeclared service doesn't type-check, and at run time the
+    worker gives it only what it declared, while Convex refuses a write to a workflow it can't change.
+  - The step's click panel shows its access in words.
+- **Decided (2026-11-28): no machine-wide CPU limit in the platform, and no special support for steps that change
+  code.** ("what's special about steps that edit the service's own code? everything is a repo and it has deploy code? we
+  can drop this whole cpu limit thing from the platform")
+  - Load on a machine is bounded by its workers: each worker takes at most as many tasks at once as whoever runs it
+    sets. A workflow's CPU budget stays.
+  - A step that changes code commits to that code's repo, and the repo's own Jive pipeline checks and deploys it. The
+    task waits in an end state until the deploy's result resumes it; undo is a revert through the same path.
+
+## Constraints found (2026-11-27)
+
+- **Confect 10.6.0** needs effect ~4.1 and convex ^1.48; this package and decomp-service are on effect 4.0.0, so both
+  move to 4.1. Its docs show Confect only in an app, and say to configure components with plain Convex
+  ([components](https://confect.dev/server/components.md)). A local test (2026-11-27, convex 1.51.0, effect 4.1.7,
+  Confect 10.6.0) ran Confect-written functions inside a component, called from an app through `components.queue`, with
+  Effect Schema validating their arguments. It needs the component's config named `convex.config.js`: with
+  `convex.config.ts`, `confect codegen` fails ("it must default-export the app definition created by `defineApp()`",
+  `@confect/cli` `ConvexConfig.discoverInstalledComponents`). With the `.js` name, Convex generates no types for the
+  component, so the app sees `components.queue` as `any`. The component also needs its own `package.json`, because
+  Confect requires `confect/` beside `convex/`.
+- **A Convex action stops at 30 minutes** (10 in the Node runtime) and runs on Convex's servers
+  ([limits](https://docs.convex.dev/production/state/limits)). Steps that run the 1999 compiler, emcc, a headless
+  browser or an agent session on the repo can't run inside Convex. So Convex holds the tasks, the lines, the budgets and
+  the records, and decides which task goes next; worker processes on the machines take a task from it, run the step and
+  report back.
+
+## The BPMN contract (default in effect, 2026-11-28)
+
+Every element the system acts on binds to code explicitly, by the name of a value exported from the workflow
+package's `src/index.ts`, never by its display text, through attributes in the `jive` namespace
+(`xmlns:jive="https://jive.sh/schema/workflow/1"`). The first draft is
+/Users/alex/github.com/open-empires/bpmn-try/diagrams/match-a-function.bpmn.
+
+| What | BPMN element | `jive` attributes |
+|---|---|---|
+| The workflow | `bpmn:process` | `jive:export`, `jive:module` (its task schema, file store, budgets' defaults) |
+| A task arrives | message start event | `jive:kind="task"`, `jive:schema` |
+| A field of the task changes | conditional start event | `jive:kind="change"`, `jive:field` |
+| A timer | timer start event | `jive:kind="timer"` |
+| A request | signal start event | `jive:kind="request"` |
+| A code step | service task | `jive:kind="code"`, `jive:export` |
+| An agent step | task, drawn with a robot | `jive:kind="agent"`, `jive:export` |
+| A sub-workflow | call activity; parallel multi-instance for one task per list entry | `jive:kind="workflow"`, `jive:export`, `jive:each` |
+| A decision on a step's end state | exclusive gateway, drawn as a plain diamond | `jive:ends` (the step), each outgoing flow named by an end state |
+| An end state | end event | `jive:end` |
+
+The compiler fails when an export is missing or its kind differs, when a branch names a state its step doesn't declare,
+when a step's end state has nowhere to go, and on an unknown event or field; the editor enforces the same as rules.
+Counts are live data, never in the file.
+
+The PlantUML draft this replaced, kept for reference:
+
+```
+@startuml
+!workflow matchAFunction from "./src/match-a-function.ts"
+
+start <<task function>>
+repeat :Decompile; <<workflow decompile>>
+  if (ended) <<ends decompile>> then (matched)
+    break
+  else (no progress)
+    :Learn from blocked; <<agent learnFromBlocked>>
+    if (ended) <<ends learnFromBlocked>> then (nothing new)
+      stop <<end no progress>>
+    else (found something new)
+    endif
+  endif
+repeat while (back in line)
+:Fit the source; <<workflow fitTheSource>>
+:Build; <<workflow build>>
+:Behave; <<workflow behave>>
+stop <<end behaves>>
+
+start <<change builtFunctions>>
+:Link; <<code link>>
+stop <<end linked>>
+@enduml
+```
+
+## Work under way (2026-11-28)
+
+Three threads build beside the old platform, nothing of which is imported by anything running:
+- the Convex core (the standard building blocks): `@jive-sh/workflow-platform`'s next major version, plus the
+  workforce and organization abstracts;
+- the parser, validator and compiler of the BPMN contract: the new package `jive-abstract-agentic-workflow`;
+- the diagram view and editor: bpmn-js, restyled to the activity-diagram look, limited to the platform's types, with
+  count badges and the click panel.

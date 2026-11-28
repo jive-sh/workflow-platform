@@ -1,56 +1,59 @@
-/** A RUN THAT TAKES AN EDGE ITS WORKFLOW DOES NOT DECLARE FAILS, in a test; one that keeps to its graph does not. */
-import { afterAll, expect, test } from 'bun:test';
-import { Cause, Effect, Exit, Layer, pipe, Schema } from 'effect';
-import { WorkflowEngine } from 'effect/workflow';
-import fs from 'node:fs';
-import path from 'node:path';
-import { createWorkflowPlatform, edgeDeclared, RUN_ENDS, RUN_STARTS, sqliteStorage } from './index';
+import { describe, expect, test } from "bun:test"
+import { lineIdOf, problemsOf, type WorkflowGraph } from "./graph"
 
-const scratch = path.join(import.meta.dir, '..', '.scratch', `graph-${process.pid}`);
-fs.mkdirSync(scratch, { recursive: true });
-afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
+const line = (from: WorkflowGraph["lines"][number]["from"], to: WorkflowGraph["lines"][number]["to"]) => ({ id: lineIdOf({ from, to }), from, to })
 
-const processes = { thisProcess: () => ({ pid: process.pid, startedAt: 0 }), isAlive: () => true };
-const platform = createWorkflowPlatform<never>({
-  project: {
-    sourceRoot: scratch, tree: { root: scratch, snapshots: path.join(scratch, 'snapshots'), notTree: [] },
-    texts: { write: () => '', read: () => '' },
-    runLightNow: () => ({ code: 0, stdout: '', stdoutBytes: new Uint8Array(), stderr: '' }),
-    processes, stepRecordVariable: 'TEST_STEP_RECORD', isTransientFailure: () => false, cpu: { limit: () => 1, newestUse: () => null },
-  },
-  storage: sqliteStorage({ stepRecordsFile: () => path.join(scratch, 'records.db'), engineFile: () => path.join(scratch, 'none.db'), budgetsFile: () => path.join(scratch, 'none.db'), processes }),
-});
-const { defineStep, defineWorkflow } = platform.steps;
+const valid: WorkflowGraph = {
+  name: "review",
+  endStates: ["approved", "rejected"],
+  events: [{ id: "arrive", kind: "task" }],
+  steps: [{ id: "check", kind: "code", endStates: ["ok", "bad"] }],
+  lines: [
+    line({ event: "arrive" }, { step: "check" }),
+    line({ step: "check", endState: "ok" }, { end: "approved" }),
+    line({ step: "check", endState: "bad" }, { end: "rejected" }),
+  ],
+  budgets: { agents: 0, cpu: 1 },
+}
 
-const A = defineStep({ name: 'A', runs: 'deterministic', shared: true, description: 'A.', at: import.meta.path, success: Schema.Number });
-const B = defineStep({ name: 'B', runs: 'deterministic', shared: true, description: 'B.', at: import.meta.path, success: Schema.Number });
+describe("problemsOf", () => {
+  test("a complete graph has none", () => {
+    expect(problemsOf(valid)).toEqual([])
+  })
 
-const flow = (name: string, body: Effect.Effect<number, string, WorkflowEngine.WorkflowInstance | WorkflowEngine.WorkflowEngine>) => {
-  const W = defineWorkflow({
-    item: null, at: import.meta.path, description: 'Test.', steps: () => [A, B],
-    graph: () => [{ from: RUN_STARTS, to: A.name, when: 'each run' }, { from: A.name, to: RUN_ENDS, when: 'always' }],
-  })(name, { payload: { turn: Schema.Number }, idempotencyKey: ({ turn }) => String(turn), success: Schema.Number, error: Schema.String });
-  const live = W.toLayer(() => body);
-  return Effect.runPromise(pipe(
-    Effect.exit(W.execute({ turn: 1 })),
-    Effect.provide(pipe(live as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, Layer.provideMerge(WorkflowEngine.layerMemory))),
-  ) as Effect.Effect<Exit.Exit<number, string>>);
-};
-
-test('a run that keeps to its graph ends; one that takes an undeclared edge fails, naming it', async () => {
-  expect(Exit.isSuccess(await flow('Keeps to its graph', A.run(Effect.succeed(1))))).toBe(true);
-  const strays = await flow('Takes an undeclared edge', Effect.flatMap(A.run(Effect.succeed(1)), () => B.run(Effect.succeed(2))));
-  expect(Exit.isFailure(strays)).toBe(true);
-  const defect = Exit.isFailure(strays) ? Cause.squash(strays.cause) : null;
-  expect(defect instanceof Error ? defect.message : String(defect)).toContain('a run took an edge its workflow does not declare: Takes an undeclared edge: A to B');
-});
-
-test('a move is declared from the step before, or from any failed step by its failure edge, and a retry is no move', () => {
-  const graph = [{ from: RUN_STARTS, to: 'A', when: '' }, { from: 'A', to: 'B', when: '' }, { from: 'a step fails', to: 'C', when: '' }];
-  expect(edgeDeclared(graph, null, 'A')).toBe(true);
-  expect(edgeDeclared(graph, null, 'B')).toBe(false);
-  expect(edgeDeclared(graph, { step: 'A', failed: false }, 'B')).toBe(true);
-  expect(edgeDeclared(graph, { step: 'B', failed: false }, 'C')).toBe(false);
-  expect(edgeDeclared(graph, { step: 'B', failed: true }, 'C')).toBe(true);
-  expect(edgeDeclared(graph, { step: 'B', failed: true }, 'B')).toBe(true);
-});
+  const cases: Array<{ readonly name: string; readonly graph: WorkflowGraph; readonly problem: string }> = [
+    {
+      name: "an end state with nowhere to go",
+      graph: { ...valid, lines: valid.lines.slice(0, 2) },
+      problem: "end state bad of step check has nowhere to go",
+    },
+    {
+      name: "a line into an unknown end state",
+      graph: { ...valid, lines: [...valid.lines.slice(0, 2), line({ step: "check", endState: "bad" }, { end: "lost" })] },
+      problem: "line step.check.bad>end.lost enters unknown workflow end state lost",
+    },
+    {
+      name: "a step no line enters",
+      graph: { ...valid, lines: valid.lines.slice(1) },
+      problem: "step check has no line into it",
+    },
+    {
+      name: "a list whose tasks that leave it end nowhere",
+      graph: { ...valid, events: [...valid.events, { id: "listed", kind: "list", key: "item", leftAs: "gone" }], lines: [...valid.lines, line({ event: "listed" }, { end: "approved" })] },
+      problem: "event listed ends a task that left its list in gone, which is not an end state of the workflow",
+    },
+    {
+      name: "a list no step syncs",
+      graph: { ...valid, events: [...valid.events, { id: "listed", kind: "list", key: "item", leftAs: "rejected" }], lines: [...valid.lines, line({ event: "listed" }, { end: "approved" })] },
+      problem: "list event listed has no step that syncs it",
+    },
+    {
+      name: "a step syncing an event that is no list",
+      graph: { ...valid, steps: [{ id: "check", kind: "code", endStates: ["ok", "bad"], syncs: "arrive" }] },
+      problem: "step check syncs arrive, which is not a list event of the workflow",
+    },
+  ]
+  test.each(cases)("finds $name", ({ graph, problem }) => {
+    expect(problemsOf(graph)).toContain(problem)
+  })
+})

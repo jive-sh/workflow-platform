@@ -1,0 +1,512 @@
+import { Context, Effect, Option, pipe } from "effect"
+import type { FunctionHandle } from "convex/server"
+import {
+  type Budgets,
+  errorKept,
+  nothingUsed,
+  noSpend,
+  type ParentRef,
+  type SkippedOther,
+  type StepMeasurements,
+  type TaskFile,
+  type TaskNote,
+  versionOf,
+  type WorkflowGraph,
+  type WorkforceHooks,
+} from "../src/graph"
+import { internal } from "./_generated/api"
+import { notesOf } from "./notes"
+
+/** How often a registered workflow's retention pass runs (`retention.ts`). */
+export const PRUNE_EVERY_MS = 24 * 60 * 60 * 1000
+import type { Doc, Id, TableNames } from "./_generated/dataModel"
+import type { MutationCtx } from "./_generated/server"
+
+export type WorkflowRow = Doc<"workflows">
+export type TaskRow = Doc<"tasks">
+export type FlowRow = Doc<"flows">
+export type StepRunRow = Doc<"stepRuns">
+export type BudgetName = StepRunRow["budget"]
+export type SubWorkflowTaskRow = Doc<"subWorkflowTasks">
+
+/**
+ * The component's tables, as the state transitions the engine makes. The one place Convex's promise API is
+ * crossed; everything above it is Effect.
+ */
+export interface IWorkflowStore {
+  readonly now: number
+  getWorkflow(name: string): Effect.fn.Return<Option.Option<WorkflowRow>>
+  insertWorkflow(input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }): Effect.fn.Return<WorkflowRow>
+  replaceGraph(input: { readonly workflow: WorkflowRow; readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }): Effect.fn.Return<WorkflowRow>
+  setBudgets(input: { readonly workflow: WorkflowRow; readonly budgets: Budgets }): Effect.fn.Return<void>
+  startTimers(input: { readonly workflow: WorkflowRow }): Effect.fn.Return<void>
+  /** Schedules a timer's next tick in its workflow's current generation, writing nothing, so a tick never contends with a call on its workflow. */
+  rescheduleTimer(input: { readonly workflow: WorkflowRow; readonly event: string; readonly everyMs: number }): Effect.fn.Return<void>
+
+  getTask(id: Id<"tasks">): Effect.fn.Return<Option.Option<TaskRow>>
+  insertTask(input: {
+    readonly workflow: string
+    readonly fields: unknown
+    readonly files: ReadonlyArray<TaskFile>
+    readonly parent: Option.Option<ParentRef>
+    readonly listedAs: Option.Option<{ readonly event: string; readonly key: string }>
+  }): Effect.fn.Return<TaskRow>
+  /** Marks a list task whose item left the list after it ended, or clears the mark when its item comes back. */
+  setLeftWhileEnded(input: { readonly task: Id<"tasks">; readonly left: boolean }): Effect.fn.Return<void>
+  /** Every task a list event made, whatever became of it. */
+  listedTasksOf(input: { readonly workflow: string; readonly event: string }): Effect.fn.Return<ReadonlyArray<TaskRow>>
+  setTaskData(input: { readonly task: Id<"tasks">; readonly fields: unknown; readonly files: ReadonlyArray<TaskFile> }): Effect.fn.Return<void>
+  markTaskEnded(input: { readonly task: Id<"tasks">; readonly endState: string }): Effect.fn.Return<void>
+  /** The task left the end state it had ended in: a change event resumed it. */
+  markTaskResumed(task: Id<"tasks">): Effect.fn.Return<void>
+  insertSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly workflow: string }): Effect.fn.Return<void>
+  setSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly task: string }): Effect.fn.Return<void>
+  markSubWorkflowTaskEnded(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly endState: string }): Effect.fn.Return<void>
+  subWorkflowTasksOf(flow: Id<"flows">): Effect.fn.Return<ReadonlyArray<SubWorkflowTaskRow>>
+  /** Forgets the sub-workflow tasks a flow waited on, once it leaves their step, so its next sub-workflow step starts with none. */
+  clearSubWorkflowTasks(flow: Id<"flows">): Effect.fn.Return<void>
+  /** Runs a workforce hook right after this transaction commits, so another workflow component is never entered mid-transaction. */
+  scheduleHook(input: { readonly hook: string; readonly args: Record<string, unknown> }): Effect.fn.Return<void>
+
+  insertFlow(input: { readonly workflow: string; readonly task: Id<"tasks">; readonly startedBy: string; readonly place: string }): Effect.fn.Return<FlowRow>
+  getFlow(id: Id<"flows">): Effect.fn.Return<Option.Option<FlowRow>>
+  /** Moves a flow to a place. `notBefore` keeps workers from taking it until then; any other move clears it. */
+  moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number }): Effect.fn.Return<FlowRow>
+  headOf(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
+  /** The first `upTo` flows waiting at a place that a worker may take now, oldest first. */
+  headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<FlowRow>>
+  /** The flow that has waited longest at a place, whatever its retry delay. */
+  firstAt(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
+  /** Every flow at a place. */
+  flowsAt(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<ReadonlyArray<FlowRow>>
+  flowsOfTaskStartedBy(input: { readonly task: Id<"tasks">; readonly startedBy: string }): Effect.fn.Return<ReadonlyArray<FlowRow>>
+  flowsOfTask(task: Id<"tasks">): Effect.fn.Return<ReadonlyArray<FlowRow>>
+  flowsOfWorkflow(workflow: string): Effect.fn.Return<ReadonlyArray<FlowRow>>
+
+  /** Counts running step runs up to `upTo`, so a full budget is known without reading every run. */
+  countRunning(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }): Effect.fn.Return<number>
+  insertStepRun(input: {
+    readonly flow: FlowRow
+    readonly step: string
+    readonly version: string
+    readonly budget: BudgetName
+    readonly worker: Option.Option<string>
+    readonly leaseMs: Option.Option<number>
+  }): Effect.fn.Return<StepRunRow>
+  getStepRun(id: Id<"stepRuns">): Effect.fn.Return<Option.Option<StepRunRow>>
+  runningStepRunOf(flow: Id<"flows">): Effect.fn.Return<Option.Option<StepRunRow>>
+  /** Writes to other tasks the run made that were not applied, each with why. */
+  recordSkippedOthers(input: { readonly run: Id<"stepRuns">; readonly skipped: ReadonlyArray<SkippedOther> }): Effect.fn.Return<void>
+  finishStepRun(input: {
+    readonly run: Id<"stepRuns">
+    readonly status: "ended" | "failed"
+    readonly endState: Option.Option<string>
+    readonly error: Option.Option<string>
+    readonly measurements: Option.Option<StepMeasurements>
+    readonly note: Option.Option<string>
+  }): Effect.fn.Return<void>
+  extendLease(input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }): Effect.fn.Return<void>
+  leaseExpiryOf(run: Id<"stepRuns">): Effect.fn.Return<Option.Option<number>>
+  scheduleLeaseCheck(input: { readonly run: Id<"stepRuns">; readonly at: number }): Effect.fn.Return<void>
+  stepRunsOfTask(task: Id<"tasks">): Effect.fn.Return<ReadonlyArray<StepRunRow>>
+  /** Keeps a note about a task that no step wrote, such as why a call sent it back. */
+  insertTaskNote(input: { readonly task: Id<"tasks">; readonly note: string }): Effect.fn.Return<void>
+  /** Everything said about a task, oldest first: its step runs' notes and the notes calls left. */
+  notesOfTask(task: TaskRow): Effect.fn.Return<ReadonlyArray<TaskNote>>
+  /**
+   * The inputs fingerprint an inputs gate settled last: the newest finished run of the step whose task ended in one of
+   * `settledBy`, across all its tasks.
+   */
+  lastFingerprintOf(input: { readonly workflow: string; readonly step: string; readonly settledBy: ReadonlyArray<string> }): Effect.fn.Return<Option.Option<string>>
+  /** Deletes a workflow with every task, flow and step record it has; its timer ticks stop when they find it gone. */
+  deleteWorkflow(workflow: WorkflowRow): Effect.fn.Return<void>
+}
+
+export class WorkflowStore extends Context.Service<WorkflowStore, IWorkflowStore>()("WorkflowStore") {}
+
+export class ConvexWorkflowStore implements IWorkflowStore {
+  /** Convex fixes the clock for the whole mutation, so every place a task enters in it shares this time. */
+  readonly now = Date.now()
+
+  constructor(private readonly ctx: MutationCtx) {}
+
+  /** Reads back a row this transaction just wrote; its absence would be a Convex defect, not an expected error. */
+  private reload<Table extends TableNames>(id: Id<Table>, what: string) {
+    return pipe(
+      Effect.promise(() => this.ctx.db.get(id)),
+      Effect.flatMap((row) => (row === null ? Effect.die(new Error(`${what} ${id} vanished inside its own transaction`)) : Effect.succeed(row))),
+    )
+  }
+
+  *getWorkflow(name: string) {
+    const row = yield* Effect.promise(() => this.ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", name)).unique())
+    return Option.fromNullishOr(row)
+  }
+
+  *insertWorkflow(input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }) {
+    const id = yield* Effect.promise(() =>
+      this.ctx.db.insert("workflows", {
+        name: input.graph.name,
+        graph: input.graph,
+        budgets: input.graph.budgets,
+        timerGeneration: 0,
+        version: versionOf(input.graph),
+        ...(Option.isSome(input.hooks) ? { hooks: input.hooks.value } : {}),
+      }),
+    )
+    return yield* this.reload(id, "workflow")
+  }
+
+  *replaceGraph(input: { readonly workflow: WorkflowRow; readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }) {
+    const hooks = Option.getOrUndefined(input.hooks)
+    const version = versionOf(input.graph)
+    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { graph: input.graph, hooks, version }))
+    // A workflow registered outside a workforce keeps no hooks.
+    const { hooks: _replaced, ...rest } = input.workflow
+    const replaced: WorkflowRow = { ...rest, graph: input.graph, version, ...(hooks !== undefined ? { hooks } : {}) }
+    return replaced
+  }
+
+  *setBudgets(input: { readonly workflow: WorkflowRow; readonly budgets: Budgets }) {
+    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { budgets: input.budgets }))
+  }
+
+  *startTimers(input: { readonly workflow: WorkflowRow }) {
+    // A new generation: every tick still scheduled under the last one stops when it fires (`Engine.timerFired`).
+    const timerGeneration = this.now
+    for (const event of input.workflow.graph.events) {
+      if (event.kind !== "timer") continue
+      yield* Effect.promise(() =>
+        this.ctx.scheduler.runAfter(event.everyMs, internal.events.timerTick, { workflow: input.workflow.name, event: event.id, generation: timerGeneration }),
+      )
+    }
+    if (input.workflow.pruning !== undefined) yield* Effect.promise(() => this.ctx.scheduler.cancel(input.workflow.pruning!))
+    const pruning = yield* Effect.promise(() => this.ctx.scheduler.runAfter(PRUNE_EVERY_MS, internal.retention.scheduledPass, { workflow: input.workflow.name }))
+    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { timerGeneration, pruning }))
+  }
+
+  *rescheduleTimer(input: { readonly workflow: WorkflowRow; readonly event: string; readonly everyMs: number }) {
+    yield* Effect.promise(() =>
+      this.ctx.scheduler.runAfter(input.everyMs, internal.events.timerTick, { workflow: input.workflow.name, event: input.event, generation: input.workflow.timerGeneration }),
+    )
+  }
+
+  *getTask(id: Id<"tasks">) {
+    return Option.fromNullishOr(yield* Effect.promise(() => this.ctx.db.get(id)))
+  }
+
+  *insertTask(input: {
+    readonly workflow: string
+    readonly fields: unknown
+    readonly files: ReadonlyArray<TaskFile>
+    readonly parent: Option.Option<ParentRef>
+    readonly listedAs: Option.Option<{ readonly event: string; readonly key: string }>
+  }) {
+    const id = yield* Effect.promise(() =>
+      this.ctx.db.insert("tasks", {
+        workflow: input.workflow,
+        fields: input.fields,
+        files: [...input.files],
+        ...(Option.isSome(input.parent) ? { parent: input.parent.value } : {}),
+        ...(Option.isSome(input.listedAs) ? { listedAs: { ...input.listedAs.value } } : {}),
+      }),
+    )
+    return yield* this.reload(id, "task")
+  }
+
+  *setLeftWhileEnded(input: { readonly task: Id<"tasks">; readonly left: boolean }) {
+    const task = yield* Effect.promise(() => this.ctx.db.get(input.task))
+    if (task?.listedAs === undefined) return
+    yield* Effect.promise(() =>
+      this.ctx.db.patch(input.task, { listedAs: { event: task.listedAs!.event, key: task.listedAs!.key, ...(input.left ? { leftWhileEnded: true } : {}) } }),
+    )
+  }
+
+  *listedTasksOf(input: { readonly workflow: string; readonly event: string }) {
+    return yield* Effect.promise(() =>
+      this.ctx.db.query("tasks").withIndex("by_listed", (q) => q.eq("workflow", input.workflow).eq("listedAs.event", input.event)).collect(),
+    )
+  }
+
+  *setTaskData(input: { readonly task: Id<"tasks">; readonly fields: unknown; readonly files: ReadonlyArray<TaskFile> }) {
+    yield* Effect.promise(() => this.ctx.db.patch(input.task, { fields: input.fields, files: [...input.files] }))
+  }
+
+  *markTaskEnded(input: { readonly task: Id<"tasks">; readonly endState: string }) {
+    yield* Effect.promise(() => this.ctx.db.patch(input.task, { endedAs: input.endState }))
+  }
+
+  *markTaskResumed(task: Id<"tasks">) {
+    yield* Effect.promise(() => this.ctx.db.patch(task, { endedAs: undefined }))
+  }
+
+  *insertSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly workflow: string }) {
+    yield* Effect.promise(() => this.ctx.db.insert("subWorkflowTasks", input))
+  }
+
+  private *subWorkflowTaskFor(input: { readonly flow: Id<"flows">; readonly entryIndex: number }) {
+    const row = yield* Effect.promise(() =>
+      this.ctx.db.query("subWorkflowTasks").withIndex("by_flow_entry", (q) => q.eq("flow", input.flow).eq("entryIndex", input.entryIndex)).unique(),
+    )
+    if (row === null) return yield* Effect.die(new Error(`flow ${input.flow} waits on no sub-workflow task for entry ${input.entryIndex}`))
+    return row
+  }
+
+  *setSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly task: string }) {
+    const row = yield* this.subWorkflowTaskFor(input)
+    yield* Effect.promise(() => this.ctx.db.patch(row._id, { task: input.task }))
+  }
+
+  *markSubWorkflowTaskEnded(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly endState: string }) {
+    const row = yield* this.subWorkflowTaskFor(input)
+    yield* Effect.promise(() => this.ctx.db.patch(row._id, { endedAs: input.endState }))
+  }
+
+  *subWorkflowTasksOf(flow: Id<"flows">) {
+    return yield* Effect.promise(() => this.ctx.db.query("subWorkflowTasks").withIndex("by_flow_entry", (q) => q.eq("flow", flow)).collect())
+  }
+
+  *clearSubWorkflowTasks(flow: Id<"flows">) {
+    for (const row of yield* this.subWorkflowTasksOf(flow)) yield* Effect.promise(() => this.ctx.db.delete(row._id))
+  }
+
+  *scheduleHook(input: { readonly hook: string; readonly args: Record<string, unknown> }) {
+    // A hook is a function handle the workforce created at registration; Convex stores it as a plain string.
+    const handle = input.hook as FunctionHandle<"mutation">
+    yield* Effect.promise(() => this.ctx.scheduler.runAfter(0, handle, input.args))
+  }
+
+  *insertFlow(input: { readonly workflow: string; readonly task: Id<"tasks">; readonly startedBy: string; readonly place: string }) {
+    const id = yield* Effect.promise(() => this.ctx.db.insert("flows", { ...input, enteredAt: this.now }))
+    return yield* this.reload(id, "flow")
+  }
+
+  *getFlow(id: Id<"flows">) {
+    return Option.fromNullishOr(yield* Effect.promise(() => this.ctx.db.get(id)))
+  }
+
+  *moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number }) {
+    yield* Effect.promise(() => this.ctx.db.patch(input.flow, { place: input.place, enteredAt: input.enteredAt, notBefore: input.notBefore }))
+    return yield* this.reload(input.flow, "flow")
+  }
+
+  /** The flow that has waited longest at a place and may be taken now: a flow a failed run delayed is passed over until its time. */
+  *headOf(input: { readonly workflow: string; readonly place: string }) {
+    const now = this.now
+    const head = yield* Effect.promise(async () => {
+      const queue = this.ctx.db
+        .query("flows")
+        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
+        .order("asc")
+      for await (const flow of queue) if (flow.notBefore === undefined || flow.notBefore <= now) return flow
+      return null
+    })
+    return Option.fromNullishOr(head)
+  }
+
+  *headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number }) {
+    const now = this.now
+    return yield* Effect.promise(async () => {
+      const heads: Array<FlowRow> = []
+      const queue = this.ctx.db
+        .query("flows")
+        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
+        .order("asc")
+      for await (const flow of queue) {
+        if (flow.notBefore !== undefined && flow.notBefore > now) continue
+        heads.push(flow)
+        if (heads.length >= input.upTo) break
+      }
+      return heads
+    })
+  }
+
+  *firstAt(input: { readonly workflow: string; readonly place: string }) {
+    return Option.fromNullishOr(
+      yield* Effect.promise(() =>
+        this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place)).first(),
+      ),
+    )
+  }
+
+  *flowsAt(input: { readonly workflow: string; readonly place: string }) {
+    return yield* Effect.promise(() =>
+      this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place)).collect(),
+    )
+  }
+
+  *flowsOfTaskStartedBy(input: { readonly task: Id<"tasks">; readonly startedBy: string }) {
+    return yield* Effect.promise(() =>
+      this.ctx.db.query("flows").withIndex("by_task_started_by", (q) => q.eq("task", input.task).eq("startedBy", input.startedBy)).collect(),
+    )
+  }
+
+  *flowsOfTask(task: Id<"tasks">) {
+    return yield* Effect.promise(() => this.ctx.db.query("flows").withIndex("by_task_started_by", (q) => q.eq("task", task)).collect())
+  }
+
+  *flowsOfWorkflow(workflow: string) {
+    return yield* Effect.promise(() =>
+      this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow)).collect(),
+    )
+  }
+
+  *countRunning(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }) {
+    const running = yield* Effect.promise(() =>
+      this.ctx.db
+        .query("stepRuns")
+        .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", input.workflow).eq("budget", input.budget).eq("status", "running"))
+        .take(input.upTo),
+    )
+    return running.length
+  }
+
+  *insertStepRun(input: {
+    readonly flow: FlowRow
+    readonly step: string
+    readonly version: string
+    readonly budget: BudgetName
+    readonly worker: Option.Option<string>
+    readonly leaseMs: Option.Option<number>
+    }) {
+    const earlier = yield* Effect.promise(() => this.ctx.db.query("stepRuns").withIndex("by_task", (q) => q.eq("task", input.flow.task)).collect())
+    const id = yield* Effect.promise(() =>
+      this.ctx.db.insert("stepRuns", {
+        workflow: input.flow.workflow,
+        task: input.flow.task,
+        flow: input.flow._id,
+        step: input.step,
+        budget: input.budget,
+        status: "running",
+        startedAt: this.now,
+        takenFrom: { place: input.flow.place, enteredAt: input.flow.enteredAt },
+        version: input.version,
+        call: earlier.filter((run) => run.step === input.step).length + 1,
+        spend: noSpend,
+        used: nothingUsed,
+        files: [],
+        transcripts: [],
+        ...(Option.isSome(input.worker) ? { worker: input.worker.value } : {}),
+      }),
+    )
+    if (Option.isSome(input.leaseMs)) {
+      const expiresAt = this.now + input.leaseMs.value
+      yield* Effect.promise(() => this.ctx.db.insert("leases", { run: id, expiresAt, heartbeatAt: this.now }))
+    }
+    return yield* this.reload(id, "step run")
+  }
+
+  *getStepRun(id: Id<"stepRuns">) {
+    return Option.fromNullishOr(yield* Effect.promise(() => this.ctx.db.get(id)))
+  }
+
+  *runningStepRunOf(flow: Id<"flows">) {
+    const run = yield* Effect.promise(() =>
+      this.ctx.db.query("stepRuns").withIndex("by_flow_status", (q) => q.eq("flow", flow).eq("status", "running")).unique(),
+    )
+    return Option.fromNullishOr(run)
+  }
+
+  *recordSkippedOthers(input: { readonly run: Id<"stepRuns">; readonly skipped: ReadonlyArray<SkippedOther> }) {
+    yield* Effect.promise(() => this.ctx.db.patch(input.run, { skippedOthers: [...input.skipped] }))
+  }
+
+  *finishStepRun(input: {
+    readonly run: Id<"stepRuns">
+    readonly status: "ended" | "failed"
+    readonly endState: Option.Option<string>
+    readonly error: Option.Option<string>
+    readonly measurements: Option.Option<StepMeasurements>
+    readonly note: Option.Option<string>
+    }) {
+    yield* Effect.promise(() =>
+      this.ctx.db.patch(input.run, {
+        status: input.status,
+        endedAt: this.now,
+        ...(Option.isSome(input.endState) ? { endState: input.endState.value } : {}),
+        ...(Option.isSome(input.error) ? { error: errorKept(input.error.value) } : {}),
+        ...(Option.isSome(input.note) ? { note: input.note.value } : {}),
+        ...(Option.isSome(input.measurements)
+          ? {
+              spend: input.measurements.value.spend,
+              used: input.measurements.value.used,
+              files: input.measurements.value.files,
+              transcripts: input.measurements.value.transcripts,
+              ...(input.measurements.value.fingerprint !== undefined ? { fingerprint: input.measurements.value.fingerprint } : {}),
+              ...(input.measurements.value.agent !== undefined ? { agent: input.measurements.value.agent } : {}),
+            }
+          : {}),
+      }),
+    )
+    const lease = yield* this.leaseOf(input.run)
+    if (lease !== null) yield* Effect.promise(() => this.ctx.db.delete(lease._id))
+  }
+
+  private *leaseOf(run: Id<"stepRuns">) {
+    return yield* Effect.promise(() => this.ctx.db.query("leases").withIndex("by_run", (q) => q.eq("run", run)).unique())
+  }
+
+  *leaseExpiryOf(run: Id<"stepRuns">) {
+    const lease = yield* this.leaseOf(run)
+    return Option.map(Option.fromNullishOr(lease), (row) => row.expiresAt)
+  }
+
+  *extendLease(input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }) {
+    const lease = yield* this.leaseOf(input.run)
+    if (lease !== null) yield* Effect.promise(() => this.ctx.db.patch(lease._id, { expiresAt: this.now + input.leaseMs, heartbeatAt: this.now }))
+  }
+
+  *scheduleLeaseCheck(input: { readonly run: Id<"stepRuns">; readonly at: number }) {
+    yield* Effect.promise(() => this.ctx.scheduler.runAt(input.at, internal.worker.expireLease, { run: input.run }))
+  }
+
+  *stepRunsOfTask(task: Id<"tasks">) {
+    return yield* Effect.promise(() => this.ctx.db.query("stepRuns").withIndex("by_task", (q) => q.eq("task", task)).collect())
+  }
+
+  *insertTaskNote(input: { readonly task: Id<"tasks">; readonly note: string }) {
+    yield* Effect.promise(() => this.ctx.db.insert("taskNotes", { task: input.task, note: input.note, at: this.now }))
+  }
+
+  *lastFingerprintOf(input: { readonly workflow: string; readonly step: string; readonly settledBy: ReadonlyArray<string> }) {
+    const fingerprint = yield* Effect.promise(async () => {
+      const runs = this.ctx.db
+        .query("stepRuns")
+        .withIndex("by_workflow_step_started", (q) => q.eq("workflow", input.workflow).eq("step", input.step))
+        .order("desc")
+      for await (const run of runs) {
+        if (run.status !== "ended" || run.fingerprint === undefined) continue
+        const task = await this.ctx.db.get(run.task)
+        if (task?.endedAs !== undefined && input.settledBy.includes(task.endedAs)) return run.fingerprint
+      }
+      return null
+    })
+    return Option.fromNullishOr(fingerprint)
+  }
+
+  *notesOfTask(task: TaskRow) {
+    const runs = yield* this.stepRunsOfTask(task._id)
+    const left = yield* Effect.promise(() => this.ctx.db.query("taskNotes").withIndex("by_task", (q) => q.eq("task", task._id)).collect())
+    return notesOf({ task, runs, left })
+  }
+
+  *deleteWorkflow(workflow: WorkflowRow) {
+    if (workflow.pruning !== undefined) yield* Effect.promise(() => this.ctx.scheduler.cancel(workflow.pruning!))
+    const name = workflow.name
+    const runs = yield* Effect.promise(() => this.ctx.db.query("stepRuns").withIndex("by_workflow_budget_status", (q) => q.eq("workflow", name)).collect())
+    const flows = yield* Effect.promise(() => this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", name)).collect())
+    const tasks = yield* Effect.promise(() => this.ctx.db.query("tasks").withIndex("by_workflow", (q) => q.eq("workflow", name)).collect())
+    for (const run of runs) {
+      const lease = yield* this.leaseOf(run._id)
+      if (lease !== null) yield* Effect.promise(() => this.ctx.db.delete(lease._id))
+    }
+    for (const flow of flows) yield* this.clearSubWorkflowTasks(flow._id)
+    for (const task of tasks) {
+      for (const note of yield* Effect.promise(() => this.ctx.db.query("taskNotes").withIndex("by_task", (q) => q.eq("task", task._id)).collect())) {
+        yield* Effect.promise(() => this.ctx.db.delete(note._id))
+      }
+    }
+    for (const row of [...runs, ...flows, ...tasks]) yield* Effect.promise(() => this.ctx.db.delete(row._id))
+    yield* Effect.promise(() => this.ctx.db.delete(workflow._id))
+  }
+}

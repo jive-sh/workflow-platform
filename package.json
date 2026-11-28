@@ -1,19 +1,19 @@
 {
   "$schema": "./package.schema.json",
   "name": "@jive-sh/workflow-platform",
-  "version": "0.7.0",
+  "version": "1.0.0",
   "license": "MIT",
   "type": "module",
-  "description": "Durable workflows on effect/workflow: steps, step records, task queues, waiting picks, budgets, the trigger that keeps runs going, and a dashboard of them.",
+  "description": "Durable workflows in Convex: one workflow primitive with a task schema, queues on every line, workflow budgets, named end states, events and sub-workflows; worker processes run the steps.",
   "scripts": {
     "jive:cicd:get-config": "jive-library cicd get-config",
     "jive:cicd:build": "jive-library cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && bun test src",
+    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && bun test src worker",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
     "jive:cicd:deploy": "jive-library cicd deploy",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "bun test src"
+    "typecheck": "tsc --noEmit -p tsconfig.check.json",
+    "test": "bun test src worker"
   },
   "jive": {
     "cicd": {
@@ -36,24 +36,23 @@
     "library": {
       "daemons": [],
       "copy": [
-        "README.md"
+        "README.md",
+        "component",
+        "worker"
       ],
       "provisionWithJive": null
     }
   },
   "peerDependencies": {
-    "effect": "^4.0.0"
+    "convex": "^1.51.0",
+    "effect": "^4.1.7"
   },
   "devDependencies": {
-    "@effect/sql-sqlite-bun": "4.0.0",
+    "@effect/platform-bun": "4.1.7",
     "@types/bun": "1.4.4",
-    "@types/react": "19.3.0",
-    "@types/react-dom": "19.3.0",
-    "effect": "4.0.0",
-    "elkjs": "0.12.1",
+    "convex": "1.51.0",
+    "effect": "4.1.7",
     "jive-abstract-library": "0.16.0",
-    "react": "19.3.0",
-    "react-dom": "19.3.0",
     "typescript": "5.9.3"
   }
 }

@@ -1,0 +1,83 @@
+import { v } from "convex/values"
+import { Option } from "effect"
+import { budgetsValidator, graphValidator, workforceHooksValidator } from "../src/graph"
+import { mutation, query } from "./_generated/server"
+import * as Engine from "./engine"
+import { runEngine } from "./runEngine"
+
+/** Registers a workflow, or replaces its graph; tasks already in it keep their places. Its budgets stay as they were. */
+export const register = mutation({
+  args: { graph: graphValidator, hooks: v.optional(workforceHooksValidator) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await runEngine(ctx, Engine.register({ graph: args.graph, hooks: Option.fromNullishOr(args.hooks) }))
+    return null
+  },
+})
+
+export const setBudgets = mutation({
+  args: { workflow: v.string(), budgets: budgetsValidator },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await runEngine(ctx, Engine.setBudgets(args))
+    return null
+  },
+})
+
+/** The graph a workflow runs now, with its `version` (the one every new step run records) and its budgets; null if not registered. */
+export const get = query({
+  args: { workflow: v.string() },
+  returns: v.union(v.null(), v.object({ graph: graphValidator, version: v.string(), budgets: budgetsValidator })),
+  handler: async (ctx, args) => {
+    const workflow = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", args.workflow)).unique()
+    return workflow === null ? null : { graph: workflow.graph, version: workflow.version, budgets: workflow.budgets }
+  },
+})
+
+/**
+ * The number of tasks at every place of a workflow: on each line, in each step, at each end state. A line out of an
+ * end state counts the tasks waiting at that end state, since they are its queue.
+ */
+export const counts = query({
+  args: { workflow: v.string() },
+  returns: v.object({
+    lines: v.array(v.object({ line: v.string(), tasks: v.number() })),
+    steps: v.array(v.object({ step: v.string(), tasks: v.number() })),
+    ends: v.array(v.object({ end: v.string(), tasks: v.number() })),
+    budgets: v.object({ agents: v.object({ inUse: v.number(), limit: v.number() }), cpu: v.object({ inUse: v.number(), limit: v.number() }) }),
+  }),
+  handler: async (ctx, args) => {
+    const workflow = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", args.workflow)).unique()
+    if (workflow === null) throw new Error(`workflow ${args.workflow} is not registered`)
+    const flows = await ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", args.workflow)).collect()
+    const tasksAt = (place: string) => flows.filter((flow) => flow.place === place).length
+    const running = (budget: "agents" | "cpu") =>
+      ctx.db
+        .query("stepRuns")
+        .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", args.workflow).eq("budget", budget).eq("status", "running"))
+        .collect()
+    return {
+      lines: workflow.graph.lines.map((line) => ({
+        line: line.id,
+        tasks: "end" in line.from ? tasksAt(`end:${line.from.end}`) : "end" in line.to ? 0 : tasksAt(`line:${line.id}`),
+      })),
+      steps: workflow.graph.steps.map((step) => ({ step: step.id, tasks: tasksAt(`step:${step.id}`) })),
+      ends: workflow.graph.endStates.map((end) => ({ end, tasks: tasksAt(`end:${end}`) })),
+      budgets: {
+        agents: { inUse: (await running("agents")).length, limit: workflow.budgets.agents },
+        cpu: { inUse: (await running("cpu")).length, limit: workflow.budgets.cpu },
+      },
+    }
+  },
+})
+
+
+/** Deletes a workflow with all its tasks and records. Tasks of its sub-workflows stay in their own workflows. */
+export const remove = mutation({
+  args: { workflow: v.string() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await runEngine(ctx, Engine.remove(args))
+    return null
+  },
+})

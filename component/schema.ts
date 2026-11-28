@@ -1,0 +1,132 @@
+import { defineSchema, defineTable } from "convex/server"
+import { v } from "convex/values"
+import {
+  budgetsValidator,
+  graphValidator,
+  parentRefValidator,
+  stepSpendValidator,
+  stepUsedValidator,
+  skippedOtherValidator,
+  taskFileValidator,
+  workforceHooksValidator,
+} from "../src/graph"
+
+export const stepRunStatusValidator = v.union(v.literal("running"), v.literal("ended"), v.literal("failed"))
+export const budgetNameValidator = v.union(v.literal("agents"), v.literal("cpu"), v.literal("none"))
+
+export default defineSchema({
+  workflows: defineTable({
+    name: v.string(),
+    graph: graphValidator,
+    budgets: budgetsValidator,
+    /** The current registration's timer ticks carry this; a tick scheduled under another stops (`Engine.timerFired`). */
+    timerGeneration: v.number(),
+    /** The next retention pass (`retention.ts`), scheduled a day after the last; absent until the workflow is registered. */
+    pruning: v.optional(v.id("_scheduled_functions")),
+    /** What the last retention pass deleted, and when. */
+    lastPruned: v.optional(v.object({ at: v.number(), runs: v.number(), turnTasks: v.number() })),
+    /** Absent when the workflow runs outside a workforce, where it can have no sub-workflow steps. */
+    hooks: v.optional(workforceHooksValidator),
+    /** `versionOf` its current graph. */
+    version: v.string(),
+  }).index("by_name", ["name"]),
+
+  /** A task's data: its attribute fields (encoded by the workflow's task schema) and references to its files. */
+  tasks: defineTable({
+    workflow: v.string(),
+    fields: v.any(),
+    files: v.array(taskFileValidator),
+    /** Set on a task a sub-workflow step of another workflow created. */
+    parent: v.optional(parentRefValidator),
+    /** The end state the task's arrival flow reached and no step consumes, once it has. */
+    endedAs: v.optional(v.string()),
+    /**
+     * Set on a task a declared item list made: the list event and the item's key. `leftWhileEnded` marks one whose item
+     * left the list after the task ended, so its item's return sends it back to work.
+     */
+    listedAs: v.optional(v.object({ event: v.string(), key: v.string(), leftWhileEnded: v.optional(v.boolean()) })),
+  })
+    .index("by_workflow", ["workflow"])
+    .index("by_listed", ["workflow", "listedAs.event", "listedAs.key"])
+    .index("by_parent_step", ["parent.workflow", "parent.step"]),
+
+  /**
+   * One task travelling through the workflow from one event. A task has one flow per event that started one:
+   * its arrival, and each change of a field a change event watches.
+   * `place` is `line:<line id>`, `step:<step id>` or `end:<end state>`; `enteredAt` orders each place's queue.
+   */
+  flows: defineTable({
+    workflow: v.string(),
+    task: v.id("tasks"),
+    startedBy: v.string(),
+    place: v.string(),
+    enteredAt: v.number(),
+    /** A flow a failed run sent back waits until then before a worker may take it (the step's `retries.delayMs`). */
+    notBefore: v.optional(v.number()),
+  })
+    .index("by_workflow_place_entered", ["workflow", "place", "enteredAt"])
+    .index("by_task_started_by", ["task", "startedBy"]),
+
+  /** The record of one task in one step: who ran it, when, its outcome, and the budget unit it holds while running. */
+  stepRuns: defineTable({
+    workflow: v.string(),
+    task: v.id("tasks"),
+    flow: v.id("flows"),
+    step: v.string(),
+    budget: budgetNameValidator,
+    status: stepRunStatusValidator,
+    worker: v.optional(v.string()),
+    startedAt: v.number(),
+    takenFrom: v.object({ place: v.string(), enteredAt: v.number() }),
+    endedAt: v.optional(v.number()),
+    endState: v.optional(v.string()),
+    error: v.optional(v.string()),
+    /** The graph version (`versionOf`) the run ran under. */
+    version: v.string(),
+    /** Which try of this task in this step the run is, counting from 1. */
+    call: v.number(),
+    spend: stepSpendValidator,
+    used: stepUsedValidator,
+    agent: v.optional(v.string()),
+    files: v.array(v.string()),
+    /** The transcripts of the agent runs the step made. */
+    transcripts: v.array(taskFileValidator),
+    /** The fingerprint of the inputs the run read (`inputsChanged`). */
+    fingerprint: v.optional(v.string()),
+    /** What the step said about the task when it ended, such as why it matched or what blocked it. */
+    note: v.optional(v.string()),
+    /** Writes to other tasks the run made that were not applied, each with why (`StepOutcome.others`). */
+    skippedOthers: v.optional(v.array(skippedOtherValidator)),
+  })
+    .index("by_workflow_budget_status", ["workflow", "budget", "status"])
+    .index("by_flow_status", ["flow", "status"])
+    .index("by_task", ["task"])
+    .index("by_workflow_step_started", ["workflow", "step", "startedAt"]),
+
+  /**
+   * How long a worker holds a taken task without heartbeating. Kept apart from `stepRuns` so a heartbeat never writes a
+   * row that `take` reads to check budgets, which would make every concurrent take retry.
+   */
+  leases: defineTable({ run: v.id("stepRuns"), expiresAt: v.number(), heartbeatAt: v.number() }).index("by_run", ["run"]),
+
+  /** What was said about a task outside its step runs: the reason a call sent it back. Notes from steps are on `stepRuns`. */
+  taskNotes: defineTable({
+    task: v.id("tasks"),
+    note: v.string(),
+    at: v.number(),
+    /** The step whose run said it, for a run's note kept here once retention deleted the run. */
+    step: v.optional(v.string()),
+  }).index("by_task", ["task"]),
+
+  /**
+   * The tasks a flow waiting in a sub-workflow step is waiting on, one per list entry. They live in the sub-workflow's
+   * own component; `task` is its id there, once the workforce has created it.
+   */
+  subWorkflowTasks: defineTable({
+    flow: v.id("flows"),
+    entryIndex: v.number(),
+    workflow: v.string(),
+    task: v.optional(v.string()),
+    endedAs: v.optional(v.string()),
+  }).index("by_flow_entry", ["flow", "entryIndex"]),
+})

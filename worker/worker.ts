@@ -1,0 +1,240 @@
+import { Cause, Context, Data, Duration, Effect, Exit, Option, pipe, Result, Schedule, Schema } from "effect"
+import { AgentRunner } from "../src/definition/agent-runner"
+import { FileStore } from "../src/definition/file-store"
+import { ProgramBuild } from "../src/definition/program-build"
+import { Tasks } from "../src/definition/tasks"
+import type { WorkflowDefinition } from "../src/definition/workflow"
+import { nothingUsed, noSpend, type StepMeasurements, type TaskFile } from "../src/graph"
+import { type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, WorkflowPlatformClient } from "./platform-client"
+import { StepMeter } from "./step-meter"
+import { RunTasks } from "./worker-tasks"
+
+/**
+ * What a worker needs around it: the platform to take tasks from, the file store it keeps steps' files in, and the
+ * organization's implementations of every service its workflows' steps declare. `Tasks` it makes itself, per run.
+ */
+export type WorkerServices<Services = never> = WorkflowPlatformClient | FileStore | Exclude<Services, Tasks>
+
+/** The services the steps of `Workflows` declare, together. */
+export type ServicesOfWorkflows<Workflows extends ReadonlyArray<WorkflowDefinition<any, any, any>>> =
+  Workflows[number] extends WorkflowDefinition<any, any, infer Services> ? Services : never
+
+export interface WorkerOptions<Workflows extends ReadonlyArray<WorkflowDefinition<any, any, any>> = ReadonlyArray<WorkflowDefinition<any, any, any>>> {
+  /** Recorded on every step run this worker takes. */
+  readonly worker: string
+  /** Every code and agent step of these workflows is one this worker can run. */
+  readonly workflows: Workflows
+  /** How long a taken task stays this worker's without a heartbeat before Convex gives it to another. */
+  readonly leaseMs: number
+}
+
+/** A worker refuses to start when a step it serves declares a service it was not given. */
+export class WorkerLacksService extends Data.TaggedError("WorkerLacksService")<{ readonly workflow: string; readonly step: string; readonly service: string }> {
+  override get message() {
+    return `this worker cannot run step ${this.step} of ${this.workflow}: the step uses ${this.service}, which the worker was not given`
+  }
+}
+
+/** What one attempt to take a task did. */
+export type WorkResult = { readonly _tag: "Idle" } | { readonly _tag: "Ran"; readonly taken: TakenStep; readonly outcome: "completed" | "failed" | "unreported" }
+
+/** Fails with the first step of `workflows` whose declared services `context` lacks. */
+const checkServices = function* (input: { readonly workflows: ReadonlyArray<WorkflowDefinition<any, any, any>>; readonly context: Context.Context<never> }): Effect.fn.Return<void, WorkerLacksService> {
+  for (const workflow of input.workflows) {
+    for (const [step, definition] of Object.entries(workflow.runnableSteps)) {
+      for (const service of definition.access.services) {
+        if (Option.isNone(Context.getOption(input.context, service))) {
+          return yield* Effect.fail(new WorkerLacksService({ workflow: workflow.name, step, service: service.key }))
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Takes one task from Convex, runs its step with only the services the step declares, and reports the end state with
+ * the task's changed fields and files and the step's writes to other tasks. A step that fails or dies is reported as
+ * failed, and Convex puts its task back at the front of its queue.
+ */
+export const workOnce = function* <const Workflows extends ReadonlyArray<WorkflowDefinition<any, any, any>>>(
+  options: WorkerOptions<Workflows>,
+): Effect.fn.Return<WorkResult, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
+  const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>()
+  yield* checkServices({ workflows: options.workflows, context })
+  return yield* runOnce({ options, context })
+}
+
+const runOnce = function* <Services>(input: {
+  readonly options: WorkerOptions
+  readonly context: Context.Context<WorkerServices<Services>>
+}): Effect.fn.Return<WorkResult, unknown, WorkerServices<Services>> {
+  const options = input.options
+  const client = yield* WorkflowPlatformClient
+  const steps = options.workflows.flatMap((workflow) => Object.keys(workflow.runnableSteps).map((step) => ({ workflow: workflow.name, step })))
+  // Workers racing for one queue head can exhaust Convex's own retries; the loser asks again after a jittered wait,
+  // for about 5 seconds in all, since a loaded machine can take a second over each take.
+  const taken = yield* pipe(
+    Effect.gen(() => client.take({ worker: options.worker, steps, leaseMs: options.leaseMs })),
+    Effect.retry({ schedule: Schedule.jittered(Schedule.exponential(Duration.millis(20))), times: 8 }),
+  )
+  if (taken === null) return { _tag: "Idle" }
+
+  const workflow = options.workflows.find((candidate) => candidate.name === taken.workflow)
+  const step = workflow?.runnableSteps[taken.step]
+  if (workflow === undefined || step === undefined) {
+    const reported = yield* reportFailure({
+      taken,
+      error: `worker ${options.worker} has no code for step ${taken.step} of ${taken.workflow}`,
+      measurements: { spend: noSpend, used: nothingUsed, files: [], transcripts: [] },
+    })
+    return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
+  }
+  const fileStore = yield* FileStore
+  const meter = yield* Effect.sync(() => new StepMeter())
+
+  // The run sees only what its step declared: those services (the agent runner and program build metered), and its
+  // own `Tasks` when it declared tasks to read or write.
+  let granted = Context.pick(...step.access.services)(input.context)
+  const maybeAgentRunner = Context.getOption(granted, AgentRunner)
+  if (Option.isSome(maybeAgentRunner)) granted = Context.add(granted, AgentRunner, meter.meteredAgentRunner(maybeAgentRunner.value))
+  const maybeProgramBuild = Context.getOption(granted, ProgramBuild)
+  if (Option.isSome(maybeProgramBuild)) granted = Context.add(granted, ProgramBuild, meter.meteredProgramBuild(maybeProgramBuild.value))
+  if (step.access.tasks !== undefined) granted = Context.add(granted, Tasks, new RunTasks(client, taken))
+  const stepContext = granted
+
+  // The lease taken with the task covers the first interval, so the first heartbeat waits a third of it.
+  const heartbeatEvery = Duration.millis(Math.max(1, Math.floor(options.leaseMs / 3)))
+  const heartbeats = pipe(
+    Effect.sleep(heartbeatEvery),
+    Effect.andThen(Effect.gen(() => client.heartbeat({ workflow: taken.workflow, run: taken.run, leaseMs: options.leaseMs }))),
+    Effect.repeat(Schedule.spaced(heartbeatEvery)),
+  )
+  const exit = yield* pipe(
+    Effect.gen(function* () {
+      const fields = yield* Schema.decodeUnknownEffect(workflow.task.fields)(taken.task.fields)
+      const outcome = yield* pipe(
+        Effect.gen(() =>
+          step.run({
+            taskId: taken.task.id,
+            fields,
+            files: taken.task.files,
+            notes: taken.task.notes,
+            lastFingerprint: Option.fromNullishOr(taken.lastFingerprint),
+          }),
+        ),
+        Effect.updateContext(() => stepContext),
+      )
+      const encodedFields =
+        outcome.fields === undefined ? undefined : yield* Schema.encodeUnknownEffect(workflow.task.fields)({ ...fields, ...outcome.fields })
+      const encodeItem = Schema.encodeUnknownEffect(workflow.task.fields)
+      const listed = outcome.listed === undefined ? undefined : yield* Effect.forEach(outcome.listed, (item) => encodeItem(item))
+      const written: Array<TaskFile> = []
+      for (const file of outcome.files ?? []) written.push(yield* fileStore.write(file))
+      const files =
+        written.length === 0
+          ? undefined
+          : taken.task.files.filter((file) => !written.some((newFile) => newFile.name === file.name)).concat(written)
+      const others: Array<ReportedOtherWrite> = []
+      for (const other of outcome.others ?? []) {
+        const otherFiles: Array<TaskFile> = []
+        for (const file of other.files ?? []) otherFiles.push(yield* fileStore.write(file))
+        others.push({
+          workflow: other.workflow ?? taken.workflow,
+          task: other.taskId,
+          note: other.note,
+          ...(other.fields !== undefined ? { fields: other.fields } : {}),
+          ...(otherFiles.length > 0 ? { files: otherFiles } : {}),
+        })
+      }
+      const measurements = yield* meter.measurements({
+        files: [...written, ...others.flatMap((other) => other.files ?? [])].map((file) => file.name),
+        reported: outcome.used ?? {},
+        fingerprint: Option.fromNullishOr(outcome.fingerprint),
+      })
+      return { endState: outcome.endState, encodedFields, files, measurements, note: outcome.note, listed, others }
+    }),
+    Effect.raceFirst(Effect.andThen(heartbeats, Effect.never)),
+    Effect.exit,
+  )
+  if (Exit.isFailure(exit)) {
+    const measurements = yield* meter.measurements({ files: [], reported: {}, fingerprint: Option.none() })
+    const reported = yield* reportFailure({ taken, error: Cause.pretty(exit.cause), measurements })
+    return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
+  }
+  const completed = yield* reportedWithRetries(() =>
+    client.complete({
+      run: taken.run,
+      workflow: workflow.name,
+      endState: exit.value.endState,
+      measurements: exit.value.measurements,
+      ...(exit.value.encodedFields !== undefined ? { fields: exit.value.encodedFields } : {}),
+      ...(exit.value.files !== undefined ? { files: exit.value.files } : {}),
+      ...(exit.value.note !== undefined ? { note: exit.value.note } : {}),
+      ...(exit.value.listed !== undefined ? { listed: exit.value.listed } : {}),
+      ...(exit.value.others.length > 0 ? { others: exit.value.others } : {}),
+    }),
+  )
+  if (Result.isSuccess(completed)) return { _tag: "Ran", taken, outcome: "completed" }
+  // Convex refused the end state, or never answered: the run fails with why, so its task is tried again.
+  const reported = yield* reportFailure({
+    taken,
+    error: `its end state ${exit.value.endState} could not be reported: ${completed.failure.message}`,
+    measurements: exit.value.measurements,
+  })
+  return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
+}
+
+/**
+ * A report to Convex, tried again a few times: a mutation that timed out was rolled back, so trying it again is safe,
+ * and a busy machine can take over a second for one.
+ */
+const reportedWithRetries = <A>(report: () => Effect.fn.Return<A, PlatformCallFailed>) =>
+  pipe(
+    Effect.gen(report),
+    Effect.retry({ schedule: Schedule.jittered(Schedule.exponential(Duration.millis(100))), times: 4 }),
+    Effect.result,
+  )
+
+/**
+ * Reports a failed run. When even that cannot reach Convex, the run is left to its lease, which fails it once this
+ * worker stops heartbeating, and the worker carries on with other tasks. Says whether the report got through.
+ */
+const reportFailure = function* (input: {
+  readonly taken: TakenStep
+  readonly error: string
+  readonly measurements: StepMeasurements
+}): Effect.fn.Return<boolean, never, WorkflowPlatformClient> {
+  const client = yield* WorkflowPlatformClient
+  const failed = yield* reportedWithRetries(() => client.fail({ workflow: input.taken.workflow, run: input.taken.run, error: input.error, measurements: input.measurements }))
+  if (Result.isSuccess(failed)) return true
+  yield* Effect.logWarning(`run ${input.taken.run} of ${input.taken.workflow} step ${input.taken.step} could not be reported, so it is left to its lease: ${failed.failure.message}`)
+  return false
+}
+
+/** Works until no step this worker can run has a task it may take, and returns what it ran. */
+export const workUntilIdle = function* <const Workflows extends ReadonlyArray<WorkflowDefinition<any, any, any>>>(
+  options: WorkerOptions<Workflows>,
+): Effect.fn.Return<ReadonlyArray<WorkResult>, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
+  const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>()
+  yield* checkServices({ workflows: options.workflows, context })
+  const results: Array<WorkResult> = []
+  while (true) {
+    const result = yield* runOnce({ options, context })
+    if (result._tag === "Idle") return results
+    results.push(result)
+  }
+}
+
+/** Works forever, waiting `idleMs` whenever there is nothing to take. It refuses to start without every service its steps declare. */
+export const workForever = function* <const Workflows extends ReadonlyArray<WorkflowDefinition<any, any, any>>>(
+  options: WorkerOptions<Workflows> & { readonly idleMs: number },
+): Effect.fn.Return<never, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
+  const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>()
+  yield* checkServices({ workflows: options.workflows, context })
+  while (true) {
+    // Convex unreachable even after `take`'s retries: the loop waits and asks again rather than ending.
+    const attempt = yield* Effect.result(Effect.gen(() => runOnce({ options, context })))
+    if (Result.isFailure(attempt)) yield* Effect.logWarning(`worker ${options.worker} could not take a task: ${String(attempt.failure)}`)
+    if (Result.isFailure(attempt) || attempt.success._tag === "Idle") yield* Effect.sleep(Duration.millis(options.idleMs))
+  }
+}

@@ -1,25 +1,347 @@
+import { Option } from "effect"
+import { type Infer, v } from "convex/values"
+
 /**
- * A WORKFLOW'S STEP GRAPH, declared beside its steps: each edge a step that can follow another, with when it does in plain
- * words. Alex, 2026-11-12: "In a generic workflow dashboard, it should be clear what the DAG of steps is." A dashboard draws
- * it from this alone; a run that takes an edge its workflow did not declare fails in tests, and live it is said once.
- * Dependency-free, so a page can import it.
+ * The serializable form of one workflow: what the compiler emits and what the Convex component stores and runs.
+ * Every place a task can be is derived from it: a line, a step, or an end state.
  */
-export interface StepEdge {
-  readonly from: string;
-  readonly to: string;
-  /** When a run takes it, in plain words: "the test proves it", "not proven, an agent budget left". */
-  readonly when: string;
+
+export const stepKindValidator = v.union(v.literal("code"), v.literal("agent"), v.literal("workflow"))
+export type StepKind = Infer<typeof stepKindValidator>
+
+export const eventValidator = v.union(
+  v.object({ id: v.string(), kind: v.literal("task") }),
+  /**
+   * A change of `field` starts a flow for the task. With `resumes`, it instead moves the task's flow waiting at that end
+   * state onto this event's line: an end state that names why a task stopped (it waits for a name) is left when what it
+   * waited for changes.
+   */
+  v.object({ id: v.string(), kind: v.literal("change"), field: v.string(), resumes: v.optional(v.string()) }),
+  /**
+   * A turn every `everyMs`: a task with `fields`, what the workflow's task schema decodes from `{}`. `fieldsProblem` says
+   * why the schema cannot, and a graph with one is refused.
+   */
+  v.object({ id: v.string(), kind: v.literal("timer"), everyMs: v.number(), fields: v.optional(v.any()), fieldsProblem: v.optional(v.string()) }),
+  v.object({ id: v.string(), kind: v.literal("request") }),
+  /**
+   * A declared item list: a sync step (`syncs` naming this event) reads the list, and each item it has no task for
+   * becomes a task arriving here, keyed by the string field `key`. A task whose item left the list before it ended ends in
+   * `leftAs`, saying so; one that left and is listed again goes back on this event's line.
+   */
+  v.object({ id: v.string(), kind: v.literal("list"), key: v.string(), leftAs: v.string() }),
+)
+export type GraphEvent = Infer<typeof eventValidator>
+
+export const subWorkflowValidator = v.object({
+  name: v.string(),
+  /** One task of the sub-workflow per entry of this list field of the task; absent means one task with the same fields. */
+  each: v.optional(v.string()),
+  /** When a sub-workflow task ends in `endState`, its fields are appended to the list field `into` of this task. */
+  collect: v.optional(v.object({ endState: v.string(), into: v.string() })),
+})
+export type SubWorkflow = Infer<typeof subWorkflowValidator>
+
+/**
+ * How a code or agent step treats a failed run: the task goes back to the front of its queue, and no worker takes it
+ * again until `delayMs` has passed. After `limit` failed runs in a row it leaves the step through `giveUp`, one of the
+ * step's own end states, with why as a task note. A step with none is tried again at once, however often it fails.
+ */
+export const retriesValidator = v.object({ limit: v.number(), delayMs: v.number(), giveUp: v.string() })
+export type Retries = Infer<typeof retriesValidator>
+
+/**
+ * What a code or agent step's code may use, as its definition declares it: the services the worker gives its runs (by
+ * key), and the workflows whose tasks it may read through `Tasks` and write through `others`.
+ */
+export const stepAccessValidator = v.object({
+  services: v.array(v.string()),
+  tasks: v.optional(v.object({ read: v.array(v.string()), write: v.array(v.string()) })),
+})
+export type StepAccessGraph = Infer<typeof stepAccessValidator>
+
+/**
+ * How long a workflow keeps its records, set on the workflow and overridden on a step. A step run of a task that has
+ * ended goes once it ended more than `days` ago, unless it is one of its step's newest `keepAtLeastRuns`; a turn task (one
+ * a timer made) goes the same way, its runs and notes with it, unless it is one of the newest that many at its end state.
+ * An item's task, made by a request, a list or `createTask`, is the work's state, not its history, and never goes. Alex,
+ * 2026-11-21: "time based retention is a good idea. it should be configurable at the highest level with allowed step
+ * level overrides ... i think 7 days sounds reasonable"; 2026-11-22: "10k runs".
+ */
+export const retentionValidator = v.object({ days: v.optional(v.number()), keepAtLeastRuns: v.optional(v.number()) })
+export type Retention = Infer<typeof retentionValidator>
+export const defaultRetention = { days: 7, keepAtLeastRuns: 10_000 } as const
+
+/** What a step keeps: its own setting, else its workflow's, else the platform's. */
+export const retentionOf = (graph: WorkflowGraph, step: string | null): { readonly days: number; readonly keepAtLeastRuns: number } => {
+  const own = step === null ? undefined : graph.steps.find((candidate) => candidate.id === step)?.retention
+  return {
+    days: own?.days ?? graph.retention?.days ?? defaultRetention.days,
+    keepAtLeastRuns: own?.keepAtLeastRuns ?? graph.retention?.keepAtLeastRuns ?? defaultRetention.keepAtLeastRuns,
+  }
 }
 
-/** The ends of a graph: before a run's first step and after its last. */
-export const RUN_STARTS = 'run starts';
-export const RUN_ENDS = 'run ends';
-/** An edge from any step, taken when that step fails. */
-export const A_STEP_FAILS = 'a step fails';
+export const stepValidator = v.object({
+  id: v.string(),
+  kind: stepKindValidator,
+  endStates: v.array(v.string()),
+  /** What this step's records keep, over its workflow's (`retentionOf`). */
+  retention: v.optional(retentionValidator),
+  /** Set on every code and agent step; nothing listed grants nothing. */
+  access: v.optional(stepAccessValidator),
+  workflow: v.optional(subWorkflowValidator),
+  retries: v.optional(retriesValidator),
+  /**
+   * An inputs gate (`inputsChanged`): its runs record a fingerprint, and each run is given the newest one whose turn
+   * settled it, meaning its task ended in one of these workflow end states. A turn that saw changed inputs and then failed
+   * settles nothing, so the next one sees the change again.
+   */
+  inputsSettledBy: v.optional(v.array(v.string())),
+  /** A code step that reads a declared item list: the id of the `list` event whose tasks its runs keep in step with it. */
+  syncs: v.optional(v.string()),
+})
+export type GraphStep = Infer<typeof stepValidator>
 
-/** A step done again after it failed (its own retry, as on a locked database) is that step still, not a move. */
-export const isRetry = (last: { readonly step: string; readonly failed: boolean } | null, to: string): boolean => last !== null && last.failed && last.step === to;
+export const lineStartValidator = v.union(
+  v.object({ event: v.string() }),
+  v.object({ step: v.string(), endState: v.string() }),
+  /** A step consuming one of the workflow's end states: tasks that reach that end state wait there as a queue. */
+  v.object({ end: v.string() }),
+)
+export type LineStart = Infer<typeof lineStartValidator>
 
-/** Whether `graph` has the move from a run's last step (none before its first) to `to`. Pure. */
-export const edgeDeclared = (graph: ReadonlyArray<StepEdge>, last: { readonly step: string; readonly failed: boolean } | null, to: string): boolean =>
-  isRetry(last, to) || graph.some((e) => e.to === to && (last === null ? e.from === RUN_STARTS : e.from === last.step || (last.failed && e.from === A_STEP_FAILS)));
+export const lineEndValidator = v.union(v.object({ step: v.string() }), v.object({ end: v.string() }))
+export type LineEnd = Infer<typeof lineEndValidator>
+
+export const lineValidator = v.object({ id: v.string(), from: lineStartValidator, to: lineEndValidator })
+export type GraphLine = Infer<typeof lineValidator>
+
+export const budgetsValidator = v.object({ agents: v.number(), cpu: v.number() })
+export type Budgets = Infer<typeof budgetsValidator>
+
+
+export const graphValidator = v.object({
+  name: v.string(),
+  endStates: v.array(v.string()),
+  events: v.array(eventValidator),
+  steps: v.array(stepValidator),
+  lines: v.array(lineValidator),
+  /** Defaults only: a registered workflow keeps the budgets it was given with `setBudgets`. */
+  budgets: budgetsValidator,
+  /** What the workflow's records keep, unless a step sets its own (`retentionOf`). */
+  retention: v.optional(retentionValidator),
+  /**
+   * At most `limit` of its tasks in progress at once: past the line an event put them on, and not yet ended. With
+   * `per`, the limit holds for each value of that field instead, so a workflow with `{ limit: 1, per: "function" }` is a
+   * lock on each function, held from its first step to its end by whichever workflow's task (through a sub-workflow
+   * step) got there first. A budget counts running steps; this counts tasks, so it holds across several steps.
+   */
+  inProgress: v.optional(v.object({ limit: v.number(), per: v.optional(v.string()) })),
+})
+export type WorkflowGraph = Infer<typeof graphValidator>
+
+export const taskFileValidator = v.object({ name: v.string(), ref: v.string() })
+export type TaskFile = Infer<typeof taskFileValidator>
+
+/** Which budget a step takes one unit of while a task is in it. A sub-workflow step takes none: its tasks use the sub-workflow's budgets. */
+export const budgetOfStepKind = (kind: StepKind): keyof Budgets | "none" =>
+  kind === "agent" ? "agents" : kind === "code" ? "cpu" : "none"
+
+export const lineIdOf = (line: { readonly from: LineStart; readonly to: LineEnd }): string => {
+  const from = "event" in line.from
+    ? `event.${line.from.event}`
+    : "step" in line.from
+      ? `step.${line.from.step}.${line.from.endState}`
+      : `end.${line.from.end}`
+  const to = "step" in line.to ? `step.${line.to.step}` : `end.${line.to.end}`
+  return `${from}>${to}`
+}
+
+/** The place a task waits after travelling a line: the line itself, or the end state it leads to. */
+export const placeAtEndOf = (line: GraphLine) => ("end" in line.to ? `end:${line.to.end}` : `line:${line.id}`)
+
+/** A line out of an end state makes that end state the queue in front of its step. */
+export const placeAtStartOf = (line: GraphLine) => ("end" in line.from ? `end:${line.from.end}` : `line:${line.id}`)
+
+export const endStateOfPlace = (place: string): Option.Option<string> =>
+  place.startsWith("end:") ? Option.some(place.slice("end:".length)) : Option.none()
+
+export const stepOfPlace = (place: string): Option.Option<string> =>
+  place.startsWith("step:") ? Option.some(place.slice("step:".length)) : Option.none()
+
+export const sameStart = (a: LineStart, b: LineStart) =>
+  ("event" in a && "event" in b && a.event === b.event) ||
+  ("step" in a && "step" in b && a.step === b.step && a.endState === b.endState) ||
+  ("end" in a && "end" in b && a.end === b.end)
+
+export const lineFrom = (graph: WorkflowGraph, start: LineStart): Option.Option<GraphLine> =>
+  Option.fromNullishOr(graph.lines.find((line) => sameStart(line.from, start)))
+
+export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray<string> =>
+  graph.lines.filter((line) => "step" in line.to && line.to.step === step).map(placeAtStartOf)
+
+/** Events that bring a new task into the workflow; a change event starts a flow for a task already in it. */
+export const createsTasks = (event: GraphEvent) => event.kind !== "change"
+
+/** Every structural problem in a graph, so a broken definition is refused at registration, not mid-run. */
+export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
+  const problems: Array<string> = []
+  const steps = new Map(graph.steps.map((step) => [step.id, step]))
+  const events = new Map(graph.events.map((event) => [event.id, event]))
+  if (steps.size !== graph.steps.length) problems.push("two steps share an id")
+  if (events.size !== graph.events.length) problems.push("two events share an id")
+  const ends = new Set(graph.endStates)
+  const starts: Array<LineStart> = []
+  for (const line of graph.lines) {
+    if (line.id !== lineIdOf(line)) problems.push(`line ${line.id} should have id ${lineIdOf(line)}`)
+    if (starts.some((start) => sameStart(start, line.from))) problems.push(`two lines leave ${lineIdOf(line).split(">")[0]}`)
+    starts.push(line.from)
+    if ("event" in line.from && !events.has(line.from.event)) problems.push(`line ${line.id} leaves unknown event ${line.from.event}`)
+    if ("step" in line.from) {
+      const step = steps.get(line.from.step)
+      if (step === undefined) problems.push(`line ${line.id} leaves unknown step ${line.from.step}`)
+      else if (!step.endStates.includes(line.from.endState)) problems.push(`line ${line.id} leaves unknown end state ${line.from.endState} of ${step.id}`)
+    }
+    if ("end" in line.from && !ends.has(line.from.end)) problems.push(`line ${line.id} leaves unknown workflow end state ${line.from.end}`)
+    if ("step" in line.to && !steps.has(line.to.step)) problems.push(`line ${line.id} enters unknown step ${line.to.step}`)
+    if ("end" in line.to && !ends.has(line.to.end)) problems.push(`line ${line.id} enters unknown workflow end state ${line.to.end}`)
+  }
+  for (const event of graph.events) {
+    if (Option.isNone(lineFrom(graph, { event: event.id }))) problems.push(`event ${event.id} has no line out of it`)
+    if (event.kind === "change" && event.resumes !== undefined && !ends.has(event.resumes)) problems.push(`event ${event.id} resumes unknown end state ${event.resumes}`)
+    if (event.kind === "timer" && event.fieldsProblem !== undefined) problems.push(`timer event ${event.id} cannot start a turn: ${event.fieldsProblem}`)
+    if (event.kind === "timer" && event.fieldsProblem === undefined && event.fields === undefined) problems.push(`timer event ${event.id} has no fields for its turn task`)
+    if (event.kind === "list" && !ends.has(event.leftAs)) problems.push(`event ${event.id} ends a task that left its list in ${event.leftAs}, which is not an end state of the workflow`)
+    if (event.kind === "list" && !graph.steps.some((step) => step.syncs === event.id)) problems.push(`list event ${event.id} has no step that syncs it`)
+  }
+  for (const step of graph.steps) {
+    if ((step.kind === "workflow") !== (step.workflow !== undefined)) problems.push(`step ${step.id} must name a sub-workflow exactly when its kind is workflow`)
+    if (step.kind === "workflow" && step.access !== undefined) problems.push(`step ${step.id} is a sub-workflow step, whose code runs in its own workflow, so it declares no access`)
+    for (const workflow of [...(step.access?.tasks?.read ?? []), ...(step.access?.tasks?.write ?? [])]) {
+      if (workflow.length === 0) problems.push(`step ${step.id} names a workflow with no name in its access`)
+    }
+    for (const end of step.inputsSettledBy ?? []) {
+      if (!ends.has(end)) problems.push(`step ${step.id} settles its inputs by ${end}, which is not an end state of the workflow`)
+    }
+    if (step.inputsSettledBy !== undefined && step.inputsSettledBy.length === 0) problems.push(`step ${step.id} names no end state that settles its inputs`)
+    if (step.syncs !== undefined) {
+      if (events.get(step.syncs)?.kind !== "list") problems.push(`step ${step.id} syncs ${step.syncs}, which is not a list event of the workflow`)
+      if (step.kind !== "code") problems.push(`step ${step.id} syncs a list, which only a code step does`)
+    }
+    if (step.retries !== undefined) {
+      if (step.kind === "workflow") problems.push(`step ${step.id} is a sub-workflow step, which has no runs to retry`)
+      if (!Number.isInteger(step.retries.limit) || step.retries.limit < 1) problems.push(`step ${step.id} retries a run at least once`)
+      if (step.retries.delayMs < 0) problems.push(`step ${step.id} waits no less than 0 ms between tries`)
+      if (!step.endStates.includes(step.retries.giveUp)) problems.push(`step ${step.id} gives up through ${step.retries.giveUp}, which is not one of its end states`)
+    }
+    for (const endState of step.endStates) {
+      if (Option.isNone(lineFrom(graph, { step: step.id, endState }))) problems.push(`end state ${endState} of step ${step.id} has nowhere to go`)
+    }
+    if (inputPlacesOf(graph, step.id).length === 0) problems.push(`step ${step.id} has no line into it`)
+  }
+  if (graph.inProgress !== undefined && !(Number.isInteger(graph.inProgress.limit) && graph.inProgress.limit >= 1)) problems.push("the workflow lets at least one task be in progress at once")
+  for (const [who, retention] of [["the workflow", graph.retention] as const, ...graph.steps.map((step) => [`step ${step.id}`, step.retention] as const)]) {
+    if (retention?.days !== undefined && !(retention.days >= 0)) problems.push(`${who} keeps its records no fewer than 0 days`)
+    // A gate reads its newest settled run, so every step keeps at least its newest one.
+    if (retention?.keepAtLeastRuns !== undefined && !(Number.isInteger(retention.keepAtLeastRuns) && retention.keepAtLeastRuns >= 1)) problems.push(`${who} keeps at least its newest run`)
+  }
+  return problems
+}
+
+
+/** The end state of a step making one sub-workflow task per list entry, reached once every one of them has ended. */
+export const everySubWorkflowTaskEnded = "ended"
+
+/**
+ * One thing a step, or a call that sent the task back, said about a task, at the time it was said. `step` is absent on a
+ * note no step wrote, such as the reason a task was requeued. `workflow` names the task's workflow, which differs from
+ * the reader's for a note on a parent task.
+ */
+export const taskNoteValidator = v.object({ workflow: v.string(), step: v.optional(v.string()), note: v.string(), at: v.number() })
+export type TaskNote = Infer<typeof taskNoteValidator>
+
+/**
+ * Where a sub-workflow task came from: the parent workflow, the sub-workflow step and the parent task that started it,
+ * the parent's flow waiting in that step, and the list entry it is for.
+ */
+export const parentRefValidator = v.object({ workflow: v.string(), step: v.string(), task: v.string(), flow: v.string(), entryIndex: v.number() })
+export type ParentRef = Infer<typeof parentRefValidator>
+
+/**
+ * The workforce mutations (Convex function handles) a workflow component schedules to reach another workflow's
+ * component: one creates sub-workflow tasks, the other tells a parent that one of them ended.
+ */
+export const workforceHooksValidator = v.object({ startSubWorkflowTasks: v.string(), subWorkflowTaskEnded: v.string() })
+export type WorkforceHooks = Infer<typeof workforceHooksValidator>
+
+/**
+ * What one step run spent and used, as the worker measured it; the old platform's step records keep the same figures.
+ * Input tokens are split by how the provider prices them; `requests` counts the API calls an agent made, and `costUsd`
+ * is what those calls cost in US dollars, as the organization's agent runner reports it.
+ */
+export const stepSpendValidator = v.object({
+  fresh: v.number(),
+  cacheWrite: v.number(),
+  cacheRead: v.number(),
+  output: v.number(),
+  requests: v.number(),
+  costUsd: v.number(),
+  compiles: v.number(),
+})
+export type StepSpend = Infer<typeof stepSpendValidator>
+export const noSpend: StepSpend = { fresh: 0, cacheWrite: 0, cacheRead: 0, output: 0, requests: 0, costUsd: 0, compiles: 0 }
+
+export const stepUsedValidator = v.object({
+  /** CPU of the worker process's own work while the step ran. */
+  ownCpuSeconds: v.number(),
+  /** CPU of processes the step started, as the step reports it. */
+  childCpuSeconds: v.number(),
+  peakMemoryMb: v.number(),
+  filesWritten: v.number(),
+})
+export type StepUsed = Infer<typeof stepUsedValidator>
+export const nothingUsed: StepUsed = { ownCpuSeconds: 0, childCpuSeconds: 0, peakMemoryMb: 0, filesWritten: 0 }
+
+/** A worker's measurements of one step run, sent with its end state or its failure. */
+export const stepMeasurementsValidator = v.object({
+  spend: stepSpendValidator,
+  used: stepUsedValidator,
+  /** The agent (provider and model) that ran an agent step; absent for a step that ran no agent. */
+  agent: v.optional(v.string()),
+  /** Names of the files the step wrote. */
+  files: v.array(v.string()),
+  /** The transcripts of the agent runs the step made, kept through the organization's `FileStore`. */
+  transcripts: v.array(taskFileValidator),
+  /** What the step read of its inputs, as one fingerprint, for the next run of the step to compare (`inputsChanged`). */
+  fingerprint: v.optional(v.string()),
+})
+export type StepMeasurements = Infer<typeof stepMeasurementsValidator>
+
+/** A failed step's error as its record keeps it: 8,000 characters, the start and the end of a longer one. */
+export const errorKept = (error: string): string =>
+  error.length <= 8000 ? error : `${error.slice(0, 5000)}\n… ${error.length - 8000} characters of the error left out …\n${error.slice(-3000)}`
+
+/** A short fingerprint of a graph, recorded on every step run so a record says which version of its workflow ran. */
+export const versionOf = (graph: WorkflowGraph): string => {
+  let hash = 0x811c9dc5
+  for (const character of JSON.stringify(graph)) {
+    hash ^= character.charCodeAt(0)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, "0")
+}
+
+/**
+ * One place of a workflow's diagram, as the renderer names it: a line by its id, a step by its id, an end state by its
+ * name. `inFrontOf` names a step and means its whole queue: every task waiting on any line into it.
+ */
+export const placeRefValidator = v.union(
+  v.object({ line: v.string() }),
+  v.object({ step: v.string() }),
+  v.object({ end: v.string() }),
+  v.object({ inFrontOf: v.string() }),
+)
+export type PlaceRef = Infer<typeof placeRefValidator>
+
+/** A write to another task (`others`) a run made that was not applied: the task, its workflow, and why, in words. */
+export const skippedOtherValidator = v.object({ workflow: v.string(), task: v.string(), reason: v.string() })
+export type SkippedOther = Infer<typeof skippedOtherValidator>
