@@ -8,6 +8,7 @@
  *   2. A page's view enters at the declared top, lists the other workflows no workflow has as a step, and says a workflow
  *      made of workflows starts on its steps; each step keeps its own limits and trigger.
  *   3. Its runs and agents now are its steps', added up at every depth.
+ *   4. A main step it names (`mainStep`, whose tasks its box shows) is one of its steps, or its definition is refused.
  */
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
@@ -50,9 +51,9 @@ for (const { name, step, fedBy } of [{ name: 'Draft', step: WRITE, fedBy: [] }, 
 }
 oneStepWorkflow({ description: 'Tidies.', stepDescription: 'Tidies.', at: import.meta.path }, 'Tidy', 'Tidy up', Schema.Void, Effect.void);
 // The project: its top made of one part, which is made of the two; and a second outermost workflow beside it.
-const madeOf = (name: string, steps: ReadonlyArray<string>) =>
-  defineWorkflow({ item: null, at: import.meta.path, description: `${name}.`, steps: () => steps.map(defineWorkflowStep), graph: () => graphOfFeeds(steps) })(name, run);
-madeOf('Make pages', ['Draft', 'Review']);
+const madeOf = (name: string, steps: ReadonlyArray<string>, mainStep?: string) =>
+  defineWorkflow({ item: null, at: import.meta.path, description: `${name}.`, steps: () => steps.map(defineWorkflowStep), graph: () => graphOfFeeds(steps), ...(mainStep === undefined ? {} : { mainStep }) })(name, run);
+madeOf('Make pages', ['Draft', 'Review'], 'Draft');
 madeOf('Whole project', ['Make pages']);
 madeOf('Upkeep', ['Tidy', 'Publish']);
 budgetsDb.query(SET_WORKFLOW_RUNS_SQL).run('Draft', 3, Date.now() / 1000);
@@ -68,7 +69,8 @@ test('2. the view enters at the declared top, lists the other outermost workflow
   const view = await Effect.runPromise(platform.view({ now: Date.now() / 1000, top: 'Whole project' }));
   expect({ top: view.top.name, steps: view.top.steps.map((s) => `${s.name}: ${s.kind}`), outermost: view.outermost }).toEqual({ top: 'Whole project', steps: ['Make pages: sub-workflow'], outermost: ['Upkeep'] });
   const w = (name: string) => view.workflows.find((x) => x.name === name)!;
-  expect({ startsOn: w('Make pages').startsOn, limits: w('Make pages').limits }).toEqual({ startsOn: { kind: 'its steps' }, limits: null });
+  expect({ startsOn: w('Make pages').startsOn, limits: w('Make pages').limits }).toEqual({ startsOn: { kind: 'its steps', mainStep: 'Draft' }, limits: null });
+  expect(w('Whole project').startsOn).toEqual({ kind: 'its steps', mainStep: null });
   expect({ startsOn: w('Draft').startsOn, limits: w('Draft').limits }).toEqual({ startsOn: { kind: 'queue' }, limits: { agents: 2, runs: 3, runsSet: true, agentsSet: true } });
   const figures = await Effect.runPromise(platform.figures({ workflow: 'Whole project', now: Date.now() / 1000, hours: 1 }));
   expect(figures?.graph.edges.map((e) => `${e.from} > ${e.to}`)).toEqual([`${RUN_STARTS} > Make pages`, `Make pages > ${RUN_ENDS}`]);
@@ -86,4 +88,8 @@ test('3. its runs and agents now are its steps\', added up at every depth', () =
   const of = (name: string) => now.find((w) => w.workflow === name)!;
   expect({ runs: of('Make pages').runs, onAgents: of('Make pages').onAgents, steps: of('Make pages').steps.map((s) => `${s.step}: ${s.inStep}`) }).toEqual({ runs: 3, onAgents: 1, steps: ['Draft: 2', 'Review: 1'] });
   expect({ runs: of('Whole project').runs, onAgents: of('Whole project').onAgents }).toEqual({ runs: 3, onAgents: 1 });
+});
+
+test('4. a main step that is not one of its steps is refused as it is defined', () => {
+  expect(() => madeOf('Odd part', ['Draft'], 'Review')).toThrow("Odd part's main step Review is not one of its steps, each a workflow on its own trigger");
 });

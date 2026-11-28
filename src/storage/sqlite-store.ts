@@ -731,6 +731,9 @@ export const sqliteStore = (options: {
            UNION SELECT p.run, p.workflow, u.depth + 1 FROM up u JOIN step_runs p ON p.child_run = u.run WHERE u.depth < 32)
          SELECT run, workflow FROM up ORDER BY depth DESC LIMIT 1`,
       ).get(run) as { run: string; workflow: string } | null, null),
+    parentOfRun: (run) =>
+      read((db) => db.query('SELECT run, workflow, step FROM step_runs WHERE child_run = ? ORDER BY id DESC LIMIT 1')
+        .get(run) as { run: string; workflow: string; step: string } | null, null),
     stepOfRun: (run) =>
       read((db) => db.query('SELECT step, subject, (SELECT MIN(started) FROM step_runs s WHERE s.run = ?1) AS started FROM step_runs WHERE run = ?1 ORDER BY id DESC LIMIT 1').get(run) as { step: string; subject: string | null; started: number } | null, null),
     subjectOfRun: (run) =>

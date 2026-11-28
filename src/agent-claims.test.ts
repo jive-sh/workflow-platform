@@ -8,9 +8,12 @@
  *      limit of the workflow above it, and its claim's start and end are recorded.
  *   2. A second run that reaches it with the limit at 1 never waits: its task goes to the back of the queue, marked.
  *   3. The Pick above passes over marked tasks until the claim ends, and then takes them in queue order.
- *   4. A claim ends when its run fails, and holds through a handover, counting only while the run above it is unfinished.
+ *   4. A claim ends when its run fails.
  *   5. While the spending limit holds no claim is given, and a run holding one ends before its next agent call.
  *   6. A run claims at its first agent step, what comes before it run with none; a run under a run that holds a claim takes none.
+ *   7. A sub-workflow step that keeps its agent until its run ends (Decompile's Write C) has its claim held by the run above,
+ *      through the check between its calls: no other run takes the agent in between, and its next call takes no new claim.
+ *   8. A claim holds through a handover, counting only while the run above it is unfinished.
  */
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
@@ -135,8 +138,47 @@ const soloLive = Solo.toLayer((_, executionId) => pipe(
   Effect.ensuring(Effect.sync(() => { engineDb.query('UPDATE cluster_messages SET processed = 1 WHERE entity_id = ?').run(executionId); })),
 ));
 
+// Decompile's shape with rounds: each round calls a one-write sub-workflow, then a check with no agent, and the sub-workflow
+// step keeps its agent until the run above ends (`agentKeptUntilThisRunEnds`).
+const ROUND_WRITE = defineStep({ name: 'Write', runs: 'agentic', model: 'test-model', description: 'An agent writes once.', at: import.meta.path, success: Schema.Number });
+const ROUND_WRITER = 'Claims round writer';
+const RoundWriter = defineWorkflow({
+  item: null, at: import.meta.path, description: 'Writes once.', steps: () => [ROUND_WRITE],
+  graph: () => [{ from: RUN_STARTS, to: ROUND_WRITE.name, when: 'each run' }, { from: ROUND_WRITE.name, to: RUN_ENDS, when: 'always' }],
+})(ROUND_WRITER, { payload: { parent: Schema.String, item: Schema.String, round: Schema.Number }, idempotencyKey: ({ parent, round }) => `${parent}/${round}`, success: Schema.Number, error: Schema.String });
+const roundWriterLive = RoundWriter.toLayer(({ item, round }) =>
+  ROUND_WRITE.run(Effect.sync(() => { agentCalls.push(`${item} round ${round}`); return round; })));
+const ROUNDS_PICK = defineStep({ name: 'Pick', runs: 'deterministic', description: "Its queue's head.", at: import.meta.path, success: Schema.NullOr(Schema.String), picked: (item) => item !== null, subject: (item) => item });
+const ROUNDS_WRITER = defineSubWorkflow({ workflow: RoundWriter, at: import.meta.path, success: Schema.Number, agentKeptUntilThisRunEnds: true });
+const ROUNDS_CHECK = defineStep({ name: 'Check', runs: 'deterministic', description: 'Checks what it wrote, with no agent.', at: import.meta.path, success: Schema.Number });
+const ROUNDS = 'Claims rounds';
+const Rounds = defineWorkflow({
+  item: 'function', finishedWord: 'written', at: import.meta.path, description: 'Picks, then two rounds of a write and a check.', steps: () => [ROUNDS_PICK, ROUNDS_WRITER, ROUNDS_CHECK],
+  items: () => Effect.succeed(['x', 'y']),
+  outcomes: (written: string) => [{ outcome: written, finished: false }],
+  graph: () => [
+    { from: RUN_STARTS, to: ROUNDS_PICK.name, when: 'each run' }, { from: ROUNDS_PICK.name, to: ROUNDS_WRITER.name, when: 'it found an item' }, { from: ROUNDS_PICK.name, to: RUN_ENDS, when: 'nothing' },
+    { from: ROUNDS_WRITER.name, to: ROUNDS_CHECK.name, when: 'always' }, { from: ROUNDS_CHECK.name, to: ROUNDS_WRITER.name, when: 'a round is left' }, { from: ROUNDS_CHECK.name, to: RUN_ENDS, when: 'no round is left' },
+  ],
+})(ROUNDS, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.String, error: Schema.String });
+const roundsLive = Rounds.toLayer((_, executionId) => pipe(
+  Effect.gen(function* () {
+    const item = yield* ROUNDS_PICK.run(Effect.map(queueNow({ workflow: ROUNDS, run: executionId }), (queue) => queue[0]?.ref.item ?? null));
+    if (item === null) return 'nothing';
+    for (let round = 1; round <= 2; round += 1) {
+      yield* ROUNDS_WRITER.run({ parent: executionId, item, round }, { call: round });
+      yield* ROUNDS_CHECK.run(Effect.andThen(held(`${item} check ${round}`), Effect.succeed(round)), { call: round });
+    }
+    return `${item}: written`;
+  }),
+  Effect.ensuring(Effect.sync(() => { engineDb.query('UPDATE cluster_messages SET processed = 1 WHERE entity_id = ?').run(executionId); })),
+));
+
 const runtime = ManagedRuntime.make(pipe(
-  Layer.mergeAll(topLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, writerLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, soloLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>),
+  Layer.mergeAll(
+    topLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, writerLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, soloLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>,
+    roundWriterLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>, roundsLive as Layer.Layer<never, never, WorkflowEngine.WorkflowEngine>,
+  ),
   Layer.provideMerge(WorkflowEngine.layerMemory),
 ));
 afterAll(() => runtime.dispose());
@@ -309,7 +351,34 @@ test('6. a run claims at its first agent step, its Pick before it run with none;
   expect((await Effect.runPromise(platform.storage.claims.agentClaimsSince(0))).filter((c) => c.top.workflow === SOLO).map((c) => c.workflow)).toEqual([SOLO]);
 }, 20_000);
 
-test('7. a claim holds through a handover: the run, suspended, keeps it, and it counts only while the run above it is unfinished', async () => {
+test('7. a sub-workflow step that keeps its agent until its run ends: the run above holds the claim through the check between rounds, and no other run takes it', async () => {
+  week = { good: { usedPercent: 10, readAt: Date.now() / 1000, resetsAt: null }, failedSince: null };
+  setLimits(ROUNDS, { runs: 3, agents: 1 });
+  await Effect.runPromise(platform.tasks.recordListing({ workflow: ROUNDS, work: { lines: [{ label: 'to write', items: ['x', 'y'] }], waits: [] }, everyItem: true }));
+  toHold.add('x check 1');
+  const first = await start(Rounds, ROUNDS, 'k1');
+  expect(await until(() => holding.has('x check 1'))).toBe(true);
+  // Its first round's writer has ended, and the claim it took is held by the run above, in its check.
+  expect(agentCalls.filter((x) => x.startsWith('x'))).toEqual(['x round 1']);
+  const [claim] = (await claimsNow()).filter((c) => c.top.workflow === ROUNDS);
+  expect(claim).toMatchObject({ run: first.id, workflow: ROUNDS, top: { run: first.id, workflow: ROUNDS }, agents: 1, ended: null });
+  expect(await Effect.runPromise(platform.steps.whyNoAgentIsFree(ROUNDS))).toBe('its agent is in use');
+  // A second run that reaches its writer in that gap finds the agent taken, and goes to the back of the queue.
+  const second = await start(Rounds, ROUNDS, 'k2');
+  expect(await endsWithin(3000, second.ended)).toBe(`failed: ${NEEDS_AN_AGENT_STOOD_DOWN}`);
+  expect((await marks(ROUNDS))['y']).toBe('its agent is in use');
+  // Its second round takes no new claim, and the one claim ends with the run above.
+  toHold.delete('x check 1');
+  await letGo('x check 1');
+  expect(await endsWithin(5000, first.ended)).toBe('x: written');
+  expect(agentCalls.filter((x) => x.startsWith('x'))).toEqual(['x round 1', 'x round 2']);
+  const claims = (await Effect.runPromise(platform.storage.claims.agentClaimsSince(0))).filter((c) => c.top.workflow === ROUNDS);
+  expect(claims.map((c) => ({ run: c.run, outcome: c.outcome, hasEnded: c.ended !== null }))).toEqual([{ run: first.id, outcome: 'success', hasEnded: true }]);
+  expect(await Effect.runPromise(platform.steps.whyNoAgentIsFree(ROUNDS))).toBeNull();
+}, 20_000);
+
+// Last: the process it hands over stays handing over, so every run started after this one is suspended.
+test('8. a claim holds through a handover: the run, suspended, keeps it, and it counts only while the run above it is unfinished', async () => {
   toHold.add('* write 1');
   const run = await startTop('r10');
   expect(await until(() => holding.has('* write 1'))).toBe(true);

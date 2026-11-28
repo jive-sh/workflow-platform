@@ -41,9 +41,9 @@ const PICK = defineStep({ name: 'Pick a page', runs: 'deterministic', descriptio
 const WRITE = defineStep({ name: 'Write the page', runs: 'agentic', model: 'test-model', description: 'An agent writes the page it took.', at: import.meta.path, success: Schema.String });
 // The leaf: a workflow on its queue that declares no graph.
 defineWorkflow({ item: 'page', finishedWord: 'done', at: import.meta.path, description: 'Writes pages.', steps: () => [PICK, WRITE], items: () => Effect.succeed(['a']), outcomes: () => [] })('Page writing', run);
-const madeOf = (name: string, steps: ReadonlyArray<string>) =>
-  defineWorkflow({ item: null, at: import.meta.path, description: `${name}.`, steps: () => steps.map(defineWorkflowStep), graph: () => graphOfFeeds(steps) })(name, run);
-madeOf('Page part', ['Page writing']);
+const madeOf = (name: string, steps: ReadonlyArray<string>, mainStep?: string) =>
+  defineWorkflow({ item: null, at: import.meta.path, description: `${name}.`, steps: () => steps.map(defineWorkflowStep), graph: () => graphOfFeeds(steps), ...(mainStep === undefined ? {} : { mainStep }) })(name, run);
+madeOf('Page part', ['Page writing'], 'Page writing');
 madeOf('Page project', ['Page part']);
 // A workflow on no item that a run of another starts as a step: its tasks are that workflow's, passing through it.
 const CHECK = defineStep({ name: 'Check', runs: 'deterministic', description: 'Checks the page.', at: import.meta.path, success: Schema.String });
@@ -146,4 +146,25 @@ test('4. every page says its path from the top, every part a link but its own, t
   expect(await whereItIs(['Page part', 'Page writing'], 'Page writing')).toEqual({ links: ['Page project /', 'Page part /Page part'], here: 'Page writing', title: 'Page writing', others: null });
   // Another top-level workflow's page names the project's top among the others, never itself.
   expect(await whereItIs(['Page review'], 'Page review')).toEqual({ links: [], here: 'Page review', title: 'Page review', others: 'Page project' });
+});
+
+/** Each addition of tasks on a page, as its rows read: "3 queued, 1 in progress, 0 blocked, 6 done, 10 tasks in Page writing". */
+const tasksBars = (html: string): ReadonlyArray<string> =>
+  [...html.matchAll(/<table class="wp-sum" data-counts="tasks">(.*?)<\/table>/g)]
+    .map((m) => [...m[1]!.matchAll(/class="wp-sum-n">([^<]*)<\/td><td class="wp-sum-label">([^<]*)</g)].map((x) => `${x[1]} ${x[2]}`).join(', '));
+
+test("5. a workflow made of workflows shows its main step's tasks, named as that step's, on its box and on its own page; one naming none says its tasks are its steps'", async () => {
+  const { data: read0, figuresOf } = await read();
+  const counted = { queued: 3, 'in progress': 1, blocked: 0, done: 6 };
+  const data: WorkflowsPageData = { ...read0, view: { ...read0.view, workflows: read0.view.workflows.map((w) => (w.name === 'Page writing' ? { ...w, queue: counted } : w)) } };
+  expect(data.view.workflows.find((w) => w.name === 'Page part')?.startsOn).toEqual({ kind: 'its steps', mainStep: 'Page writing' });
+  const render = async (at: ReadonlyArray<string>, workflow: string) =>
+    renderToStaticMarkup(<WorkflowPage data={data} figures={{ data: await figuresOf(workflow), error: null }} path={at} hrefOf={(p) => `/${p.join('/')}`} now={now} />);
+  const bar = '3 queued (0 need agent), 1 in progress, 0 blocked, 6 done, 10 tasks in Page writing';
+  const top = await render([], 'Page project');
+  const part = await render(['Page part'], 'Page part');
+  // The top's Tasks section (before its first box) names no main step; the part's box on it, and the part's own page, show Page writing's.
+  expect({ topOwn: top.slice(0, top.indexOf('data-step=')).includes('data-counts="tasks"'), top: tasksBars(top), part: tasksBars(part).slice(0, 1) })
+    .toEqual({ topOwn: false, top: [bar], part: [bar] });
+  expect(top).toContain("Its tasks are its steps&#x27;, each counted under its own workflow.");
 });

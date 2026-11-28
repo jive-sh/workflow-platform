@@ -126,6 +126,9 @@
 .wp-dag { position: relative; min-height: 40px; }
 .wp-dag-edges { position: absolute; left: 0; top: 0; pointer-events: none; z-index: 0; }
 .wp-node { box-sizing: border-box; position: relative; z-index: 1; background: var(--wp-node); border: 1px solid var(--wp-node-line); border-radius: 6px; padding: 7px 9px; width: 250px; font-size: 12px; color: var(--wp-fg); }
+/* Steps that feed no other step, as many across as fit: four in the 1,026 px frame of a 1,280 px window, one on a phone. */
+.wp-dag-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; margin-top: 6px; }
+.wp-dag-grid .wp-node { width: auto; height: 100%; }
 .wp-node-name { display: inline-block; color: var(--wp-fg); font-size: 13px; font-weight: 600; padding: 4px 0; margin-right: 6px; }
 a.wp-node-name { text-decoration: underline; }
 /* The run's start and end: small dashed boxes, so no step is read as one. */

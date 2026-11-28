@@ -224,11 +224,22 @@ function WorkflowStatus({ workflow, runs, limits, setLimit }: { readonly workflo
   );
 }
 
-/** A workflow's tasks as an addition, or a line saying it records none. */
-function Tasks({ workflow }: { readonly workflow: WorkflowView }) {
-  return workflow.queue === null
+/**
+ * The workflow whose tasks a workflow's box shows: its own where it records them; for one made of workflows, its main step's
+ * (`StartsOn` `mainStep`), counted under that step's own workflow; none for any other.
+ */
+const tasksShownOf = (w: WorkflowView, workflowOf: (name: string) => WorkflowView | undefined): WorkflowView | null => {
+  if (w.queue !== null) return w;
+  const main = w.startsOn.kind === 'its steps' && w.startsOn.mainStep !== null ? workflowOf(w.startsOn.mainStep) : undefined;
+  return main !== undefined && main.queue !== null ? main : null;
+};
+
+/** A workflow's tasks as an addition, a main step's named in its total ("tasks in Decompile"); or a line saying it records none. */
+function Tasks({ workflow, workflowOf }: { readonly workflow: WorkflowView; readonly workflowOf: (name: string) => WorkflowView | undefined }) {
+  const shown = tasksShownOf(workflow, workflowOf);
+  return shown === null || shown.queue === null
     ? <p className="wp-line wp-mut">{noTasksWhy(workflow)}</p>
-    : <QueueBar queue={workflow.queue} queuedNeedingAnAgent={workflow.queuedNeedingAnAgent} />;
+    : <QueueBar queue={shown.queue} queuedNeedingAnAgent={shown.queuedNeedingAnAgent} totalLabel={shown === workflow ? 'total' : `tasks in ${shown.name}`} />;
 }
 
 /** Why a workflow has no tasks of its own to count, in a line: they are other workflows', each counted once, under its own. */
@@ -252,9 +263,10 @@ const needingAnAgentLine = (passedOverBecause: string | null): string =>
     : `Each ended a run at an agent step when no agent was free for it. Its Pick passes over them now, because ${passedOverBecause}, and takes them in their queue's order once an agent is free.`;
 
 /** One step's box under its heading: a step that is a workflow shows that workflow's tasks and status; any other, its own calls. */
-function StepBody({ workflow, step, sub, subRuns, view, runsNow, hours, now, setLimit, setSetting, timing }: {
+function StepBody({ workflow, workflowOf, step, sub, subRuns, view, runsNow, hours, now, setLimit, setSetting, timing }: {
   /** The workflow whose page draws it. */
   readonly workflow: string;
+  readonly workflowOf: (name: string) => WorkflowView | undefined;
   readonly step: StepSummary; readonly sub: WorkflowView | undefined; readonly subRuns: WorkflowRunsNow | undefined;
   readonly view: StepView | undefined; readonly runsNow: StepRunsNow | undefined; readonly hours: number; readonly now: number; readonly setLimit: SetLimit | undefined; readonly setSetting: SetSetting | undefined;
   /** Its time distribution (`StepTimesPart`); none until its times are read. */
@@ -274,7 +286,7 @@ function StepBody({ workflow, step, sub, subRuns, view, runsNow, hours, now, set
   const at = nowWords(runsNow, now);
   // The bar: a workflow step's own tasks where its workflow records them; otherwise this workflow's calls of the step, from
   // its own step records, which a workflow run as a step on this workflow's item records too (its tasks passing through it).
-  const bar = sub !== undefined && sub.queue !== null ? <Tasks workflow={sub} />
+  const bar = sub !== undefined && tasksShownOf(sub, workflowOf) !== null ? <Tasks workflow={sub} workflowOf={workflowOf} />
     : cost !== null ? <CallsBar cost={cost} hours={hours} />
     : <p className="wp-line wp-mut">{sub === undefined || sub.startsOn.kind === 'a step' ? `No call in the last ${hours} h.` : noTasksWhy(sub)}</p>;
   return (
@@ -382,7 +394,7 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
       href: sub === undefined ? null : hrefOf([...here, name]),
       title: sub === undefined ? name : `Open ${sub.name}`,
       body: step === undefined ? null : (
-        <StepBody workflow={level.name} step={step} sub={sub} subRuns={sub === undefined ? undefined : runsOf(sub.name)} view={f.steps.find((s) => s.name === name)}
+        <StepBody workflow={level.name} workflowOf={workflowOf} step={step} sub={sub} subRuns={sub === undefined ? undefined : runsOf(sub.name)} view={f.steps.find((s) => s.name === name)}
           runsNow={w === null ? undefined : runsOf(w.name)?.steps.find((s) => s.step === name)} hours={f.hours} now={now} setLimit={setLimit} setSetting={setSetting}
           timing={times?.data === null || times?.data === undefined ? null : <StepTimesPart step={name} times={times.data} now={now} />} />
       ),
@@ -405,7 +417,7 @@ export function WorkflowPage({ data, figures: read, path, hrefOf, now, sourceHre
         {w === null ? <p className="wp-line wp-mut">It is not declared, so it records nothing.</p> : (
           <>
             {/* Its own tasks; or, run as a step of another, that workflow's tasks passing through it, the bar its box shows there. */}
-            {w.queue !== null ? <Tasks workflow={w} /> : withFigures((f) => f.passingThrough.length === 0 ? <Tasks workflow={w} /> : f.passingThrough.map((p) => (
+            {tasksShownOf(w, workflowOf) !== null ? <Tasks workflow={w} workflowOf={workflowOf} /> : withFigures((f) => f.passingThrough.length === 0 ? <Tasks workflow={w} workflowOf={workflowOf} /> : f.passingThrough.map((p) => (
               <div key={`${p.workflow}>${p.step}`} className="wp-passing">
                 <p className="wp-line">{p.workflow}&apos;s tasks at its step {p.step}, last {f.hours} h:</p>
                 {p.cost === null ? <p className="wp-line wp-mut">None reached it.</p> : <CallsBar cost={p.cost} hours={f.hours} />}

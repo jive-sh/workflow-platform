@@ -28,7 +28,9 @@
  * A RUN CLAIMS ITS AGENTS FOR THE REST OF ITS RUN (`claimAgentsOrEnd`): a workflow with an agent step claims 1, or the
  * number it declares (`agentsClaimed`), at a run's first agent step, against the agents' limit of the workflow at the top
  * of the run, and holds it through every step until the run ends. A run that finds no claim free never waits: its task goes to the back of its
- * queue, marked as needing an agent, and the run ends, so the next task can start.
+ * queue, marked as needing an agent, and the run ends, so the next task can start. A sub-workflow step that keeps its agent
+ * until its run ends (`agentKeptUntilThisRunEnds`) has the claim its workflow's run takes held by the run of that step, so
+ * the step's next call finds it held, and no other run can take it between them.
  *
  * A RUN LIMIT ENDS THE RUNS PAST IT, NOT ONLY THE RUNS STARTED. Before each agent step, a run its workflow's budget has no
  * room for ends: oldest runs keep their places, so with 10 going and a budget of 5 exactly the newest 5 end, and no two runs
@@ -61,7 +63,7 @@ import type { EngineRecords } from './storage/engine-records';
 import { AGENT_BEAT_MS, noSpend, type StepRecords, type StepScope, type StepSpend } from './storage/step-records';
 import type { InputRecords } from './storage/input-records';
 import type { StorageError } from './storage/storage-error';
-import { claimsCounting, type AgentClaim, type AgentClaims } from './storage/agent-claims';
+import { claimsCounting, type AgentClaim, type AgentClaims, type RunOf } from './storage/agent-claims';
 import { checkedSettings, stepSetting, type InheritedSettings } from './settings';
 import { inPickOrder, listOf, queueOrder, STOOD_DOWN_OUTCOME, type PendingWork, type TaskInputs, type TaskRef, type Tasks, type TaskSummary } from './tasks';
 
@@ -192,6 +194,15 @@ export interface StepDeclaration extends InheritedSettings {
    * starts it (`defineWorkflowStep`). Its runs and limits are its own; absent, a run of this one starts it and waits.
    */
   readonly runsOnItsOwnTrigger?: true;
+  /**
+   * For a sub-workflow step: the agent claim its workflow's run takes (`claimAgentsOrEnd`) is held by the run of this step's
+   * workflow, from that claim until that run ends, not until the sub-workflow's run ends. Its next call, and the steps
+   * between, keep the agent: no other run can take it in between. The default in effect since 2026-11-24, which Alex can
+   * overrule: Decompile's run keeps the agent its Write C took through each Byte check, so a function goes on to its next
+   * round rather than to the back of the queue, losing the refusal that round was to act on. Of 752 functions with a Write C
+   * round in the week to 2026-11-22, 309 went to a second, with about 6 Byte checks between rounds each.
+   */
+  readonly agentKeptUntilThisRunEnds?: true;
   /** Whether this is the no-agent test an item goes through before any agent sees it. */
   readonly test?: boolean;
   /** One line on what it does, for its hover. */
@@ -294,6 +305,11 @@ export interface WorkflowDeclaration<R = never> extends InheritedSettings {
    * workflows (`graphOfFeeds`). A workflow used as a step of another needs none: it is drawn inside that one.
    */
   readonly fedBy?: ReadonlyArray<string>;
+  /**
+   * For a workflow made of workflows (`isMadeOfWorkflows`), the step that does its main work: the one whose tasks its box
+   * shows, counted under that step's own workflow. None, and its box shows no tasks.
+   */
+  readonly mainStep?: string;
   /** Its step graph (`StepEdge`); none until it declares one. */
   readonly graph?: () => ReadonlyArray<StepEdge>;
   /** What it runs on (`WorkflowInputs`); none until it declares them, and it runs whenever its trigger says. */
@@ -733,6 +749,21 @@ export const makeSteps = <R>(deps: {
     });
 
   /**
+   * THE RUN A CLAIM IS TAKEN FOR: the run itself, or, where a sub-workflow step that keeps its agent until its run ends
+   * started it (`StepDeclaration.agentKeptUntilThisRunEnds`), the run of that step, whose end ends the claim (`endClaims`).
+   * Where the run above cannot be read, the claim is the run's own, and that is said: it ends with the run, as before.
+   */
+  const claimHolder = (workflow: string, run: string): Effect.Effect<RunOf> =>
+    pipe(
+      records.parentOfRun(run),
+      Effect.map((parent) => {
+        const keeps = parent !== null && DECLARED.get(parent.workflow)?.steps().some((s) => s.name === parent.step && s.agentKeptUntilThisRunEnds === true) === true;
+        return keeps ? { run: parent.run, workflow: parent.workflow } : { run, workflow };
+      }),
+      Effect.catchTag('StorageError', (e) => Effect.as(Effect.logError(`[agents] ${workflow} run ${run}: the run above it could not be read, so its agent claim is its own and ends with it: ${e.reason}`), { run, workflow })),
+    );
+
+  /**
    * A RUN CLAIMS ITS AGENTS AS IT STARTS, AND HOLDS THEM UNTIL IT ENDS. Alex, 2026-11-22: "i think we should think about a
    * workflow having a number of agents it claims. so a subworkflow write C claims one on decompiles agents so while that
    * task's own workflow is doing all these different things, some are agentic steps and deterministic steps but as that's
@@ -746,7 +777,9 @@ export const makeSteps = <R>(deps: {
    * agents claims as it starts. Its agent steps never wait
    * for, or take, an agent of their own. A run resumed, or replayed by the engine, keeps the claim it holds; a run under a
    * run that holds one takes none. With no claim free it ends (`endForWantOfAnAgent`). Where the claim is taken, a mark on
-   * its task as needing an agent has done its work and clears (`tasks.ts` `agentTaken`).
+   * its task as needing an agent has done its work and clears (`tasks.ts` `agentTaken`). A run that a sub-workflow step
+   * keeping its agent started (`agentKeptUntilThisRunEnds`) takes the claim for the run of that step (`claimHolder`), which
+   * holds it until it ends: that step's next call finds it held, and takes none.
    */
   const claimAgentsOrEnd = (workflow: string, run: string, step: string): Effect.Effect<void, string> => Effect.gen(function* () {
     const d = DECLARED.get(workflow);
@@ -763,7 +796,8 @@ export const makeSteps = <R>(deps: {
       if (!slot.free) return slot.unavailable ?? slot.inUse ?? slot.why;
       const limit = slot.limit ?? null;
       const live = yield* Effect.orElseSucceed(runsOldestFirst([top.workflow]), () => [top.run]);
-      const taken = yield* Effect.catchTag(deps.claims.takeAgentClaim({ run, workflow, top, agents, limit, liveTopRuns: live }), 'StorageError', (e) =>
+      const holder = yield* claimHolder(workflow, run);
+      const taken = yield* Effect.catchTag(deps.claims.takeAgentClaim({ ...holder, top, agents, limit, liveTopRuns: live }), 'StorageError', (e) =>
         Effect.as(Effect.logError(`[agents] ${workflow} run ${run}: its agent claim could not be recorded, so it goes on unrecorded: ${e.reason}`), 'not recorded' as const));
       return taken === 'no room' ? agentsInUse(limit ?? agents) : null;
     }));
@@ -1181,6 +1215,8 @@ export const makeSteps = <R>(deps: {
     readonly keepAtLeastRuns?: number;
     /** The model every agent step under it runs on, where not this workflow's (`settings.ts`). */
     readonly model?: string;
+    /** The agent its workflow's run claims is held by this run until it ends (`StepDeclaration.agentKeptUntilThisRunEnds`). */
+    readonly agentKeptUntilThisRunEnds?: true;
   }) => {
     const child = d.workflow._tag;
     refuseSystem(child, 'no workflow of the app has it as a step');
@@ -1205,6 +1241,7 @@ export const makeSteps = <R>(deps: {
     );
     const declaration: StepDeclaration = {
       name, runs: null, kind: 'sub-workflow', workflow: child,
+      ...(d.agentKeptUntilThisRunEnds === true ? { agentKeptUntilThisRunEnds: true as const } : {}),
       ...checkedSettings({ what: name, retentionDays: d.retentionDays, keepAtLeastRuns: d.keepAtLeastRuns, model: d.model }),
       description: DECLARED.get(child)?.description ?? `Runs ${child}.`,
       source: DECLARED.get(child)?.source ?? { path: sourcePath(d.at), anchor: `'${child}'` },
@@ -1363,6 +1400,8 @@ export const makeSteps = <R>(deps: {
    * used as a step of another needs none: it is drawn inside that one.
    */
   readonly fedBy?: ReadonlyArray<string>;
+    /** The step that does its main work, for a workflow made of workflows (`WorkflowDeclaration.mainStep`). */
+    readonly mainStep?: string;
     /** Its step graph: which step can follow which, and when. */
     readonly graph?: () => ReadonlyArray<StepEdge>;
     /** What it runs on: its trigger starts a run only when they changed (`runIfInputsChanged`). */
@@ -1381,6 +1420,8 @@ export const makeSteps = <R>(deps: {
     ((name: string, options: Parameters<typeof Workflow.make>[1]) => {
       if (!system) refuseSystem(name, 'the app defines no workflow of its name');
       if (d.agentsClaimed !== undefined && !(Number.isInteger(d.agentsClaimed) && d.agentsClaimed >= 1)) throw new Error(`${name} claims ${d.agentsClaimed} agents: a workflow claims a whole number of them, 1 or more, or states none`);
+      // A main step is one of a workflow made of workflows, whose steps (`defineWorkflowStep`) are defined before it, so read now.
+      if (d.mainStep !== undefined && !(isMadeOfWorkflows(d) && d.steps().some((s) => s.name === d.mainStep))) throw new Error(`${name}'s main step ${d.mainStep} is not one of its steps, each a workflow on its own trigger`);
       // The one place a workflow's own types do not matter: every workflow passes through here the same way.
       const workflow: RunnableWorkflow = Workflow.make(name, options) as RunnableWorkflow;
       /**
@@ -1414,6 +1455,7 @@ export const makeSteps = <R>(deps: {
         ...(d.items === undefined ? {} : { items: d.items }),
         ...(d.picksQueueHead === undefined ? {} : { picksQueueHead: d.picksQueueHead }),
         ...(d.fedBy === undefined ? {} : { fedBy: d.fedBy }),
+        ...(d.mainStep === undefined ? {} : { mainStep: d.mainStep }),
         ...(d.inputs === undefined ? {} : { inputs: d.inputs }),
         ...(d.taskInputs === undefined ? {} : { taskInputs: d.taskInputs }),
         ...checkedSettings({ what: name, retentionDays: d.retentionDays, keepAtLeastRuns: d.keepAtLeastRuns, model: d.model }),
@@ -1448,7 +1490,8 @@ export const makeSteps = <R>(deps: {
             (leftWith) => Effect.gen(function* () {
             const interrupted = !Exit.isSuccess(exit) && Cause.hasInterrupts(exit.cause);
             const me = DECLARED.get(name);
-            if (me !== undefined && agentsClaimedBy(me) > 0) yield* endClaims(executionId, exit);
+            // Its own claim, or one a sub-workflow step of it took for it (`agentKeptUntilThisRunEnds`), ends with it.
+            if (me !== undefined && (agentsClaimedBy(me) > 0 || me.steps().some((s) => s.agentKeptUntilThisRunEnds === true))) yield* endClaims(executionId, exit);
             const runItem = yield* recorded('read its item', records.subjectOfRun(executionId));
             const inputsLeft = (subject: string | null): string | null => {
               const item = subject ?? runItem;

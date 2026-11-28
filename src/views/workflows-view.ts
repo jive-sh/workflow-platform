@@ -48,7 +48,11 @@ export type StartsOn =
   /** It runs only as a step of the workflows named (`defineSubWorkflow`). */
   | { readonly kind: 'a step'; readonly of: ReadonlyArray<string> }
   /** Its steps are workflows on their own triggers (`steps.ts` `isMadeOfWorkflows`): it has no runs of its own. */
-  | { readonly kind: 'its steps' };
+  | {
+    readonly kind: 'its steps';
+    /** The workflow of the step that does its main work (`WorkflowDeclaration.mainStep`), whose tasks its box shows; none where it names none. */
+    readonly mainStep: string | null;
+  };
 
 /** How long the queues' history reaches back. */
 export const QUEUE_HISTORY_DAYS = 7;
@@ -291,7 +295,7 @@ export const costOf = (rows: ReadonlyArray<StepRunRow>): StepCost | null =>
     items: new Set(rows.flatMap((r) => (r.subject === null ? [] : [r.subject.toLowerCase()]))).size,
   };
 
-type Declared = Pick<WorkflowDeclaration<unknown>, 'name' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'pending' | 'items' | 'inputs' | 'retentionDays' | 'model' | 'system'> & {
+type Declared = Pick<WorkflowDeclaration<unknown>, 'name' | 'description' | 'source' | 'item' | 'finishedWord' | 'graph' | 'fedBy' | 'mainStep' | 'pending' | 'items' | 'inputs' | 'retentionDays' | 'model' | 'system'> & {
   readonly steps: () => ReadonlyArray<StepDeclaration>;
 };
 
@@ -399,7 +403,7 @@ export const buildWorkflowsView = (input: {
     queue: d.item === null && !tasksAreRuns(d, input.declared) ? null : queues.get(d.name) ?? noTasks(),
     queuedNeedingAnAgent: d.item === null || !d.steps().some(stepUsesAnAgent) ? null : needingAnAgent.get(d.name) ?? 0,
     startsOn: usedAsAStep.has(d.name) ? { kind: 'a step', of: input.declared.filter((p) => p.steps().some((s) => s.workflow === d.name)).map((p) => p.name) }
-      : isMadeOfWorkflows(d) ? { kind: 'its steps' }
+      : isMadeOfWorkflows(d) ? { kind: 'its steps', mainStep: d.steps().find((s) => s.name === d.mainStep)?.workflow ?? null }
       : d.pending !== undefined || d.items !== undefined ? { kind: 'queue' } : d.inputs !== undefined ? { kind: 'inputs', says: d.inputs.says } : { kind: 'timer or request' },
     system: d.system === true,
     retention: { days: workflowSetting(tree, { workflow: d.name, name: 'retentionDays' }), atLeastRuns: workflowSetting(tree, { workflow: d.name, name: 'keepAtLeastRuns' }), storedHere: storedHere({ kind: 'workflow', workflow: d.name }) },

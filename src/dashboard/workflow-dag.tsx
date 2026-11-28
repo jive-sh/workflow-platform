@@ -11,11 +11,15 @@
  * The graph is the workflow's declared one, or for a workflow that declares none its steps in their declared order
  * (`views/step-graph.ts` `inOrder`), so every workflow has one.
  *
+ * Steps that feed no other step and that no step feeds, two or more whose lines from the run's start and to its end read
+ * the same, are drawn in a grid under the graph with those lines said once in words (`standAloneSteps`): Upkeep's 26 such
+ * steps drew 52 lines that all said "on its own trigger" and "what it finishes leaves here", in a row 6,146 px wide.
+ *
  * Chosen over dagre (`@dagrejs/dagre`): ELK routes edges around nodes and places labels beside their own edges, and routes
  * feedback edges apart; dagre does none of those, and its edges and labels cross nodes.
  */
 import ELK, { type ElkNode } from 'elkjs/lib/elk.bundled.js';
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS } from '../graph';
 import type { GraphEdge, WorkflowGraph } from '../views/step-graph';
 
@@ -56,6 +60,50 @@ export const graphBoxes = (graph: Pick<WorkflowGraph, 'steps' | 'edges'>): Reado
   }
   const byFlow = [...names].sort((a, b) => (depth.get(a) ?? Infinity) - (depth.get(b) ?? Infinity) || names.indexOf(a) - names.indexOf(b));
   return [RUN_STARTS, ...(graph.edges.some((e) => e.from === A_STEP_FAILS) ? [A_STEP_FAILS] : []), ...byFlow, RUN_ENDS];
+};
+
+/** Steps drawn in a grid without lines: each one's only lines are one from the run's start and one to its end, labelled as given. */
+export interface StandAloneSteps {
+  readonly steps: ReadonlyArray<string>;
+  readonly into: ReadonlyArray<string>;
+  readonly outOf: ReadonlyArray<string>;
+}
+
+/**
+ * A graph's steps that feed no other step and that no step feeds, grouped by the labels of their two lines, each group of
+ * two or more to be drawn in a grid; and the graph left to lay out, without them. A step on its own keeps its lines, and so
+ * does one whose lines read differently from every other's (Repair names' two steps, each with its own condition). Pure.
+ */
+export const standAloneSteps = (graph: Pick<WorkflowGraph, 'steps' | 'edges'>): { readonly grids: ReadonlyArray<StandAloneSteps>; readonly drawn: Pick<WorkflowGraph, 'steps' | 'edges'> } => {
+  const groups = new Map<string, { readonly steps: string[]; readonly into: ReadonlyArray<string>; readonly outOf: ReadonlyArray<string> }>();
+  for (const { name } of graph.steps) {
+    const touching = graph.edges.filter((e) => e.from === name || e.to === name);
+    const into = touching.find((e) => e.from === RUN_STARTS);
+    const outOf = touching.find((e) => e.to === RUN_ENDS);
+    if (touching.length !== 2 || into === undefined || outOf === undefined) continue;
+    const labels = { into: edgeLabelLines(into), outOf: edgeLabelLines(outOf) };
+    const key = JSON.stringify(labels);
+    const group = groups.get(key);
+    if (group === undefined) groups.set(key, { steps: [name], ...labels });
+    else group.steps.push(name);
+  }
+  const grids = [...groups.values()].filter((g) => g.steps.length >= 2);
+  const apart = new Set(grids.flatMap((g) => g.steps));
+  return {
+    grids,
+    drawn: { steps: graph.steps.filter((s) => !apart.has(s.name)), edges: graph.edges.filter((e) => !apart.has(e.from) && !apart.has(e.to)) },
+  };
+};
+
+/** What a grid of steps says in place of their lines: "These 26 steps feed no other step… Into each: on its own trigger." Pure. */
+export const standAloneWords = (grid: StandAloneSteps): string => {
+  const into = grid.into.join(' ');
+  const outOf = grid.outOf.join(' ');
+  return [
+    `These ${grid.steps.length} steps feed no other step and no step feeds them, so they are drawn without lines.`,
+    ...(into === '' ? [] : [`Into each from the run's start: ${into}.`]),
+    ...(outOf === '' ? [] : [`Out of each to the run's end: ${outOf}.`]),
+  ].join(' ');
 };
 
 /** The edges drawn: those whose two ends are boxes. Pure. */
@@ -140,7 +188,18 @@ export interface WorkflowDagProps {
   readonly box: (step: string) => StepBox;
 }
 
-export function WorkflowDag({ graph, box }: WorkflowDagProps) {
+/** A step's box: its name, a link to its workflow where it is one, and what the page shows under it. */
+function StepBoxView({ name, box, style }: { readonly name: string; readonly box: StepBox; readonly style?: CSSProperties }) {
+  return (
+    <div data-step={name} className="wp-node" style={style}>
+      {box.href === null ? <span className="wp-node-name" title={box.title}>{name}</span> : <a className="wp-node-name" href={box.href} title={box.title}>{name} ›</a>}
+      {box.body}
+    </div>
+  );
+}
+
+export function WorkflowDag({ graph: whole, box }: WorkflowDagProps) {
+  const { grids, drawn: graph } = standAloneSteps(whole);
   const boxes = graphBoxes(graph);
   // Each box's height, measured as drawn, then the layout from them; laid out again whenever a height or the edges change.
   const map = useRef<HTMLDivElement>(null);
@@ -177,7 +236,9 @@ export function WorkflowDag({ graph, box }: WorkflowDagProps) {
     opened.current = true;
     if (el.clientWidth < laid.width) el.scrollLeft = Math.max(0, start.x + END_WIDTH / 2 - el.clientWidth / 2);
   }, [laid]);
-  // The frame's width, so a graph wider than it says so in words: Upkeep's 28 steps are 6,146 px wide in a 1,026 px frame.
+  // The frame's width, so a graph wider than it says so in words: Upkeep's 28 steps were 6,146 px wide in a 1,026 px frame.
+  // A graph whose every step is in a grid has no frame.
+  const framed = graph.steps.length > 0;
   const [frameWidth, setFrameWidth] = useState<number | null>(null);
   useLayoutEffect(() => {
     const el = scrollBox.current;
@@ -187,7 +248,7 @@ export function WorkflowDag({ graph, box }: WorkflowDagProps) {
     const watch = new ResizeObserver(measure);
     watch.observe(el);
     return () => watch.disconnect();
-  }, []);
+  }, [framed]);
   const wider = laid !== null && frameWidth !== null && frameWidth < laid.width;
   /**
    * EVERY BOX REACHABLE WITH ANY POINTER: the frame scrolls sideways inside itself, but a mouse wheel scrolls only down and
@@ -201,7 +262,7 @@ export function WorkflowDag({ graph, box }: WorkflowDagProps) {
     <div className="wp-dag-wrap">
       {failed === null ? null : <p className="wp-line wp-bad">The steps could not be laid out: {failed}</p>}
       {wider ? <p className="wp-line wp-mut">Wider than this frame: scroll it sideways, drag its background, or click it and use the arrow keys.</p> : null}
-      <div ref={scrollBox} className="wp-dag-scroll" tabIndex={0} role="region" aria-label="The workflow's steps"
+      {!framed ? null : <div ref={scrollBox} className="wp-dag-scroll" tabIndex={0} role="region" aria-label="The workflow's steps"
         onPointerDown={(e) => {
           if (e.pointerType !== 'mouse' || e.button !== 0 || !onBackground(e.target)) return;
           drag.current = { pointer: e.pointerId, x: e.clientX, scrollLeft: e.currentTarget.scrollLeft };
@@ -241,18 +302,20 @@ export function WorkflowDag({ graph, box }: WorkflowDagProps) {
             const at = laid?.boxes.get(name);
             const style = at === undefined ? { position: 'absolute' as const, left: 0, top: 0, visibility: 'hidden' as const } : { position: 'absolute' as const, left: at.x, top: at.y };
             if (isEnd(name)) return <div key={name} data-step={name} className="wp-node wp-node-end" style={style}>{name}</div>;
-            const b = box(name);
-            return (
-              <div key={name} data-step={name} className="wp-node" style={style}>
-                {b.href === null ? <span className="wp-node-name" title={b.title}>{name}</span> : <a className="wp-node-name" href={b.href} title={b.title}>{name} ›</a>}
-                {b.body}
-              </div>
-            );
+            return <StepBoxView key={name} name={name} box={box(name)} style={style} />;
           })}
         </div>
-      </div>
-      {graph.undeclared.length === 0 ? null : (
-        <p className="wp-line wp-bad">Taken but not declared: {graph.undeclared.map((e) => `${e.from} → ${e.to} (${e.runs})`).join('; ')}</p>
+      </div>}
+      {grids.map((grid) => (
+        <div key={grid.steps.join('\u0000')} data-stand-alone-steps>
+          <p className="wp-line wp-mut">{standAloneWords(grid)}</p>
+          <div className="wp-dag-grid" role="list" aria-label="Steps that feed no other step">
+            {grid.steps.map((name) => <div key={name} role="listitem"><StepBoxView name={name} box={box(name)} /></div>)}
+          </div>
+        </div>
+      ))}
+      {whole.undeclared.length === 0 ? null : (
+        <p className="wp-line wp-bad">Taken but not declared: {whole.undeclared.map((e) => `${e.from} → ${e.to} (${e.runs})`).join('; ')}</p>
       )}
     </div>
   );

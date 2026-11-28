@@ -240,6 +240,8 @@ export interface StepRecords {
   readonly setStepChild: (r: { readonly id: number; readonly childRun: string }) => Effect.Effect<void, StorageError>;
   /** The run at the top of the runs that started this one as a sub-workflow, with its workflow; none for a run nothing started so. */
   readonly rootOfRun: (run: string) => Effect.Effect<{ readonly run: string; readonly workflow: string } | null, StorageError>;
+  /** The run whose sub-workflow step started this one, with its workflow and that step's name; none for a run nothing started so. */
+  readonly parentOfRun: (run: string) => Effect.Effect<{ readonly run: string; readonly workflow: string; readonly step: string } | null, StorageError>;
   readonly beatStepRun: (id: number) => Effect.Effect<void, StorageError>;
   /** What an agent step has spent so far, on its open record, as each usage arrives. */
   readonly updateStepSpend: (r: { readonly id: number; readonly spend: StepSpend; readonly model: string | null }) => Effect.Effect<void, StorageError>;
