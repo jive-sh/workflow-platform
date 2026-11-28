@@ -47,7 +47,7 @@ import { oneLine, standardReason } from './reasons';
 import type { ProcessIdentity, UsageSink } from './project';
 import type { PickWakes } from './pick-wakes';
 import { filesChanged, type StepFiles, type TreeHashes, type Undone } from './step-files';
-import { A_STEP_FAILS, edgeDeclared, RUN_ENDS, RUN_STARTS, type StepEdge } from './graph';
+import { edgeDeclared, RUN_ENDS, RUN_STARTS, type StepEdge } from './graph';
 import { meterClosed, meterOpened, StepMeter } from './step-meter';
 import { runLimit, type LimitStore, type WorkflowLimits } from './storage/budgets';
 import type { EngineRecords } from './storage/engine-records';
@@ -1089,7 +1089,7 @@ export const makeSteps = <Phase extends string, R>(deps: {
       let refusedSaidAt = 0;
       const startAllowed = (payload: object): Effect.Effect<{ readonly allowed: true } | { readonly allowed: false; readonly limit: number }> => Effect.gen(function* () {
         const limits = yield* deps.budgets.limitsOf(name);
-        const limit = limits === null ? null : runLimitOf({ pending: d.pending, items: d.items, steps: d.steps }, limits);
+        const limit = limits === null ? null : runLimitOf(d, limits);
         if (limit === null) return { allowed: true } as const;
         const going = (yield* deps.engine.unfinishedRuns()).filter((u) => u.workflow === name).map((u) => u.run);
         if (going.length < limit) return { allowed: true } as const;

@@ -16,7 +16,7 @@
 import { SqliteClient } from '@effect/sql-sqlite-bun';
 import { Database } from 'bun:sqlite';
 import { afterAll, expect, test } from 'bun:test';
-import { Crypto, Duration, Effect, Exit, Layer, ManagedRuntime, Option, pipe, Schema, Tracer } from 'effect';
+import { Crypto, Duration, Effect, Layer, ManagedRuntime, Option, pipe, Schema, Tracer } from 'effect';
 import { ClusterWorkflowEngine, RunnerAddress } from 'effect/cluster';
 import { Activity, Workflow } from 'effect/workflow';
 import fs from 'node:fs';
@@ -30,7 +30,7 @@ fs.mkdirSync(scratch, { recursive: true });
 const file = path.join(scratch, 'one.db');
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
-const RUN_FOR_MS = Number(process.env.CONTENTION_RUN_FOR_MS ?? 60_000);
+const RUN_FOR_MS = Number(process.env["CONTENTION_RUN_FOR_MS"] ?? 60_000);
 const LONGEST_WAIT_MS = 1_000;
 const ENGINE_RUN_STALL_MS = 5_000;
 

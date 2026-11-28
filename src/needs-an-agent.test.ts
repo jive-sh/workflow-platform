@@ -107,7 +107,7 @@ test('1. the spending limit holding ends the run the same way, with its own word
   week = { good: { usedPercent: 96, readAt: Date.now() / 1000, resetsAt: null }, failedSince: null };
   const ended = await oneRun('r2');
   expect(Exit.isFailure(ended) && Cause.squash(ended.cause)).toBe(NEEDS_AN_AGENT_STOOD_DOWN);
-  expect((await marks()).b).toBe("the week's use is 96%, at or past the spending limit of 95%");
+  expect((await marks())["b"]).toBe("the week's use is 96%, at or past the spending limit of 95%");
   expect(agentRan).toEqual([]);
   week = { good: { usedPercent: 10, readAt: Date.now() / 1000, resetsAt: null }, failedSince: null };
 }, 20_000);

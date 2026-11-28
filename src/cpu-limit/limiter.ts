@@ -305,9 +305,9 @@ export const makeCpuLimiter = (facts: CpuLimiterFacts) => {
       const outside = old.query(`SELECT 1 FROM sqlite_master WHERE name = 'outside_steps'`).get() === null ? [] : old.query('SELECT hour, label, source, starts, last FROM outside_steps').all() as Array<Record<string, number | string | null>>;
       db.transaction(() => {
         const s = db.query('INSERT OR IGNORE INTO use_samples (at, machine_cores, service_cores, project_cores, cpu_limit, top, held, waiting) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-        for (const r of samples) s.run(r.at!, r.machine_cores!, r.service_cores!, r.project_cores ?? null, r.cpu_limit!, r.top ?? '', r.held ?? null, r.waiting ?? null);
+        for (const r of samples) s.run(r["at"]!, r["machine_cores"]!, r["service_cores"]!, r["project_cores"] ?? null, r["cpu_limit"]!, r["top"] ?? '', r["held"] ?? null, r["waiting"] ?? null);
         const o = db.query('INSERT OR IGNORE INTO outside_steps (hour, label, source, starts, last) VALUES (?, ?, ?, ?, ?)');
-        for (const r of outside) o.run(r.hour!, r.label!, r.source!, r.starts!, r.last!);
+        for (const r of outside) o.run(r["hour"]!, r["label"]!, r["source"]!, r["starts"]!, r["last"]!);
       }).immediate();
     } finally {
       old.close();

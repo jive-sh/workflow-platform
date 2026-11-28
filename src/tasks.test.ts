@@ -192,7 +192,7 @@ describe('blocking is the logic of the step that picks', () => {
     const a = (await run(p.tasks.taskSummaries({ workflow: WORKFLOW }))).find((t) => t.ref.item === 'a')!;
     expect({ status: a.status, why: a.why }).toEqual({ status: 'blocked', why: BLOCKED_NOTHING_NEW });
     // A task never tried is not blocked for it.
-    expect((await p.statuses()).b).toBe('queued');
+    expect((await p.statuses())["b"]).toBe('queued');
     p.tasks.recordTaskInputs(WORKFLOW, new Map([['a', { fingerprint: 'v2' }]]));
     await p.settle();
     expect(await p.queue()).toEqual(['b', 'a']);
@@ -227,7 +227,7 @@ describe('blocking is the logic of the step that picks', () => {
     const a = (await run(p.tasks.taskSummaries({ workflow: WORKFLOW }))).find((t) => t.ref.item === 'a')!;
     expect({ status: a.status, why: a.why }).toEqual({ status: 'blocked', why: 'waits on Make b: b must change first' });
     await p.ended('b', {});
-    expect((await p.statuses()).a).toBe('blocked');
+    expect((await p.statuses())["a"]).toBe('blocked');
     await p.ended('b', { finished: true });
     expect(await p.statuses()).toEqual({ a: 'queued', b: 'done' });
   });
