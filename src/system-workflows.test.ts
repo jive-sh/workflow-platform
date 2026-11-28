@@ -72,7 +72,7 @@ describe('2. an app cannot amend it', () => {
     { name: 'a schedule for no such workflow', schedules: { Cleanup: { everySeconds: 60 } }, says: "the app sets a schedule for Cleanup, which is none of the platform's own workflows (Retention)" },
     { name: 'a schedule of no whole number of seconds', schedules: { Retention: { everySeconds: 0.5 } }, says: 'Retention: its schedule must be a whole number of seconds, at least 1, not 0.5' },
   ])('$name is refused', ({ schedules, says }) => {
-    expect(() => appPlatform({ systemSchedules: schedules as WorkflowProject['systemSchedules'] })).toThrow(says);
+    expect(() => appPlatform({ systemSchedules: schedules as NonNullable<WorkflowProject['systemSchedules']> })).toThrow(says);
   });
 });
 

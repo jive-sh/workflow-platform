@@ -99,7 +99,7 @@ export const storedAt = (stored: ReadonlyArray<StoredSetting>, level: SettingLev
 };
 
 /** A level's own value: what is stored there now, else what its code sets. */
-const ownAt = <N extends SettingName>(tree: SettingsTree, level: SettingLevel, name: N, code: InheritedSettings[N]): SettingValues[N] | undefined => {
+const ownAt = <N extends SettingName>(tree: SettingsTree, level: SettingLevel, name: N, code: InheritedSettings[N] | undefined): SettingValues[N] | undefined => {
   const stored = storedAt(tree.stored, level, name);
   return (stored !== null ? stored : code) as SettingValues[N] | undefined;
 };

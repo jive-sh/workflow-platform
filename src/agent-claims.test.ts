@@ -166,7 +166,6 @@ const until = async (holds: () => boolean, ms = 5000) => {
 };
 const endsWithin = (ms: number, ended: Promise<Exit.Exit<string, unknown>>) =>
   Promise.race([ended.then((e) => (Exit.isSuccess(e) ? e.value : `failed: ${String(Cause.squash(e.cause))}`)), new Promise<string>((resolve) => setTimeout(() => resolve('still going'), ms))]);
-const failedWith = (e: Exit.Exit<string, unknown>) => (Exit.isFailure(e) ? Cause.squash(e.cause) : null);
 const claimsNow = () => Effect.runPromise(platform.steps.agentClaimsNow());
 const summaries = (workflow: string) => Effect.runPromise(platform.tasks.taskSummaries({ workflow }));
 const marks = async (workflow: string) => Object.fromEntries((await summaries(workflow)).map((t) => [t.ref.item, t.needsAgent]));
@@ -251,7 +250,7 @@ test('3. while the claim is held the Pick above passes over marked tasks and wai
   expect(await endsWithin(5000, holder.ended)).toBe('a: written');
   expect(await endsWithin(5000, waiter.ended)).toBe('c: written');
   expect(agentCalls.filter((x) => x.startsWith('c'))).toEqual(['c 1', 'c 2']);
-  expect((await marks(TOP)).c).toBeNull();
+  expect((await marks(TOP))['c']).toBeNull();
 }, 20_000);
 
 test('4. a claim ends when its run fails, so the next run can claim', async () => {
