@@ -318,6 +318,14 @@ release exports the main entry only, so a host names the dashboard's two files b
 `tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` and `elkjs/lib/elk.bundled.js` to the
 app's copies (`aoe2-in-browser/decomp-dashboard/next.config.ts` does this).
 
+## 0.7.0 (2026-11-28): workflows made of workflows, agent claims, inherited settings
+
+The last minor release of the 0.x line, which takes only fixes from here on (branch `v0`); 1.0.0 is the Convex
+platform. It brings the changes described in the sections dated 2026-11-21 and 2026-11-22: workflows made of workflows
+with no phases, agents claimed by a run and held to its end, the platform's own workflows and the app's settings, and
+one dashboard page for every workflow. Breaking for a 0.6 caller: `phase` is gone from every declaration and view (see
+"Workflows made of workflows, and no phases").
+
 ## A block for failed tries lapses once fewer count (0.6.3, 2026-11-28)
 
 A Pick returns a task it blocked for its failed tries to the queue once fewer than 10 count, as it returns one blocked for
