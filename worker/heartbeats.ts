@@ -27,8 +27,9 @@ const thread = (() => {
         }
       }
     }
-    // The thread is the process's helper, never a reason to keep it running.
-    worker.unref()
+    // The thread is the process's helper, never a reason to keep it running. Bun's Worker has `unref`; the DOM's type, which a
+    // consumer's settings may use, does not, so it is called only where it exists.
+    if ("unref" in worker && typeof worker.unref === "function") worker.unref()
     started = { worker, ready }
     return started
   }
