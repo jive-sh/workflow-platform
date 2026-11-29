@@ -1,0 +1,31 @@
+import { describe, expect, test } from "bun:test"
+import { Effect, Option } from "effect"
+import { type IProgramBuild, ProgramBuildFailed } from "../src/definition/program-build"
+import { StepMeter } from "./step-meter"
+
+/** A build whose whole-program builds compile three functions, and whose unit compiles always compile. */
+const build: IProgramBuild = {
+  *build() {
+    return { linked: true, functions: { total: 3, compiled: 3, failing: 0, excluded: 0 }, failure: Option.none() }
+  },
+  *compileUnit() {
+    return yield* Effect.succeed({ compiles: true, error: Option.none() })
+  },
+}
+
+describe("a step's compiles", () => {
+  test("count a build's compiled functions and one for each unit compile", async () => {
+    const meter = new StepMeter()
+    const metered = meter.meteredProgramBuild(build)
+    const compiles = await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* metered.build({ changedFunctions: [] })
+        yield* metered.compileUnit({ address: 0x401000 })
+        yield* metered.compileUnit({ address: 0x401200 })
+        return (yield* meter.measurements({ files: [], reported: {}, fingerprint: Option.none() })).spend.compiles
+      }),
+    )
+    expect(compiles).toBe(5)
+    expect(new ProgramBuildFailed({ cause: "x" }).message).toBe("the program build failed: x")
+  })
+})

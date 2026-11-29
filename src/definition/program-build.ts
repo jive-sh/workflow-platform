@@ -17,6 +17,12 @@ export interface ProgramBuildResult {
   readonly failure: Option.Option<string>
 }
 
+/** Whether one function's unit compiles now, and the compiler's first error when it doesn't. */
+export interface UnitCompiled {
+  readonly compiles: boolean
+  readonly error: Option.Option<string>
+}
+
 /**
  * The interface a workflow's build step uses to build the program it works on: compile what changed, link it, and
  * publish the result where the organization serves it. The organization provides the implementation (which toolchain,
@@ -25,6 +31,11 @@ export interface ProgramBuildResult {
  */
 export interface IProgramBuild {
   build(input: { readonly changedFunctions: ReadonlyArray<string> }): Effect.fn.Return<ProgramBuildResult, ProgramBuildFailed>
+  /**
+   * Compiles the unit of the function at `address` from its source now, alone, against the program's headers, so a step
+   * learns whether that one function compiles without a whole build. The worker records it as one compile.
+   */
+  compileUnit(input: { readonly address: number }): Effect.fn.Return<UnitCompiled, ProgramBuildFailed>
 }
 
 export class ProgramBuild extends Context.Service<ProgramBuild, IProgramBuild>()("ProgramBuild") {}

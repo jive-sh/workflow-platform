@@ -1,6 +1,6 @@
 import { Effect, Option } from "effect"
 import type { AgentRunInput, AgentRunResult, IAgentRunner } from "../src/definition/agent-runner"
-import type { IProgramBuild, ProgramBuildResult } from "../src/definition/program-build"
+import type { IProgramBuild, ProgramBuildResult, UnitCompiled } from "../src/definition/program-build"
 import type { TaskFile } from "../src/graph"
 import { noSpend, type StepMeasurements, type StepSpend } from "../src/graph"
 
@@ -34,6 +34,11 @@ export class StepMeter {
       *build(input: { readonly changedFunctions: ReadonlyArray<string> }) {
         const result: ProgramBuildResult = yield* inner.build(input)
         meter.spend = { ...meter.spend, compiles: meter.spend.compiles + result.functions.compiled }
+        return result
+      },
+      *compileUnit(input: { readonly address: number }) {
+        const result: UnitCompiled = yield* inner.compileUnit(input)
+        meter.spend = { ...meter.spend, compiles: meter.spend.compiles + 1 }
         return result
       },
     }

@@ -79,6 +79,9 @@ worker gives a run only what its step lists.
   re-opened after its parent moved on is kept on the parent as a note.
 - **Agents:** `AgentRunner` with no tools, a reading mode or a working mode with write scopes, a cached input, and a
   turn limit; the organization implements it.
+- **Builds:** `ProgramBuild` builds the whole program, or (1.4.0) compiles one function's unit with
+  `compileUnit({ address })`, saying whether it compiles and the compiler's first error; each unit compile counts as
+  one of the step's compiles.
 - **Queues:** requeue with a note, move tasks to the front, an in-progress limit per workflow or per field value (a
   lock across steps), and retention of records (7 days and the newest 10,000 runs by default).
 - **Records:** every step run's worker, times, end state, error, spend (tokens by kind, requests, cost, compiles),
