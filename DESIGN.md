@@ -178,35 +178,6 @@ The compiler fails when an export is missing or its kind differs, when a branch 
 when a step's end state has nowhere to go, and on an unknown event or field; the editor enforces the same as rules.
 Counts are live data, never in the file.
 
-The PlantUML draft this replaced, kept for reference:
-
-```
-@startuml
-!workflow matchAFunction from "./src/match-a-function.ts"
-
-start <<task function>>
-repeat :Decompile; <<workflow decompile>>
-  if (ended) <<ends decompile>> then (matched)
-    break
-  else (no progress)
-    :Learn from blocked; <<agent learnFromBlocked>>
-    if (ended) <<ends learnFromBlocked>> then (nothing new)
-      stop <<end no progress>>
-    else (found something new)
-    endif
-  endif
-repeat while (back in line)
-:Fit the source; <<workflow fitTheSource>>
-:Build; <<workflow build>>
-:Behave; <<workflow behave>>
-stop <<end behaves>>
-
-start <<change builtFunctions>>
-:Link; <<code link>>
-stop <<end linked>>
-@enduml
-```
-
 ## Work under way (2026-11-28)
 
 Three threads build beside the old platform, nothing of which is imported by anything running:

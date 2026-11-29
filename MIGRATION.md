@@ -177,7 +177,7 @@ One task per turn: a timer event creates it, or a request event does. Each is it
 | Design review (`WF/design-review.ts`) | Measure, Read (reading agent, 80 turns), Record | Code, agent, code | `AgentRunner` | P8 |
 | Install inputs (`WF/inputs-install.ts`) | Check inputs, Get archive, Verify, Unpack, Install Wine, Install emsdk | Code; a request event | `MachineSetup` | — |
 | Publish inputs (`WF/publish-inputs.ts`) | Compare, Pack, Upload (R2) | Code | `InputsStore`; the upload belongs behind a Jive resource provider | — |
-| Fresh clone check (`WF/fresh-clone-check.ts`) | Clone, Set up, Inputs, Service answers, Restored, Re-gate, Remove, Record | Code | `MachineSetup` | P5 |
+| Fresh clone check (`WF/fresh-clone-check.ts`) | Clone, Set up, Inputs, Service answers, Restored, Re-gate, Remove, Record | **Ported (2026-11-29) as `jive-agentic-fresh-clone-check`**: a timer every 15 minutes, then an inputs gate over the branch's remote head settled only by a verdict, so a try that couldn't connect is tried again; and a request. Clone, Set up, Inputs, Service answers, Restored and Re-gate are code steps over `MachineSetup`. A phase that fails is the verdict, Remove always runs after a clone, and its end is the verdict: passed, failed, or no connection. Record isn't a step: the task's end state and fields are the record. Agent budget 0, decomp-service's | `MachineSetup` | — |
 | Request checks (`WF/request-checks/request-checks.ts`) | Read owners, Check | Code | — (reads T3 threads) | — |
 | Project review (`WF/review.ts`) | 22 checks, then Store | 23 code steps | Mostly host checks | It mostly checks decomp-service itself, so it is rewritten for the organization rather than ported |
 
