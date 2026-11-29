@@ -1,6 +1,6 @@
 import type { ConvexHttpClient } from "convex/browser"
 import type { FunctionReference } from "convex/server"
-import { Context, Data, Effect, Schema } from "effect"
+import { Context, Data, Effect, Option, Schema } from "effect"
 import type { FoundTask, TasksAt } from "../src/definition/tasks"
 import type { StepMeasurements, TaskFile } from "../src/graph"
 
@@ -65,8 +65,23 @@ export interface CompleteInput {
   readonly others?: ReadonlyArray<ReportedOtherWrite>
 }
 
+const WorkflowBudgets = Schema.Array(
+  Schema.Struct({ workflow: Schema.String, budgets: Schema.NullOr(Schema.Struct({ agents: Schema.Number, cpu: Schema.Number })) }),
+)
+/** Each workflow's budget limits as registered, or null for one not registered. */
+export type WorkflowBudgets = typeof WorkflowBudgets.Type
+const decodeBudgets = Schema.decodeUnknownEffect(WorkflowBudgets)
+
 /** What a worker asks of the workflow platform in Convex: take a task, report on it, and read other tasks for its run. */
 export interface IWorkflowPlatformClient {
+  /**
+   * Each workflow's budget limits, so a worker asks `take` only for steps a budget can admit. Every component call in
+   * `take` costs tens of milliseconds, and `take` makes one per workflow it is given, so asking for all 30 of a
+   * workforce's workflows held each take near a second while nothing could run (2026-11-29). The workforce's `budgets`
+   * query reads only the workflow rows, which change only when a workflow registers or its budgets are set, so Convex
+   * answers it from its cache. None when the workforce has no `budgets` function: the worker then asks for every step.
+   */
+  budgets(): Effect.fn.Return<Option.Option<WorkflowBudgets>, PlatformCallFailed>
   take(input: { readonly worker: string; readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>; readonly leaseMs: number }): Effect.fn.Return<TakenStep | null, PlatformCallFailed>
   complete(input: CompleteInput): Effect.fn.Return<void, PlatformCallFailed>
   fail(input: { readonly workflow: string; readonly run: string; readonly error: string; readonly measurements: StepMeasurements }): Effect.fn.Return<void, PlatformCallFailed>
@@ -91,6 +106,8 @@ export interface WorkerFunctions {
   readonly fail: FunctionReference<"mutation">
   readonly heartbeat: FunctionReference<"mutation">
   readonly findTasks: FunctionReference<"query">
+  /** Each workflow's budget limits (`IWorkflowPlatformClient.budgets`); a workforce without it is asked for every step. */
+  readonly budgets?: FunctionReference<"query">
 }
 
 export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
@@ -99,11 +116,21 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     private readonly functions: WorkerFunctions,
   ) {}
 
-  private call(name: Exclude<keyof WorkerFunctions, "findTasks">, args: Record<string, unknown>) {
+  private call(name: Exclude<keyof WorkerFunctions, "findTasks" | "budgets">, args: Record<string, unknown>) {
     return Effect.tryPromise({
       try: (): Promise<unknown> => this.client.mutation(this.functions[name], args),
       catch: (cause) => new PlatformCallFailed({ call: name, cause }),
     })
+  }
+
+  *budgets() {
+    const maybeBudgets = Option.fromUndefinedOr(this.functions.budgets)
+    if (Option.isNone(maybeBudgets)) return Option.none<WorkflowBudgets>()
+    const read = yield* Effect.tryPromise({
+      try: (): Promise<unknown> => this.client.query(maybeBudgets.value, {}),
+      catch: (cause) => new PlatformCallFailed({ call: "budgets", cause }),
+    })
+    return Option.some(yield* Effect.mapError(decodeBudgets(read), (cause) => new PlatformCallFailed({ call: "budgets", cause })))
   }
 
   *take(input: { readonly worker: string; readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>; readonly leaseMs: number }) {

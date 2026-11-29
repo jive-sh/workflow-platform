@@ -7,6 +7,7 @@ export {
   type ReportedOtherWrite,
   type TakenStep,
   type WorkerFunctions,
+  type WorkflowBudgets,
   WorkflowPlatformClient,
 } from "./platform-client"
 export { type ServicesOfWorkflows, WorkerLacksService, type WorkerOptions, type WorkerServices, type WorkResult, workForever, workOnce, workUntilIdle } from "./worker"

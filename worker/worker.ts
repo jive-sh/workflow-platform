@@ -4,8 +4,8 @@ import { FileStore } from "../src/definition/file-store"
 import { ProgramBuild } from "../src/definition/program-build"
 import { Tasks } from "../src/definition/tasks"
 import type { WorkflowDefinition } from "../src/definition/workflow"
-import { nothingUsed, noSpend, type StepMeasurements, type TaskFile } from "../src/graph"
-import { type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, WorkflowPlatformClient } from "./platform-client"
+import { budgetOfStepKind, nothingUsed, noSpend, type StepMeasurements, type TaskFile } from "../src/graph"
+import { type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { StepMeter } from "./step-meter"
 import { RunTasks } from "./worker-tasks"
 
@@ -52,6 +52,27 @@ const checkServices = function* (input: { readonly workflows: ReadonlyArray<Work
 }
 
 /**
+ * Of `steps`, those whose workflow's budget for the step's kind is above 0, so `take` is asked only where it can give
+ * a task: each workflow it is asked about costs it a component call. A workflow with no budgets on record (not
+ * registered) keeps its steps, so `take` says why; with no budgets read at all, every step is kept. Pure.
+ */
+export const admittedSteps = (input: {
+  readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>
+  readonly workflows: ReadonlyArray<WorkflowDefinition<any, any, any>>
+  readonly budgets: Option.Option<WorkflowBudgets>
+}): ReadonlyArray<{ readonly workflow: string; readonly step: string }> => {
+  if (Option.isNone(input.budgets)) return input.steps
+  const limits = new Map(input.budgets.value.map((row) => [row.workflow, row.budgets]))
+  return input.steps.filter(({ workflow, step }) => {
+    const budgets = limits.get(workflow)
+    if (budgets === undefined || budgets === null) return true
+    const kind = input.workflows.find((w) => w.name === workflow)?.graph.steps.find((s) => s.id === step)?.kind
+    const budget = kind === undefined ? "none" : budgetOfStepKind(kind)
+    return budget !== "none" && budgets[budget] > 0
+  })
+}
+
+/**
  * Takes one task from Convex, runs its step with only the services the step declares, and reports the end state with
  * the task's changed fields and files and the step's writes to other tasks. A step that fails or dies is reported as
  * failed, and Convex puts its task back at the front of its queue.
@@ -70,7 +91,12 @@ const runOnce = function* <Services>(input: {
 }): Effect.fn.Return<WorkResult, unknown, WorkerServices<Services>> {
   const options = input.options
   const client = yield* WorkflowPlatformClient
-  const steps = options.workflows.flatMap((workflow) => Object.keys(workflow.runnableSteps).map((step) => ({ workflow: workflow.name, step })))
+  const all = options.workflows.flatMap((workflow) => Object.keys(workflow.runnableSteps).map((step) => ({ workflow: workflow.name, step })))
+  // A budgets read that fails costs only the saving: every step is asked for, as before it existed.
+  const read = yield* Effect.result(Effect.gen(() => client.budgets()))
+  if (Result.isFailure(read)) yield* Effect.logWarning(`worker ${options.worker} could not read the budgets, so it asks for every step: ${read.failure.message}`)
+  const steps = admittedSteps({ steps: all, workflows: options.workflows, budgets: Result.isSuccess(read) ? read.success : Option.none() })
+  if (steps.length === 0) return { _tag: "Idle" }
   // Workers racing for one queue head can exhaust Convex's own retries; the loser asks again after a jittered wait,
   // for about 5 seconds in all, since a loaded machine can take a second over each take.
   const taken = yield* pipe(

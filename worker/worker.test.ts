@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test"
-import { Effect, pipe, Schema } from "effect"
+import { Effect, Option, pipe, Schema } from "effect"
 import { AgentRunFailed, AgentRunner } from "../src/definition/agent-runner"
 import { FileStore, FileStoreError } from "../src/definition/file-store"
 import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
 import { problemsOf, type StepMeasurements, type TaskFile } from "../src/graph"
-import { type IWorkflowPlatformClient, PlatformCallFailed, type TakenStep, WorkflowPlatformClient } from "./platform-client"
-import { workOnce } from "./worker"
+import { type IWorkflowPlatformClient, PlatformCallFailed, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
+import { admittedSteps, workOnce } from "./worker"
 
 const counted = Workflow.make({
   name: "counted",
@@ -36,8 +36,17 @@ const timedOut = (call: string) => new PlatformCallFailed({ call, cause: "Functi
 class FakePlatform implements IWorkflowPlatformClient {
   readonly calls: Array<string> = []
   readonly failures: Array<string> = []
-  constructor(private readonly answers: { readonly complete: boolean; readonly fail: boolean }) {}
-  *take() {
+  readonly takes: Array<ReadonlyArray<{ readonly workflow: string; readonly step: string }>> = []
+  constructor(
+    private readonly answers: { readonly complete: boolean; readonly fail: boolean },
+    private readonly budgetsRead: Option.Option<WorkflowBudgets> | "fails" = Option.none(),
+  ) {}
+  *budgets() {
+    if (this.budgetsRead === "fails") return yield* Effect.fail(timedOut("budgets"))
+    return this.budgetsRead
+  }
+  *take(input: { readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> }) {
+    this.takes.push(input.steps)
     return taken
   }
   *complete() {
@@ -87,6 +96,35 @@ describe("a worker reporting to a platform that times out", () => {
     const result = await workWith(platform)
     expect(result).toEqual({ _tag: "Ran", taken, outcome: "unreported" })
     expect(platform.calls.filter((call) => call === "fail")).toHaveLength(5)
+  })
+})
+
+describe("asking take only where a budget can admit", () => {
+  const budgetsOf = (cpu: number) => Option.some([{ workflow: "counted", budgets: { agents: 0, cpu } }])
+
+  test("a workflow held at 0 is not asked about: the worker is idle without a take", async () => {
+    const platform = new FakePlatform({ complete: true, fail: true }, budgetsOf(0))
+    expect(await workWith(platform)).toEqual({ _tag: "Idle" })
+    expect(platform.takes).toEqual([])
+  })
+
+  test("a workflow whose budget admits its step is asked about", async () => {
+    const platform = new FakePlatform({ complete: true, fail: true }, budgetsOf(1))
+    expect((await workWith(platform))._tag).toBe("Ran")
+    expect(platform.takes).toEqual([[{ workflow: "counted", step: "count" }]])
+  })
+
+  test("with no budgets function, or a failed read, every step is asked about", async () => {
+    for (const read of [Option.none<WorkflowBudgets>(), "fails" as const]) {
+      const platform = new FakePlatform({ complete: true, fail: true }, read)
+      expect((await workWith(platform))._tag).toBe("Ran")
+      expect(platform.takes).toEqual([[{ workflow: "counted", step: "count" }]])
+    }
+  })
+
+  test("an agent step is kept by the agents' budget, and an unregistered workflow keeps its steps", () => {
+    const steps = [{ workflow: "counted", step: "count" }, { workflow: "other", step: "think" }]
+    expect(admittedSteps({ steps, workflows: [counted], budgets: Option.some([{ workflow: "counted", budgets: { agents: 1, cpu: 0 } }, { workflow: "other", budgets: null }]) })).toEqual([{ workflow: "other", step: "think" }])
   })
 })
 
