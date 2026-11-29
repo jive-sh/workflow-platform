@@ -414,7 +414,20 @@ export const timerFired = function* (input: { readonly workflow: string; readonl
   const workflow = maybeWorkflow.value
   const event = workflow.graph.events.find((candidate) => candidate.id === input.event)
   if (event === undefined || event.kind !== "timer") return
+  // The next tick and this turn in two mutations: a turn over its time limit was rolled back with the next tick in it,
+  // and the timer never fired again (2026-11-29, every 15-minute timer of the live system after a backend restart).
   yield* store.rescheduleTimer({ workflow, event: event.id, everyMs: event.everyMs })
+  yield* store.scheduleTimerTurn({ workflow, event: event.id })
+}
+
+/** A timer's turn (`timerFired`): a new task with the event's fields, unless its registration was replaced since. */
+export const timerTurn = function* (input: { readonly workflow: string; readonly event: string; readonly generation?: number | undefined }): Run<void> {
+  const store = yield* WorkflowStore
+  const maybeWorkflow = yield* store.getWorkflow(input.workflow)
+  if (Option.isNone(maybeWorkflow) || maybeWorkflow.value.timerGeneration !== input.generation) return
+  const workflow = maybeWorkflow.value
+  const event = workflow.graph.events.find((candidate) => candidate.id === input.event)
+  if (event === undefined || event.kind !== "timer") return
   const task = yield* store.insertTask({ workflow: workflow.name, fields: event.fields, files: [], parent: Option.none(), listedAs: Option.none() })
   yield* startFlow({ workflow, task, event: event.id })
   yield* advance(workflow.name)

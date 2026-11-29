@@ -43,6 +43,8 @@ export interface IWorkflowStore {
   startTimers(input: { readonly workflow: WorkflowRow }): Effect.fn.Return<void>
   /** Schedules a timer's next tick in its workflow's current generation, writing nothing, so a tick never contends with a call on its workflow. */
   rescheduleTimer(input: { readonly workflow: WorkflowRow; readonly event: string; readonly everyMs: number }): Effect.fn.Return<void>
+  /** Schedules a timer's turn at once, as a mutation apart from its tick (`Engine.timerTurn`), in the workflow's current generation. */
+  scheduleTimerTurn(input: { readonly workflow: WorkflowRow; readonly event: string }): Effect.fn.Return<void>
 
   getTask(id: Id<"tasks">): Effect.fn.Return<Option.Option<TaskRow>>
   insertTask(input: {
@@ -189,6 +191,12 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   *rescheduleTimer(input: { readonly workflow: WorkflowRow; readonly event: string; readonly everyMs: number }) {
     yield* Effect.promise(() =>
       this.ctx.scheduler.runAfter(input.everyMs, internal.events.timerTick, { workflow: input.workflow.name, event: input.event, generation: input.workflow.timerGeneration }),
+    )
+  }
+
+  *scheduleTimerTurn(input: { readonly workflow: WorkflowRow; readonly event: string }) {
+    yield* Effect.promise(() =>
+      this.ctx.scheduler.runAfter(0, internal.events.timerTurn, { workflow: input.workflow.name, event: input.event, generation: input.workflow.timerGeneration }),
     )
   }
 
