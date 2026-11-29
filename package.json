@@ -8,12 +8,12 @@
   "scripts": {
     "jive:cicd:get-config": "jive-library cicd get-config",
     "jive:cicd:build": "jive-library cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && tsc --noEmit -p tsconfig.dashboard.json && bun test src worker dashboard",
+    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && tsc --noEmit -p tsconfig.dashboard.json && bun test src worker dashboard component",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
     "jive:cicd:deploy": "jive-library cicd deploy",
     "typecheck": "tsc --noEmit -p tsconfig.check.json && tsc --noEmit -p tsconfig.dashboard.json",
-    "test": "bun test src worker dashboard"
+    "test": "bun test src worker dashboard component"
   },
   "jive": {
     "cicd": {

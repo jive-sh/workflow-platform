@@ -739,9 +739,17 @@ const syncList = function* (input: { readonly workflow: WorkflowRow; readonly ev
 }
 
 /**
- * Records the failure and puts the task back at the front of the queue it was taken from, to be taken again: at once,
- * or after the step's `retries.delayMs`. At the step's `retries.limit` of failed runs in a row it leaves through
- * `retries.giveUp` instead.
+ * How long a task waits after its step failed, when the step names no `retries`: a minute after its first failure in a
+ * row, doubling with each one after, up to half an hour. A failure puts the task back at the front of its queue, so
+ * without a wait a step failing every time is taken again at once, as often as a worker can take it: Verification
+ * sources' inputs gate failed 125 times in 17 minutes on 2026-11-29. Pure.
+ */
+export const failureDelayMs = (failuresInARow: number): number => Math.min(60_000 * 2 ** Math.max(0, failuresInARow - 1), 30 * 60_000)
+
+/**
+ * Records the failure and puts the task back at the front of the queue it was taken from, to be taken again: after
+ * the step's `retries.delayMs`, or, with no `retries`, after `failureDelayMs`. At the step's `retries.limit` of failed
+ * runs in a row it leaves through `retries.giveUp` instead.
  */
 export const fail = function* (input: { readonly run: Id<"stepRuns">; readonly error: string; readonly measurements: Option.Option<StepMeasurements> }): Run<void> {
   const store = yield* WorkflowStore
@@ -750,14 +758,14 @@ export const fail = function* (input: { readonly run: Id<"stepRuns">; readonly e
   const workflow = yield* workflowNamed(run.workflow)
   const step = yield* stepNamed({ workflow, step: run.step })
   const retries = step.retries
-  if (retries === undefined) {
-    yield* store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt })
-    return yield* advance(run.workflow)
-  }
   // The failed runs in a row of this flow in this step, this one included.
   const runs = (yield* store.stepRunsOfTask(run.task)).filter((candidate) => candidate.flow === run.flow && candidate.step === run.step)
   const inARow = [...runs].sort((a, b) => b.startedAt - a.startedAt || b._creationTime - a._creationTime).findIndex((candidate) => candidate.status !== "failed")
   const failures = inARow === -1 ? runs.length : inARow
+  if (retries === undefined) {
+    yield* store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt, notBefore: store.now + failureDelayMs(failures) })
+    return yield* advance(run.workflow)
+  }
   if (failures >= retries.limit) {
     yield* store.insertTaskNote({ task: run.task, note: `${step.id} gave up after ${failures} failed runs in a row; the last: ${input.error.slice(0, 500)}` })
     yield* leaveStep({ workflow, flow: yield* flowWithId(run.flow), step, endState: retries.giveUp, measurements: Option.none(), note: Option.none() })
