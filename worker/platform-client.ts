@@ -1,5 +1,5 @@
 import type { ConvexHttpClient } from "convex/browser"
-import type { FunctionReference } from "convex/server"
+import { type FunctionReference, getFunctionName } from "convex/server"
 import { Context, Data, Effect, Option, Schema } from "effect"
 import type { FoundTask, TasksAt } from "../src/definition/tasks"
 import type { StepMeasurements, TaskFile } from "../src/graph"
@@ -86,6 +86,12 @@ export interface IWorkflowPlatformClient {
   complete(input: CompleteInput): Effect.fn.Return<void, PlatformCallFailed>
   fail(input: { readonly workflow: string; readonly run: string; readonly error: string; readonly measurements: StepMeasurements }): Effect.fn.Return<void, PlatformCallFailed>
   heartbeat(input: { readonly workflow: string; readonly run: string; readonly leaseMs: number }): Effect.fn.Return<void, PlatformCallFailed>
+  /**
+   * Where a thread of its own can send this client's heartbeats (`heartbeat-thread.ts`): the deployment's URL and the
+   * heartbeat function's name. A step can hold the worker's thread for minutes, and a heartbeat behind it lost a working
+   * run's lease (2026-11-29). None for a client with no deployment behind it (a test's fake): its heartbeats run inline.
+   */
+  heartbeatTarget?(): Option.Option<{ readonly url: string; readonly heartbeat: string }>
   /** Tasks of `in` that the run `run` of `workflow` asks for; Convex refuses a workflow its step may not read. */
   findTasks(input: {
     readonly workflow: string
@@ -149,6 +155,10 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
 
   *fail(input: { readonly workflow: string; readonly run: string; readonly error: string; readonly measurements: StepMeasurements }) {
     yield* this.call("fail", input)
+  }
+
+  heartbeatTarget() {
+    return Option.some({ url: this.client.url, heartbeat: getFunctionName(this.functions.heartbeat) })
   }
 
   *heartbeat(input: { readonly workflow: string; readonly run: string; readonly leaseMs: number }) {

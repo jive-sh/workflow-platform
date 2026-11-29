@@ -37,6 +37,9 @@ class FakePlatform implements IWorkflowPlatformClient {
   readonly calls: Array<string> = []
   readonly failures: Array<string> = []
   readonly takes: Array<ReadonlyArray<{ readonly workflow: string; readonly step: string }>> = []
+  /** How many heartbeats time out first, as a loaded backend's did (2026-11-29). */
+  heartbeatsFailing = 0
+  heartbeats = 0
   constructor(
     private readonly answers: { readonly complete: boolean; readonly fail: boolean },
     private readonly budgetsRead: Option.Option<WorkflowBudgets> | "fails" = Option.none(),
@@ -58,7 +61,10 @@ class FakePlatform implements IWorkflowPlatformClient {
     this.failures.push(input.error)
     if (!this.answers.fail) return yield* Effect.fail(timedOut("fail"))
   }
-  *heartbeat() {}
+  *heartbeat() {
+    this.heartbeats += 1
+    if (this.heartbeats <= this.heartbeatsFailing) return yield* Effect.fail(timedOut("heartbeat"))
+  }
   *findTasks() {
     return []
   }
@@ -234,5 +240,102 @@ describe("timer turns", () => {
   test("a timer workflow whose task schema has a field with no default is refused, saying so", () => {
     const withoutDefaults = ticking(TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }))
     expect(problemsOf(withoutDefaults.graph).join("\n")).toContain("timer event tick cannot start a turn: its task schema cannot make a task from {}, so some field has no default")
+  })
+})
+
+describe("a heartbeat the platform fails once", () => {
+  const slow = Workflow.make({
+    name: "counted",
+    task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
+    endStates: ["done"],
+    budgets: { agents: 0, cpu: 1 },
+    events: { arrive: { kind: "task" } },
+    steps: (step) => ({
+      count: step.code({
+        endStates: ["done"],
+        run: function* () {
+          yield* Effect.sleep("1200 millis")
+          return { endState: "done" as const }
+        },
+      }),
+    }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "count" } },
+      { from: { step: "count", endState: "done" }, to: { end: "done" } },
+    ],
+  })
+
+
+  test("is tried again, and the run goes on to complete", async () => {
+    const platform = new FakePlatform({ complete: true, fail: true })
+    platform.heartbeatsFailing = 2
+    const result = await Effect.runPromise(
+      pipe(
+        Effect.gen(() => workOnce({ worker: "w", workflows: [slow], leaseMs: 300 })),
+        Effect.provideService(WorkflowPlatformClient, platform),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+      ),
+    )
+    expect(result).toEqual({ _tag: "Ran", taken, outcome: "completed" })
+    expect(platform.calls).toEqual(["complete"])
+    expect(platform.heartbeats).toBeGreaterThan(2)
+  })
+})
+
+describe("heartbeats in their own thread", () => {
+  const holding = Workflow.make({
+    name: "counted",
+    task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
+    endStates: ["done"],
+    budgets: { agents: 0, cpu: 1 },
+    events: { arrive: { kind: "task" } },
+    steps: (step) => ({
+      count: step.code({
+        endStates: ["done"],
+        // Holds the worker's thread for four leases, as decomp's synchronous database scans held it (2026-11-29).
+        run: function* () {
+          const until = Date.now() + 1_200
+          while (Date.now() < until) {}
+          return { endState: "done" as const }
+        },
+      }),
+    }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "count" } },
+      { from: { step: "count", endState: "done" }, to: { end: "done" } },
+    ],
+  })
+
+  /** A fake platform whose heartbeats go to a deployment, so the worker sends them from the heartbeat thread. */
+  class Deployed extends FakePlatform {
+    constructor(private readonly url: string) {
+      super({ complete: true, fail: true })
+    }
+    heartbeatTarget() {
+      return Option.some({ url: this.url, heartbeat: "workforce:heartbeat" })
+    }
+  }
+
+  test("a step holding the worker's thread past its lease keeps the lease: heartbeats arrive meanwhile", async () => {
+    const deployment = new Worker(new URL("./fake-deployment-thread.ts", import.meta.url).href)
+    const message = <A>() => new Promise<A>((resolve) => (deployment.onmessage = (event) => resolve(event.data as A)))
+    const { url } = await message<{ readonly url: string }>()
+    const result = await Effect.runPromise(
+      pipe(
+        Effect.gen(() => workOnce({ worker: "w", workflows: [holding], leaseMs: 300 })),
+        Effect.provideService(WorkflowPlatformClient, new Deployed(url)),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+      ),
+    )
+    const times = message<{ readonly arrived: ReadonlyArray<{ readonly path: string; readonly at: number }> }>()
+    deployment.postMessage("times")
+    const beats = (await times).arrived.filter((a) => a.path === "workforce:heartbeat").map((a) => a.at)
+    deployment.terminate()
+    expect(result).toEqual({ _tag: "Ran", taken, outcome: "completed" })
+    // While the step held the thread for 1.2 s, a heartbeat came every third of the 300 ms lease: never a gap the lease
+    // didn't cover.
+    expect(beats.length).toBeGreaterThanOrEqual(8)
+    const gaps = beats.slice(1).map((at, i) => at - beats[i]!)
+    expect(Math.max(...gaps)).toBeLessThan(300)
   })
 })

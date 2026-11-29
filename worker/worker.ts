@@ -6,6 +6,7 @@ import { Tasks } from "../src/definition/tasks"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { budgetOfStepKind, nothingUsed, noSpend, type StepMeasurements, type TaskFile } from "../src/graph"
 import { type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
+import { type RunHeartbeats, startThreadedHeartbeats } from "./heartbeats"
 import { StepMeter } from "./step-meter"
 import { RunTasks } from "./worker-tasks"
 
@@ -130,11 +131,19 @@ const runOnce = function* <Services>(input: {
 
   // The lease taken with the task covers the first interval, so the first heartbeat waits a third of it.
   const heartbeatEvery = Duration.millis(Math.max(1, Math.floor(options.leaseMs / 3)))
-  const heartbeats = pipe(
-    Effect.sleep(heartbeatEvery),
-    Effect.andThen(Effect.gen(() => client.heartbeat({ workflow: taken.workflow, run: taken.run, leaseMs: options.leaseMs }))),
-    Effect.repeat(Schedule.spaced(heartbeatEvery)),
+  // A heartbeat the backend fails once (a mutation over its time limit on a loaded machine) is tried again before the
+  // run is given up: giving it up ends the step, and the task is taken again, so one slow answer cost a whole run
+  // (2026-11-29, Convert for browser). Its tries stay well inside the interval the lease still covers.
+  const heartbeat = pipe(
+    Effect.gen(() => client.heartbeat({ workflow: taken.workflow, run: taken.run, leaseMs: options.leaseMs })),
+    Effect.retry({ schedule: Schedule.jittered(Schedule.exponential(Duration.millis(250))), times: 5 }),
   )
+  // In the heartbeat thread when the client has a deployment behind it, so a step holding this thread can't delay them.
+  const heartbeats: RunHeartbeats = yield* Option.match(Option.flatten(Option.fromUndefinedOr(client.heartbeatTarget?.())), {
+    onNone: () =>
+      Effect.succeed({ lost: Effect.andThen(pipe(Effect.sleep(heartbeatEvery), Effect.andThen(heartbeat), Effect.repeat(Schedule.spaced(heartbeatEvery))), Effect.never), stop: Effect.void }),
+    onSome: (target) => startThreadedHeartbeats({ ...target, workflow: taken.workflow, run: taken.run, leaseMs: options.leaseMs }),
+  })
   const exit = yield* pipe(
     Effect.gen(function* () {
       const fields = yield* Schema.decodeUnknownEffect(workflow.task.fields)(taken.task.fields)
@@ -180,7 +189,8 @@ const runOnce = function* <Services>(input: {
       })
       return { endState: outcome.endState, encodedFields, files, measurements, note: outcome.note, listed, others }
     }),
-    Effect.raceFirst(Effect.andThen(heartbeats, Effect.never)),
+    Effect.raceFirst(heartbeats.lost),
+    Effect.ensuring(heartbeats.stop),
     Effect.exit,
   )
   if (Exit.isFailure(exit)) {
