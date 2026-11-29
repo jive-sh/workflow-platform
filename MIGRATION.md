@@ -251,7 +251,9 @@ On the new platform these are replaced, not ported:
 A draft (2026-11-29), not yet run. **Held before step 0 (2026-11-29 16:05 UTC):** the Records commit prerequisite fails.
 The live checkout's `main` is 127 commits ahead of `origin/main`, and Records commit has pushed nothing since
 2026-11-27 23:02 (4d458d88). Each push is refused because `main` holds b51b16da, a code commit that isn't pushed. The
-dry run passes, with its shared-limit check. Until the last step both systems write the same `decomp.db`: the organization's
+dry run passes, with its shared-limit check. At 16:55 UTC `main` was pushed. Records commit still can't finish: the
+byte gate's compile canary has failed since 2026-11-28, because the live wine prefix's wineserver has hung since 00:10
+that day. So the supervisor restarts decomp-service every 5.5 minutes, which is shorter than a commit takes. Until the last step both systems write the same `decomp.db`: the organization's
 `src/live/` implementations run decomp-service's own modules against it. So each workflow has exactly one owner at a
 time. It is stopped in decomp-service before it starts on the new system, and started again there if it is rolled back.
 Each step is one or a few workflows, checked before the next starts.
@@ -303,11 +305,24 @@ deploy is unblocked (`open-empires-organization/live/`).
    - Ports 3250 and 3251 free.
    - Every workflow installed in the ported workforce.
    - Each workflow's target budgets, decomp-service's `workflow_budgets` as they are now, and the 0 it is registered at.
-2. `bun live/start.ts`. It starts the self-hosted backend on 3250, registers every workflow with budgets
-   `{ agents: 0, cpu: 0 }`, then starts the worker. Every workflow the workforce installs is set to 0, since a first
-   registration takes the package's own budgets, which are above decomp-service's (Decompile's 8 code steps against
-   its 4). If any is left above 0, it refuses to start the worker. A later registration keeps the budgets as they are. Each PID is recorded in `.home/live/pids.json`, and the logs are
-   in `.home/live/`.
+2. `bun live/start.ts`. It installs and enables three systemd user units (`live/supervisor.ts`), the machine's own
+   service manager, as decomp-service's supervisor is. They are `org.open-empires.live-backend.service`,
+   `org.open-empires.live-worker.service` and the stall check's timer, all under `~/.config/systemd/user/`. The units
+   restart a process that ends and start at boot, since linger is on. decomp-service's own supervisor isn't used,
+   because adding to it would change its code. `start.ts` starts the backend on 3250 and registers every workflow. A
+   workflow registered for the first time is set to `{ agents: 0, cpu: 0 }`, and the worker is stopped while that
+   happens: a first registration takes the package's own budgets, which are above decomp-service's (Decompile's 8 code
+   steps against its 4). A workflow registered before keeps the budgets the runbook set. It refuses to start the worker
+   if a first registration isn't at 0, or if any budget is above its target from decomp-service's limits before the
+   cutover (`live/starting-limits.ts`). Then it starts the worker and the stall check. The units' main PIDs are
+   recorded in `.home/live/pids.json`, and the logs are in `.home/live/`.
+   - **The stall check** (`live/stall.ts`, every 10 minutes) restarts the worker when all three of these hold:
+     - it has run for at least 3 hours;
+     - a workflow above 0 has tasks waiting;
+     - no step of any workflow above 0 has finished in those 3 hours.
+
+     The window is above the slowest normal step in decomp-service's records, Decompile's Write C at 126 minutes.
+     Each check is a line of `.home/live/stall-checks.jsonl`, with its reason.
 3. Check:
    - The backend answers on `http://127.0.0.1:3250`.
    - The worker's log says it takes the workflows.
@@ -316,10 +331,25 @@ deploy is unblocked (`open-empires-organization/live/`).
    - Each timer workflow gains one waiting task per tick, whatever its budget: Recheck replacements one every 5
      minutes, Verification sources one every 15. Keep the time from step 0 to the step that moves each one short. Its
      inputs gate ends the extra turns "unchanged" once it runs.
-4. Each step below then sets one workflow's budgets on the new system to the target the dry run printed, after its run
-   limit in decomp-service is 0.
-5. To roll back step 0, run `bun live/stop.ts`. It stops the worker, then the backend, by their recorded PIDs. The
-   tasks stay in the backend's state.
+4. Each step below then follows these four parts in order:
+   1. **Probe:** `bun live/dry-run.ts <workflow ...>`, naming the step's workflows. It makes each one's read-only calls
+      once against the live database (`live/probes.ts`). It fails on any refusal or error, and then the step doesn't
+      move.
+   2. **Stop it in decomp-service:** set the workflow's run limit there to 0 (`POST /api/workflows/<name>/runs`).
+   3. **Raise it on the new system:** set its budgets to the target the dry run printed, never above.
+   4. **Start the step's check:** `bun live/cutover-check.ts start <step> <window minutes> <workflow ...>`, naming the
+      workflows the step raised above 0. It runs as a systemd unit of its own (`org.open-empires.live-cutover-step-<n>`),
+      with no one watching. It reads each workflow's step records every minute, and only successful steps count for
+      it:
+      - 10 failed steps in a row roll the workflow back at once;
+      - at the window's end, the workflow passes with at least one successful step and no more failures than
+        successes, and is rolled back otherwise.
+
+      A rollback sets the workflow to 0 on the new system, along with any other workflow taking over the same
+      decomp-service workflow, and only then gives decomp-service back its run limit from before the cutover
+      (`live/starting-limits.ts`). Each verdict is a line of `.home/live/cutover.jsonl`, with its reason.
+5. To roll back step 0, run `bun live/stop.ts`. It stops and disables the stall check, then the worker, then the
+   backend, through their units, so none comes back at boot. The tasks stay in the backend's state.
 
 | Step | Moves to the new system | Stops in decomp-service | Check it runs on the new system | Roll back |
 |---|---|---|---|---|
@@ -333,6 +363,20 @@ deploy is unblocked (`open-empires-organization/live/`).
 | 8 | Match a function (0 agents, 1 code step) and its children: Decompile (1 agent, 3 code steps: the two share decomp-service's Decompile, 1 agent and 4 runs), Learn from blocked (waits: Match a function's agent step at 0 agents), Repair names (0 agents, 1 run), Fit the source (0 runs), Browser replacements (1 agent, 1 run), Recheck replacements (0 runs), Build for the browser (2 runs), Behave like the original (0 runs, Judge differences'), Conversion check's scan (1 run) | Decompile, Fix conflicts, Browser replacements, Recheck replacements, Fix compile failures, Judge differences, Conversion check, Repair names, Retry near-misses (no workflow left to stop) | One function, then a few, go from picked to matched, writing `proven` through the byte gate as decomp-service's Decompile did. They then wait at Fit the source, which is at 0 runs as Fix conflicts is in decomp-service, so none reaches built and behaves until Alex raises it. A submitted fix resumes on its deploy's result. Agent spend per function is at most decomp-service's. | Set Match a function's run limit to 0; its tasks wait. Restore the stopped workflows' limits in decomp-service. A task half way through is picked again by decomp-service, which reads the same records. |
 | 9 | Upkeep survivors: Records export and Records commit, Usage pacing, Machine use and Disk use. **Not ported yet:** no package exists for any of them, so this step waits for them, and they go on in decomp-service | None until each is ported | Records commit's signed commit and push of `records/` as before. Usage pacing reads the account's usage. | The same |
 | 10 | Nothing new | decomp-service's scheduler and job runner, only once every workflow it runs (run limit above 0) runs on the new system instead. On 2026-11-29 these run there with no counterpart: the upkeep survivors of step 9, Find C library, Map globals, Name imports, C library sources, Project review, Declared work, Retention, Migration snapshot, Funnel history, Agent transcripts and Token split. Those the upkeep table says go away stop here only once what replaces them is built | decomp-service starts no run for a day. The new system's dashboard shows every workflow. | Restore the run limits noted at each step |
+
+**Each step's real result**, kept as the cutover runs (UTC, 2026-11-29):
+
+| Step | Result |
+|---|---|
+| Prerequisites | **Held at 16:05:** Records commit couldn't push, since `main` held b51b16da, a code commit that wasn't pushed. `main` was pushed at 16:55. **Cleared at 17:09:** Records commit pushed 9b908a90, after the hung wineserver was ended. |
+| Condition 1 | **Passed at 17:25:** the live workforce pushed with all 30 components in 18.9 s, and every workflow was registered at 0. |
+| 0 | **Passed at 17:41:** the backend answered, the worker took the workflows, no task left its line, and decomp-service was unchanged. **Moved under systemd at 18:08** (`live/supervisor.ts`). |
+| 1 | **Rolled back at 18:00:** Verification sources' inputs gate failed 125 turns in 17 minutes. Its live method was a stage-2 refusal ("not implemented for the stage-2 run"), and so were Byte coverage's, Closability's and Hand-written evidence's. Both raised workflows went back to 0 on the new system, and decomp-service got its runs back (Byte coverage 1, Verification sources 1). **Re-run at 18:53 and passed at 19:33**, after the methods were implemented (`open-empires-organization` bd23b4f) and every probe answered: 17 successful steps (Byte coverage 5, Verification sources 12) and no failures. `byte_coverage_reports` gained rows 315 and 316, with the same figures as decomp-service's last. |
+| 2 | **Moved at 19:52, passed at 20:17:** Design review and Request checks moved stopped. Compiler host ran at 0 agents and 1 code step: 44 successful steps and no failures, each turn ending "matched". |
+| 3 | **Moved stopped at 20:21:** Install inputs, Publish inputs and Fresh clone check, all at 0 in decomp-service. Each probe answered. |
+| 4 | **Windows calls moved stopped at 20:24. Discovery is held in decomp-service:** decomp-service runs it on a 10-minute timer, but `jive-agentic-discovery` has only a task event, so on the new system it would never run. It moves once its port has the timer and inputs gate. |
+| 5 | **Moved at 20:25:** Convert for browser runs at 0 agents and 1 code step, with its check's 40-minute window ending at 21:05. Its 11 queued turns all passed the gate as "changed": the gates of queued turns run before the first turn records its fingerprint. So 11 full conversions run once. **Passed at 21:14** with 19 successful steps and 2 failed. Both failures were the local backend timing out under the machine's load: a heartbeat over the 1 s mutation limit, and a lease that expired. **Re-run after the fix:** platform 1.4.4 and 1.4.5 put heartbeats in a thread of their own, and the lease is 300 s, three times the longest heartbeat gap measured under load (96.5 s). The fresh window runs from 22:34 to 23:14. |
+| 6 | **Moved at 21:16, rolled back at 21:25** when the Command Thread held step 6 until the backend's timeouts were fixed. Composition proof went back to decomp-service at 21:25. Full byte check went back at 21:31, after the new system's Recompile all ended, so it never had two owners. |
 
 **After the last step,** decomp-service runs no workflow, but its modules still do all the work: every `src/live/` and
 `src/decomp-live/` implementation runs them in its own runtime. Retiring decomp-service means replacing each of those
