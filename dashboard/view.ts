@@ -23,8 +23,14 @@ interface DiagramElement {
 
 const jiveAttribute = (element: DiagramElement, name: string): string | undefined => element.businessObject?.$attrs?.[`jive:${name}`]
 
-/** Room around the fitted diagram, in diagram units. */
+/** Room around the diagram, in diagram units. */
 const VIEW_MARGIN = 40
+
+/** The smallest scale a diagram is drawn at: smaller, its names and badges can't be read without zooming. */
+const MIN_SCALE = 0.85
+
+/** The largest: a small diagram is drawn at a little over its own size, not blown up to fill a wide window. */
+const MAX_SCALE = 1.25
 
 /** The overlay type of the badges, so a new set replaces the old. */
 const BADGE_OVERLAY = "jive-badge"
@@ -118,13 +124,37 @@ export const drawWorkflow = async (input: {
   const canvas = viewer.get("canvas") as {
     addMarker: (id: string, marker: string) => void
     removeMarker: (id: string, marker: string) => void
-    zoom: (level: "fit-viewport") => void
-    viewbox: (box?: { x: number; y: number; width: number; height: number }) => { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+    resized: () => void
+    viewbox: (box?: { x: number; y: number; width: number; height: number }) => {
+      readonly x: number
+      readonly y: number
+      readonly width: number
+      readonly height: number
+      /** The bounds of everything drawn. */
+      readonly inner: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
+    }
   }
-  canvas.zoom("fit-viewport")
-  // Fitting puts the outermost shapes on the box's edge; a margin keeps the start and end circles and their badges whole.
-  const fitted = canvas.viewbox()
-  canvas.viewbox({ x: fitted.x - VIEW_MARGIN, y: fitted.y - VIEW_MARGIN, width: fitted.width + 2 * VIEW_MARGIN, height: fitted.height + 2 * VIEW_MARGIN })
+  // The diagram fills the width of the canvas's parent, at a scale between MIN_SCALE and MAX_SCALE, and the canvas takes
+  // the height that needs, so the page scrolls instead of the diagram shrinking until its names and badges can't be read.
+  // A diagram too wide for its parent at MIN_SCALE is wider than it, for the parent to scroll sideways.
+  const diagram = canvas.viewbox().inner
+  // A margin keeps the outermost start and end circles and their badges whole.
+  const box = { x: diagram.x - VIEW_MARGIN, y: diagram.y - VIEW_MARGIN, width: diagram.width + 2 * VIEW_MARGIN, height: diagram.height + 2 * VIEW_MARGIN }
+  let fittedTo = -1
+  const fitToWidth = () => {
+    const available = (input.canvas.parentElement ?? input.canvas).clientWidth
+    // Sizing the canvas can resize its parent (a scrollbar comes or goes); refit only when the width changed.
+    if (available === fittedTo) return
+    fittedTo = available
+    const scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, available / box.width))
+    input.canvas.style.width = `${Math.floor(box.width * scale)}px`
+    input.canvas.style.height = `${Math.ceil(box.height * scale)}px`
+    canvas.resized()
+    canvas.viewbox(box)
+  }
+  fitToWidth()
+  const parentResized = new ResizeObserver(() => fitToWidth())
+  if (input.canvas.parentElement !== null) parentResized.observe(input.canvas.parentElement)
 
   let selected: DiagramElement | null = null
   const close = () => {
@@ -185,6 +215,7 @@ export const drawWorkflow = async (input: {
       if (selected !== null) void show(selected)
     },
     destroy: () => {
+      parentResized.disconnect()
       input.canvas.removeEventListener("click", onBadge)
       viewer.destroy()
     },

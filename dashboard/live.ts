@@ -54,6 +54,10 @@ export interface WorkforceQueries {
 
 /** Where the view goes on the page. */
 export interface ViewElements {
+  /**
+   * The diagram's element. The view sets its width and height: the diagram fills its parent's width, at no less than
+   * a scale its names and badges can be read at, so give the parent the width to fill and let it scroll sideways.
+   */
   readonly canvas: HTMLElement
   readonly panel: HTMLElement
   /** The metric dropdown; filled by the view. */

@@ -4,7 +4,9 @@ A browser view of one workflow, read live from the workforce's queries:
 
 - **The diagram:** the workflow's BPMN, laid out top to bottom when the view opens and drawn like a UML activity
   diagram. Steps are rounded boxes, and an agent step has a robot. A decision is a plain diamond with its question
-  beside it and the end-state names on its lines; a merge is a plain diamond.
+  beside it and the end-state names on its lines; a merge is a plain diamond. It fills the width of the canvas's
+  parent, never smaller than a scale its names and badges can be read at (0.85), nor larger than 1.25; the canvas
+  takes the height that needs, and a diagram too wide at 0.85 is wider than its parent, for the parent to scroll.
 - **A metric on every box and queue,** picked in a dropdown:
   - **Tasks** (the default): the tasks in each step, queued in front of it, and ended at each end state.
   - **Time:** each step's median time per task, and how long each queue's tasks have waited (median and longest).
@@ -39,7 +41,7 @@ const view = await mountWorkflowView({
   queries: api.workforce, // the workforce functions the app exports
   workflow: "matchAFunction",
   bpmn: matchAFunctionBpmn, // the workflow package's .bpmn
-  elements: { canvas, panel, picker, pie }, // a sized element for the diagram, a panel, a <select>, a pie box
+  elements: { canvas, panel, picker, pie }, // the diagram's element (the view sizes it), a panel, a <select>, a pie box
   dark: true,
   taskName: (fields) => (typeof fields["address"] === "string" ? fields["address"] : undefined),
   fileHref: (file) => `/files/${file.ref}`, // where the page can open a stored file, such as a transcript
