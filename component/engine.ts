@@ -206,9 +206,23 @@ export const subWorkflowTaskEnded = function* (input: {
   readonly entryIndex: number
   readonly endState: string
   readonly fields: unknown
+  /** The sub-workflow task that ended, and its workflow. */
+  readonly task: string
+  readonly workflow: string
 }): Run<void> {
   const store = yield* WorkflowStore
-  const parentFlow = yield* flowWithId(input.flow)
+  const maybeParentFlow = yield* store.getFlow(input.flow)
+  // A child re-opened after its parent's step took its end, such as one requeued after it matched, is no longer that
+  // step's: its parent has moved on (a send-back requeues the parent instead), so its end is kept on the parent as a note.
+  const entry = Option.isNone(maybeParentFlow) ? undefined : (yield* store.subWorkflowTasksOf(maybeParentFlow.value._id)).find((row) => row.entryIndex === input.entryIndex)
+  if (Option.isNone(maybeParentFlow) || entry === undefined || entry.task !== input.task) {
+    const parentTask = Option.isNone(maybeParentFlow) ? Option.none() : yield* store.getTask(maybeParentFlow.value.task)
+    if (Option.isSome(parentTask)) {
+      yield* store.insertTaskNote({ task: parentTask.value._id, note: `${input.workflow} task ${input.task} ended again, "${input.endState}", after this task had moved on` })
+    }
+    return
+  }
+  const parentFlow = maybeParentFlow.value
   const parentWorkflow = yield* workflowNamed(parentFlow.workflow)
   const maybeStep = stepOfPlace(parentFlow.place)
   if (Option.isNone(maybeStep)) return yield* Effect.die(new Error(`flow ${parentFlow._id} waits on sub-workflow tasks but is at ${parentFlow.place}`))
@@ -231,6 +245,14 @@ export const subWorkflowTaskEnded = function* (input: {
 
   const subWorkflowTasks = yield* store.subWorkflowTasksOf(parentFlow._id)
   if (subWorkflowTasks.some((subWorkflowTask) => subWorkflowTask.endedAs === undefined)) return
+  // The child's fields its parent asked for come back onto the parent as the step ends, starting its change events.
+  const returned = subWorkflow.returns ?? []
+  if (subWorkflow.each === undefined && returned.length > 0 && typeof input.fields === "object" && input.fields !== null) {
+    const childFields = input.fields as Record<string, unknown>
+    const parentTask = yield* taskWithId(parentFlow.task)
+    const fields = { ...parentTask.fields, ...Object.fromEntries(returned.filter((field) => field in childFields).map((field) => [field, childFields[field]])) }
+    yield* changeTask({ workflow: parentWorkflow, task: parentTask, fields, files: parentTask.files })
+  }
   const endState = subWorkflow.each !== undefined ? everySubWorkflowTaskEnded : input.endState
   yield* leaveStep({ workflow: parentWorkflow, flow: parentFlow, step, endState, measurements: Option.none(), note: Option.none() })
   yield* advance(parentWorkflow.name)
@@ -428,18 +450,26 @@ export const requeue = function* (input: {
   if (inStep !== undefined) return yield* Effect.fail(new TaskInProgress({ task: task._id, step: Option.getOrElse(stepOfPlace(inStep.place), () => "") }))
   yield* store.insertTaskNote({ task: task._id, note: input.note })
   if (Option.isSome(input.fields)) yield* changeTask({ workflow, task, fields: input.fields.value, files: task.files })
-  const ended = (yield* store.flowsOfTask(task._id)).filter(
-    (flow) => arrivals.some((arrival) => arrival._id === flow._id) && Option.isSome(endStateOfPlace(flow.place)),
-  )
-  if (ended.length > 0) {
-    const line = yield* lineOutOf({ workflow, start: { event: event.id } })
-    yield* store.markTaskResumed(task._id)
-    for (const flow of ended) {
-      const moved = yield* store.moveFlow({ flow: flow._id, place: placeAtEndOf(line), enteredAt: store.now })
-      yield* afterArriving({ workflow, flow: moved })
-    }
-  }
+  yield* sendBack({ workflow, task: task._id, event: event.id, arrivals })
   yield* advance(workflow.name)
+}
+
+/**
+ * Moves a task's arrival flows that ended at an end state onto `event`'s line, so the task is taken again from there;
+ * one still waiting on a line keeps its place. The caller has checked that no flow of it is in a step.
+ */
+const sendBack = function* (input: { readonly workflow: WorkflowRow; readonly task: Id<"tasks">; readonly event: string; readonly arrivals: ReadonlyArray<FlowRow> }): Run<void> {
+  const store = yield* WorkflowStore
+  const ended = (yield* store.flowsOfTask(input.task)).filter(
+    (flow) => input.arrivals.some((arrival) => arrival._id === flow._id) && Option.isSome(endStateOfPlace(flow.place)),
+  )
+  if (ended.length === 0) return
+  const line = yield* lineOutOf({ workflow: input.workflow, start: { event: input.event } })
+  yield* store.markTaskResumed(input.task)
+  for (const flow of ended) {
+    const moved = yield* store.moveFlow({ flow: flow._id, place: placeAtEndOf(line), enteredAt: store.now })
+    yield* afterArriving({ workflow: input.workflow, flow: moved })
+  }
 }
 
 /**
@@ -622,12 +652,18 @@ export const writeOther = function* (input: {
   readonly note: string
   /** The run that wrote it: its workflow, step and task, kept on the note. */
   readonly by: NoteWriter
+  /** A task or request event of the task's workflow to send it back through once written, as `requeue` does. */
+  readonly requeue: Option.Option<string>
 }): Run<Option.Option<string>> {
   const store = yield* WorkflowStore
   const task = yield* taskWithId(input.task)
   const workflow = yield* workflowNamed(task.workflow)
   const inStep = (yield* store.flowsOfTask(task._id)).find((flow) => Option.isSome(stepOfPlace(flow.place)))
   if (inStep !== undefined) return Option.some(`it was in step ${Option.getOrElse(stepOfPlace(inStep.place), () => "")} when the run ended`)
+  const requeueEvent = Option.getOrUndefined(input.requeue)
+  const event = requeueEvent === undefined ? undefined : workflow.graph.events.find((candidate) => candidate.id === requeueEvent && createsTasks(candidate))
+  if (requeueEvent !== undefined && event === undefined) return Option.some(`${workflow.name} has no task or request event ${requeueEvent} to send it back through`)
+  const arrivals = (yield* store.flowsOfTask(task._id)).filter((flow) => workflow.graph.events.some((candidate) => candidate.id === flow.startedBy && createsTasks(candidate)))
   yield* store.insertTaskNote({ task: task._id, note: input.note, by: input.by })
   if (Option.isSome(input.fields) || Option.isSome(input.files)) {
     yield* changeTask({
@@ -637,6 +673,7 @@ export const writeOther = function* (input: {
       files: Option.getOrElse(input.files, () => task.files),
     })
   }
+  if (event !== undefined) yield* sendBack({ workflow, task: task._id, event: event.id, arrivals })
   yield* advance(workflow.name)
   return Option.none()
 }

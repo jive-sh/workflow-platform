@@ -5,6 +5,7 @@ import {
   type GraphEvent,
   type GraphStep,
   lineIdOf,
+  resumableEndsOf,
   type Retention,
   type StepAccessGraph,
   type WorkflowGraph,
@@ -57,6 +58,9 @@ type StringFieldOf<Fields> = { [K in keyof Fields]: Fields[K] extends string ? K
 /** The list fields of `Fields` whose entries are tasks of a workflow with `Entry` fields. */
 type ListFieldOf<Fields, Entry> = { [K in keyof Fields]: Fields[K] extends ReadonlyArray<Entry> ? K : never }[keyof Fields] & string
 
+/** The fields a parent and its sub-workflow's tasks both have, with the same type: those a child can return to its parent. */
+type SharedFieldOf<Fields, Child> = { [K in keyof Fields & keyof Child]: Child[K] extends Fields[K] ? K : never }[keyof Fields & keyof Child] & string
+
 /** A step's code: what it may use (`access`), and its `run`, which may require only that. */
 interface RunnableStepInput<Fields, EndState extends string, Services extends ReadonlyArray<ServiceKey>, Grant extends TasksGrant | undefined> {
   readonly endStates: ReadonlyArray<EndState>
@@ -74,9 +78,14 @@ export interface StepBuilder<Fields> {
   agent<const EndState extends string, const Services extends ReadonlyArray<ServiceKey> = [], const Grant extends TasksGrant | undefined = undefined>(
     input: RunnableStepInput<Fields, EndState, Services, Grant>,
   ): RunnableStep<Fields, EndState, Granted<Services, Grant>>
-  /** One task of `workflow` with this task's fields; the step ends with the end state that task reaches. */
+  /**
+   * One task of `workflow` with this task's fields; the step ends with the end state that task reaches. An end the
+   * child's change events resume is no end of this step: the step waits on while the child is parked there.
+   */
   workflow<ChildFields extends FieldsSchema, ChildEnd extends string>(input: {
     readonly workflow: WorkflowDefinition<ChildFields, ChildEnd>
+    /** Fields of the child copied onto this task when the child's end ends this step, such as what blocked it. */
+    readonly returns?: ReadonlyArray<SharedFieldOf<Fields, ChildFields["Type"]>>
   }): SubWorkflowStep<ChildEnd>
   /**
    * An inputs gate: `read` fingerprints what the workflow works from (files, records), and the step ends "changed" when
@@ -167,7 +176,15 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     ...(input.retries !== undefined ? { retries: input.retries } : {}),
     ...(input.retention !== undefined ? { retention: input.retention } : {}),
   }),
-  workflow: (input) => ({ kind: "workflow", endStates: input.workflow.endStates, workflow: { name: input.workflow.name } }),
+  // A child that ends where one of its change events resumes it is parked, not done, so its parent's step waits on.
+  workflow: (input) => {
+    const parked = resumableEndsOf(input.workflow.graph)
+    return {
+      kind: "workflow",
+      endStates: input.workflow.endStates.filter((end) => !parked.has(end)),
+      workflow: { name: input.workflow.name, ...(input.returns !== undefined && input.returns.length > 0 ? { returns: [...input.returns] } : {}) },
+    }
+  },
   each: (input) => ({
     kind: "workflow",
     endStates: [everySubWorkflowTaskEnded],

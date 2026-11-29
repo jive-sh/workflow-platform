@@ -48,6 +48,7 @@ export interface ReportedOtherWrite {
   readonly fields?: Readonly<Record<string, unknown>>
   readonly files?: ReadonlyArray<TaskFile>
   readonly note: string
+  readonly requeue?: { readonly event: string }
 }
 
 export interface CompleteInput {

@@ -328,7 +328,14 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       subWorkflowTaskEnded: FunctionReference<
         "mutation",
         "internal",
-        { endState: string; entryIndex: number; fields: any; flow: string },
+        {
+          endState: string;
+          entryIndex: number;
+          fields: any;
+          flow: string;
+          task: string;
+          workflow: string;
+        },
         null,
         Name
       >;
@@ -352,6 +359,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           fields?: any;
           files?: Array<{ name: string; ref: string }>;
           note: string;
+          requeue?: { event: string };
           task: string;
         },
         null | string,
@@ -546,6 +554,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 collect?: { endState: string; into: string };
                 each?: string;
                 name: string;
+                returns?: Array<string>;
               };
             }>;
           };
@@ -600,6 +609,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 collect?: { endState: string; into: string };
                 each?: string;
                 name: string;
+                returns?: Array<string>;
               };
             }>;
           };

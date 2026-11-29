@@ -156,7 +156,7 @@ export const recordSubWorkflowTask = mutation({
 
 /** The workforce relays that a sub-workflow task of a flow waiting here ended, with that task's fields. */
 export const subWorkflowTaskEnded = mutation({
-  args: { flow: v.id("flows"), entryIndex: v.number(), endState: v.string(), fields: v.any() },
+  args: { flow: v.id("flows"), entryIndex: v.number(), endState: v.string(), fields: v.any(), task: v.string(), workflow: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.subWorkflowTaskEnded(args))
@@ -262,14 +262,21 @@ export const find = query({
  * why the write was skipped, or null once it is applied (`Engine.writeOther`). Fields are already encoded and checked.
  */
 export const writeOther = mutation({
-  args: { task: v.string(), fields: v.optional(v.any()), files: v.optional(v.array(taskFileValidator)), note: v.string(), by: noteWriterValidator },
+  args: {
+    task: v.string(),
+    fields: v.optional(v.any()),
+    files: v.optional(v.array(taskFileValidator)),
+    note: v.string(),
+    by: noteWriterValidator,
+    requeue: v.optional(v.object({ event: v.string() })),
+  },
   returns: v.union(v.null(), v.string()),
   handler: async (ctx, args) => {
     const task = ctx.db.normalizeId("tasks", args.task)
     if (task === null) return "there is no such task"
     const skipped = await runEngine(
       ctx,
-      Engine.writeOther({ task, fields: Option.fromNullishOr(args.fields), files: Option.fromNullishOr(args.files), note: args.note, by: args.by }),
+      Engine.writeOther({ task, fields: Option.fromNullishOr(args.fields), files: Option.fromNullishOr(args.files), note: args.note, by: args.by, requeue: Option.fromNullishOr(args.requeue?.event) }),
     )
     return Option.getOrNull(skipped)
   },

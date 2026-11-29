@@ -144,6 +144,7 @@ const runOnce = function* <Services>(input: {
           note: other.note,
           ...(other.fields !== undefined ? { fields: other.fields } : {}),
           ...(otherFiles.length > 0 ? { files: otherFiles } : {}),
+          ...(other.requeue !== undefined ? { requeue: { event: other.requeue.event } } : {}),
         })
       }
       const measurements = yield* meter.measurements({

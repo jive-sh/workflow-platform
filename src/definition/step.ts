@@ -26,6 +26,8 @@ export interface OtherTaskWrite {
   readonly fields?: Readonly<Record<string, unknown>>
   readonly files?: ReadonlyArray<{ readonly name: string; readonly bytes: Uint8Array }>
   readonly note: string
+  /** Sends the task back through this task or request event of its workflow once written, as a requeue does. */
+  readonly requeue?: { readonly event: string }
 }
 
 /** What a step reports: one of its end states, and the fields and files it changed (omitted ones stay as they were). */

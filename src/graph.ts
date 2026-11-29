@@ -38,6 +38,8 @@ export const subWorkflowValidator = v.object({
   each: v.optional(v.string()),
   /** When a sub-workflow task ends in `endState`, its fields are appended to the list field `into` of this task. */
   collect: v.optional(v.object({ endState: v.string(), into: v.string() })),
+  /** For one sub-workflow task: these fields of it are copied onto this task when it reaches an end that ends the step. */
+  returns: v.optional(v.array(v.string())),
 })
 export type SubWorkflow = Infer<typeof subWorkflowValidator>
 
@@ -215,6 +217,7 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
   }
   for (const step of graph.steps) {
     if ((step.kind === "workflow") !== (step.workflow !== undefined)) problems.push(`step ${step.id} must name a sub-workflow exactly when its kind is workflow`)
+    if (step.workflow?.returns !== undefined && step.workflow.each !== undefined) problems.push(`step ${step.id} runs a task per entry of ${step.workflow.each}, so it collects their fields rather than returning one's`)
     if (step.kind === "workflow" && step.access !== undefined) problems.push(`step ${step.id} is a sub-workflow step, whose code runs in its own workflow, so it declares no access`)
     for (const workflow of [...(step.access?.tasks?.read ?? []), ...(step.access?.tasks?.write ?? [])]) {
       if (workflow.length === 0) problems.push(`step ${step.id} names a workflow with no name in its access`)
@@ -356,3 +359,10 @@ export type PlaceRef = Infer<typeof placeRefValidator>
 /** A write to another task (`others`) a run made that was not applied: the task, its workflow, and why, in words. */
 export const skippedOtherValidator = v.object({ workflow: v.string(), task: v.string(), reason: v.string() })
 export type SkippedOther = Infer<typeof skippedOtherValidator>
+
+/**
+ * The end states of a workflow that one of its change events resumes: a task there waits for a change, not done. A
+ * parent's sub-workflow step doesn't end on one, so they are no end states of that step.
+ */
+export const resumableEndsOf = (graph: WorkflowGraph): ReadonlySet<string> =>
+  new Set(graph.events.flatMap((event) => (event.kind === "change" && event.resumes !== undefined ? [event.resumes] : [])))

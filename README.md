@@ -71,6 +71,12 @@ worker gives a run only what its step lists.
   (`step.inputsChanged`), retries with a delay and a give-up end state, notes on a task that later steps read, and
   writes to other tasks (`StepOutcome.others`) in the same transaction as the step's own result. A note written that
   way carries its writer as `by: { workflow, step, task }` (1.1.0; 1.0.0 put the writer in the note's words).
+- **Sub-workflows (1.3.0):** a child at an end state one of its change events resumes is parked, not done. Its
+  parent's step waits on, at no budget cost, and that end is no end of the step, so a parent line out of it is refused.
+  `tasksAt` says where each parked child waits, in words (`inside`). `step.workflow({ workflow, returns })` copies
+  the named child fields onto the parent as the step ends. To redo a child after its final end, send the parent back
+  into its step, from another workflow's step with `others: [{ workflow, taskId, requeue: { event }, note }]`; a child
+  re-opened after its parent moved on is kept on the parent as a note.
 - **Agents:** `AgentRunner` with no tools, a reading mode or a working mode with write scopes, a cached input, and a
   turn limit; the organization implements it.
 - **Queues:** requeue with a note, move tasks to the front, an in-progress limit per workflow or per field value (a
