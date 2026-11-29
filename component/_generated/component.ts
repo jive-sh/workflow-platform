@@ -215,6 +215,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           files: Array<{ name: string; ref: string }>;
           notes: Array<{
             at: number;
+            by?: { step: string; task: string; workflow: string };
             note: string;
             step?: string;
             workflow: string;
@@ -290,7 +291,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "query",
         "internal",
         { task: string },
-        Array<{ at: number; note: string; step?: string; workflow: string }>,
+        Array<{
+          at: number;
+          by?: { step: string; task: string; workflow: string };
+          note: string;
+          step?: string;
+          workflow: string;
+        }>,
         Name
       >;
       recordSubWorkflowTask: FunctionReference<
@@ -341,7 +348,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
-          by: string;
+          by: { step: string; task: string; workflow: string };
           fields?: any;
           files?: Array<{ name: string; ref: string }>;
           note: string;
@@ -463,6 +470,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             id: string;
             notes: Array<{
               at: number;
+              by?: { step: string; task: string; workflow: string };
               note: string;
               step?: string;
               workflow: string;

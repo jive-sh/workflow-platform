@@ -7,6 +7,7 @@ import {
   stepSpendValidator,
   stepUsedValidator,
   skippedOtherValidator,
+  noteWriterValidator,
   taskFileValidator,
   workforceHooksValidator,
 } from "../src/graph"
@@ -116,6 +117,8 @@ export default defineSchema({
     at: v.number(),
     /** The step whose run said it, for a run's note kept here once retention deleted the run. */
     step: v.optional(v.string()),
+    /** The run that wrote it through `others`, on behalf of another task. */
+    by: v.optional(noteWriterValidator),
   }).index("by_task", ["task"]),
 
   /**

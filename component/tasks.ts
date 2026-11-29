@@ -2,6 +2,7 @@ import { v } from "convex/values"
 import { Option } from "effect"
 import {
   createsTasks,
+  noteWriterValidator,
   inputPlacesOf,
   parentRefValidator,
   placeAtStartOf,
@@ -261,7 +262,7 @@ export const find = query({
  * why the write was skipped, or null once it is applied (`Engine.writeOther`). Fields are already encoded and checked.
  */
 export const writeOther = mutation({
-  args: { task: v.string(), fields: v.optional(v.any()), files: v.optional(v.array(taskFileValidator)), note: v.string(), by: v.string() },
+  args: { task: v.string(), fields: v.optional(v.any()), files: v.optional(v.array(taskFileValidator)), note: v.string(), by: noteWriterValidator },
   returns: v.union(v.null(), v.string()),
   handler: async (ctx, args) => {
     const task = ctx.db.normalizeId("tasks", args.task)

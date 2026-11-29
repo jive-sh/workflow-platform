@@ -256,7 +256,18 @@ export const everySubWorkflowTaskEnded = "ended"
  * note no step wrote, such as the reason a task was requeued. `workflow` names the task's workflow, which differs from
  * the reader's for a note on a parent task.
  */
-export const taskNoteValidator = v.object({ workflow: v.string(), step: v.optional(v.string()), note: v.string(), at: v.number() })
+/** The run that wrote a note on another workflow's or another task's behalf (`StepOutcome.others`): its workflow, step and task. */
+export const noteWriterValidator = v.object({ workflow: v.string(), step: v.string(), task: v.string() })
+export type NoteWriter = Infer<typeof noteWriterValidator>
+
+export const taskNoteValidator = v.object({
+  workflow: v.string(),
+  step: v.optional(v.string()),
+  note: v.string(),
+  at: v.number(),
+  /** Set on a note another task's run wrote through `others`: who wrote it, as fields to match on, not words. */
+  by: v.optional(noteWriterValidator),
+})
 export type TaskNote = Infer<typeof taskNoteValidator>
 
 /**

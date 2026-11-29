@@ -175,6 +175,13 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
   }),
 })
 
+/**
+ * The step builder for tasks of `task`, outside a workflow: the same `code`, `agent`, `inputsChanged`, `syncList`,
+ * `workflow` and `each` a workflow's `steps` gets, so a package can build its steps as values of their own and export
+ * them, each step's requirements inferred from its `access` as there. `Workflow.make`'s `steps` then returns them.
+ */
+export const stepsOf = <Fields extends FieldsSchema>(_task: TaskSchema<Fields>): StepBuilder<Fields["Type"]> => stepBuilder<Fields["Type"]>()
+
 /** A timer's turn task: what the task schema decodes from `{}`, encoded as Convex stores it, or why it cannot be made. */
 const turnFieldsOf = (fields: FieldsSchema): { readonly fields: unknown } | { readonly fieldsProblem: string } => {
   const decoded = Schema.decodeUnknownExit(fields)({})

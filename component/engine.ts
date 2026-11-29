@@ -10,6 +10,7 @@ import {
   inputPlacesOf,
   lineFrom,
   type LineStart,
+  type NoteWriter,
   placeAtEndOf,
   problemsOf,
   stepOfPlace,
@@ -611,7 +612,7 @@ export const complete = function* (input: {
 
 /**
  * Another task's run writes to this task (`StepOutcome.others`), in the transaction that completes that run: the note,
- * saying whose run wrote it, then the fields and files, which start this task's change events as any change does. A task
+ * with whose run wrote it as its `by`, then the fields and files, which start this task's change events as any change does. A task
  * in a step now is left alone, so no step's run is overtaken; the reason is returned for the writing run to record.
  */
 export const writeOther = function* (input: {
@@ -619,15 +620,15 @@ export const writeOther = function* (input: {
   readonly fields: Option.Option<Record<string, unknown>>
   readonly files: Option.Option<ReadonlyArray<TaskFile>>
   readonly note: string
-  /** The run that wrote it, in words: its step, its workflow and its task. */
-  readonly by: string
+  /** The run that wrote it: its workflow, step and task, kept on the note. */
+  readonly by: NoteWriter
 }): Run<Option.Option<string>> {
   const store = yield* WorkflowStore
   const task = yield* taskWithId(input.task)
   const workflow = yield* workflowNamed(task.workflow)
   const inStep = (yield* store.flowsOfTask(task._id)).find((flow) => Option.isSome(stepOfPlace(flow.place)))
   if (inStep !== undefined) return Option.some(`it was in step ${Option.getOrElse(stepOfPlace(inStep.place), () => "")} when the run ended`)
-  yield* store.insertTaskNote({ task: task._id, note: `${input.note} (written by ${input.by})` })
+  yield* store.insertTaskNote({ task: task._id, note: input.note, by: input.by })
   if (Option.isSome(input.fields) || Option.isSome(input.files)) {
     yield* changeTask({
       workflow,

@@ -10,7 +10,13 @@ export class PlatformCallFailed extends Data.TaggedError("PlatformCallFailed")<{
   }
 }
 
-const TaskNote = Schema.Struct({ workflow: Schema.String, step: Schema.optionalKey(Schema.String), note: Schema.String, at: Schema.Number })
+const TaskNote = Schema.Struct({
+  workflow: Schema.String,
+  step: Schema.optionalKey(Schema.String),
+  note: Schema.String,
+  at: Schema.Number,
+  by: Schema.optionalKey(Schema.Struct({ workflow: Schema.String, step: Schema.String, task: Schema.String })),
+})
 const File = Schema.Struct({ name: Schema.String, ref: Schema.String })
 
 const TakenStep = Schema.Struct({

@@ -55,6 +55,9 @@ export const review = Workflow.make({
 })
 ```
 
+A package that builds its steps as values of their own, to export them (as a compiled diagram binds its elements to
+them), gets the same builder outside a workflow from `Workflow.stepsOf(taskSchema)` (1.1.0).
+
 A step's `access` lists what its code may use: services (the platform's or an organization's) and the workflows whose
 tasks it may read and write. Nothing listed grants nothing, a `run` that uses anything else fails to compile, and the
 worker gives a run only what its step lists.
@@ -65,7 +68,8 @@ worker gives a run only what its step lists.
   turn task is what the schema decodes from `{}`), and a declared item list kept in step by `step.syncList`.
 - **Steps:** code, an agent, a sub-workflow (`step.workflow`, or `step.each` with `collect`), an inputs gate
   (`step.inputsChanged`), retries with a delay and a give-up end state, notes on a task that later steps read, and
-  writes to other tasks (`StepOutcome.others`) in the same transaction as the step's own result.
+  writes to other tasks (`StepOutcome.others`) in the same transaction as the step's own result. A note written that
+  way carries its writer as `by: { workflow, step, task }` (1.1.0; 1.0.0 put the writer in the note's words).
 - **Agents:** `AgentRunner` with no tools, a reading mode or a working mode with write scopes, a cached input, and a
   turn limit; the organization implements it.
 - **Queues:** requeue with a note, move tasks to the front, an in-progress limit per workflow or per field value (a

@@ -9,5 +9,11 @@ export const notesOf = (input: {
 }): Array<TaskNote> =>
   [
     ...input.runs.flatMap((run) => (run.note === undefined ? [] : [{ workflow: input.task.workflow, step: run.step, note: run.note, at: run.endedAt ?? run.startedAt }])),
-    ...input.left.map((row) => ({ workflow: input.task.workflow, ...(row.step !== undefined ? { step: row.step } : {}), note: row.note, at: row.at })),
+    ...input.left.map((row) => ({
+      workflow: input.task.workflow,
+      ...(row.step !== undefined ? { step: row.step } : {}),
+      note: row.note,
+      at: row.at,
+      ...(row.by !== undefined ? { by: row.by } : {}),
+    })),
   ].sort((a, b) => a.at - b.at)

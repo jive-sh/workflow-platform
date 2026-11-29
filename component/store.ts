@@ -5,6 +5,7 @@ import {
   errorKept,
   nothingUsed,
   noSpend,
+  type NoteWriter,
   type ParentRef,
   type SkippedOther,
   type StepMeasurements,
@@ -110,7 +111,7 @@ export interface IWorkflowStore {
   scheduleLeaseCheck(input: { readonly run: Id<"stepRuns">; readonly at: number }): Effect.fn.Return<void>
   stepRunsOfTask(task: Id<"tasks">): Effect.fn.Return<ReadonlyArray<StepRunRow>>
   /** Keeps a note about a task that no step wrote, such as why a call sent it back. */
-  insertTaskNote(input: { readonly task: Id<"tasks">; readonly note: string }): Effect.fn.Return<void>
+  insertTaskNote(input: { readonly task: Id<"tasks">; readonly note: string; readonly by?: NoteWriter }): Effect.fn.Return<void>
   /** Everything said about a task, oldest first: its step runs' notes and the notes calls left. */
   notesOfTask(task: TaskRow): Effect.fn.Return<ReadonlyArray<TaskNote>>
   /**
@@ -464,8 +465,8 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     return yield* Effect.promise(() => this.ctx.db.query("stepRuns").withIndex("by_task", (q) => q.eq("task", task)).collect())
   }
 
-  *insertTaskNote(input: { readonly task: Id<"tasks">; readonly note: string }) {
-    yield* Effect.promise(() => this.ctx.db.insert("taskNotes", { task: input.task, note: input.note, at: this.now }))
+  *insertTaskNote(input: { readonly task: Id<"tasks">; readonly note: string; readonly by?: NoteWriter }) {
+    yield* Effect.promise(() => this.ctx.db.insert("taskNotes", { task: input.task, note: input.note, at: this.now, ...(input.by !== undefined ? { by: { ...input.by } } : {}) }))
   }
 
   *lastFingerprintOf(input: { readonly workflow: string; readonly step: string; readonly settledBy: ReadonlyArray<string> }) {
