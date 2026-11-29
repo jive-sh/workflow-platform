@@ -1,0 +1,31 @@
+/* The workflow view's own styles. Load beside bpmn-js's diagram-js.css and bpmn-js.css. Every badge, slice and panel
+   line carries its meaning in words, so no style here is the only way something is told apart. */
+.jive-badge { background: #5fd38d; color: #0d1410; font: bold 12px Arial, sans-serif; padding: 2px 8px; border-radius: 10px; white-space: nowrap; cursor: pointer; }
+.jive-on-line { transform: translate(-50%, 30%); }
+.jive-beside-line { transform: translate(8px, -50%); }
+.jive-selected .djs-visual > :first-child { stroke-width: 5px !important; stroke-dasharray: 8 4 !important; }
+
+.jive-panel { padding: 14px 16px; border: 1px solid #c8cfca; border-radius: 8px; background: #ffffff; color: #16201a; font: 13px/1.4 Arial, sans-serif; }
+.jive-panel.jive-dark { background: #22262a; color: #e3e7e4; border-color: #4a524c; }
+.jive-panel h2 { margin: 0 0 4px; font-size: 16px; }
+.jive-panel h3 { margin: 14px 0 6px; font-size: 13px; }
+.jive-panel .jive-sub, .jive-panel .jive-more, .jive-panel .jive-empty { margin: 4px 0; opacity: 0.85; }
+.jive-panel .jive-close { float: right; font: 12px Arial, sans-serif; }
+.jive-panel a { color: inherit; text-decoration: underline; }
+.jive-tasks, .jive-runs { margin: 0; padding: 0; list-style: none; }
+.jive-tasks li, .jive-runs li { padding: 5px 0; border-top: 1px solid rgba(128, 128, 128, 0.35); }
+.jive-runs li { font-size: 12px; }
+.jive-task-head { display: flex; justify-content: space-between; gap: 8px; font-weight: bold; }
+.jive-task-age { font-weight: normal; white-space: nowrap; }
+.jive-task-note { font-size: 12px; opacity: 0.85; }
+.jive-stats { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
+.jive-stats dt { font-weight: bold; }
+.jive-stats dd { margin: 0; }
+.jive-ends { margin: 0; padding-left: 16px; }
+
+.jive-pie-box h3 { margin: 0 0 6px; font: bold 13px Arial, sans-serif; }
+.jive-slices { margin: 4px 0 0; padding: 0; list-style: none; font: 12px Arial, sans-serif; }
+.jive-slices li { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.jive-slices .jive-slice-value { margin-left: auto; white-space: nowrap; }
+.jive-swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.jive-slice { cursor: pointer; }

@@ -22,6 +22,7 @@ It ships its source, and three entry points:
 | `@jive-sh/workflow-platform` | Defining workflows (`Workflow.make`, `TaskSchema.make`), the step services (`AgentRunner`, `FileStore`, `ProgramBuild`, `Tasks`) and the graph types |
 | `@jive-sh/workflow-platform/component/convex.config.js` | The Convex component a workforce installs once per workflow (`app.use(workflowPlatform, { name })`) |
 | `@jive-sh/workflow-platform/worker/index.js` | The worker loop (`workOnce`, `workUntilIdle`, `workForever`) and its Convex client |
+| `@jive-sh/workflow-platform/dashboard/index.js` | The workflow views: a workflow's diagram with tasks, time, tokens or cost on every step and queue, a pie of it by step, and a panel of each step's tasks, access, stats and runs with their transcripts ([dashboard/README.md](dashboard/README.md); 1.2.0) |
 
 Write `.js` in the import: TypeScript and Convex's bundler both resolve it to the shipped `.ts`. Convex's codegen
 writes `@jive-sh/workflow-platform/component/_generated/component.js` into an app installing the component, for the
@@ -80,6 +81,7 @@ worker gives a run only what its step lists.
 
 ## Developing it
 
-`bun run typecheck` checks `src`, `component` and `worker` (`tsconfig.check.json`); `tsconfig.json` is the library
-abstract's one line, which its build uses for `src`. `bun test src worker` runs the unit tests. The end-to-end tests
-run in an organization package against a local anonymous Convex deployment.
+`bun run typecheck` checks `src`, `component` and `worker` (`tsconfig.check.json`), and `dashboard` with the DOM
+(`tsconfig.dashboard.json`); `tsconfig.json` is the library abstract's one line, which its build uses for `src`.
+`bun run test` runs the unit tests of `src`, `worker` and `dashboard`. The end-to-end tests run in an organization
+package against a local anonymous Convex deployment.

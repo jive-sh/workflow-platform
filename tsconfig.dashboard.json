@@ -1,0 +1,7 @@
+{
+  // The workflow views are browser code: the library's strict options, with the DOM, which src, component and worker
+  // don't get.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "lib": ["ESNext", "DOM"] },
+  "include": ["dashboard"]
+}

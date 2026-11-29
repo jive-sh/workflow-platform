@@ -1,19 +1,19 @@
 {
   "$schema": "./package.schema.json",
   "name": "@jive-sh/workflow-platform",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "MIT",
   "type": "module",
   "description": "Durable workflows in Convex: one workflow primitive with a task schema, queues on every line, workflow budgets, named end states, events and sub-workflows; worker processes run the steps.",
   "scripts": {
     "jive:cicd:get-config": "jive-library cicd get-config",
     "jive:cicd:build": "jive-library cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && bun test src worker",
+    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && tsc --noEmit -p tsconfig.dashboard.json && bun test src worker dashboard",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
     "jive:cicd:deploy": "jive-library cicd deploy",
-    "typecheck": "tsc --noEmit -p tsconfig.check.json",
-    "test": "bun test src worker"
+    "typecheck": "tsc --noEmit -p tsconfig.check.json && tsc --noEmit -p tsconfig.dashboard.json",
+    "test": "bun test src worker dashboard"
   },
   "jive": {
     "cicd": {
@@ -38,21 +38,49 @@
       "copy": [
         "README.md",
         "component",
-        "worker"
+        "worker",
+        "dashboard"
       ],
       "provisionWithJive": null
     }
   },
   "peerDependencies": {
+    "bpmn-js": "^18.33.1",
+    "bpmn-moddle": "^10.3.1",
     "convex": "^1.51.0",
-    "effect": "^4.1.7"
+    "diagram-js": "^15.30.1",
+    "effect": "^4.1.7",
+    "elkjs": "^0.12.2",
+    "tiny-svg": "^4.1.4"
+  },
+  "peerDependenciesMeta": {
+    "bpmn-js": {
+      "optional": true
+    },
+    "bpmn-moddle": {
+      "optional": true
+    },
+    "diagram-js": {
+      "optional": true
+    },
+    "elkjs": {
+      "optional": true
+    },
+    "tiny-svg": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@effect/platform-bun": "4.1.7",
     "@types/bun": "1.4.4",
+    "bpmn-js": "18.33.1",
+    "bpmn-moddle": "10.3.1",
     "convex": "1.51.0",
+    "diagram-js": "15.30.1",
     "effect": "4.1.7",
+    "elkjs": "0.12.2",
     "jive-abstract-library": "0.16.0",
+    "tiny-svg": "4.1.4",
     "typescript": "5.9.3"
   }
 }
