@@ -58,11 +58,19 @@ export interface IWorkflowStore {
   setLeftWhileEnded(input: { readonly task: Id<"tasks">; readonly left: boolean }): Effect.fn.Return<void>
   /** Every task a list event made, whatever became of it. */
   listedTasksOf(input: { readonly workflow: string; readonly event: string }): Effect.fn.Return<ReadonlyArray<TaskRow>>
+  /** The task listed under `key` on a list event, if any. */
+  listedTaskOf(input: { readonly workflow: string; readonly event: string; readonly key: string }): Effect.fn.Return<Option.Option<TaskRow>>
+  /** Up to `limit` tasks listed on a list event, by key, after `afterKey`. */
+  listedTasksAfter(input: { readonly workflow: string; readonly event: string; readonly afterKey: string; readonly limit: number }): Effect.fn.Return<ReadonlyArray<TaskRow>>
   setTaskData(input: { readonly task: Id<"tasks">; readonly fields: unknown; readonly files: ReadonlyArray<TaskFile> }): Effect.fn.Return<void>
   markTaskEnded(input: { readonly task: Id<"tasks">; readonly endState: string }): Effect.fn.Return<void>
   /** The task left the end state it had ended in: a change event resumed it. */
   markTaskResumed(task: Id<"tasks">): Effect.fn.Return<void>
   insertSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly workflow: string }): Effect.fn.Return<void>
+  /** Schedules the next batch of a sub-workflow step's entries, as a mutation of its own (`Engine.continueSubWorkflowEntries`). */
+  scheduleSubWorkflowEntries(input: { readonly flow: Id<"flows">; readonly from: number }): Effect.fn.Return<void>
+  /** Schedules the next positions of a list sync, as a mutation of its own (`Engine.continueListSync`). */
+  scheduleListSync(input: { readonly workflow: string; readonly event: string; readonly step: string; readonly task: Id<"tasks">; readonly listed: ReadonlyArray<unknown>; readonly from: number; readonly afterKey?: string | undefined }): Effect.fn.Return<void>
   setSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly task: string }): Effect.fn.Return<void>
   markSubWorkflowTaskEnded(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly endState: string }): Effect.fn.Return<void>
   subWorkflowTasksOf(flow: Id<"flows">): Effect.fn.Return<ReadonlyArray<SubWorkflowTaskRow>>
@@ -231,6 +239,22 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     )
   }
 
+  *listedTaskOf(input: { readonly workflow: string; readonly event: string; readonly key: string }) {
+    const row = yield* Effect.promise(() =>
+      this.ctx.db.query("tasks").withIndex("by_listed", (q) => q.eq("workflow", input.workflow).eq("listedAs.event", input.event).eq("listedAs.key", input.key)).first(),
+    )
+    return Option.fromNullishOr(row)
+  }
+
+  *listedTasksAfter(input: { readonly workflow: string; readonly event: string; readonly afterKey: string; readonly limit: number }) {
+    return yield* Effect.promise(() =>
+      this.ctx.db
+        .query("tasks")
+        .withIndex("by_listed", (q) => q.eq("workflow", input.workflow).eq("listedAs.event", input.event).gt("listedAs.key", input.afterKey))
+        .take(input.limit),
+    )
+  }
+
   *listedTasksOf(input: { readonly workflow: string; readonly event: string }) {
     return yield* Effect.promise(() =>
       this.ctx.db.query("tasks").withIndex("by_listed", (q) => q.eq("workflow", input.workflow).eq("listedAs.event", input.event)).collect(),
@@ -247,6 +271,14 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *markTaskResumed(task: Id<"tasks">) {
     yield* Effect.promise(() => this.ctx.db.patch(task, { endedAs: undefined }))
+  }
+
+  *scheduleListSync(input: { readonly workflow: string; readonly event: string; readonly step: string; readonly task: Id<"tasks">; readonly listed: ReadonlyArray<unknown>; readonly from: number; readonly afterKey?: string | undefined }) {
+    yield* Effect.promise(() => this.ctx.scheduler.runAfter(0, internal.tasks.continueListSync, { workflow: input.workflow, event: input.event, step: input.step, task: input.task, listed: [...input.listed], from: input.from, ...(input.afterKey === undefined ? {} : { afterKey: input.afterKey }) }))
+  }
+
+  *scheduleSubWorkflowEntries(input: { readonly flow: Id<"flows">; readonly from: number }) {
+    yield* Effect.promise(() => this.ctx.scheduler.runAfter(0, internal.tasks.continueSubWorkflowEntries, input))
   }
 
   *insertSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly workflow: string }) {

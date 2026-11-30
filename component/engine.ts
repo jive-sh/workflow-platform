@@ -245,6 +245,9 @@ export const subWorkflowTaskEnded = function* (input: {
 
   const subWorkflowTasks = yield* store.subWorkflowTasksOf(parentFlow._id)
   if (subWorkflowTasks.some((subWorkflowTask) => subWorkflowTask.endedAs === undefined)) return
+  // Entries are started in batches (`fanOut`): the step ends only once every one has been started and has ended.
+  const expected = entriesOf({ step, task: yield* taskWithId(parentFlow.task) })?.length ?? subWorkflowTasks.length
+  if (subWorkflowTasks.length < expected) return
   // The child's fields its parent asked for come back onto the parent as the step ends, starting its change events.
   const returned = subWorkflow.returns ?? []
   if (subWorkflow.each === undefined && returned.length > 0 && typeof input.fields === "object" && input.fields !== null) {
@@ -340,28 +343,80 @@ const enterSubWorkflowStep = function* (input: { readonly workflow: WorkflowRow;
   const flow = yield* store.moveFlow({ flow: input.flow._id, place: stepPlace(input.step.id), enteredAt: store.now })
   const task = yield* taskWithId(flow.task)
 
-  const list: unknown = subWorkflow.each === undefined ? undefined : task.fields[subWorkflow.each]
-  if (subWorkflow.each !== undefined && !Array.isArray(list)) {
+  const entries = entriesOf({ step: input.step, task })
+  if (entries === null) {
     return yield* Effect.fail(new InvalidTaskFields({ task: task._id, problem: `field ${subWorkflow.each} is not a list` }))
   }
-  const entries: ReadonlyArray<{ readonly fields: unknown; readonly files: ReadonlyArray<TaskFile> }> = Array.isArray(list)
-    ? list.map((entry: unknown) => ({ fields: entry, files: [] }))
-    : [{ fields: task.fields, files: task.files }]
   if (entries.length === 0) {
     return yield* leaveStep({ workflow: input.workflow, flow, step: input.step, endState: everySubWorkflowTaskEnded, measurements: Option.none(), note: Option.none() })
   }
+  yield* fanOut({ workflow: input.workflow, step: input.step, flow, task, entries, from: 0 })
+}
+
+/**
+ * How many sub-workflow tasks one transaction starts: a parent listing every function of a game (2,779 on 2026-11-29)
+ * would pass Convex's one-second limit writing them all in one.
+ */
+export const SUB_WORKFLOW_ENTRIES_PER_TRANSACTION = 25
+
+/** The entries a sub-workflow step starts tasks for: each item of its list field, or the task itself. Pure. */
+const entriesOf = (input: { readonly step: GraphStep; readonly task: TaskRow }): ReadonlyArray<{ readonly fields: unknown; readonly files: ReadonlyArray<TaskFile> }> | null => {
+  const each = input.step.workflow?.each
+  if (each === undefined) return [{ fields: input.task.fields, files: input.task.files }]
+  const list: unknown = input.task.fields[each]
+  return Array.isArray(list) ? list.map((entry: unknown) => ({ fields: entry, files: [] })) : null
+}
+
+/**
+ * Records and starts the sub-workflow tasks of entries `from` to `from + SUB_WORKFLOW_ENTRIES_PER_TRANSACTION`, each
+ * batch scheduling the workforce's hook for exactly its own entries, so an entry's record exists before its task is
+ * reported, and the next batch as a mutation of its own. An entry already recorded is skipped, so a batch run twice
+ * starts nothing twice.
+ */
+const fanOut = function* (input: {
+  readonly workflow: WorkflowRow
+  readonly step: GraphStep
+  readonly flow: FlowRow
+  readonly task: TaskRow
+  readonly entries: ReadonlyArray<{ readonly fields: unknown; readonly files: ReadonlyArray<TaskFile> }>
+  readonly from: number
+}): Run<void> {
+  const store = yield* WorkflowStore
+  const subWorkflow = input.step.workflow
+  if (subWorkflow === undefined) return
   const hooks = yield* workforceHooksOf(input.workflow)
-  for (const [entryIndex] of entries.entries()) {
-    yield* store.insertSubWorkflowTask({ flow: flow._id, entryIndex, workflow: subWorkflow.name })
+  const recorded = new Set((yield* store.subWorkflowTasksOf(input.flow._id)).map((row) => row.entryIndex))
+  const until = Math.min(input.entries.length, input.from + SUB_WORKFLOW_ENTRIES_PER_TRANSACTION)
+  const batch: Array<{ entryIndex: number; fields: unknown; files: Array<TaskFile> }> = []
+  for (let entryIndex = input.from; entryIndex < until; entryIndex++) {
+    if (recorded.has(entryIndex)) continue
+    yield* store.insertSubWorkflowTask({ flow: input.flow._id, entryIndex, workflow: subWorkflow.name })
+    batch.push({ entryIndex, fields: input.entries[entryIndex]!.fields, files: [...input.entries[entryIndex]!.files] })
   }
-  yield* store.scheduleHook({
-    hook: hooks.startSubWorkflowTasks,
-    args: {
-      parent: { workflow: input.workflow.name, step: input.step.id, task: task._id, flow: flow._id },
-      workflow: subWorkflow.name,
-      entries: entries.map((entry, entryIndex) => ({ entryIndex, fields: entry.fields, files: [...entry.files] })),
-    },
-  })
+  if (batch.length > 0) {
+    yield* store.scheduleHook({
+      hook: hooks.startSubWorkflowTasks,
+      args: { parent: { workflow: input.workflow.name, step: input.step.id, task: input.task._id, flow: input.flow._id }, workflow: subWorkflow.name, entries: batch },
+    })
+  }
+  if (until < input.entries.length) yield* store.scheduleSubWorkflowEntries({ flow: input.flow._id, from: until })
+}
+
+/** The next batch of a sub-workflow step's entries (`fanOut`), unless the flow has left the step since. */
+export const continueSubWorkflowEntries = function* (input: { readonly flow: Id<"flows">; readonly from: number }): Run<void> {
+  const store = yield* WorkflowStore
+  const maybeFlow = yield* store.getFlow(input.flow)
+  if (Option.isNone(maybeFlow)) return
+  const flow = maybeFlow.value
+  const maybeStep = stepOfPlace(flow.place)
+  if (Option.isNone(maybeStep)) return
+  const workflow = yield* workflowNamed(flow.workflow)
+  const step = yield* stepNamed({ workflow, step: maybeStep.value })
+  if (step.workflow === undefined) return
+  const task = yield* taskWithId(flow.task)
+  const entries = entriesOf({ step, task })
+  if (entries === null) return
+  yield* fanOut({ workflow, step, flow, task, entries, from: input.from })
 }
 
 export const register = function* (input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }): Run<void> {
@@ -692,36 +747,85 @@ export const writeOther = function* (input: {
 }
 
 /**
+ * How many list positions one transaction syncs: a list of every function of a game (2,779 on 2026-11-29) would pass
+ * Convex's one-second limit making all its tasks, or reading every task's flows, in one.
+ */
+export const LIST_POSITIONS_PER_TRANSACTION = 50
+
+/**
  * Keeps a list event's tasks in step with the list a sync step read: an item with no task gets one, arriving on the
  * event's line; a task whose item left the list before it ended ends in the event's `leftAs`, with a note saying so.
  * An ended task whose item left the list and comes back is requeued onto the event's line, with a note: a list holds
  * what needs work, so an item back on it needs work again. A task that ended and stayed listed stays as it ended. A task in a step now is left to its step, and the next sync ends it if its item is still gone.
- * Returns what changed, in words, for the sync step's run.
+ * It works `LIST_POSITIONS_PER_TRANSACTION` positions at a time: the listed items, then the tasks already listed, the
+ * rest in mutations of their own (`continueListSync`). An item already listed is never listed twice, so a batch run
+ * twice changes nothing twice. Returns what changed, in words, for the sync step's run.
  */
 const syncList = function* (input: { readonly workflow: WorkflowRow; readonly event: string; readonly step: string; readonly task: Id<"tasks">; readonly listed: ReadonlyArray<unknown> }): Run<string> {
-  const store = yield* WorkflowStore
   const event = input.workflow.graph.events.find((candidate) => candidate.id === input.event)
   if (event === undefined || event.kind !== "list") return yield* Effect.fail(new UnknownEvent({ workflow: input.workflow.name, event: input.event }))
-  const listed = new Map<string, unknown>()
   for (const fields of input.listed) {
     const key: unknown = typeof fields === "object" && fields !== null ? (fields as Record<string, unknown>)[event.key] : undefined
     if (typeof key !== "string") {
       return yield* Effect.fail(new InvalidTaskFields({ task: input.task, problem: ` listed an item of list ${event.id} has no string field ${event.key}` }))
     }
-    listed.set(key, fields)
   }
-  const existing = new Map((yield* store.listedTasksOf({ workflow: input.workflow.name, event: event.id })).map((task) => [task.listedAs?.key ?? "", task]))
-  let made = 0
-  let left = 0
-  let back = 0
-  let stillInAStep = 0
-  for (const [key, fields] of listed) {
-    if (existing.has(key)) continue
-    const task = yield* store.insertTask({ workflow: input.workflow.name, fields, files: [], parent: Option.none(), listedAs: Option.some({ event: event.id, key }) })
-    yield* startFlow({ workflow: input.workflow, task, event: event.id })
-    made += 1
+  // Every batch is a mutation of its own: the sync step's completion, which does other work too, only starts them.
+  const store = yield* WorkflowStore
+  yield* store.scheduleListSync({ workflow: input.workflow.name, event: event.id, step: input.step, task: input.task, listed: input.listed, from: 0 })
+  return `${input.listed.length} listed, synced in batches of ${LIST_POSITIONS_PER_TRANSACTION}`
+}
+
+/** Where a list sync has got to: listed items from `from`, then, with `afterKey`, the tasks listed after that key. */
+interface ListSyncPosition {
+  readonly from: number
+  /** Set once every listed item has a task: the tasks already listed are gone through in key order, after this key. */
+  readonly afterKey?: string | undefined
+}
+
+/** The next positions of a list sync (`syncList`), scheduled by the batch before. */
+export const continueListSync = function* (
+  input: { readonly workflow: string; readonly event: string; readonly step: string; readonly task: Id<"tasks">; readonly listed: ReadonlyArray<unknown> } & ListSyncPosition,
+): Run<void> {
+  const workflow = yield* workflowNamed(input.workflow)
+  yield* syncListFrom({ ...input, workflow })
+}
+
+/**
+ * One batch of a list sync: up to `LIST_POSITIONS_PER_TRANSACTION` listed items, each looked up by its key, then, once
+ * every item has a task, as many of the tasks already listed, in key order. Every read is one by key or a page of the
+ * index, so a batch costs the same however long the list. A batch lost (over its time limit, or a restart) is made up by
+ * the next sync, which lists every item again.
+ */
+const syncListFrom = function* (
+  input: { readonly workflow: WorkflowRow; readonly event: string; readonly step: string; readonly task: Id<"tasks">; readonly listed: ReadonlyArray<unknown> } & ListSyncPosition,
+): Run<string> {
+  const store = yield* WorkflowStore
+  const event = input.workflow.graph.events.find((candidate) => candidate.id === input.event)
+  if (event === undefined || event.kind !== "list") return yield* Effect.fail(new UnknownEvent({ workflow: input.workflow.name, event: input.event }))
+  const listed = new Map<string, unknown>()
+  for (const fields of input.listed) listed.set(String((fields as Record<string, unknown>)[event.key]), fields)
+  const next = (position: ListSyncPosition) =>
+    store.scheduleListSync({ workflow: input.workflow.name, event: event.id, step: input.step, task: input.task, listed: input.listed, ...position })
+
+  if (input.afterKey === undefined) {
+    const items = [...listed]
+    const until = Math.min(items.length, input.from + LIST_POSITIONS_PER_TRANSACTION)
+    let made = 0
+    for (let position = input.from; position < until; position++) {
+      const [key, fields] = items[position]!
+      if (Option.isSome(yield* store.listedTaskOf({ workflow: input.workflow.name, event: event.id, key }))) continue
+      const task = yield* store.insertTask({ workflow: input.workflow.name, fields, files: [], parent: Option.none(), listedAs: Option.some({ event: event.id, key }) })
+      yield* startFlow({ workflow: input.workflow, task, event: event.id })
+      made += 1
+    }
+    yield* next(until < items.length ? { from: until } : { from: items.length, afterKey: "" })
+    return `${listed.size} listed: ${made} new in its first batch; the rest sync in batches of ${LIST_POSITIONS_PER_TRANSACTION}`
   }
-  for (const [key, task] of existing) {
+
+  const page = yield* store.listedTasksAfter({ workflow: input.workflow.name, event: event.id, afterKey: input.afterKey, limit: LIST_POSITIONS_PER_TRANSACTION })
+  for (const task of page) {
+    const key = task.listedAs?.key ?? ""
     const arrivals = (yield* store.flowsOfTask(task._id)).filter((flow) => flow.startedBy === event.id)
     const leftWhileEnded = task.listedAs?.leftWhileEnded === true
     if (listed.has(key)) {
@@ -729,26 +833,22 @@ const syncList = function* (input: { readonly workflow: WorkflowRow; readonly ev
       // Back on a list of work to do: it needs work again (a function that regressed), however it ended.
       if (leftWhileEnded) yield* store.setLeftWhileEnded({ task: task._id, left: false })
       yield* requeue({ task: task._id, event: event.id, fields: Option.none(), note: `${input.step} found ${key} on list ${event.id} again, so it needs work again` })
-      back += 1
       continue
     }
     if (task.endedAs !== undefined) {
       if (task.endedAs !== event.leftAs && !leftWhileEnded) yield* store.setLeftWhileEnded({ task: task._id, left: true })
       continue
     }
-    if (arrivals.some((flow) => Option.isSome(stepOfPlace(flow.place)))) {
-      stillInAStep += 1
-      continue
-    }
+    // A task in a step now is left to its step, and the next sync ends it if its item is still gone.
+    if (arrivals.some((flow) => Option.isSome(stepOfPlace(flow.place)))) continue
     yield* store.insertTaskNote({ task: task._id, note: `${input.step} no longer found ${key} on list ${event.id}` })
     for (const flow of arrivals) {
       const moved = yield* store.moveFlow({ flow: flow._id, place: `end:${event.leftAs}`, enteredAt: store.now })
       yield* afterArriving({ workflow: input.workflow, flow: moved })
     }
-    left += 1
   }
-  const inAStep = stillInAStep === 0 ? "" : `; ${stillInAStep} gone from it are in a step, so a later sync ends them`
-  return `${listed.size} listed: ${made} new, ${left} left, ${back} back${inAStep}`
+  if (page.length === LIST_POSITIONS_PER_TRANSACTION) yield* next({ from: input.from, afterKey: page[page.length - 1]!.listedAs?.key ?? "" })
+  return `${listed.size} listed`
 }
 
 /**

@@ -13,7 +13,7 @@ import {
   taskFileValidator,
   taskNoteValidator,
 } from "../src/graph"
-import { mutation, query } from "./_generated/server"
+import { internalMutation, mutation, query } from "./_generated/server"
 import * as Engine from "./engine"
 import { runEngine } from "./runEngine"
 import { notesOf } from "./notes"
@@ -293,5 +293,25 @@ export const moveToFront = mutation({
     const tasks = args.tasks.map((id) => ({ id, task: Option.fromNullishOr(ctx.db.normalizeId("tasks", id)) }))
     const result = await runEngine(ctx, Engine.moveToFront({ workflow: args.workflow, tasks, note: args.note }))
     return { moved: [...result.moved], notWaiting: [...result.notWaiting] }
+  },
+})
+
+/** The next batch of a sub-workflow step's entries (`Engine.continueSubWorkflowEntries`), scheduled by the one before. */
+export const continueSubWorkflowEntries = internalMutation({
+  args: { flow: v.id("flows"), from: v.number() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await runEngine(ctx, Engine.continueSubWorkflowEntries(args))
+    return null
+  },
+})
+
+/** The next positions of a list sync (`Engine.continueListSync`), scheduled by the batch before. */
+export const continueListSync = internalMutation({
+  args: { workflow: v.string(), event: v.string(), step: v.string(), task: v.id("tasks"), listed: v.array(v.any()), from: v.number(), afterKey: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await runEngine(ctx, Engine.continueListSync(args))
+    return null
   },
 })
