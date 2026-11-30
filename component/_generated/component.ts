@@ -339,6 +339,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      subWorkflowTaskOf: FunctionReference<
+        "query",
+        "internal",
+        { entryIndex: number; flow: string },
+        null | { task?: string },
+        Name
+      >;
       subWorkflowTasks: FunctionReference<
         "query",
         "internal",
@@ -349,6 +356,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           task?: string;
           workflow: string;
         }>,
+        Name
+      >;
+      sweepSubWorkflowSteps: FunctionReference<
+        "mutation",
+        "internal",
+        { olderThanMs: number; upTo: number; workflow: string },
+        { continued: number; restarted: number },
         Name
       >;
       writeOther: FunctionReference<

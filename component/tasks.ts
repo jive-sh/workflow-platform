@@ -144,6 +144,29 @@ export const subWorkflowTasks = query({
   },
 })
 
+/**
+ * One entry a flow waiting here waits on: null once the flow has left the step, `task` once its task was made. The
+ * workforce reads it in the transaction that would make the task, so an entry whose hook ran twice is made once.
+ */
+export const subWorkflowTaskOf = query({
+  args: { flow: v.string(), entryIndex: v.number() },
+  returns: v.union(v.null(), v.object({ task: v.optional(v.string()) })),
+  handler: async (ctx, args) => {
+    const flow = ctx.db.normalizeId("flows", args.flow)
+    if (flow === null) return null
+    const row = await ctx.db.query("subWorkflowTasks").withIndex("by_flow_entry", (q) => q.eq("flow", flow).eq("entryIndex", args.entryIndex)).unique()
+    if (row === null) return null
+    return row.task !== undefined ? { task: row.task } : {}
+  },
+})
+
+/** Sends again what a sub-workflow step lost (`Engine.sweepSubWorkflowSteps`): the workforce's sweep runs it per workflow. */
+export const sweepSubWorkflowSteps = mutation({
+  args: { workflow: v.string(), olderThanMs: v.number(), upTo: v.number() },
+  returns: v.object({ restarted: v.number(), continued: v.number() }),
+  handler: (ctx, args) => runEngine(ctx, Engine.sweepSubWorkflowSteps(args)),
+})
+
 /** The workforce created the sub-workflow task for one entry of a flow waiting here. */
 export const recordSubWorkflowTask = mutation({
   args: { flow: v.id("flows"), entryIndex: v.number(), task: v.string() },

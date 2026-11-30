@@ -419,6 +419,67 @@ export const continueSubWorkflowEntries = function* (input: { readonly flow: Id<
   yield* fanOut({ workflow, step, flow, task, entries, from: input.from })
 }
 
+/** What one sweep of a workflow's sub-workflow steps sent again. */
+export interface SubWorkflowSweep {
+  /** Entries whose workforce hook was scheduled but never made their task, scheduled again. */
+  readonly restarted: number
+  /** Flows whose next batch of entries was never recorded, their fan-out continued from the first missing entry. */
+  readonly continued: number
+}
+
+/**
+ * THE SWEEPER of sub-workflow steps. A scheduled mutation over its time limit is not retried, so a workforce hook that
+ * timed out never makes its entries' tasks, and a lost next batch never records the entries after it: the parent waits
+ * in the step for ever (354 of 2,779 children lost on a bench under load, 2026-11-30). For every flow that has waited in
+ * a sub-workflow step at least `olderThanMs`, this schedules the hook again for each recorded entry with no task that
+ * old, and continues the fan-out where no entry was recorded for that long. Nothing is made twice: the workforce makes
+ * an entry's task only while its record still has none, in the same transaction that records it, so a hook scheduled
+ * again while the first is still queued makes nothing the second time. At most `upTo` entries per sweep.
+ */
+export const sweepSubWorkflowSteps = function* (input: { readonly workflow: string; readonly olderThanMs: number; readonly upTo: number }): Run<SubWorkflowSweep> {
+  const store = yield* WorkflowStore
+  const workflow = yield* workflowNamed(input.workflow)
+  const before = store.now - input.olderThanMs
+  let restarted = 0
+  let continued = 0
+  for (const step of workflow.graph.steps) {
+    const subWorkflow = step.workflow
+    if (subWorkflow === undefined) continue
+    for (const flow of yield* store.flowsAt({ workflow: workflow.name, place: stepPlace(step.id) })) {
+      if (restarted >= input.upTo) return { restarted, continued }
+      if (flow.enteredAt > before) continue
+      const task = yield* taskWithId(flow.task)
+      const entries = entriesOf({ step, task })
+      if (entries === null) continue
+      const rows = yield* store.subWorkflowTasksOf(flow._id)
+      const stuck = rows.filter((row) => row.task === undefined && row._creationTime <= before).slice(0, input.upTo - restarted)
+      const hooks = yield* workforceHooksOf(workflow)
+      for (let from = 0; from < stuck.length; from += SUB_WORKFLOW_ENTRIES_PER_TRANSACTION) {
+        const batch = stuck.slice(from, from + SUB_WORKFLOW_ENTRIES_PER_TRANSACTION).flatMap((row) => {
+          const entry = entries[row.entryIndex]
+          return entry === undefined ? [] : [{ entryIndex: row.entryIndex, fields: entry.fields, files: [...entry.files] }]
+        })
+        if (batch.length === 0) continue
+        yield* store.scheduleHook({
+          hook: hooks.startSubWorkflowTasks,
+          args: { parent: { workflow: workflow.name, step: step.id, task: task._id, flow: flow._id }, workflow: subWorkflow.name, entries: batch },
+        })
+        restarted += batch.length
+      }
+      // The fan-out records entries in order, a batch at a time, so the entries after the last recorded one wait on a
+      // batch that is either queued (a record made within the window) or lost.
+      const recorded = new Set(rows.map((row) => row.entryIndex))
+      const firstMissing = entries.findIndex((_, entryIndex) => !recorded.has(entryIndex))
+      const newest = rows.reduce((latest, row) => Math.max(latest, row._creationTime), flow.enteredAt)
+      if (firstMissing !== -1 && newest <= before) {
+        yield* store.scheduleSubWorkflowEntries({ flow: flow._id, from: firstMissing })
+        continued += 1
+      }
+    }
+  }
+  return { restarted, continued }
+}
+
 export const register = function* (input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }): Run<void> {
   const store = yield* WorkflowStore
   const graph = input.graph
