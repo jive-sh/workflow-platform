@@ -1,6 +1,8 @@
+export { adminClient } from "./admin-client"
 export { DirectoryFileStore, directoryFileStoreLayer } from "./directory-file-store"
 export {
   ConvexWorkflowPlatformClient,
+  type HeartbeatTarget,
   type IWorkflowPlatformClient,
   PlatformCallFailed,
   type CompleteInput,

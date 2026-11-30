@@ -9,6 +9,7 @@
  * long it took) and `lost` (heartbeats that failed every try for longer than the lease still covered).
  */
 import { ConvexHttpClient } from "convex/browser"
+import { adminClient } from "./admin-client"
 import { makeFunctionReference } from "convex/server"
 
 export interface StartHeartbeats {
@@ -18,6 +19,8 @@ export interface StartHeartbeats {
   readonly workflow: string
   readonly run: string
   readonly leaseMs: number
+  /** The deployment's admin key, where the workforce's functions are internal. */
+  readonly adminKey?: string
 }
 export interface StopHeartbeats {
   readonly kind: "stop"
@@ -36,7 +39,7 @@ const running = new Map<string, { stopped: boolean }>()
 
 /** One run's heartbeats: one every third of the lease, each tried again until the lease it extended would run out. */
 const keepAlive = async (start: StartHeartbeats, state: { stopped: boolean }) => {
-  const client = clients.get(start.url) ?? new ConvexHttpClient(start.url)
+  const client = clients.get(start.url) ?? (start.adminKey === undefined ? new ConvexHttpClient(start.url) : adminClient({ url: start.url, adminKey: start.adminKey }))
   clients.set(start.url, client)
   const reference = makeFunctionReference<"mutation">(start.heartbeat)
   const every = Math.max(1, Math.floor(start.leaseMs / 3))

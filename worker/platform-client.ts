@@ -91,7 +91,7 @@ export interface IWorkflowPlatformClient {
    * heartbeat function's name. A step can hold the worker's thread for minutes, and a heartbeat behind it lost a working
    * run's lease (2026-11-29). None for a client with no deployment behind it (a test's fake): its heartbeats run inline.
    */
-  heartbeatTarget?(): Option.Option<{ readonly url: string; readonly heartbeat: string }>
+  heartbeatTarget?(): Option.Option<HeartbeatTarget>
   /** Tasks of `in` that the run `run` of `workflow` asks for; Convex refuses a workflow its step may not read. */
   findTasks(input: {
     readonly workflow: string
@@ -101,6 +101,13 @@ export interface IWorkflowPlatformClient {
     readonly at?: TasksAt
     readonly limit: number
   }): Effect.fn.Return<ReadonlyArray<FoundTask>, PlatformCallFailed>
+}
+
+/** Where a heartbeat thread sends a run's heartbeats; `adminKey` where the workforce's functions are internal. */
+export interface HeartbeatTarget {
+  readonly url: string
+  readonly heartbeat: string
+  readonly adminKey?: string
 }
 
 export class WorkflowPlatformClient extends Context.Service<WorkflowPlatformClient, IWorkflowPlatformClient>()("WorkflowPlatformClient") {}
@@ -120,6 +127,8 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
   constructor(
     private readonly client: ConvexHttpClient,
     private readonly functions: WorkerFunctions,
+    /** The deployment's admin key, when `client` is an `adminClient`: the heartbeat thread's own client needs it too. */
+    private readonly options: { readonly adminKey?: string } = {},
   ) {}
 
   private call(name: Exclude<keyof WorkerFunctions, "findTasks" | "budgets">, args: Record<string, unknown>) {
@@ -158,7 +167,8 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
   }
 
   heartbeatTarget() {
-    return Option.some({ url: this.client.url, heartbeat: getFunctionName(this.functions.heartbeat) })
+    const target: HeartbeatTarget = { url: this.client.url, heartbeat: getFunctionName(this.functions.heartbeat) }
+    return Option.some(this.options.adminKey === undefined ? target : { ...target, adminKey: this.options.adminKey })
   }
 
   *heartbeat(input: { readonly workflow: string; readonly run: string; readonly leaseMs: number }) {
