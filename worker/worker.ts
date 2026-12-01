@@ -155,6 +155,7 @@ const runOnce = function* <Services>(input: {
             files: taken.task.files,
             notes: taken.task.notes,
             lastFingerprint: Option.fromNullishOr(taken.lastFingerprint),
+            ...(taken.resources !== undefined ? { resources: taken.resources } : {}),
           }),
         ),
         Effect.updateContext(() => stepContext),

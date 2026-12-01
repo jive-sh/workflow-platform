@@ -6,6 +6,7 @@ import {
   type GraphStep,
   lineIdOf,
   resumableEndsOf,
+  type ResourceDeclaration,
   type Retention,
   type StepAccessGraph,
   type WorkflowGraph,
@@ -134,9 +135,10 @@ export interface LineDefinition<Steps extends Record<string, AnyStep<any>>, Even
 }
 
 /** A step's declared access as its runnable form keeps it: nothing declared is nothing granted. */
-const accessOf = (access: { readonly services?: ReadonlyArray<ServiceKey>; readonly tasks?: TasksGrant | undefined } | undefined) => ({
+const accessOf = (access: { readonly services?: ReadonlyArray<ServiceKey>; readonly tasks?: TasksGrant | undefined; readonly resources?: ReadonlyArray<string> } | undefined) => ({
   services: [...(access?.services ?? [])],
   ...(access?.tasks !== undefined ? { tasks: { read: [...access.tasks.read], write: [...access.tasks.write] } } : {}),
+  ...(access?.resources !== undefined && access.resources.length > 0 ? { resources: [...access.resources] } : {}),
 })
 
 const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
@@ -225,6 +227,8 @@ export const make = <
    * its end, such as one on each function that every workflow touching it goes through as a sub-workflow step.
    */
   readonly inProgress?: { readonly limit: number; readonly per?: keyof Fields["Type"] & string }
+  /** The resources it depends on, by the name its steps' `access.resources` uses; the organization binds each. */
+  readonly resources?: Readonly<Record<string, ResourceDeclaration>>
   readonly events: Events
   readonly steps: (step: StepBuilder<Fields["Type"]>) => Steps
   readonly lines: ReadonlyArray<LineDefinition<NoInfer<Steps>, NoInfer<Events>, NoInfer<EndState>>>
@@ -244,6 +248,7 @@ export const make = <
     const access: StepAccessGraph = {
       services: step.access.services.map((service) => service.key),
       ...(step.access.tasks !== undefined ? { tasks: { read: [...step.access.tasks.read], write: [...step.access.tasks.write] } } : {}),
+      ...(step.access.resources !== undefined ? { resources: [...step.access.resources] } : {}),
     }
     return {
       id,
@@ -274,6 +279,10 @@ export const make = <
       budgets: input.budgets,
       ...(input.retention !== undefined ? { retention: { ...input.retention } } : {}),
       ...(input.inProgress !== undefined ? { inProgress: { ...input.inProgress } } : {}),
+      // Left out when empty, so a workflow that depends on none keeps the graph, and so the version, it had.
+      ...(input.resources !== undefined && Object.keys(input.resources).length > 0
+        ? { resources: Object.fromEntries(Object.entries(input.resources).map(([name, { provider, type }]) => [name, { provider, type }])) }
+        : {}),
     },
   }
 }

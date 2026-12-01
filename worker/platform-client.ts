@@ -25,6 +25,9 @@ const TakenStep = Schema.Struct({
   step: Schema.String,
   task: Schema.Struct({ id: Schema.String, fields: Schema.Unknown, files: Schema.Array(File), notes: Schema.Array(TaskNote) }),
   lastFingerprint: Schema.optionalKey(Schema.String),
+  resources: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.Struct({ connection: Schema.String, provider: Schema.String, type: Schema.String, instance: Schema.String })),
+  ),
 })
 export type TakenStep = typeof TakenStep.Type
 const decodeTaken = Schema.decodeUnknownEffect(Schema.NullOr(TakenStep))

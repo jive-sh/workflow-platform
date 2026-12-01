@@ -1,5 +1,5 @@
 import type { Context, Effect, Option } from "effect"
-import type { Retention, Retries, SubWorkflow, TaskFile, TaskNote } from "../graph"
+import type { BoundResource, Retention, Retries, SubWorkflow, TaskFile, TaskNote } from "../graph"
 import type { Tasks } from "./tasks"
 
 export interface StepInput<Fields> {
@@ -14,6 +14,8 @@ export interface StepInput<Fields> {
   readonly notes: ReadonlyArray<TaskNote>
   /** For an inputs gate (`inputsChanged`): the fingerprint its last settled turn recorded. */
   readonly lastFingerprint: Option.Option<string>
+  /** What the organization bound the resources in the step's `access.resources` to, by name; absent for a step that names none. */
+  readonly resources?: Readonly<Record<string, BoundResource>>
 }
 
 /**
@@ -66,6 +68,8 @@ export interface TasksGrant {
 export interface StepAccess<Services extends ReadonlyArray<ServiceKey>, Grant extends TasksGrant | undefined> {
   readonly services?: Services
   readonly tasks?: Grant
+  /** The workflow's declared resources the step uses, by name; its run is given these and no others. */
+  readonly resources?: ReadonlyArray<string>
 }
 
 /** The requirements a step with this access may have: its listed services, and `Tasks` when it lists any tasks. */
@@ -82,7 +86,7 @@ export interface RunnableStep<Fields, EndState extends string, Services = never>
   readonly endStates: ReadonlyArray<EndState>
   readonly run: (input: StepInput<Fields>) => Effect.fn.Return<StepOutcome<EndState, Fields>, unknown, Services>
   /** What the step declared it uses; the worker provides exactly these services. */
-  readonly access: { readonly services: ReadonlyArray<ServiceKey>; readonly tasks?: TasksGrant }
+  readonly access: { readonly services: ReadonlyArray<ServiceKey>; readonly tasks?: TasksGrant; readonly resources?: ReadonlyArray<string> }
   /** How a failed run is tried again; absent tries it again at once, however often it fails. */
   readonly retries?: Retries & { readonly giveUp: EndState }
   /** Set on an inputs gate: the workflow end states whose turns settle a fingerprint (`inputsChanged`). */

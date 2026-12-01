@@ -58,6 +58,8 @@ export type Retries = Infer<typeof retriesValidator>
 export const stepAccessValidator = v.object({
   services: v.array(v.string()),
   tasks: v.optional(v.object({ read: v.array(v.string()), write: v.array(v.string()) })),
+  /** The resources it uses, by the names its workflow declares them under (`resources`). Absent names none. */
+  resources: v.optional(v.array(v.string())),
 })
 export type StepAccessGraph = Infer<typeof stepAccessValidator>
 
@@ -121,6 +123,18 @@ export const budgetsValidator = v.object({ agents: v.number(), cpu: v.number() }
 export type Budgets = Infer<typeof budgetsValidator>
 
 
+/**
+ * A resource a workflow works on: the kind of connector that provides it and its resource type (`git-host`,
+ * `repository`). The workflow never names an instance: the organization running it binds each one to a resource of one
+ * of its connections, and a workforce starts no task of a workflow with one unbound.
+ */
+export const resourceDeclarationValidator = v.object({ provider: v.string(), type: v.string() })
+export type ResourceDeclaration = Infer<typeof resourceDeclarationValidator>
+
+/** A declared resource as the organization bound it. It names the resource and is no credential for it. */
+export const boundResourceValidator = v.object({ connection: v.string(), provider: v.string(), type: v.string(), instance: v.string() })
+export type BoundResource = Infer<typeof boundResourceValidator>
+
 export const graphValidator = v.object({
   name: v.string(),
   endStates: v.array(v.string()),
@@ -138,6 +152,8 @@ export const graphValidator = v.object({
    * step) got there first. A budget counts running steps; this counts tasks, so it holds across several steps.
    */
   inProgress: v.optional(v.object({ limit: v.number(), per: v.optional(v.string()) })),
+  /** The resources it depends on, by the name its steps' access uses. Absent depends on none. */
+  resources: v.optional(v.record(v.string(), resourceDeclarationValidator)),
 })
 export type WorkflowGraph = Infer<typeof graphValidator>
 
@@ -222,6 +238,9 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
     for (const workflow of [...(step.access?.tasks?.read ?? []), ...(step.access?.tasks?.write ?? [])]) {
       if (workflow.length === 0) problems.push(`step ${step.id} names a workflow with no name in its access`)
     }
+    for (const name of step.access?.resources ?? []) {
+      if (!Object.hasOwn(graph.resources ?? {}, name)) problems.push(`step ${step.id} uses the resource ${name}, which the workflow does not declare`)
+    }
     for (const end of step.inputsSettledBy ?? []) {
       if (!ends.has(end)) problems.push(`step ${step.id} settles its inputs by ${end}, which is not an end state of the workflow`)
     }
@@ -240,6 +259,11 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
       if (Option.isNone(lineFrom(graph, { step: step.id, endState }))) problems.push(`end state ${endState} of step ${step.id} has nowhere to go`)
     }
     if (inputPlacesOf(graph, step.id).length === 0) problems.push(`step ${step.id} has no line into it`)
+  }
+  for (const [name, resource] of Object.entries(graph.resources ?? {})) {
+    // Convex stores the names as field names, which start with a letter and hold only ASCII.
+    if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name)) problems.push(`resource ${name} has a name that is not a letter followed by letters, digits and underscores`)
+    if (resource.provider.length === 0 || resource.type.length === 0) problems.push(`resource ${name} names no provider or no type`)
   }
   if (graph.inProgress !== undefined && !(Number.isInteger(graph.inProgress.limit) && graph.inProgress.limit >= 1)) problems.push("the workflow lets at least one task be in progress at once")
   for (const [who, retention] of [["the workflow", graph.retention] as const, ...graph.steps.map((step) => [`step ${step.id}`, step.retention] as const)]) {

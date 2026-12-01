@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
-import { problemsOf } from "../graph"
+import { problemsOf, versionOf } from "../graph"
 import { AgentRunner } from "./agent-runner"
 import * as TaskSchema from "./task-schema"
 import * as Workflow from "./workflow"
@@ -58,5 +58,50 @@ describe("steps built outside a workflow", () => {
     const undeclared = step.code({ endStates: ["done"], run: usesAgents })
     const declared = step.code({ endStates: ["done"], access: { services: [AgentRunner] }, run: usesAgents })
     expect([undeclared.access, declared.access]).toEqual([{ services: [] }, { services: [AgentRunner] }])
+  })
+})
+
+describe("a workflow's resources", () => {
+  const run = function* () {
+    return { endState: "done" as const }
+  }
+  const made = (input: { readonly resources?: Readonly<Record<string, { readonly provider: string; readonly type: string }>>; readonly uses?: ReadonlyArray<string> }) =>
+    Workflow.make({
+      name: "reviewed",
+      task: Fn,
+      endStates: ["done"],
+      budgets: { agents: 0, cpu: 1 },
+      ...(input.resources !== undefined ? { resources: input.resources } : {}),
+      events: { arrive: { kind: "task" } },
+      steps: (step) => ({ read: step.code({ endStates: ["done"], ...(input.uses !== undefined ? { access: { resources: input.uses } } : {}), run }) }),
+      lines: [
+        { from: { event: "arrive" }, to: { step: "read" } },
+        { from: { step: "read", endState: "done" }, to: { end: "done" } },
+      ],
+    })
+
+  test("are in its graph, with the names each step's access uses", () => {
+    const { graph } = made({ resources: { source: { provider: "git-host", type: "repository" } }, uses: ["source"] })
+    expect(graph.resources).toEqual({ source: { provider: "git-host", type: "repository" } })
+    expect(graph.steps[0]!.access).toEqual({ services: [], resources: ["source"] })
+    expect(problemsOf(graph)).toEqual([])
+  })
+
+  test("leave a workflow that declares none the graph and version it had before they existed", () => {
+    const before = {
+      name: "reviewed",
+      endStates: ["done"],
+      events: [{ id: "arrive", kind: "task" as const }],
+      steps: [{ id: "read", kind: "code" as const, endStates: ["done"], access: { services: [] } }],
+      lines: [
+        { id: "event.arrive>step.read", from: { event: "arrive" }, to: { step: "read" } },
+        { id: "step.read.done>end.done", from: { step: "read", endState: "done" }, to: { end: "done" } },
+      ],
+      budgets: { agents: 0, cpu: 1 },
+    }
+    for (const workflow of [made({}), made({ resources: {} }), made({ uses: [] })]) {
+      expect(JSON.stringify(workflow.graph)).toBe(JSON.stringify(before))
+      expect(versionOf(workflow.graph)).toBe(versionOf(before))
+    }
   })
 })

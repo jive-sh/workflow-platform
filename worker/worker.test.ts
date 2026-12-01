@@ -48,9 +48,10 @@ class FakePlatform implements IWorkflowPlatformClient {
     if (this.budgetsRead === "fails") return yield* Effect.fail(timedOut("budgets"))
     return this.budgetsRead
   }
+  handsOut: TakenStep = taken;
   *take(input: { readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> }) {
     this.takes.push(input.steps)
-    return taken
+    return this.handsOut
   }
   *complete() {
     this.calls.push("complete")
@@ -337,5 +338,49 @@ describe("heartbeats in their own thread", () => {
     expect(beats.length).toBeGreaterThanOrEqual(8)
     const gaps = beats.slice(1).map((at, i) => at - beats[i]!)
     expect(Math.max(...gaps)).toBeLessThan(300)
+  })
+})
+
+describe("a step's bound resources", () => {
+  const bound = { connection: "connection-1", provider: "git-host", type: "repository", instance: "jive-sh/docs" }
+  const given: Array<unknown> = []
+  const reading = Workflow.make({
+    name: "counted",
+    task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
+    endStates: ["done"],
+    budgets: { agents: 0, cpu: 1 },
+    resources: { source: { provider: "git-host", type: "repository" } },
+    events: { arrive: { kind: "task" } },
+    steps: (step) => ({
+      count: step.code({
+        endStates: ["done"],
+        access: { resources: ["source"] },
+        run: function* (input) {
+          given.push(input.resources)
+          return { endState: "done" as const }
+        },
+      }),
+    }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "count" } },
+      { from: { step: "count", endState: "done" }, to: { end: "done" } },
+    ],
+  })
+  const runWith = (handsOut: TakenStep) => {
+    const platform = new FakePlatform({ complete: true, fail: true })
+    platform.handsOut = handsOut
+    return Effect.runPromise(
+      pipe(
+        Effect.gen(() => workOnce({ worker: "w", workflows: [reading], leaseMs: 60_000 })),
+        Effect.provideService(WorkflowPlatformClient, platform),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+      ),
+    )
+  }
+
+  test("reach its run as take gave them, and a take with none gives it none", async () => {
+    expect(await runWith({ ...taken, resources: { source: bound } })).toMatchObject({ outcome: "completed" })
+    expect(await runWith(taken)).toMatchObject({ outcome: "completed" })
+    expect(given).toEqual([{ source: bound }, undefined])
   })
 })
