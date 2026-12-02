@@ -23,8 +23,8 @@ After that, decomp-service no longer runs it.
 | Layer | Package | What it holds |
 |---|---|---|
 | Platform | `@jive-sh/workflow-platform` (`next/`, version 1.0.0) | The engine as a Convex component: tasks, flows, queues on lines, budgets, end states, events (task, change, timer, request), sub-workflow steps (`each` and `collect`), step stats. Also the worker loop, and the interfaces steps use (`AgentRunner`, `FileStore`, `ProgramBuild`). |
-| Workflow | `jive-agentic-<name>`, one package per workflow, built with `jive-abstract-agentic-workflow` | A BPMN diagram plus its step code. Example: `jive-agentic-match-a-function`. |
-| Workforce | `jive-agentic-decomp-workforce` | The Convex component installing every decomp workflow. |
+| Workflow | `@open-empires/agentic-workflow-<name>`, one package per workflow, built with `jive-abstract-agentic-workflow` | A BPMN diagram plus its step code. Example: `@open-empires/agentic-workflow-match-a-function`. |
+| Workforce | `@open-empires/agentic-workforce-decomp` | The Convex component installing every decomp workflow. |
 | Organization | `open-empires-organization` | The Convex app installing the workforce, its workers, and the implementations of every interface. |
 
 **The interfaces.**
@@ -98,7 +98,7 @@ its source file and line and marked "Delete when decomp-service retires (MIGRATI
 
 ## The workflows
 
-### Per function: Match a function (`jive-agentic-match-a-function`)
+### Per function: Match a function (`@open-empires/agentic-workflow-match-a-function`)
 
 Match a function exists as a compiled diagram: Decompile → Fit the source → Build → Behave, with Learn from blocked
 on Decompile's "no progress". Its four sub-workflows are stand-ins (`subWorkflowNotPorted`), and Learn from blocked is
@@ -106,7 +106,7 @@ on Decompile's "no progress". Its four sub-workflows are stand-ins (`subWorkflow
 
 #### 1. Decompile (`WF/decompile/decompile.ts`)
 
-- **Goes to:** a new package `jive-agentic-decompile`, used as Match a function's `decompile` step.
+- **Goes to:** a new package `@open-empires/agentic-workflow-decompile`, used as Match a function's `decompile` step.
 - **Ends:** "matched" or "no progress".
 - **Triggered by:** Match a function's task. Its item list (every function) needs P6.
 
@@ -116,7 +116,7 @@ on Decompile's "no progress". Its four sub-workflows are stand-ins (`subWorkflow
 | Try without an agent | Sub-workflow running these four in order until one hands a source on: | Sub-workflow of sub-workflows | — | — |
 | ↳ Stored source | Code: the banked or staged source, or the proofs in force | Code | `DecompRecords`, `FileStore` | — |
 | ↳ C library match | Code: Match (masked byte compare with the MS libraries), then Insert | Two code steps | `GameBinary`, `FileStore` | — |
-| ↳ Repair names | Code: Rename, or Book names, from the address book | **Ported (2026-11-29) as its own workflow, `jive-agentic-repair-names`**, as decomp-service's own limit (1 run) needs: Decompile's tries end "repair names next" on reaching it, Decompile runs it as a sub-workflow step, and Take repair hands its source to the Byte check, the tries going on from Rewrite search; its live `ByteGate` methods landed in the organization (9183320) | `ByteGate` (`repairWaits`, `rename`, `bookNames`) | — |
+| ↳ Repair names | Code: Rename, or Book names, from the address book | **Ported (2026-11-29) as its own workflow, `@open-empires/agentic-workflow-repair-names`**, as decomp-service's own limit (1 run) needs: Decompile's tries end "repair names next" on reaching it, Decompile runs it as a sub-workflow step, and Take repair hands its source to the Byte check, the tries going on from Rewrite search; its live `ByteGate` methods landed in the organization (9183320) | `ByteGate` (`repairWaits`, `rename`, `bookNames`) | — |
 | ↳ Rewrite search | Code: Search (a compiling beam search), Rank candidates | Code | `ByteGate` | P9 (releases the claim while it runs) |
 | Write C | Sub-workflow: Read row → Write C (agent: `write.md` + `techniques.md`, one turn, no tools, cached input) → Verify (digest, then compile) → Keep closest. Up to 16 writes. | Sub-workflow: code, agent, code, code | `AgentRunner` (`instructions` = prompt file + cached part), `ByteGate` | P4 (notes in the input), the claim format (`file-claims.ts`) |
 | Byte check | Check: compile with MSVC 1999 under Wine, link every address, compare every byte, store the proof | Code step, the only one ending "matched" | `ByteGate` | P3 (a proof that fails is sent back) |
@@ -126,7 +126,7 @@ on Decompile's "no progress". Its four sub-workflows are stand-ins (`subWorkflow
 #### 2. Learn from blocked (`WF/learn-from-blocked/learn-from-blocked.ts`)
 
 - **Goes to:** Match a function's `learnFromBlocked` step. That step's body becomes a sub-workflow package
-  `jive-agentic-learn-from-blocked`, or stays a single agent step.
+  `@open-empires/agentic-workflow-learn-from-blocked`, or stays a single agent step.
 
 | Step | Today | New kind | Interface | Missing |
 |---|---|---|---|---|
@@ -137,7 +137,7 @@ on Decompile's "no progress". Its four sub-workflows are stand-ins (`subWorkflow
 
 #### 3. Fit the source
 
-- **Goes to:** `jive-agentic-fit-the-source`, Match a function's `fitTheSource` step. Decomp-service runs
+- **Goes to:** `@open-empires/agentic-workflow-fit-the-source`, Match a function's `fitTheSource` step. Decomp-service runs
   each part below as its own workflow over every function, not per function.
 
 | Workflow (file) | Steps today | Goes to | Interface | Missing |
@@ -149,49 +149,49 @@ on Decompile's "no progress". Its four sub-workflows are stand-ins (`subWorkflow
 | Name imports | Name, Compute call sites | Program-wide code | `AddressBook`, `GameBinary` | P5 |
 | Find DirectX calls | `ComSurface.sweep` | Program-wide code | `GameBinary` | P5 |
 | Browser replacements (`WF/browser-replacements/browser-replacements.ts`) | Recheck (on the new platform, Recheck replacements' alone); Pick and Judge claim (agent `judge-claim.md`); Judge difference (agent `judge-difference.md`); Fix the check (working agent `fix-check.md`), Check goes live, Nothing weakened, Undo; Replace (agent `replace.md`); Check (unicorn); Record | Per function: agents, code and checks | `AgentRunner`, `Equivalence`, `RepoCheckout` | P8, P9 (the check-suite lock), P10 |
-| Recheck replacements (same file, `RecheckReplacements`) | Recheck every replacement, then Planted bugs | **Ported (2026-11-29) as its own package, `jive-agentic-recheck-replacements`**: a timer every 5 minutes, then an inputs gate over the replacements and their specs, the check's versions, the proven set and the compiler settings; and a request. Recheck and Planted bugs (up to 30 run again) are code steps, with no agent. Split from Browser replacements so each registers decomp-service's own budget: Browser replacements 1 agent and 1 run, Recheck replacements 0 and 0 | `Equivalence` (`replacementRecheckInputs`, `recheckReplacements`, `plantedReplacementBugs`) | — |
+| Recheck replacements (same file, `RecheckReplacements`) | Recheck every replacement, then Planted bugs | **Ported (2026-11-29) as its own package, `@open-empires/agentic-workflow-recheck-replacements`**: a timer every 5 minutes, then an inputs gate over the replacements and their specs, the check's versions, the proven set and the compiler settings; and a request. Recheck and Planted bugs (up to 30 run again) are code steps, with no agent. Split from Browser replacements so each registers decomp-service's own budget: Browser replacements 1 agent and 1 run, Recheck replacements 0 and 0 | `Equivalence` (`replacementRecheckInputs`, `recheckReplacements`, `plantedReplacementBugs`) | — |
 
 #### 4. Build for the browser
 
-- **Goes to:** `jive-agentic-build-for-the-browser`, Match a function's `build` step.
+- **Goes to:** `@open-empires/agentic-workflow-build-for-the-browser`, Match a function's `build` step.
 
 | Workflow (file) | Steps today | Goes to | Interface | Missing |
 |---|---|---|---|---|
-| Build and link (`WF/build-link.ts`) | Start, Compile, Link, Package page | **Ported (2026-11-29) as its own package, `jive-agentic-build-and-link`**: a timer every 15 minutes, then an inputs gate over the portable tree, the browser runtime's source and the build's code, then Link (`ProgramBuild.build`, which finds what changed itself); and a request past the gate, as decomp-service's `build-link` request. A new proof reaches it through the tree, which Convert for browser writes. It left Decompile game, whose lists no longer start it | `ProgramBuild`, `DecompRecords` (`buildAndLinkInputs`) | — |
+| Build and link (`WF/build-link.ts`) | Start, Compile, Link, Package page | **Ported (2026-11-29) as its own package, `@open-empires/agentic-workflow-build-and-link`**: a timer every 15 minutes, then an inputs gate over the portable tree, the browser runtime's source and the build's code, then Link (`ProgramBuild.build`, which finds what changed itself); and a request past the gate, as decomp-service's `build-link` request. A new proof reaches it through the tree, which Convert for browser writes. It left Decompile game, whose lists no longer start it | `ProgramBuild`, `DecompRecords` (`buildAndLinkInputs`) | — |
 | Fix compile failures (`WF/fix-build.ts`) | Pick, Test (compile the unit), Fix (working agent `fix-build.md`), Go live, Rebuild, Gates, Undo, Record, Finish | Per function: agent, code and checks | `AgentRunner`, `ProgramBuild`, `RepoCheckout`, `Composition` | P8, P10 |
 | Fix link failures (same file) | The same, over the newest build | Program-wide; one task per build | Same | P8, P10 |
 
 #### 5. Behave like the original
 
-- **Goes to:** `jive-agentic-behave`, Match a function's `behave` step.
+- **Goes to:** `@open-empires/agentic-workflow-behave`, Match a function's `behave` step.
 
 | Workflow (file) | Steps today | Goes to | Interface | Missing |
 |---|---|---|---|---|
-| Conversion check (`WF/conversion-check.ts`) | Find changed, Run beside original, Count missing returns (clang), Planted bugs | Per function: a code check in Behave. **The program-wide scan is ported (2026-11-29) as its own package, `jive-agentic-conversion-check`**: a timer every 30 seconds, then an inputs gate over the next batch with no check of its current text and the portable tree (decomp-service reads its own platform's last Convert for browser run, which stops once that moves), then the four steps, 48 a turn, two at once. Split from Behave so each registers decomp-service's own budget: Conversion check 1 run, Judge differences 0 | `Equivalence` (`conversionCheckInputs`, `conversionTargets`, `checkFunction`, `countMissingReturns`, `plantedConversionBugs`) | — |
+| Conversion check (`WF/conversion-check.ts`) | Find changed, Run beside original, Count missing returns (clang), Planted bugs | Per function: a code check in Behave. **The program-wide scan is ported (2026-11-29) as its own package, `@open-empires/agentic-workflow-conversion-check`**: a timer every 30 seconds, then an inputs gate over the next batch with no check of its current text and the portable tree (decomp-service reads its own platform's last Convert for browser run, which stops once that moves), then the four steps, 48 a turn, two at once. Split from Behave so each registers decomp-service's own budget: Conversion check 1 run, Judge differences 0 | `Equivalence` (`conversionCheckInputs`, `conversionTargets`, `checkFunction`, `countMissingReturns`, `plantedConversionBugs`) | — |
 | Judge differences (`WF/judge-differences.ts`) | Pick, Test, Judge (agent `judge-difference.md`), Record verdict; Fix the check (working agent), Check goes live, Nothing weakened, Undo | Per function: agent and code | `AgentRunner`, `Equivalence`, `RepoCheckout` | P8, P10 |
 
 ### Program-wide workflows
 
 One task per turn: a timer event creates it, or a request event does. Each is its own package, named
-`jive-agentic-<workflow>` unless the table says otherwise.
+`@open-empires/agentic-workflow-<workflow>` unless the table says otherwise.
 
 | Workflow (file) | Steps today | Kind on the new platform | Interface | Missing |
 |---|---|---|---|---|
 | Discovery (`WF/discovery.ts`) | Find callees, Measure lengths, Check boundaries, Hand corrected functions to Decompile, Hold functions waiting on Discovery, Scan gaps, Record exception code, Record jump places, Check extents (fails the run on overlaps) | 9 code steps in a line | `GameBinary`, `DecompRecords` | P3, P1, P5 |
-| Bank closest trials (`WF/bank-closest-trials.ts`) | Bank | **Ported (2026-11-28) as a step of Decompile game** (`jive-agentic-decompile-game` `src/proofs.ts`), started by its request event: decomp-service starts it only on request, with no inputs gate, so it needs no freshness beyond that and no workflow of its own | `ByteGate` | — |
-| Composition proof (`WF/background-checks.ts`) | Find stale, Re-check (up to 1,024 compiles), Send back, Check changed, Compose | **Ported (2026-11-29) as its own package, `jive-agentic-composition-proof`**: a timer every 30 minutes, then an inputs gate over the proven set, the proofs still stale, the address book, the compiler settings and the gate's checks and code, then decomp-service's turn: stale proofs first, failed ones sent back through Match a function's request event, nothing composed while any is left; and a request past the gate, which decomp-service has none of, for the organization's tests. It left Decompile game, whose `matchedFunctions` no longer start it | `ByteGate`, `Composition` (`compositionProofInputs`) | — |
-| Full byte check (same file) | Recompile all: its own process, 3 restarts, polled | **Ported (2026-11-29) as its own package, `jive-agentic-full-byte-check`**: a look every 15 minutes with no inputs gate, as decomp-service's has none, and a look on request, as its `full-byte-check` request. Recompile all decides itself whether a full recompile is due (`fullCheckIsDue`: daily, after a change to the converter or the build, or one left going), runs it in decomp-service's own process and files, and ends "holds" or "differs" by the newest result, where decomp-service fails the turn | `Composition` (`fullByteCheck`) | — |
-| Byte coverage | Inputs changed?, Measure | **Ported (2026-11-29) as its own package, `jive-agentic-byte-coverage`**: a timer every 30 minutes, then an inputs gate (`step.inputsChanged`) over the proven set, the proofs' relocations, the address book, the inventory and its code, then Measure, as decomp-service's inputs gate did. It left Decompile game, whose one lifetime program task can't carry a timer's turns | `DecompRecords` | — |
+| Bank closest trials (`WF/bank-closest-trials.ts`) | Bank | **Ported (2026-11-28) as a step of Decompile game** (`@open-empires/agentic-workflow-decompile-game` `src/proofs.ts`), started by its request event: decomp-service starts it only on request, with no inputs gate, so it needs no freshness beyond that and no workflow of its own | `ByteGate` | — |
+| Composition proof (`WF/background-checks.ts`) | Find stale, Re-check (up to 1,024 compiles), Send back, Check changed, Compose | **Ported (2026-11-29) as its own package, `@open-empires/agentic-workflow-composition-proof`**: a timer every 30 minutes, then an inputs gate over the proven set, the proofs still stale, the address book, the compiler settings and the gate's checks and code, then decomp-service's turn: stale proofs first, failed ones sent back through Match a function's request event, nothing composed while any is left; and a request past the gate, which decomp-service has none of, for the organization's tests. It left Decompile game, whose `matchedFunctions` no longer start it | `ByteGate`, `Composition` (`compositionProofInputs`) | — |
+| Full byte check (same file) | Recompile all: its own process, 3 restarts, polled | **Ported (2026-11-29) as its own package, `@open-empires/agentic-workflow-full-byte-check`**: a look every 15 minutes with no inputs gate, as decomp-service's has none, and a look on request, as its `full-byte-check` request. Recompile all decides itself whether a full recompile is due (`fullCheckIsDue`: daily, after a change to the converter or the build, or one left going), runs it in decomp-service's own process and files, and ends "holds" or "differs" by the newest result, where decomp-service fails the turn | `Composition` (`fullByteCheck`) | — |
+| Byte coverage | Inputs changed?, Measure | **Ported (2026-11-29) as its own package, `@open-empires/agentic-workflow-byte-coverage`**: a timer every 30 minutes, then an inputs gate (`step.inputsChanged`) over the proven set, the proofs' relocations, the address book, the inventory and its code, then Measure, as decomp-service's inputs gate did. It left Decompile game, whose one lifetime program task can't carry a timer's turns | `DecompRecords` | — |
 | Closability, Hand-written evidence, Verification sources (same file) | One code step each | Code | `DecompRecords`, `GameBinary` | P5 |
 | Windows calls (`WF/windows-calls.ts`) | Generate cases, Compare with Wine, Inventory | Code | `WineReference` | P5 |
 | Provide Windows call (`WF/provide-windows-call.ts`) | Claims; Pick; Test; Generate cases; Runtime sound; Verify cases; Implement (working agent); Apply; Check runtime; Undo; Compare with Wine; Judge (agent); Record verdict; Fix the test (agent); Apply test fix; Check test fix; Record; Finish | One task per Windows call: agents and code | `AgentRunner`, `WineReference`, `RepoCheckout` | P8, P9 (the runtime lock), P10 |
-| Browser run (`WF/browser-run.ts`) | Run (headless Chromium), Boot path | **Ported (2026-11-29) as its own package, `jive-agentic-browser-run`**: a timer every 5 minutes, then an inputs gate over the newest build, the browser runtime's source and the page's code, then Run in the browser and Boot path; and a request past the gate, which decomp-service has none of, for the organization's tests. A provided Windows call changes the runtime, so a run follows it; Provide Windows call no longer writes a `runtimeVersion` | `BrowserRunner` (`browserRunInputs`) | — |
+| Browser run (`WF/browser-run.ts`) | Run (headless Chromium), Boot path | **Ported (2026-11-29) as its own package, `@open-empires/agentic-workflow-browser-run`**: a timer every 5 minutes, then an inputs gate over the newest build, the browser runtime's source and the page's code, then Run in the browser and Boot path; and a request past the gate, which decomp-service has none of, for the organization's tests. A provided Windows call changes the runtime, so a run follows it; Provide Windows call no longer writes a `runtimeVersion` | `BrowserRunner` (`browserRunInputs`) | — |
 | Fix browser stop (`WF/fix-browser-stop.ts`) | Read stop (routes to Provide Windows call or Decompile), Fix (working agent), Go live, Rebuild, Re-run, Record, Finish | One task per stop | `AgentRunner`, `BrowserRunner`, `ProgramBuild`, `RepoCheckout` | P3, P8, P10 |
 | Compiler host (`WF/choose-compiler-host.ts`) | Find a full composition, Choose the compiler host | Code | `Composition` | P5 |
 | Design review (`WF/design-review.ts`) | Measure, Read (reading agent, 80 turns), Record | Code, agent, code | `AgentRunner` | P8 |
 | Install inputs (`WF/inputs-install.ts`) | Check inputs, Get archive, Verify, Unpack, Install Wine, Install emsdk | Code; a request event | `MachineSetup` | — |
 | Publish inputs (`WF/publish-inputs.ts`) | Compare, Pack, Upload (R2) | Code | `InputsStore`; the upload belongs behind a Jive resource provider | — |
-| Fresh clone check (`WF/fresh-clone-check.ts`) | Clone, Set up, Inputs, Service answers, Restored, Re-gate, Remove, Record | **Ported (2026-11-29) as `jive-agentic-fresh-clone-check`**: a timer every 15 minutes, then an inputs gate over the branch's remote head settled only by a verdict, so a try that couldn't connect is tried again; and a request. Clone, Set up, Inputs, Service answers, Restored and Re-gate are code steps over `MachineSetup`. A phase that fails is the verdict, Remove always runs after a clone, and its end is the verdict: passed, failed, or no connection. Record isn't a step: the task's end state and fields are the record. Agent budget 0, decomp-service's | `MachineSetup` | — |
+| Fresh clone check (`WF/fresh-clone-check.ts`) | Clone, Set up, Inputs, Service answers, Restored, Re-gate, Remove, Record | **Ported (2026-11-29) as `@open-empires/agentic-workflow-fresh-clone-check`**: a timer every 15 minutes, then an inputs gate over the branch's remote head settled only by a verdict, so a try that couldn't connect is tried again; and a request. Clone, Set up, Inputs, Service answers, Restored and Re-gate are code steps over `MachineSetup`. A phase that fails is the verdict, Remove always runs after a clone, and its end is the verdict: passed, failed, or no connection. Record isn't a step: the task's end state and fields are the record. Agent budget 0, decomp-service's | `MachineSetup` | — |
 | Request checks (`WF/request-checks/request-checks.ts`) | Read owners, Check | Code | — (reads T3 threads) | — |
 | Project review (`WF/review.ts`) | 22 checks, then Store | 23 code steps | Mostly host checks | It mostly checks decomp-service itself, so it is rewritten for the organization rather than ported |
 
@@ -199,7 +199,7 @@ One task per turn: a timer event creates it, or a request event does. Each is it
 
 | Workflow | Today | Goes to |
 |---|---|---|
-| Decompile game (`WF/decompile-game.ts`) | Made of eight part workflows, no runs of its own | Match a function per function, plus the program-wide workflows. The parts become the diagram's grouping; nothing runs in a container. **On the new system (2026-11-29)** `jive-agentic-decompile-game` keeps only Find functions, Match a function per function, and Bank closest trials on request. Build and link, Browser run, Composition proof and Full byte check are workflows of their own, each started by its timer and inputs gate as in decomp-service, so the program task carries no lists for them, and its budget is Bank closest trials'. |
+| Decompile game (`WF/decompile-game.ts`) | Made of eight part workflows, no runs of its own | Match a function per function, plus the program-wide workflows. The parts become the diagram's grouping; nothing runs in a container. **On the new system (2026-11-29)** `@open-empires/agentic-workflow-decompile-game` keeps only Find functions, Match a function per function, and Bank closest trials on request. Build and link, Browser run, Composition proof and Full byte check are workflows of their own, each started by its timer and inputs gate as in decomp-service, so the program task carries no lists for them, and its budget is Bank closest trials'. |
 | Upkeep (same file) | Made of the upkeep workflows below | No package; each upkeep workflow is listed below |
 
 ### Upkeep: what goes away and what stays
@@ -239,7 +239,7 @@ On the new platform these are replaced, not ported:
 1. **Platform features:** P1 (end states as reasons, built), P3 (requeue), P4 (notes), P6 (item lists) and P8 (agent tools). Decompile
    can't run without them.
 2. **Interfaces and Decompile:** `DecompRecords`, `ByteGate` and `ProgramBuild` in `open-empires-organization`. Then
-   `jive-agentic-decompile` replaces Match a function's stand-in, and runs on a copy of `decomp.db` against a local
+   `@open-empires/agentic-workflow-decompile` replaces Match a function's stand-in, and runs on a copy of `decomp.db` against a local
    backend before it takes live tasks.
 3. **The rest of the per-function path:** Fit the source, Build for the browser, Behave like the original, and Learn
    from blocked.
@@ -289,7 +289,7 @@ workflow took over several, its target was the lowest of theirs, and a running o
 anywhere. So each of those is split out (2026-11-29), as Recheck replacements was from Browser replacements:
 Composition proof, Full byte check, Build and link and Browser run out of Decompile game, which keeps Bank closest
 trials and Match a function; Conversion check's program-wide scan out of Behave; Repair names out of Decompile's tries
-without an agent, as `jive-agentic-repair-names` (0 agents, 1 run), which Decompile runs as a sub-workflow step when
+without an agent, as `@open-empires/agentic-workflow-repair-names` (0 agents, 1 run), which Decompile runs as a sub-workflow step when
 its tries reach it, its `ByteGate` methods in the organization (`repairWaits`, `rename`, `bookNames`, 9183320). Every
 running decomp-service workflow now has a new workflow that may run it at its own limit.
 
@@ -374,7 +374,7 @@ deploy is unblocked (`open-empires-organization/live/`).
 | 1 | **Rolled back at 18:00:** Verification sources' inputs gate failed 125 turns in 17 minutes. Its live method was a stage-2 refusal ("not implemented for the stage-2 run"), and so were Byte coverage's, Closability's and Hand-written evidence's. Both raised workflows went back to 0 on the new system, and decomp-service got its runs back (Byte coverage 1, Verification sources 1). **Re-run at 18:53 and passed at 19:33**, after the methods were implemented (`open-empires-organization` bd23b4f) and every probe answered: 17 successful steps (Byte coverage 5, Verification sources 12) and no failures. `byte_coverage_reports` gained rows 315 and 316, with the same figures as decomp-service's last. |
 | 2 | **Moved at 19:52, passed at 20:17:** Design review and Request checks moved stopped. Compiler host ran at 0 agents and 1 code step: 44 successful steps and no failures, each turn ending "matched". |
 | 3 | **Moved stopped at 20:21:** Install inputs, Publish inputs and Fresh clone check, all at 0 in decomp-service. Each probe answered. |
-| 4 | **Windows calls moved stopped at 20:24. Discovery is held in decomp-service:** decomp-service runs it on a 10-minute timer, but `jive-agentic-discovery` has only a task event, so on the new system it would never run. It moves once its port has the timer and inputs gate. |
+| 4 | **Windows calls moved stopped at 20:24. Discovery is held in decomp-service:** decomp-service runs it on a 10-minute timer, but `@open-empires/agentic-workflow-discovery` has only a task event, so on the new system it would never run. It moves once its port has the timer and inputs gate. |
 | 5 | **Moved at 20:25:** Convert for browser runs at 0 agents and 1 code step, with its check's 40-minute window ending at 21:05. Its 11 queued turns all passed the gate as "changed": the gates of queued turns run before the first turn records its fingerprint. So 11 full conversions run once. **Passed at 21:14** with 19 successful steps and 2 failed. Both failures were the local backend timing out under the machine's load: a heartbeat over the 1 s mutation limit, and a lease that expired. **Re-run after the fix:** platform 1.4.4 and 1.4.5 put heartbeats in a thread of their own, and the lease is 300 s, three times the longest heartbeat gap measured under load (96.5 s). The fresh window runs from 22:34 to 23:14. |
 | 6 | **Moved at 21:16, rolled back at 21:25** when the Command Thread held step 6 until the backend's timeouts were fixed. Composition proof went back to decomp-service at 21:25. Full byte check went back at 21:31, after the new system's Recompile all ended, so it never had two owners. |
 

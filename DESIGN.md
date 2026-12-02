@@ -94,7 +94,7 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
 - **Decided: it runs on Convex, as a Convex component the agentic-workflow abstract builds, from standard building
   blocks.** ("it's probably time to make this run on convex. Can confect work here? Like ideally the abstract agentic
   workflow builds a convex component and then we provide the standard building blocks to create this") This changes the
-  rule that only `jive-resource-*` packages are Convex components.
+  rule that only connectors are Convex components.
 
 - **Decided (2026-11-28): clicking a step or a queue opens its tasks and its stats.** A step shows the tasks in it and
   its stats, at least token spend and time; a queue (a line) shows the tasks waiting on it. Every stat today's page
