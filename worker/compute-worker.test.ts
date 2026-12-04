@@ -4,6 +4,7 @@ import { FetchHttpClient, HttpClient } from "effect/http"
 import { FileStore } from "../src/definition/file-store"
 import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
+import { computeCheck } from "./compute-check"
 import { type ComputeWorkerEnvironment, runComputeWorker, WorkerRouteFileStore } from "./compute-worker"
 import { type IWorkflowPlatformClient, type TakenStep, WorkflowPlatformClient } from "./platform-client"
 
@@ -50,8 +51,10 @@ class FakePlatform implements IWorkflowPlatformClient {
     this.takes.push(input.steps)
     return this.tasks.shift() ?? null
   }
-  *complete(input: { readonly note?: string }) {
+  readonly completions: Array<{ readonly endState: string; readonly fields?: unknown; readonly files?: unknown }> = [];
+  *complete(input: { readonly note?: string; readonly endState: string; readonly fields?: unknown; readonly files?: unknown }) {
     this.notes.push(input.note)
+    this.completions.push({ endState: input.endState, fields: input.fields, files: input.files })
   }
   *fail() {}
   *heartbeat() {}
@@ -150,6 +153,22 @@ describe("WorkerRouteFileStore", () => {
         ),
       )
       expect(both).toEqual({ file: { name: "a.txt", ref: "run-a/a.txt" }, read: "hello", otherFailed: true })
+    } finally {
+      site.stop()
+    }
+  })
+})
+
+describe("the compute check", () => {
+  test("describes its machine, reads a file back from the organization, keeps machine.json on its task and ends checked", async () => {
+    const site = fakeOrganizationSite()
+    try {
+      const platform = new FakePlatform([{ run: "run-9", workflow: "computeCheck", step: "onMachine", task: { id: "task-9", fields: {}, files: [], notes: [] } }])
+      const exit = await work({ platform, environment: { ...environment(site.site), JIVE_WORKFLOW: "computeCheck" }, exports: { computeCheck } })
+      expect(exit).toEqual(Exit.succeed(1))
+      expect(platform.completions).toEqual([{ endState: "checked", fields: { machine: expect.any(String) }, files: [{ name: "machine.json", ref: "run-9/machine.json" }] }])
+      expect(JSON.parse(new TextDecoder().decode(site.kept.get("run-9/machine.json")))).toMatchObject({ cpus: expect.any(Number), bun: Bun.version })
+      expect(site.kept.has("run-9/probe.json")).toBe(true)
     } finally {
       site.stop()
     }

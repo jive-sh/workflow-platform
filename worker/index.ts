@@ -1,4 +1,5 @@
 export { adminClient } from "./admin-client"
+export { computeCheck } from "./compute-check"
 export { ComputeWorkerEnvironment, ComputeWorkerMisconfigured, computeStepsOf, organizationWorkerPlatform, runComputeWorker, WorkerRouteFileStore, workflowOf } from "./compute-worker"
 export { DirectoryFileStore, directoryFileStoreLayer } from "./directory-file-store"
 export {
