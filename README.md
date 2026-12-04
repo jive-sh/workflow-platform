@@ -88,6 +88,29 @@ worker gives a run only what its step lists.
   CPU and memory, files and agent transcripts, read through the workforce's `stepStats`, `stepRuns`, `tasksAt`,
   `counts` and `task` queries.
 
+## Steps on compute workers (1.6.0)
+
+A workflow runs steps on machines its organization starts for it by declaring a compute worker resource and listing it
+in those steps' access:
+
+```ts
+resources: { machines: { provider: "compute", type: "worker" } },
+// in a code or agent step:
+access: { resources: ["machines"] },
+```
+
+`computeResourcesOf(graph)` names each such resource with the steps that use it; a step may use at most one. The
+organization binds the resource to its compute connection, and its launcher (`jive-abstract-organization`) starts
+machines for the tasks queued in front of those steps. Each machine runs `worker/compute-worker.ts`, which reads its
+environment (`ComputeWorkerEnvironment`: the organization's addresses, the worker functions' module, the worker's own
+token and id, the workflow, the module exporting it and the compute resource), takes only those steps' tasks with that
+token, keeps each run's files through the organization's `/worker/files` routes, and exits once none is left, so the
+machine is removed. A step whose services the machine lacks (an `AgentRunner`, a `ProgramBuild`) stops the worker at
+start (`WorkerLacksService`).
+
+The worker loop's options take the same narrowing: `steps` limits a worker to some steps, and `fileStoreOf` gives each
+run its own file store.
+
 ## Developing it
 
 `bun run typecheck` checks `src`, `component` and `worker` (`tsconfig.check.json`), and `dashboard` with the DOM

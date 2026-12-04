@@ -21,6 +21,8 @@ export interface StartHeartbeats {
   readonly leaseMs: number
   /** The deployment's admin key, where the workforce's functions are internal. */
   readonly adminKey?: string
+  /** The worker's own token, where it calls the organization's worker functions. */
+  readonly authToken?: string
 }
 export interface StopHeartbeats {
   readonly kind: "stop"
@@ -40,6 +42,7 @@ const running = new Map<string, { stopped: boolean }>()
 /** One run's heartbeats: one every third of the lease, each tried again until the lease it extended would run out. */
 const keepAlive = async (start: StartHeartbeats, state: { stopped: boolean }) => {
   const client = clients.get(start.url) ?? (start.adminKey === undefined ? new ConvexHttpClient(start.url) : adminClient({ url: start.url, adminKey: start.adminKey }))
+  if (start.authToken !== undefined) client.setAuth(start.authToken)
   clients.set(start.url, client)
   const reference = makeFunctionReference<"mutation">(start.heartbeat)
   const every = Math.max(1, Math.floor(start.leaseMs / 3))

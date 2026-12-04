@@ -197,6 +197,21 @@ export const lineFrom = (graph: WorkflowGraph, start: LineStart): Option.Option<
 export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray<string> =>
   graph.lines.filter((line) => "step" in line.to && line.to.step === step).map(placeAtStartOf)
 
+/** The resource a workflow declares for the machines its steps run on: a compute provider's worker. */
+export const computeWorker: ResourceDeclaration = { provider: "compute", type: "worker" }
+
+/**
+ * Each resource `graph` declares as a compute worker, with the code and agent steps whose access uses it: those steps
+ * run on workers the organization starts for that resource. A workflow that declares none has none.
+ */
+export const computeResourcesOf = (graph: WorkflowGraph): ReadonlyArray<{ readonly resource: string; readonly steps: ReadonlyArray<string> }> =>
+  Object.entries(graph.resources ?? {})
+    .filter(([, declared]) => declared.provider === computeWorker.provider && declared.type === computeWorker.type)
+    .map(([resource]) => ({
+      resource,
+      steps: graph.steps.filter((step) => step.kind !== "workflow" && (step.access?.resources ?? []).includes(resource)).map((step) => step.id),
+    }))
+
 /** Events that bring a new task into the workflow; a change event starts a flow for a task already in it. */
 export const createsTasks = (event: GraphEvent) => event.kind !== "change"
 
@@ -259,6 +274,11 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
       if (Option.isNone(lineFrom(graph, { step: step.id, endState }))) problems.push(`end state ${endState} of step ${step.id} has nowhere to go`)
     }
     if (inputPlacesOf(graph, step.id).length === 0) problems.push(`step ${step.id} has no line into it`)
+  }
+  // A worker started for one compute resource takes only its steps, so a step can't run on two kinds of machine.
+  const computeSteps = computeResourcesOf(graph).flatMap(({ steps }) => steps)
+  for (const step of new Set(computeSteps)) {
+    if (computeSteps.filter((one) => one === step).length > 1) problems.push(`step ${step} uses more than one compute worker resource`)
   }
   for (const [name, resource] of Object.entries(graph.resources ?? {})) {
     // Convex stores the names as field names, which start with a letter and hold only ASCII.

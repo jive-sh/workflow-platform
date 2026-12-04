@@ -1,6 +1,6 @@
 import { Cause, Context, Data, Duration, Effect, Exit, Option, pipe, Result, Schedule, Schema } from "effect"
 import { AgentRunner } from "../src/definition/agent-runner"
-import { FileStore } from "../src/definition/file-store"
+import { FileStore, type IFileStore } from "../src/definition/file-store"
 import { ProgramBuild } from "../src/definition/program-build"
 import { Tasks } from "../src/definition/tasks"
 import type { WorkflowDefinition } from "../src/definition/workflow"
@@ -27,6 +27,13 @@ export interface WorkerOptions<Workflows extends ReadonlyArray<WorkflowDefinitio
   readonly workflows: Workflows
   /** How long a taken task stays this worker's without a heartbeat before Convex gives it to another. */
   readonly leaseMs: number
+  /** Only these steps of `workflows` are taken, such as a compute worker's; absent, every code and agent step is. */
+  readonly steps?: ReadonlyArray<{ readonly workflow: string; readonly step: string }>
+  /**
+   * The file store of one run, where the organization keeps files per run (its worker routes); absent, every run uses
+   * the `FileStore` the worker was given.
+   */
+  readonly fileStoreOf?: (taken: TakenStep) => IFileStore
 }
 
 /** A worker refuses to start when a step it serves declares a service it was not given. */
@@ -92,7 +99,9 @@ const runOnce = function* <Services>(input: {
 }): Effect.fn.Return<WorkResult, unknown, WorkerServices<Services>> {
   const options = input.options
   const client = yield* WorkflowPlatformClient
-  const all = options.workflows.flatMap((workflow) => Object.keys(workflow.runnableSteps).map((step) => ({ workflow: workflow.name, step })))
+  const all = options.workflows
+    .flatMap((workflow) => Object.keys(workflow.runnableSteps).map((step) => ({ workflow: workflow.name, step })))
+    .filter((candidate) => options.steps === undefined || options.steps.some((one) => one.workflow === candidate.workflow && one.step === candidate.step))
   // A budgets read that fails costs only the saving: every step is asked for, as before it existed.
   const read = yield* Effect.result(Effect.gen(() => client.budgets()))
   if (Result.isFailure(read)) yield* Effect.logWarning(`worker ${options.worker} could not read the budgets, so it asks for every step: ${read.failure.message}`)
@@ -116,12 +125,13 @@ const runOnce = function* <Services>(input: {
     })
     return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
   }
-  const fileStore = yield* FileStore
+  const fileStore = options.fileStoreOf === undefined ? yield* FileStore : options.fileStoreOf(taken)
   const meter = yield* Effect.sync(() => new StepMeter())
 
   // The run sees only what its step declared: those services (the agent runner and program build metered), and its
   // own `Tasks` when it declared tasks to read or write.
   let granted = Context.pick(...step.access.services)(input.context)
+  if (options.fileStoreOf !== undefined && Option.isSome(Context.getOption(granted, FileStore))) granted = Context.add(granted, FileStore, fileStore)
   const maybeAgentRunner = Context.getOption(granted, AgentRunner)
   if (Option.isSome(maybeAgentRunner)) granted = Context.add(granted, AgentRunner, meter.meteredAgentRunner(maybeAgentRunner.value))
   const maybeProgramBuild = Context.getOption(granted, ProgramBuild)

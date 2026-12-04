@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { lineIdOf, problemsOf, type WorkflowGraph } from "./graph"
+import { computeResourcesOf, lineIdOf, problemsOf, type WorkflowGraph } from "./graph"
 
 const line = (from: WorkflowGraph["lines"][number]["from"], to: WorkflowGraph["lines"][number]["to"]) => ({ id: lineIdOf({ from, to }), from, to })
 
@@ -77,6 +77,15 @@ describe("problemsOf", () => {
       problem: "resource $source has a name that is not a letter followed by letters, digits and underscores",
     },
     {
+      name: "a step on two compute worker resources",
+      graph: {
+        ...valid,
+        resources: { small: { provider: "compute", type: "worker" }, large: { provider: "compute", type: "worker" } },
+        steps: [{ ...check, access: { services: [], resources: ["small", "large"] } }],
+      },
+      problem: "step check uses more than one compute worker resource",
+    },
+    {
       name: "a resource of no type",
       graph: { ...valid, resources: { source: { provider: "git-host", type: "" } } },
       problem: "resource source names no provider or no type",
@@ -88,5 +97,24 @@ describe("problemsOf", () => {
 
   test.each(cases)("finds $name", ({ graph, problem }) => {
     expect(problemsOf(graph)).toContain(problem)
+  })
+})
+
+describe("computeResourcesOf", () => {
+  const check = valid.steps[0]!
+  test("names each compute worker resource with the code and agent steps that use it, and no other resource", () => {
+    const graph: WorkflowGraph = {
+      ...valid,
+      resources: { machines: { provider: "compute", type: "worker" }, source: { provider: "git-host", type: "repository" } },
+      steps: [
+        { ...check, access: { services: [], resources: ["machines", "source"] } },
+        { id: "child", kind: "workflow", endStates: ["ok"], access: { services: [], resources: ["machines"] } },
+        { id: "plain", kind: "code", endStates: ["ok"] },
+      ],
+    }
+    expect(computeResourcesOf(graph)).toEqual([{ resource: "machines", steps: ["check"] }])
+  })
+  test("is empty for a workflow that declares none", () => {
+    expect(computeResourcesOf(valid)).toEqual([])
   })
 })

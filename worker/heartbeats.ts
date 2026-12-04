@@ -62,7 +62,15 @@ export interface RunHeartbeats {
  * Starts a run's heartbeats in the heartbeat thread, once the thread is up, before the step runs: a step that holds this
  * thread from its first moment must not hold back the thread's start or the first heartbeat.
  */
-export const startThreadedHeartbeats = (input: { readonly url: string; readonly heartbeat: string; readonly adminKey?: string; readonly workflow: string; readonly run: string; readonly leaseMs: number }) =>
+export const startThreadedHeartbeats = (input: {
+  readonly url: string
+  readonly heartbeat: string
+  readonly adminKey?: string
+  readonly authToken?: string
+  readonly workflow: string
+  readonly run: string
+  readonly leaseMs: number
+}) =>
   Effect.promise(async (): Promise<RunHeartbeats> => {
     await thread.ready()
     let markLost = (_error: string) => {}
