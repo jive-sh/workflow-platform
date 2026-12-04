@@ -3,6 +3,18 @@ import type { FromHeartbeatThread, ToHeartbeatThread } from "./heartbeat-thread"
 import { PlatformCallFailed } from "./platform-client"
 
 /**
+ * Whether the thread keeps the process running. While a run waits for the thread or has heartbeats in it, the process
+ * must not end: a worker whose step is the only work left (a compute machine's, whose loop does nothing else) waited
+ * here with nothing else pending, and Bun ended it with exit code 0 a second into the run (2026-12-04, the compute
+ * check on DigitalOcean). Between runs the thread is no reason to keep the process. Bun's Worker has `ref` and
+ * `unref`; the DOM's type, which a consumer's settings may use, does not, so they are called only where they exist.
+ */
+const keepsProcess = (worker: Worker, keep: boolean) => {
+  if (keep && "ref" in worker && typeof worker.ref === "function") worker.ref()
+  if (!keep && "unref" in worker && typeof worker.unref === "function") worker.unref()
+}
+
+/**
  * The worker process's one heartbeat thread (`heartbeat-thread.ts`), started on the first run that needs it. Each run's
  * heartbeats go on there, apart from the step's own work, until the run ends.
  */
@@ -27,10 +39,8 @@ const thread = (() => {
         }
       }
     }
-    // The thread is the process's helper, never a reason to keep it running. Bun's Worker has `unref`; the DOM's type, which a
-    // consumer's settings may use, does not, so it is called only where it exists.
-    if ("unref" in worker && typeof worker.unref === "function") worker.unref()
     started = { worker, ready }
+    keepsProcess(worker, true)
     return started
   }
   return {
@@ -38,6 +48,7 @@ const thread = (() => {
     start: (input: Omit<Extract<ToHeartbeatThread, { kind: "start" }>, "kind">, onLost: (error: string) => void) => {
       lost.set(input.run, onLost)
       gaps.set(input.run, { last: Date.now(), longestMs: 0 })
+      keepsProcess(get().worker, true)
       get().worker.postMessage({ kind: "start", ...input } satisfies ToHeartbeatThread)
     },
     stop: (run: string): number => {
@@ -45,6 +56,7 @@ const thread = (() => {
       const longestMs = gaps.get(run)?.longestMs ?? 0
       gaps.delete(run)
       started?.worker.postMessage({ kind: "stop", run } satisfies ToHeartbeatThread)
+      if (started !== undefined && lost.size === 0) keepsProcess(started.worker, false)
       return longestMs
     },
   }
