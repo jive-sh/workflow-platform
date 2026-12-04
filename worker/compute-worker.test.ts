@@ -162,14 +162,17 @@ describe("WorkerRouteFileStore", () => {
 describe("the compute check", () => {
   test("describes its machine, reads a file back from the organization, keeps machine.json on its task and ends checked", async () => {
     const site = fakeOrganizationSite()
+    // The machine's environment names its worker, as the launcher sets it.
+    process.env["JIVE_WORKER_ID"] = "checks/one"
     try {
       const platform = new FakePlatform([{ run: "run-9", workflow: "computeCheck", step: "onMachine", task: { id: "task-9", fields: {}, files: [], notes: [] } }])
       const exit = await work({ platform, environment: { ...environment(site.site), JIVE_WORKFLOW: "computeCheck" }, exports: { computeCheck } })
       expect(exit).toEqual(Exit.succeed(1))
-      expect(platform.completions).toEqual([{ endState: "checked", fields: { machine: expect.any(String) }, files: [{ name: "machine.json", ref: "run-9/machine.json" }] }])
+      expect(platform.completions).toEqual([{ endState: "checked", fields: { machine: "checks/one" }, files: [{ name: "machine.json", ref: "run-9/machine.json" }] }])
       expect(JSON.parse(new TextDecoder().decode(site.kept.get("run-9/machine.json")))).toMatchObject({ cpus: expect.any(Number), bun: Bun.version })
       expect(site.kept.has("run-9/probe.json")).toBe(true)
     } finally {
+      delete process.env["JIVE_WORKER_ID"]
       site.stop()
     }
   })

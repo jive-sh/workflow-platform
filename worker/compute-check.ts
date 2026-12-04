@@ -1,11 +1,10 @@
 /**
  * THE COMPUTE CHECK: a workflow an organization installs to prove its compute path end to end. Each task (a request)
- * waits for a machine the organization's launcher starts, and its one step runs there: it describes the machine, writes
+ * waits for a machine the organization's launcher starts, and its one step runs there: it describes the machine (its worker id, CPUs, memory and Bun version), writes
  * that description through the organization's worker file routes and reads it back, keeps it as the task's file
  * `machine.json`, and ends `checked`. A task that ends `checked` shows that the launcher started a machine, the
  * machine's token was taken, the step ran on it, and its files and result came back.
  */
-import { cpus, hostname, totalmem } from "node:os"
 import { Effect, Schema } from "effect"
 import { FileStore } from "../src/definition/file-store"
 import * as TaskSchema from "../src/definition/task-schema"
@@ -32,12 +31,15 @@ export const computeCheck = Workflow.make({
       endStates: ["checked"],
       access: { resources: ["machines"], services: [FileStore] },
       run: function* () {
+        // Only globals: Convex bundles this definition for its own runtime, which has no node:os.
         const startedAt = Date.now()
         const store = yield* FileStore
+        const memInfo = yield* Effect.promise(() => (typeof Bun === "undefined" ? Promise.resolve("") : Bun.file("/proc/meminfo").text().catch(() => "")))
+        const memoryKib = Number(/^MemTotal:\s+(\d+) kB/m.exec(memInfo)?.[1] ?? "0")
         const report = {
-          hostname: hostname(),
-          cpus: cpus().length,
-          memoryMib: Math.round(totalmem() / 1024 / 1024),
+          worker: process.env["JIVE_WORKER_ID"] ?? "unknown",
+          cpus: navigator.hardwareConcurrency,
+          memoryMib: Math.round(memoryKib / 1024),
           bun: typeof Bun === "undefined" ? "none" : Bun.version,
           startedAt,
           checkedAt: Date.now(),
@@ -50,9 +52,9 @@ export const computeCheck = Workflow.make({
         }
         return {
           endState: "checked" as const,
-          fields: { machine: report.hostname },
+          fields: { machine: report.worker },
           files: [{ name: "machine.json", bytes }],
-          note: `ran on ${report.hostname}: ${report.cpus} CPUs, ${report.memoryMib} MiB, Bun ${report.bun}; a file written to the organization was read back`,
+          note: `ran on ${report.worker}: ${report.cpus} CPUs, ${report.memoryMib} MiB, Bun ${report.bun}; a file written to the organization was read back`,
         }
       },
     }),

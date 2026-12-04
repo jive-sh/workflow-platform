@@ -110,7 +110,7 @@ start (`WorkerLacksService`).
 
 `worker/compute-check.ts` (1.7.0) is a workflow an organization installs to prove that path: each request's one step
 runs on a machine the launcher starts, writes a file through the organization and reads it back, keeps `machine.json`
-(the machine's host name, CPUs, memory and Bun version) on its task, and ends `checked`.
+(the machine's worker id, CPUs, memory and Bun version) on its task, and ends `checked`.
 
 The worker loop's options take the same narrowing: `steps` limits a worker to some steps, and `fileStoreOf` gives each
 run its own file store.
