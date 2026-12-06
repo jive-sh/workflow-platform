@@ -37,7 +37,7 @@ const answering = Workflow.make({
 const taken: TakenStep = { run: "run-7", workflow: "answering", step: "reply", task: { id: "task-1", fields: { comment: "c1" }, files: [], notes: [] } }
 
 const conversation = {
-  place: { workflow: "skillRefinement", version: { kind: "current" }, element: "step:judge", link: "https://jive.sh/c1" },
+  place: { workflow: "skillRefinement", version: { kind: "current" }, element: "step:judge", link: "https://jive.sh/c1", graph: null },
   conversation: "c1",
   comment: { id: "c1", author: { kind: "person", account: "a1" }, text: "why?", createdAt: 1, reactions: [] },
   comments: [{ id: "c1", author: { kind: "person", account: "a1" }, text: "why?", createdAt: 1, reactions: [] }],

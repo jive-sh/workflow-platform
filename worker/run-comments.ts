@@ -20,7 +20,7 @@ const Comment = Schema.Struct({
   ),
 })
 const Conversation = Schema.Struct({
-  place: Schema.Struct({ workflow: Schema.String, version: Version, element: Schema.String, link: Schema.String }),
+  place: Schema.Struct({ workflow: Schema.String, version: Version, element: Schema.String, link: Schema.String, graph: Schema.Unknown }),
   conversation: Schema.String,
   comment: Comment,
   comments: Schema.Array(Comment),

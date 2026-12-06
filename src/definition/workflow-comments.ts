@@ -31,10 +31,17 @@ export interface WorkflowComment {
 /**
  * One comment and the conversation it is in, as the organization's server keeps them: what it is on (a workflow's
  * version and one element of its graph, keyed `step:<id>`, `decision:<id>`, `end:<state>`, `event:<id>` or
- * `line:<id>`), a link a person opens to see it, and every comment of the conversation, root first.
+ * `line:<id>`), a link a person opens to see it, that version's graph, and every comment of the conversation, root first.
  */
 export interface CommentConversation {
-  readonly place: { readonly workflow: string; readonly version: WorkflowVersion; readonly element: string; readonly link: string }
+  readonly place: {
+    readonly workflow: string
+    readonly version: WorkflowVersion
+    readonly element: string
+    readonly link: string
+    /** The graph of that version as the organization holds it (registered, or the proposal's), or null when it holds none. */
+    readonly graph: unknown
+  }
   /** The root comment's id, which a reply names. */
   readonly conversation: string
   readonly comment: WorkflowComment
