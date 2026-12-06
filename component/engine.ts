@@ -9,6 +9,7 @@ import {
   type GraphStep,
   inputPlacesOf,
   lineFrom,
+  lineOutOfStep,
   type LineStart,
   type NoteWriter,
   placeAtEndOf,
@@ -152,14 +153,6 @@ const headInFrontOf = function* (input: { readonly workflow: WorkflowRow; readon
   return maybeOldest
 }
 
-/** Puts a flow on the line that starts at `start`, or straight into the end state that line leads to. */
-const sendAlong = function* (input: { readonly workflow: WorkflowRow; readonly flow: FlowRow; readonly start: LineStart }): Run<void> {
-  const store = yield* WorkflowStore
-  const line = yield* lineOutOf({ workflow: input.workflow, start: input.start })
-  const moved = yield* store.moveFlow({ flow: input.flow._id, place: placeAtEndOf(line), enteredAt: store.now })
-  yield* afterArriving({ workflow: input.workflow, flow: moved })
-}
-
 const startFlow = function* (input: { readonly workflow: WorkflowRow; readonly task: TaskRow; readonly event: string }): Run<void> {
   const store = yield* WorkflowStore
   const line = yield* lineOutOf({ workflow: input.workflow, start: { event: input.event } })
@@ -281,11 +274,24 @@ const leaveStep = function* (input: {
     return yield* Effect.fail(new UnknownEndState({ workflow: input.workflow.name, step: input.step.id, endState: input.endState }))
   }
   const maybeRun = yield* store.runningStepRunOf(input.flow._id)
+  // A limited line the flow has travelled as often as it may sends it out through the limit's giveUp instead.
+  const maybeRoute = lineOutOfStep({ graph: input.workflow.graph, step: input.step.id, endState: input.endState, travelled: input.flow.travelled ?? [] })
+  if (Option.isNone(maybeRoute)) {
+    return yield* Effect.fail(new InvalidGraph({ workflow: input.workflow.name, problems: [`no line leaves end state ${input.endState} of step ${input.step.id}, or its limit's giveUp`] }))
+  }
+  const route = maybeRoute.value
+  if (Option.isSome(route.limitReached)) {
+    yield* store.insertTaskNote({
+      task: input.flow.task,
+      note: `${input.step.id} ended "${input.endState}" after the line out of it was travelled ${route.limitReached.value.limit?.times} times, its limit, so it left through "${route.endState}"`,
+    })
+  }
   if (Option.isSome(maybeRun)) {
-    yield* store.finishStepRun({ run: maybeRun.value._id, status: "ended", endState: Option.some(input.endState), error: Option.none(), measurements: input.measurements, note: input.note })
+    yield* store.finishStepRun({ run: maybeRun.value._id, status: "ended", endState: Option.some(route.endState), error: Option.none(), measurements: input.measurements, note: input.note })
   }
   if (input.step.workflow !== undefined) yield* store.clearSubWorkflowTasks(input.flow._id)
-  yield* sendAlong({ workflow: input.workflow, flow: input.flow, start: { step: input.step.id, endState: input.endState } })
+  const moved = yield* store.moveFlow({ flow: input.flow._id, place: placeAtEndOf(route.line), enteredAt: store.now, travelled: route.travelled })
+  yield* afterArriving({ workflow: input.workflow, flow: moved })
 }
 
 /**
@@ -311,7 +317,8 @@ const changeTask = function* (input: { readonly workflow: WorkflowRow; readonly 
       const line = yield* lineOutOf({ workflow: input.workflow, start: { event: event.id } })
       yield* store.markTaskResumed(task._id)
       for (const flow of waiting) {
-        const moved = yield* store.moveFlow({ flow: flow._id, place: placeAtEndOf(line), enteredAt: store.now })
+        // A resumed flow starts its limited lines' counts over: what it waited for has changed.
+        const moved = yield* store.moveFlow({ flow: flow._id, place: placeAtEndOf(line), enteredAt: store.now, travelled: [] })
         yield* afterArriving({ workflow: input.workflow, flow: moved })
       }
       continue
@@ -596,7 +603,7 @@ const sendBack = function* (input: { readonly workflow: WorkflowRow; readonly ta
   const line = yield* lineOutOf({ workflow: input.workflow, start: { event: input.event } })
   yield* store.markTaskResumed(input.task)
   for (const flow of ended) {
-    const moved = yield* store.moveFlow({ flow: flow._id, place: placeAtEndOf(line), enteredAt: store.now })
+    const moved = yield* store.moveFlow({ flow: flow._id, place: placeAtEndOf(line), enteredAt: store.now, travelled: [] })
     yield* afterArriving({ workflow: input.workflow, flow: moved })
   }
 }

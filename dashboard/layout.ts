@@ -4,18 +4,20 @@
 // when a view opens, so a workflow's .bpmn needs no layout of its own.
 import { BpmnModdle } from "bpmn-moddle"
 import ELK, { type ElkExtendedEdge, type ElkNode } from "elkjs/lib/elk.bundled.js"
-import { nodeShape, textWidth, type NodeShape } from "./shapes"
+import { flowLabelLines, nodeShape, textWidth, type NodeShape } from "./shapes"
 
 interface BpmnElement {
   readonly $type: string
   readonly id: string
   readonly name?: string
+  readonly $attrs?: Readonly<Record<string, string>>
   readonly incoming?: ReadonlyArray<BpmnElement>
   readonly outgoing?: ReadonlyArray<BpmnElement>
   readonly sourceRef?: BpmnElement
   readonly targetRef?: BpmnElement
   readonly loopCharacteristics?: unknown
   readonly flowElements?: ReadonlyArray<BpmnElement>
+  readonly artifacts?: ReadonlyArray<BpmnElement>
 }
 
 const LABEL_HEIGHT = 16
@@ -88,7 +90,56 @@ export interface LaidOut {
   readonly lines: number
 }
 
-/** Lays out the first process of `xml` and returns the document with that layout as its only diagram. */
+export interface Rect {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+/** Whether the orthogonal line through `points` crosses `rect`, or comes within a unit of it. */
+const crosses = (points: ReadonlyArray<Point>, rect: Rect): boolean =>
+  points.slice(1).some((to, index) => {
+    const from = points[index]!
+    return (
+      Math.max(from.x, to.x) >= rect.x - 1 &&
+      Math.min(from.x, to.x) <= rect.x + rect.width + 1 &&
+      Math.max(from.y, to.y) >= rect.y - 1 &&
+      Math.min(from.y, to.y) <= rect.y + rect.height + 1
+    )
+  })
+
+/**
+ * Where an event's name goes, so no drawn line runs through it: level with it on its right, else on its left, else
+ * below its right, below its left, above its right or above its left (clear of lines entering its sides at mid-height
+ * and of those entering its top or leaving its bottom), else centred above or below it; the first place no line
+ * crosses. Its ELK box holds the name's width on both sides. When every place is crossed, the one fewest lines cross.
+ */
+export const eventLabelRect = (input: { readonly shape: Placed; readonly width: number; readonly lines: ReadonlyArray<ReadonlyArray<Point>> }): Rect => {
+  const { shape, width } = input
+  const right = shape.centreX + shape.halfWidth + 4
+  const left = shape.centreX - shape.halfWidth - 4 - width
+  const level = shape.centreY - LABEL_HEIGHT / 2
+  const below = shape.bottom + 2
+  const above = shape.top - 2 - LABEL_HEIGHT
+  const places: ReadonlyArray<Rect> = [
+    { x: right + 4, y: level, width, height: LABEL_HEIGHT },
+    { x: left - 4, y: level, width, height: LABEL_HEIGHT },
+    { x: right, y: below, width, height: LABEL_HEIGHT },
+    { x: left, y: below, width, height: LABEL_HEIGHT },
+    { x: right, y: above, width, height: LABEL_HEIGHT },
+    { x: left, y: above, width, height: LABEL_HEIGHT },
+    { x: shape.centreX - width / 2, y: above - 2, width, height: LABEL_HEIGHT },
+    { x: shape.centreX - width / 2, y: below + 2, width, height: LABEL_HEIGHT },
+  ]
+  const crossings = places.map((place) => input.lines.filter((line) => crosses(line, place)).length)
+  return places[crossings.indexOf(Math.min(...crossings))]!
+}
+
+/**
+ * Lays out the first process of `xml` and returns the document with that layout as its only diagram. Its lines are its
+ * sequence flows and its associations (the dashed arrows `annotateBpmnWithGraph` adds), in the file's order.
+ */
 export const layOutBpmn = async (xml: string): Promise<LaidOut> => {
   const moddle = new BpmnModdle()
   const parsed = await moddle.fromXML(xml)
@@ -97,58 +148,68 @@ export const layOutBpmn = async (xml: string): Promise<LaidOut> => {
   if (process === undefined) throw new Error("the BPMN document has no process")
   const elements = process.flowElements ?? []
   const nodes = elements.filter((element) => element.$type !== "bpmn:SequenceFlow")
-  const flows = elements.filter((element) => element.$type === "bpmn:SequenceFlow")
+  const connections = [...elements.filter((element) => element.$type === "bpmn:SequenceFlow"), ...(process.artifacts ?? []).filter((element) => element.$type === "bpmn:Association")]
   const shapes = new Map(nodes.map((node) => [node.id, nodeShape(node)]))
 
   const graph: ElkNode = {
     id: process.id,
     layoutOptions,
     children: nodes.map((node) => ({ id: node.id, ...elkBox(shapes.get(node.id)!) })),
-    edges: flows.map(
-      (flow): ElkExtendedEdge => ({
-        id: flow.id,
-        sources: [flow.sourceRef!.id],
-        targets: [flow.targetRef!.id],
-        labels: flow.name === undefined ? [] : [{ id: `${flow.id}_label`, text: flow.name, width: textWidth(flow.name, 11) + 6, height: LABEL_HEIGHT }],
-      }),
-    ),
+    edges: connections.map((connection): ElkExtendedEdge => {
+      const lines = flowLabelLines(connection)
+      return {
+        id: connection.id,
+        sources: [connection.sourceRef!.id],
+        targets: [connection.targetRef!.id],
+        labels:
+          lines.length === 0
+            ? []
+            : [{ id: `${connection.id}_label`, text: lines.join("\n"), width: Math.max(...lines.map((line) => textWidth(line, 11))) + 6, height: LABEL_HEIGHT * lines.length }],
+      }
+    }),
   }
   const laid = await new ELK().layout(graph)
 
-  const bounds = (x: number, y: number, width: number, height: number) =>
-    moddle.create("dc:Bounds", { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) })
-  const byId = new Map(elements.map((element) => [element.id, element]))
-  const planeElements: Array<unknown> = []
+  const bounds = (rect: Rect) => moddle.create("dc:Bounds", { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) })
+  const byId = new Map([...elements, ...connections].map((element) => [element.id, element]))
   const placed = new Map<string, Placed>()
   for (const child of laid.children ?? []) {
     const shape = shapes.get(child.id)!
     const shapeX = (child.x ?? 0) + ((child.width ?? 0) - shape.width) / 2
     const y = child.y ?? 0
     placed.set(child.id, { centreX: shapeX + shape.width / 2, centreY: y + shape.height / 2, halfWidth: shape.width / 2, top: y, bottom: y + shape.height })
-    // An event's name sits level with it; a decision's question sits above its right corner, clear of the branch leaving that corner.
-    const label =
-      shape.labelBeside === null
-        ? undefined
-        : shape.kind === "decision"
-          ? bounds(shapeX + shape.width * 0.75, y - LABEL_HEIGHT, shape.labelBeside, LABEL_HEIGHT)
-          : bounds(shapeX + shape.width + 8, y + (shape.height - LABEL_HEIGHT) / 2, shape.labelBeside, LABEL_HEIGHT)
-    planeElements.push(
-      moddle.create("bpmndi:BPMNShape", {
-        id: `${child.id}_di`,
-        bpmnElement: byId.get(child.id),
-        bounds: bounds(shapeX, y, shape.width, shape.height),
-        ...(label === undefined ? {} : { label: moddle.create("bpmndi:BPMNLabel", { bounds: label }) }),
-      }),
-    )
   }
-  for (const edge of (laid.edges ?? []) as ReadonlyArray<ElkExtendedEdge>) {
+  const routes = ((laid.edges ?? []) as ReadonlyArray<ElkExtendedEdge>).flatMap((edge) => {
     const section = edge.sections?.[0]
-    if (section === undefined) continue
+    if (section === undefined) return []
     const routed = [section.startPoint, ...(section.bendPoints ?? []), section.endPoint]
     const from = placed.get(edge.sources[0] ?? "")
     const to = placed.get(edge.targets[0] ?? "")
     const leaving = from === undefined ? routed : leaveShape(routed, from)
-    const points = to === undefined ? leaving : enterShape(leaving, to)
+    return [{ edge, points: to === undefined ? leaving : enterShape(leaving, to) }]
+  })
+
+  const planeElements: Array<unknown> = []
+  for (const [id, at] of placed) {
+    const shape = shapes.get(id)!
+    // A decision's question sits above its right corner, clear of the branch leaving that corner; an event's name goes
+    // where no line crosses it.
+    const label =
+      shape.labelBeside === null
+        ? undefined
+        : shape.kind === "decision"
+          ? { x: at.centreX + shape.width * 0.25, y: at.top - LABEL_HEIGHT, width: shape.labelBeside, height: LABEL_HEIGHT }
+          : eventLabelRect({ shape: at, width: shape.labelBeside, lines: routes.map((route) => route.points) })
+    planeElements.push(
+      moddle.create("bpmndi:BPMNShape", {
+        id: `${id}_di`,
+        bpmnElement: byId.get(id),
+        bounds: bounds({ x: at.centreX - shape.width / 2, y: at.top, width: shape.width, height: shape.height }),
+        ...(label === undefined ? {} : { label: moddle.create("bpmndi:BPMNLabel", { bounds: bounds(label) }) }),
+      }),
+    )
+  }
+  for (const { edge, points } of routes) {
     const label = edge.labels?.[0]
     planeElements.push(
       moddle.create("bpmndi:BPMNEdge", {
@@ -157,7 +218,7 @@ export const layOutBpmn = async (xml: string): Promise<LaidOut> => {
         waypoint: points.map((point) => moddle.create("dc:Point", { x: Math.round(point.x), y: Math.round(point.y) })),
         ...(label === undefined || label.x === undefined || label.y === undefined
           ? {}
-          : { label: moddle.create("bpmndi:BPMNLabel", { bounds: bounds(label.x, label.y, label.width ?? 0, label.height ?? 0) }) }),
+          : { label: moddle.create("bpmndi:BPMNLabel", { bounds: bounds({ x: label.x, y: label.y, width: label.width ?? 0, height: label.height ?? 0 }) }) }),
       }),
     )
   }

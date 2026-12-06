@@ -11,6 +11,7 @@ import {
   type StepMeasurements,
   type TaskFile,
   type TaskNote,
+  type Travelled,
   versionOf,
   type WorkflowGraph,
   type WorkforceHooks,
@@ -81,8 +82,11 @@ export interface IWorkflowStore {
 
   insertFlow(input: { readonly workflow: string; readonly task: Id<"tasks">; readonly startedBy: string; readonly place: string }): Effect.fn.Return<FlowRow>
   getFlow(id: Id<"flows">): Effect.fn.Return<Option.Option<FlowRow>>
-  /** Moves a flow to a place. `notBefore` keeps workers from taking it until then; any other move clears it. */
-  moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number }): Effect.fn.Return<FlowRow>
+  /**
+   * Moves a flow to a place. `notBefore` keeps workers from taking it until then; any other move clears it. `travelled`,
+   * when given, replaces its counts of limited lines travelled; otherwise they stay.
+   */
+  moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number; readonly travelled?: Travelled }): Effect.fn.Return<FlowRow>
   headOf(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
   /** The first `upTo` flows waiting at a place that a worker may take now, oldest first. */
   headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<FlowRow>>
@@ -326,8 +330,9 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     return Option.fromNullishOr(yield* Effect.promise(() => this.ctx.db.get(id)))
   }
 
-  *moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number }) {
-    yield* Effect.promise(() => this.ctx.db.patch(input.flow, { place: input.place, enteredAt: input.enteredAt, notBefore: input.notBefore }))
+  *moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number; readonly travelled?: Travelled }) {
+    const travelled = input.travelled === undefined ? {} : { travelled: [...input.travelled] }
+    yield* Effect.promise(() => this.ctx.db.patch(input.flow, { place: input.place, enteredAt: input.enteredAt, notBefore: input.notBefore, ...travelled }))
     return yield* this.reload(input.flow, "flow")
   }
 

@@ -116,8 +116,42 @@ export type LineStart = Infer<typeof lineStartValidator>
 export const lineEndValidator = v.union(v.object({ step: v.string() }), v.object({ end: v.string() }))
 export type LineEnd = Infer<typeof lineEndValidator>
 
-export const lineValidator = v.object({ id: v.string(), from: lineStartValidator, to: lineEndValidator })
+/**
+ * A cap on how often one flow travels a line out of a step's end state, such as a loop back to an earlier step: once
+ * the flow has travelled it `times` times, the step's next end in that state leaves through `giveUp` instead, another of
+ * the step's own end states, with why as a task note. The count is the flow's since it started or a change event last
+ * resumed it, so a task resumed after reaching the cap gets as many tries again.
+ */
+export const lineLimitValidator = v.object({ times: v.number(), giveUp: v.string() })
+export type LineLimit = Infer<typeof lineLimitValidator>
+
+export const lineValidator = v.object({ id: v.string(), from: lineStartValidator, to: lineEndValidator, limit: v.optional(lineLimitValidator) })
 export type GraphLine = Infer<typeof lineValidator>
+
+/** How often a flow has travelled each limited line since it started or was last resumed, by line id. */
+export const travelledValidator = v.array(v.object({ line: v.string(), times: v.number() }))
+export type Travelled = Infer<typeof travelledValidator>
+
+/**
+ * Where a flow goes when its step ends in `endState`: the line out of that end state, or, once the flow has travelled
+ * that line as often as its `limit` allows, the line out of the limit's `giveUp`. `travelled` is the flow's count after
+ * it, and `limitReached` the limited line it was kept off, if any. None when no line leaves the end state it takes.
+ */
+export const lineOutOfStep = (input: {
+  readonly graph: WorkflowGraph
+  readonly step: string
+  readonly endState: string
+  readonly travelled: Travelled
+}): Option.Option<{ readonly endState: string; readonly line: GraphLine; readonly travelled: Travelled; readonly limitReached: Option.Option<GraphLine> }> => {
+  const timesOn = (line: GraphLine) => input.travelled.find((one) => one.line === line.id)?.times ?? 0
+  const counted = (line: GraphLine): Travelled =>
+    line.limit === undefined ? input.travelled : [...input.travelled.filter((one) => one.line !== line.id), { line: line.id, times: timesOn(line) + 1 }]
+  return Option.flatMap(lineFrom(input.graph, { step: input.step, endState: input.endState }), (line) => {
+    if (line.limit === undefined || timesOn(line) < line.limit.times) return Option.some({ endState: input.endState, line, travelled: counted(line), limitReached: Option.none() })
+    const giveUp = line.limit.giveUp
+    return Option.map(lineFrom(input.graph, { step: input.step, endState: giveUp }), (instead) => ({ endState: giveUp, line: instead, travelled: counted(instead), limitReached: Option.some(line) }))
+  })
+}
 
 export const budgetsValidator = v.object({ agents: v.number(), cpu: v.number() })
 export type Budgets = Infer<typeof budgetsValidator>
@@ -237,6 +271,18 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
     if ("end" in line.from && !ends.has(line.from.end)) problems.push(`line ${line.id} leaves unknown workflow end state ${line.from.end}`)
     if ("step" in line.to && !steps.has(line.to.step)) problems.push(`line ${line.id} enters unknown step ${line.to.step}`)
     if ("end" in line.to && !ends.has(line.to.end)) problems.push(`line ${line.id} enters unknown workflow end state ${line.to.end}`)
+    if (line.limit !== undefined) {
+      const { times, giveUp } = line.limit
+      if (!("step" in line.from)) problems.push(`line ${line.id} has a limit, which only a line out of a step's end state has`)
+      else {
+        const from = line.from
+        if (!Number.isInteger(times) || times < 1) problems.push(`line ${line.id} lets a flow travel it at least once`)
+        if (giveUp === from.endState) problems.push(`line ${line.id} gives up through the end state it leaves, ${giveUp}`)
+        else if (steps.get(from.step)?.endStates.includes(giveUp) === false) problems.push(`line ${line.id} gives up through ${giveUp}, which is not an end state of ${from.step}`)
+        else if (graph.lines.some((other) => other.limit !== undefined && sameStart(other.from, { step: from.step, endState: giveUp })))
+          problems.push(`line ${line.id} gives up through ${giveUp}, whose own line has a limit`)
+      }
+    }
   }
   for (const event of graph.events) {
     if (Option.isNone(lineFrom(graph, { event: event.id }))) problems.push(`event ${event.id} has no line out of it`)

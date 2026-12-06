@@ -29,3 +29,10 @@
 .jive-slices .jive-slice-value { margin-left: auto; white-space: nowrap; }
 .jive-swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; }
 .jive-slice { cursor: pointer; }
+
+/* The trail above a sub-workflow's diagram: the workflows from the one the view opened on, each a button back to it. */
+.jive-trail { position: sticky; left: 0; display: flex; align-items: center; gap: 10px; padding: 8px 10px; font: 13px Arial, sans-serif; }
+.jive-trail button { font: inherit; cursor: pointer; }
+.jive-trail .jive-back { font-weight: bold; }
+.jive-trail .jive-path button { border: none; background: none; padding: 0; color: inherit; text-decoration: underline; }
+.jive-trail[hidden] { display: none; }

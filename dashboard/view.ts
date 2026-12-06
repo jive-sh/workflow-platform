@@ -3,6 +3,7 @@
 import NavigatedViewer from "bpmn-js/lib/NavigatedViewer"
 import { activityLookModule } from "./activity-look"
 import type { Badges } from "./figures"
+import { type Box, fittedBox } from "./fit"
 
 interface DiagramElement {
   readonly id: string
@@ -12,7 +13,7 @@ interface DiagramElement {
   readonly width: number
   readonly height: number
   readonly labelTarget?: unknown
-  readonly label?: { readonly x: number; readonly width: number }
+  readonly label?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
   readonly incoming: ReadonlyArray<{ readonly id: string; readonly waypoints: ReadonlyArray<{ readonly x: number; readonly y: number }> }>
   readonly outgoing?: ReadonlyArray<unknown>
   readonly waypoints?: ReadonlyArray<unknown>
@@ -23,7 +24,7 @@ interface DiagramElement {
 
 const jiveAttribute = (element: DiagramElement, name: string): string | undefined => element.businessObject?.$attrs?.[`jive:${name}`]
 
-/** Room around the diagram, in diagram units. */
+/** Room around the diagram and its badges, in diagram units. */
 const VIEW_MARGIN = 40
 
 /** The smallest scale a diagram is drawn at: smaller, its names and badges can't be read without zooming. */
@@ -72,13 +73,18 @@ const addBadgeOverlays = (overlays: Overlays, elements: ReadonlyArray<DiagramEle
     const end = jiveAttribute(element, "end")
     const onEnd = end === undefined ? undefined : badges.ends[end]
     if (onEnd !== undefined) {
-      // After the end state's name when it is beside the circle; above the circle's right otherwise.
+      // After the end state's name when the name is level with the circle on its right; directly under the name when the
+      // layout put it elsewhere to keep it clear of lines, so the badge stays with its name. Above the circle's right when
+      // it has no name.
       const label = element.label
-      const besideName = label !== undefined && label.x > element.x + element.width
-      overlays.add(element.id, BADGE_OVERLAY, {
-        position: besideName ? { top: element.height / 2 - 10, left: label.x + label.width - element.x + 8 } : { top: -12, left: element.width + 2 },
-        html: badge(onEnd, element.id),
-      })
+      const middle = element.y + element.height / 2
+      const position =
+        label === undefined
+          ? { top: -12, left: element.width + 2 }
+          : label.x >= element.x + element.width && label.y < middle && label.y + label.height > middle
+            ? { top: element.height / 2 - 10, left: label.x + label.width - element.x + 8 }
+            : { top: label.y + label.height - element.y + 2, left: label.x - element.x }
+      overlays.add(element.id, BADGE_OVERLAY, { position, html: badge(onEnd, element.id) })
     }
   }
 }
@@ -97,7 +103,7 @@ export interface DrawnWorkflow {
   readonly elements: () => ReadonlyArray<DiagramElement>
   readonly importWarnings: ReadonlyArray<string>
   readonly setBadges: (badges: Badges) => void
-  /** Opens the panel of the step whose id is `step`. */
+  /** Opens the panel of the step whose id is `step`, never the workflow a sub-workflow step runs. */
   readonly openStep: (step: string) => void
   readonly refreshPanel: () => void
   readonly destroy: () => void
@@ -110,6 +116,11 @@ export const drawWorkflow = async (input: {
   readonly panel: HTMLElement
   readonly dark: boolean
   readonly source: PanelSource
+  /**
+   * Called when a step or its badge is clicked, before its panel opens: true when it drew something in this diagram's
+   * place, such as a sub-workflow step's own workflow, so no panel opens here.
+   */
+  readonly enterStep: (input: { readonly step: string; readonly name: string }) => boolean
 }): Promise<DrawnWorkflow> => {
   const bpmnRenderer = input.dark
     ? { defaultFillColor: "#22262a", defaultStrokeColor: "#e3e7e4", defaultLabelColor: "#e3e7e4" }
@@ -130,6 +141,7 @@ export const drawWorkflow = async (input: {
       readonly y: number
       readonly width: number
       readonly height: number
+      readonly scale: number
       /** The bounds of everything drawn. */
       readonly inner: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
     }
@@ -137,9 +149,9 @@ export const drawWorkflow = async (input: {
   // The diagram fills the width of the canvas's parent, at a scale between MIN_SCALE and MAX_SCALE, and the canvas takes
   // the height that needs, so the page scrolls instead of the diagram shrinking until its names and badges can't be read.
   // A diagram too wide for its parent at MIN_SCALE is wider than it, for the parent to scroll sideways.
-  const diagram = canvas.viewbox().inner
-  // A margin keeps the outermost start and end circles and their badges whole.
-  const box = { x: diagram.x - VIEW_MARGIN, y: diagram.y - VIEW_MARGIN, width: diagram.width + 2 * VIEW_MARGIN, height: diagram.height + 2 * VIEW_MARGIN }
+  // The badges are HTML beside the drawing, so the box fitted is the drawing's and the badges' (`refitToBadges`).
+  const drawn = canvas.viewbox().inner
+  let box: Box = fittedBox({ drawn, badges: [], margin: VIEW_MARGIN })
   let fittedTo = -1
   const fitToWidth = () => {
     const available = (input.canvas.parentElement ?? input.canvas).clientWidth
@@ -153,6 +165,20 @@ export const drawWorkflow = async (input: {
     canvas.viewbox(box)
   }
   fitToWidth()
+  /** Fits the frame again to hold every badge, each measured where it is drawn, in diagram units. */
+  const refitToBadges = () => {
+    const viewbox = canvas.viewbox()
+    const origin = input.canvas.getBoundingClientRect()
+    const badges = Array.from(input.canvas.querySelectorAll(".jive-badge")).map((node): Box => {
+      const rect = node.getBoundingClientRect()
+      return { x: viewbox.x + (rect.left - origin.left) / viewbox.scale, y: viewbox.y + (rect.top - origin.top) / viewbox.scale, width: rect.width / viewbox.scale, height: rect.height / viewbox.scale }
+    })
+    const next = fittedBox({ drawn, badges, margin: VIEW_MARGIN })
+    if (Math.abs(next.x - box.x) < 1 && Math.abs(next.y - box.y) < 1 && Math.abs(next.width - box.width) < 1 && Math.abs(next.height - box.height) < 1) return
+    box = next
+    fittedTo = -1
+    fitToWidth()
+  }
   const parentResized = new ResizeObserver(() => fitToWidth())
   if (input.canvas.parentElement !== null) parentResized.observe(input.canvas.parentElement)
 
@@ -183,7 +209,9 @@ export const drawWorkflow = async (input: {
     input.panel.querySelector(".jive-close")?.addEventListener("click", close)
     input.panel.hidden = false
   }
-  const open = (element: DiagramElement) => {
+  const open = (element: DiagramElement, how: { readonly enter: boolean }) => {
+    const step = jiveAttribute(element, "export")
+    if (how.enter && step !== undefined && element.type !== "bpmn:Process" && input.enterStep({ step, name: element.businessObject.name ?? step })) return
     if (contentsOf(element) === null) return close()
     if (selected !== null) canvas.removeMarker(selected.id, "jive-selected")
     selected = element
@@ -191,12 +219,12 @@ export const drawWorkflow = async (input: {
     void show(element)
   }
   const eventBus = viewer.get("eventBus") as { on: (event: string, callback: (event: { element: DiagramElement }) => void) => void }
-  eventBus.on("element.click", ({ element }) => open(element))
+  eventBus.on("element.click", ({ element }) => open(element, { enter: true }))
   // A badge sits on top of its line or beside its step and opens the same panel.
   const onBadge = (event: Event) => {
     const counted = (event.target as Element | null)?.closest(".jive-badge[data-element]")?.getAttribute("data-element")
     const element = counted === null || counted === undefined ? undefined : elementRegistry.get(counted)
-    if (element !== undefined) open(element)
+    if (element !== undefined) open(element, { enter: true })
   }
   input.canvas.addEventListener("click", onBadge)
 
@@ -206,10 +234,11 @@ export const drawWorkflow = async (input: {
     setBadges: (badges) => {
       overlays.remove({ type: BADGE_OVERLAY })
       addBadgeOverlays(overlays, elementRegistry.getAll(), badges)
+      refitToBadges()
     },
     openStep: (step) => {
       const element = elementRegistry.getAll().find((candidate) => candidate.type !== "bpmn:Process" && jiveAttribute(candidate, "export") === step)
-      if (element !== undefined) open(element)
+      if (element !== undefined) open(element, { enter: false })
     },
     refreshPanel: () => {
       if (selected !== null) void show(selected)

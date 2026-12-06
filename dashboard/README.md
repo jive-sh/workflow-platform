@@ -6,7 +6,17 @@ A browser view of one workflow, read live from the workforce's queries:
   diagram. Steps are rounded boxes, and an agent step has a robot. A decision is a plain diamond with its question
   beside it and the end-state names on its lines; a merge is a plain diamond. It fills the width of the canvas's
   parent, never smaller than a scale its names and badges can be read at (0.85), nor larger than 1.25; the canvas
-  takes the height that needs, and a diagram too wide at 0.85 is wider than its parent, for the parent to scroll.
+  takes the height that needs, and a diagram too wide at 0.85 is wider than its parent, for the parent to scroll. The
+  frame holds every badge as well as the drawing. An event's name goes beside its circle on a side no line crosses
+  (right, else left, else below or above), and an end state's badge follows its name.
+- **What the registered graph adds:** a line's limit (`limit` in `Workflow.make`) as a second line under its name,
+  "(at most 2 times)"; and for each change event that resumes an end state, its circle beside that end state with a
+  dashed arrow from the end state to it, so a parked end state shows what moves it on. The dashed arrow carries no
+  tasks and opens no panel.
+- **Sub-workflows in place:** clicking a sub-workflow step, or its badge, draws the workflow it runs in the same view,
+  with its own metric, pie and panels, under a trail ("Back to Skill refinement", "Skill refinement › Draft") whose
+  buttons go back. It needs that workflow's BPMN in `subWorkflowBpmn`; a step whose workflow has none opens only its
+  panel, and `view.summary` names it. A pie slice always opens its step's panel.
 - **A metric on every box and queue,** picked in a dropdown:
   - **Tasks** (the default): the tasks in each step, queued in front of it, and ended at each end state.
   - **Time:** each step's median time per task, and how long each queue's tasks have waited (median and longest).
@@ -41,6 +51,7 @@ const view = await mountWorkflowView({
   queries: api.workforce, // the workforce functions the app exports
   workflow: "matchAFunction",
   bpmn: matchAFunctionBpmn, // the workflow package's .bpmn
+  subWorkflowBpmn: { decompile: decompileBpmn }, // the .bpmn of each workflow its sub-workflow steps run, by name
   elements: { canvas, panel, picker, pie }, // the diagram's element (the view sizes it), a panel, a <select>, a pie box
   dark: true,
   taskName: (fields) => (typeof fields["address"] === "string" ? fields["address"] : undefined),
@@ -49,11 +60,12 @@ const view = await mountWorkflowView({
 })
 ```
 
-`view.summary` says what was drawn, including any workflow line the diagram has no path for. `view.destroy()` stops
+`view.summary` says what was drawn, including any workflow line the diagram has no path for and any sub-workflow it
+was given no diagram of. `view.destroy()` stops
 following the workflow's counts and removes the diagram.
 
 The BPMN must carry the compiler's `jive:` attributes (`jive:export` on steps, `jive:kind`, `jive:end` on end
 states, `jive:ends` on decisions). A workflow compiled by `jive-abstract-agentic-workflow` has them.
 
-The pure parts are exported too: `layOutBpmn`, `figuresOf`, `platformLinesByFlow`, `stepPanel`, `linePanel`,
+The pure parts are exported too: `annotateBpmnWithGraph` (run before `layOutBpmn`), `layOutBpmn`, `figuresOf`, `platformLinesByFlow`, `stepPanel`, `linePanel`,
 `pieHtml` and the words helpers.

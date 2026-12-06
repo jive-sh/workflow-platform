@@ -165,7 +165,7 @@ package's `src/index.ts`, never by its display text, through attributes in the `
 |---|---|---|
 | The workflow | `bpmn:process` | `jive:export`, `jive:module` (its task schema, file store, budgets' defaults) |
 | A task arrives | message start event | `jive:kind="task"`, `jive:schema` |
-| A field of the task changes | conditional start event | `jive:kind="change"`, `jive:field` |
+| A field of the task changes | conditional start event | `jive:kind="change"`, `jive:field`, and `jive:resumes` (the end state it resumes) when it resumes one; the dashboard draws a dashed arrow from that end state to it |
 | A timer | timer start event | `jive:kind="timer"` |
 | A request | signal start event | `jive:kind="request"` |
 | A code step | service task | `jive:kind="code"`, `jive:export` |
@@ -177,6 +177,10 @@ package's `src/index.ts`, never by its display text, through attributes in the `
 The compiler fails when an export is missing or its kind differs, when a branch names a state its step doesn't declare,
 when a step's end state has nowhere to go, and on an unknown event or field; the editor enforces the same as rules.
 Counts are live data, never in the file.
+
+The contract has no attribute yet for a line's `limit` (1.9.0, `LineLimit` in `src/graph.ts`), so a limit is set only
+in `Workflow.make`'s lines today. The dashboard reads it from the registered graph and draws it under the name of the
+decision's line it limits.
 
 ## Work under way (2026-11-28)
 

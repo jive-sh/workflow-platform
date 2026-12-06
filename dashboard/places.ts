@@ -9,7 +9,7 @@
 
 /** The parts of @jive-sh/workflow-platform's graph this needs: its events, and its lines with their ids. */
 export interface PlatformGraph {
-  readonly events: ReadonlyArray<{ readonly id: string; readonly kind: string; readonly field?: string }>;
+  readonly events: ReadonlyArray<{ readonly id: string; readonly kind: string; readonly field?: string; readonly resumes?: string }>;
   readonly lines: ReadonlyArray<PlatformLine>;
 }
 
@@ -17,6 +17,8 @@ export interface PlatformLine {
   readonly id: string;
   readonly from: { readonly event: string } | { readonly step: string; readonly endState: string } | { readonly end: string };
   readonly to: { readonly step: string } | { readonly end: string };
+  /** At most `times` travels of the line per flow, then the step's `giveUp` end state instead. */
+  readonly limit?: { readonly times: number; readonly giveUp: string };
 }
 
 /** A diagram element as bpmn-js's element registry holds it, with only what the walk reads. */
@@ -31,11 +33,21 @@ const attribute = (shape: DiagramShape, name: string): string | undefined => sha
 
 const isGateway = (shape: DiagramShape) => shape.type === 'bpmn:ExclusiveGateway';
 
-/** The start event a platform event is drawn as: the one whose jive:kind (and jive:field, for a change) matches. */
-const startEventOf = (shapes: ReadonlyArray<DiagramShape>, event: PlatformGraph['events'][number]) =>
+/**
+ * The start event a platform event is drawn as: the one whose jive:kind matches, and for a change its jive:field and
+ * jive:resumes, so two change events on one field that resume different end states are two circles.
+ */
+export const startEventOf = (shapes: ReadonlyArray<DiagramShape>, event: PlatformGraph['events'][number]): DiagramShape | undefined =>
   shapes.find(
-    (shape) => shape.type === 'bpmn:StartEvent' && attribute(shape, 'kind') === event.kind && (event.kind !== 'change' || attribute(shape, 'field') === event.field),
+    (shape) =>
+      shape.type === 'bpmn:StartEvent' &&
+      attribute(shape, 'kind') === event.kind &&
+      (event.kind !== 'change' || (attribute(shape, 'field') === event.field && attribute(shape, 'resumes') === event.resumes)),
   );
+
+/** The end event drawing the workflow end state `end`. */
+export const endEventOf = (shapes: ReadonlyArray<DiagramShape>, end: string): DiagramShape | undefined =>
+  shapes.find((shape) => shape.type === 'bpmn:EndEvent' && attribute(shape, 'end') === end);
 
 /** The drawn lines from `start` to the element `isTarget` matches, through gateways; at a decision only the line named `endState`. */
 const pathTo = (input: { readonly start: DiagramShape; readonly endState: string | undefined; readonly isTarget: (shape: DiagramShape) => boolean }): ReadonlyArray<string> | undefined => {
@@ -54,15 +66,23 @@ const pathTo = (input: { readonly start: DiagramShape; readonly endState: string
   return walk(input.start, new Set());
 };
 
-/** For each drawn line (by its BPMN id), the platform lines it carries; `undrawn` lists the platform lines the diagram has no path for. */
+/**
+ * For each drawn line (by its BPMN id), the platform lines it carries; `pathOf` gives each drawn platform line's drawn
+ * lines in order, by its id, and `undrawn` lists the platform lines the diagram has no path for.
+ */
 export const platformLinesByFlow = (input: {
   readonly shapes: ReadonlyArray<DiagramShape>;
   readonly graph: PlatformGraph;
-}): { readonly byFlow: ReadonlyMap<string, ReadonlyArray<PlatformLine>>; readonly undrawn: ReadonlyArray<string> } => {
+}): {
+  readonly byFlow: ReadonlyMap<string, ReadonlyArray<PlatformLine>>;
+  readonly pathOf: ReadonlyMap<string, ReadonlyArray<string>>;
+  readonly undrawn: ReadonlyArray<string>;
+} => {
   const undrawn: Array<string> = [];
   const byFlow = new Map<string, Array<PlatformLine>>();
+  const pathOf = new Map<string, ReadonlyArray<string>>();
   const stepShape = (step: string) => input.shapes.find((shape) => attribute(shape, 'export') === step && shape.type !== 'bpmn:Process');
-  const endShape = (end: string) => input.shapes.find((shape) => shape.type === 'bpmn:EndEvent' && attribute(shape, 'end') === end);
+  const endShape = (end: string) => endEventOf(input.shapes, end);
   for (const line of input.graph.lines) {
     const from = line.from;
     const start =
@@ -79,7 +99,8 @@ export const platformLinesByFlow = (input: {
     const path =
       start === undefined || target === undefined ? undefined : pathTo({ start, endState: 'step' in from ? from.endState : undefined, isTarget: (shape) => shape.id === target.id });
     if (path === undefined) undrawn.push(line.id);
+    else pathOf.set(line.id, path);
     for (const flow of path ?? []) byFlow.set(flow, [...(byFlow.get(flow) ?? []), line]);
   }
-  return { byFlow, undrawn };
+  return { byFlow, pathOf, undrawn };
 };

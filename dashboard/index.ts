@@ -6,6 +6,7 @@
 // bpmn-js's diagram-js.css and bpmn-js.css, and this folder's dashboard.css, loaded.
 export { mountWorkflowView, type StepRunRow, type TaskRow, type ViewElements, type WorkflowView, type WorkflowViewOptions, type WorkforceQueries } from "./live"
 export { figuresOf, METRICS, type Badges, type FiguresInput, type Metric, type StepStatsResult, type Waits, type WorkflowCounts } from "./figures"
+export { annotateBpmnWithGraph } from "./annotate"
 export { layOutBpmn, type LaidOut } from "./layout"
 export { linePanel, stepPanel, type PlaceTasks, type StepRun, type StepRuns, type StepStats } from "./panel"
 export { pieHtml, topSlices, type PieSlice } from "./pie"

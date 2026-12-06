@@ -71,6 +71,11 @@ worker gives a run only what its step lists.
   (`step.inputsChanged`), retries with a delay and a give-up end state, notes on a task that later steps read, and
   writes to other tasks (`StepOutcome.others`) in the same transaction as the step's own result. A note written that
   way carries its writer as `by: { workflow, step, task }` (1.1.0; 1.0.0 put the writer in the note's words).
+- **Bounded loops (1.9.0):** a line out of a step's end state can carry a `limit: { times, giveUp }`, such as a loop
+  back to an earlier step: after a task's flow has travelled it `times` times, the step's next end in that state leaves
+  through `giveUp`, another of the step's end states, with why as a task note, and the run records `giveUp` as its end
+  state. The count starts over when a change event resumes the flow. The dashboard shows the limit under the line's
+  name.
 - **Sub-workflows (1.3.0):** a child at an end state one of its change events resumes is parked, not done. Its
   parent's step waits on, at no budget cost, and that end is no end of the step, so a parent line out of it is refused.
   `tasksAt` says where each parked child waits, in words (`inside`). `step.workflow({ workflow, returns })` copies

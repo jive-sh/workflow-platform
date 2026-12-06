@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { computeResourcesOf, lineIdOf, problemsOf, type WorkflowGraph } from "./graph"
+import { Option } from "effect"
+import { computeResourcesOf, lineIdOf, lineOutOfStep, problemsOf, type Travelled, type WorkflowGraph } from "./graph"
 
 const line = (from: WorkflowGraph["lines"][number]["from"], to: WorkflowGraph["lines"][number]["to"]) => ({ id: lineIdOf({ from, to }), from, to })
 
@@ -116,5 +117,56 @@ describe("computeResourcesOf", () => {
   })
   test("is empty for a workflow that declares none", () => {
     expect(computeResourcesOf(valid)).toEqual([])
+  })
+})
+
+describe("a limit on a line out of a step's end state", () => {
+  // Check sends a "bad" item back to itself at most twice; the third time it leaves through "gave up".
+  const limited: WorkflowGraph = {
+    ...valid,
+    endStates: ["approved", "rejected"],
+    steps: [{ id: "check", kind: "code", endStates: ["ok", "bad", "gave up"] }],
+    lines: [
+      line({ event: "arrive" }, { step: "check" }),
+      line({ step: "check", endState: "ok" }, { end: "approved" }),
+      { ...line({ step: "check", endState: "bad" }, { step: "check" }), limit: { times: 2, giveUp: "gave up" } },
+      line({ step: "check", endState: "gave up" }, { end: "rejected" }),
+    ],
+  }
+  const back = limited.lines[2]!
+  const withLimit = (limit: NonNullable<WorkflowGraph["lines"][number]["limit"]>, at = 2): WorkflowGraph => ({
+    ...limited,
+    lines: limited.lines.map((one, index) => (index === at ? { ...one, limit } : one)),
+  })
+
+  test("a limit giving up through another end state of its step is no problem", () => {
+    expect(problemsOf(limited)).toEqual([])
+  })
+
+  test.each([
+    { name: "a limit of no travels", graph: withLimit({ times: 0, giveUp: "gave up" }), problem: `line ${back.id} lets a flow travel it at least once` },
+    { name: "a giveUp that is the end state the line leaves", graph: withLimit({ times: 2, giveUp: "bad" }), problem: `line ${back.id} gives up through the end state it leaves, bad` },
+    { name: "a giveUp the step doesn't end in", graph: withLimit({ times: 2, giveUp: "lost" }), problem: `line ${back.id} gives up through lost, which is not an end state of check` },
+    {
+      name: "a giveUp whose own line has a limit",
+      graph: withLimit({ times: 1, giveUp: "ok" }, 3),
+      problem: `line ${back.id} gives up through gave up, whose own line has a limit`,
+    },
+    { name: "a limit on a line out of an event", graph: withLimit({ times: 1, giveUp: "gave up" }, 0), problem: `line ${limited.lines[0]!.id} has a limit, which only a line out of a step's end state has` },
+  ])("finds $name", ({ graph, problem }) => {
+    expect(problemsOf(graph)).toContain(problem)
+  })
+
+  test("a flow travels the limited line until it has as often as the limit, then the giveUp's line, counting only limited lines", () => {
+    const leave = (travelled: Travelled) => Option.getOrThrow(lineOutOfStep({ graph: limited, step: "check", endState: "bad", travelled }))
+    expect(leave([])).toEqual({ endState: "bad", line: back, travelled: [{ line: back.id, times: 1 }], limitReached: Option.none() })
+    expect(leave([{ line: back.id, times: 1 }]).travelled).toEqual([{ line: back.id, times: 2 }])
+    expect(leave([{ line: back.id, times: 2 }])).toEqual({
+      endState: "gave up",
+      line: limited.lines[3]!,
+      travelled: [{ line: back.id, times: 2 }],
+      limitReached: Option.some(back),
+    })
+    expect(Option.getOrThrow(lineOutOfStep({ graph: limited, step: "check", endState: "ok", travelled: [] })).travelled).toEqual([])
   })
 })

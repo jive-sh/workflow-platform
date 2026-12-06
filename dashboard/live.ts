@@ -1,11 +1,14 @@
 // A live view of one workflow: its diagram with the selected metric on every step, queue and end state, a pie of that
-// metric across its steps, and a panel for the clicked step or line. Everything shown is read from the workforce's
-// queries, and the view follows the workflow's counts as they change.
+// metric across its steps, and a panel for the clicked step or line. Clicking a sub-workflow step draws the workflow it
+// runs in the same place, with a trail back. Everything shown is read from the workforce's queries, and the view
+// follows the shown workflow's counts as they change.
 import type { ConvexClient } from "convex/browser"
 import type { DefaultFunctionArgs, FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server"
 import type { TaskFile, WorkflowGraph } from "../src/graph"
+import { annotateBpmnWithGraph } from "./annotate"
 import { figuresOf, linesInto, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksOnLine, tokensOf, type Waits, waitsOf, type WorkflowCounts } from "./figures"
 import { layOutBpmn } from "./layout"
+import { subWorkflowsWithoutDiagram, subWorkflowToEnter } from "./navigation"
 import { escape, linePanel, type PlaceTasks, type StepRun, type StepRuns, stepPanel } from "./panel"
 import { type DiagramShape, platformLinesByFlow, type PlatformLine } from "./places"
 import { drawWorkflow, type PanelSource } from "./view"
@@ -72,6 +75,11 @@ export interface WorkflowViewOptions {
   readonly workflow: string
   /** The workflow's BPMN, with the compiler's jive: attributes; it is laid out when the view opens. */
   readonly bpmn: string
+  /**
+   * The BPMN of each workflow its sub-workflow steps run, at any depth, by registered name: clicking such a step draws
+   * that workflow in this view's place. A step whose workflow has none here opens only its panel, and `summary` names it.
+   */
+  readonly subWorkflowBpmn?: Readonly<Record<string, string>>
   readonly elements: ViewElements
   readonly dark: boolean
   /** A task's name in the panel, from its fields; its id when absent or when this gives nothing. */
@@ -90,15 +98,36 @@ const RUNS = 6
 const QUERY_TRIES = 4
 
 export interface WorkflowView {
-  /** What the view drew, in words: import warnings, and any workflow line the diagram has no path for. */
+  /**
+   * What the view drew first, in words: import warnings, any workflow line the diagram has no path for, and any
+   * sub-workflow it was given no diagram of.
+   */
+  readonly summary: string
+  readonly selectMetric: (metric: Metric) => void
+  /** Opens the panel of a step of the workflow shown now. */
+  readonly openStep: (step: string) => void
+  readonly destroy: () => void
+}
+
+/** One workflow drawn in the view. */
+interface ShownWorkflow {
   readonly summary: string
   readonly selectMetric: (metric: Metric) => void
   readonly openStep: (step: string) => void
   readonly destroy: () => void
 }
 
-export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<WorkflowView> => {
-  const { client, queries, workflow } = options
+/** Draws `workflow` from `bpmn` in the view's elements, showing `metric`; `enterStep` is asked first when a step is clicked. */
+const showWorkflow = async (input: {
+  readonly options: WorkflowViewOptions
+  readonly workflow: string
+  readonly bpmn: string
+  readonly metric: Metric
+  readonly onMetric: (metric: Metric) => void
+  readonly enterStep: (input: { readonly step: string; readonly name: string; readonly graph: WorkflowGraph }) => boolean
+}): Promise<ShownWorkflow> => {
+  const { options, workflow } = input
+  const { client, queries } = options
   const query = async <Ref extends FunctionReference<"query">>(ref: Ref, args: FunctionArgs<Ref>): Promise<FunctionReturnType<Ref>> => {
     for (let attempt = 1; ; attempt++) {
       try {
@@ -125,7 +154,7 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
   for (const step of graph.steps) if (step.workflow !== undefined) innerGraphs.set(step.workflow.name, (await graphOf(step.workflow.name)).graph)
   let latest: WorkflowCounts = await query(queries.counts, { workflow })
 
-  const laidOut = await layOutBpmn(options.bpmn)
+  const laidOut = await layOutBpmn(await annotateBpmnWithGraph({ xml: input.bpmn, graph }))
   let shapes: ReadonlyArray<DiagramShape> = []
   let linesByFlow: ReadonlyMap<string, ReadonlyArray<PlatformLine>> = new Map()
   const stepName = (step: string) =>
@@ -260,14 +289,21 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
     },
   }
 
-  const drawn = await drawWorkflow({ xml: laidOut.xml, canvas: options.elements.canvas, panel: options.elements.panel, dark: options.dark, source })
+  const drawn = await drawWorkflow({
+    xml: laidOut.xml,
+    canvas: options.elements.canvas,
+    panel: options.elements.panel,
+    dark: options.dark,
+    source,
+    enterStep: (clicked) => input.enterStep({ ...clicked, graph }),
+  })
   shapes = drawn.elements() as ReadonlyArray<DiagramShape>
   const places = platformLinesByFlow({ shapes, graph })
   linesByFlow = places.byFlow
 
   const { picker, pie } = options.elements
   pie.classList.add("jive-pie-box")
-  let metric: Metric = "tasks"
+  let metric: Metric = input.metric
   let reading = false
   let again = false
   /** Reads the selected metric again; a change that lands while it reads is read once more after. */
@@ -301,8 +337,10 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
     }
   }
   picker.innerHTML = METRICS.map((each) => `<option value="${each.metric}">${each.label}</option>`).join("")
+  picker.value = metric
   const onPick = () => {
     metric = METRICS.find((each) => each.metric === picker.value)?.metric ?? "tasks"
+    input.onMetric(metric)
     void refresh()
   }
   picker.addEventListener("change", onPick)
@@ -320,8 +358,10 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
 
   const warnings = drawn.importWarnings.length === 0 ? "no import warnings" : `import warnings: ${drawn.importWarnings.join(" | ")}`
   const undrawn = places.undrawn.length === 0 ? "every workflow line is drawn" : `workflow lines with no drawn path: ${places.undrawn.join(", ")}`
+  const withoutDiagram = subWorkflowsWithoutDiagram({ graph, diagrams: options.subWorkflowBpmn ?? {} })
+  const inner = withoutDiagram.length === 0 ? "" : `; no diagram given for the sub-workflows ${withoutDiagram.join(", ")}`
   return {
-    summary: `${laidOut.shapes} shapes, ${laidOut.lines} lines; ${warnings}; ${undrawn}; version ${running.version}`,
+    summary: `${laidOut.shapes} shapes, ${laidOut.lines} lines; ${warnings}; ${undrawn}${inner}; version ${running.version}`,
     selectMetric: (next) => {
       picker.value = next
       onPick()
@@ -336,3 +376,70 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
   }
 }
 
+
+export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<WorkflowView> => {
+  const diagrams = options.subWorkflowBpmn ?? {}
+  // The workflows from the one the view opened on to the one drawn now; each later one is run by a step of the one before.
+  const trail: Array<{ readonly workflow: string; readonly bpmn: string; readonly name: string }> = [
+    { workflow: options.workflow, bpmn: options.bpmn, name: workflowWords(options.workflow) },
+  ]
+  const nav = document.createElement("nav")
+  nav.className = "jive-trail"
+  nav.setAttribute("aria-label", "Workflows shown")
+  options.elements.canvas.before(nav)
+  let metric: Metric = "tasks"
+  let shown: ShownWorkflow | null = null
+
+  const drawTrail = () => {
+    nav.hidden = trail.length < 2
+    const back = trail[trail.length - 2]
+    const crumbs = trail
+      .map((each, depth) => (depth === trail.length - 1 ? `<strong>${escape(each.name)}</strong>` : `<button data-depth="${depth}">${escape(each.name)}</button>`))
+      .join(" › ")
+    nav.innerHTML = back === undefined ? "" : `<button class="jive-back" data-depth="${trail.length - 2}">Back to ${escape(back.name)}</button> <span class="jive-path">${crumbs}</span>`
+  }
+  /** Draws the workflow at the end of the trail in place of the one drawn now. */
+  const showLast = async (): Promise<ShownWorkflow> => {
+    const last = trail[trail.length - 1]!
+    shown?.destroy()
+    shown = null
+    options.elements.panel.hidden = true
+    drawTrail()
+    const next = await showWorkflow({
+      options,
+      workflow: last.workflow,
+      bpmn: last.bpmn,
+      metric,
+      onMetric: (picked) => void (metric = picked),
+      enterStep: ({ step, name, graph }) => {
+        const entered = subWorkflowToEnter({ graph, step, diagrams })
+        if (entered === undefined) return false
+        trail.push({ ...entered, name })
+        // After the click that asked for it is handled, since drawing it destroys the diagram the click came from.
+        setTimeout(() => void showLast(), 0)
+        return true
+      },
+    })
+    shown = next
+    return next
+  }
+  const onTrail = (event: Event) => {
+    const depth = (event.target as Element | null)?.closest("button[data-depth]")?.getAttribute("data-depth")
+    if (depth === null || depth === undefined) return
+    trail.splice(Number(depth) + 1)
+    void showLast()
+  }
+  nav.addEventListener("click", onTrail)
+
+  const first = await showLast()
+  return {
+    summary: first.summary,
+    selectMetric: (next) => shown?.selectMetric(next),
+    openStep: (step) => shown?.openStep(step),
+    destroy: () => {
+      nav.removeEventListener("click", onTrail)
+      nav.remove()
+      shown?.destroy()
+    },
+  }
+}

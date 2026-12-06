@@ -132,6 +132,11 @@ type LineEndOf<Steps, EndState extends string> = { readonly step: keyof Steps & 
 export interface LineDefinition<Steps extends Record<string, AnyStep<any>>, Events, EndState extends string> {
   readonly from: LineStartOf<Steps, Events, EndState>
   readonly to: LineEndOf<Steps, EndState>
+  /**
+   * On a line out of a step's end state: after a flow has travelled it `times` times, the step's next end in that state
+   * leaves through `giveUp`, another of that step's end states, instead (`LineLimit` in `graph.ts`).
+   */
+  readonly limit?: { readonly times: number; readonly giveUp: Steps[keyof Steps]["endStates"][number] }
 }
 
 /** A step's declared access as its runnable form keeps it: nothing declared is nothing granted. */
@@ -275,7 +280,7 @@ export const make = <
       endStates: [...input.endStates],
       events,
       steps: graphSteps,
-      lines: input.lines.map((line) => ({ id: lineIdOf(line), from: line.from, to: line.to })),
+      lines: input.lines.map((line) => ({ id: lineIdOf(line), from: line.from, to: line.to, ...(line.limit !== undefined ? { limit: { ...line.limit } } : {}) })),
       budgets: input.budgets,
       ...(input.retention !== undefined ? { retention: { ...input.retention } } : {}),
       ...(input.inProgress !== undefined ? { inProgress: { ...input.inProgress } } : {}),

@@ -9,6 +9,7 @@ import {
   skippedOtherValidator,
   noteWriterValidator,
   taskFileValidator,
+  travelledValidator,
   workforceHooksValidator,
 } from "../src/graph"
 
@@ -64,6 +65,8 @@ export default defineSchema({
     enteredAt: v.number(),
     /** A flow a failed run sent back waits until then before a worker may take it (the step's `retries.delayMs`). */
     notBefore: v.optional(v.number()),
+    /** How often the flow has travelled each limited line (`LineLimit`) since it started or was last resumed. */
+    travelled: v.optional(travelledValidator),
   })
     .index("by_workflow_place_entered", ["workflow", "place", "enteredAt"])
     .index("by_task_started_by", ["task", "startedBy"]),

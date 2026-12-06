@@ -37,3 +37,17 @@ export const nodeShape = (element: ShapeSource): NodeShape => {
   const tall = element.$type === 'bpmn:CallActivity' || element.loopCharacteristics !== undefined;
   return { kind: 'step', width: Math.max(120, textWidth(name) + 56), height: tall ? 62 : 48, labelBeside: null };
 };
+
+/** A limit on a line in words: "at most once", "at most 3 times". */
+export const limitWords = (times: number): string => (times === 1 ? 'at most once' : `at most ${times} times`);
+
+/**
+ * The lines of text a drawn line's label shows: its name, and below it the limit the graph puts on the workflow line it
+ * leaves through (`jive:times`, written by `annotateBpmnWithGraph`). Shared by the layout (which sizes the label) and the
+ * renderer (which draws it).
+ */
+export const flowLabelLines = (flow: { readonly name?: string; readonly $attrs?: Readonly<Record<string, string>> }): ReadonlyArray<string> => {
+  const times = flow.$attrs?.['jive:times'];
+  const name = flow.name === undefined || flow.name === '' ? [] : [flow.name];
+  return times === undefined ? name : [...name, `(${limitWords(Number(times))})`];
+};

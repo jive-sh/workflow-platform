@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { type DiagramShape, platformLinesByFlow, type PlatformGraph } from "./places"
+import { type DiagramShape, platformLinesByFlow, type PlatformGraph, startEventOf } from "./places"
 
 /** Builds diagram shapes the way bpmn-js's element registry holds them: each with its outgoing lines and their targets. */
 const diagram = (
@@ -56,5 +56,23 @@ describe("which platform lines each drawn line carries", () => {
   test("a platform line the diagram has no path for is reported as undrawn", () => {
     const extra: PlatformGraph = { ...graph, lines: [...graph.lines, { id: "step.check.failed>end.failed", from: { step: "check", endState: "failed" }, to: { end: "failed" } }] }
     expect(platformLinesByFlow({ shapes, graph: extra }).undrawn).toEqual(["step.check.failed>end.failed"])
+  })
+})
+
+describe("which start circle draws a change event", () => {
+  // Two change events on one field resume two different end states, each drawn as its own circle.
+  const circles = diagram(
+    [
+      { id: "afterFailed", type: "bpmn:StartEvent", attrs: { "jive:kind": "change", "jive:field": "inputs", "jive:resumes": "failed" } },
+      { id: "afterCap", type: "bpmn:StartEvent", attrs: { "jive:kind": "change", "jive:field": "inputs", "jive:resumes": "revision cap reached" } },
+      { id: "onChange", type: "bpmn:StartEvent", attrs: { "jive:kind": "change", "jive:field": "inputs" } },
+    ],
+    [],
+  )
+  test("is the one with its field and the end state it resumes, and one resuming none for an event resuming none", () => {
+    expect(startEventOf(circles, { id: "a", kind: "change", field: "inputs", resumes: "revision cap reached" })?.id).toBe("afterCap")
+    expect(startEventOf(circles, { id: "b", kind: "change", field: "inputs", resumes: "failed" })?.id).toBe("afterFailed")
+    expect(startEventOf(circles, { id: "c", kind: "change", field: "inputs" })?.id).toBe("onChange")
+    expect(startEventOf(circles, { id: "d", kind: "change", field: "inputs", resumes: "no credit" })).toBeUndefined()
   })
 })
