@@ -218,7 +218,8 @@ export const drawWorkflow = async (input: {
   const refitToBadges = () => {
     const viewbox = canvas.viewbox()
     const origin = input.canvas.getBoundingClientRect()
-    const badges = Array.from(input.canvas.querySelectorAll(".jive-badge")).map((node): Box => {
+    // Figures, comparison tags and comment counts all sit beside the drawing, and the frame holds every one.
+    const badges = Array.from(input.canvas.querySelectorAll(".jive-badge, .jive-mark-tag, .jive-comment-badge")).map((node): Box => {
       const rect = node.getBoundingClientRect()
       return { x: viewbox.x + (rect.left - origin.left) / viewbox.scale, y: viewbox.y + (rect.top - origin.top) / viewbox.scale, width: rect.width / viewbox.scale, height: rect.height / viewbox.scale }
     })
@@ -322,6 +323,7 @@ export const drawWorkflow = async (input: {
         canvas.addMarker(id, mark.marker)
         overlays.add(id, MARK_OVERLAY, { position: cornerOf(element), html: `<div class="jive-mark-tag ${mark.marker}-tag">${mark.tag}</div>` })
       }
+      refitToBadges()
     },
     setCommentCounts: (counts) => {
       overlays.remove({ type: COMMENT_OVERLAY })
@@ -331,6 +333,7 @@ export const drawWorkflow = async (input: {
         const position = element.waypoints !== undefined ? { ...cornerOf(element), left: cornerOf(element).left + 64 } : { top: -14, right: -10 }
         overlays.add(id, COMMENT_OVERLAY, { position, html: commentBadge(count, id) })
       }
+      refitToBadges()
     },
     openStep: (step) => {
       const element = elementRegistry.getAll().find((candidate) => candidate.type !== "bpmn:Process" && jiveAttribute(candidate, "export") === step)
