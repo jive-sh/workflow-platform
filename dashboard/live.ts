@@ -501,10 +501,10 @@ const showWorkflow = async (input: {
     }
   }
   if (!reader.live) {
-    // Nothing runs on a version that isn't running: no figures, and the pie says why.
+    // Nothing runs on a version that isn't running: no figures and no pie.
     refresh = async () => {
       drawn.setBadges({ steps: {}, queues: {}, ends: {} })
-      pie.innerHTML = `<h3>No figures</h3><p class="jive-empty">This version isn't running, so it has no tasks, time, tokens or cost.</p>`
+      pie.innerHTML = ""
     }
   }
   picker.hidden = !reader.live

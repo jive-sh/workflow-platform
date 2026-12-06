@@ -31,6 +31,15 @@ const VIEW_MARGIN = 40
 /** The smallest scale a diagram is drawn at: smaller, its names and badges can't be read without zooming. */
 const MIN_SCALE = 0.85
 
+/**
+ * On a touch screen, the scale the diagram opens at when fitting its width would make it smaller: names read at about
+ * 12 pixels, and Fit shows the whole diagram.
+ */
+const READABLE_SCALE = 0.75
+
+/** The most of the screen's height a touch screen's diagram frame takes, so the page above and below it still scrolls. */
+const TOUCH_FRAME_HEIGHT = 0.75
+
 /** The largest: a small diagram is drawn at a little over its own size, not blown up to fill a wide window. */
 const MAX_SCALE = 1.25
 
@@ -207,6 +216,23 @@ export const drawWorkflow = async (input: {
     if (available === fittedTo) return
     fittedTo = available
     fittedScale = Math.min(MAX_SCALE, input.touch ? available / box.width : Math.max(MIN_SCALE, available / box.width))
+    if (input.touch && fittedScale < READABLE_SCALE) {
+      // Too wide to read when fitted: the frame takes the parent's width and most of the screen's height, and opens at a
+      // readable scale where the flow starts.
+      const height = Math.min(Math.ceil(box.height * READABLE_SCALE), Math.floor(window.innerHeight * TOUCH_FRAME_HEIGHT))
+      input.canvas.style.width = `${available}px`
+      input.canvas.style.height = `${height}px`
+      canvas.resized()
+      const shown = { width: available / READABLE_SCALE, height: height / READABLE_SCALE }
+      // Where the flow starts: the topmost start event, else the top middle of the diagram.
+      const start = elementRegistry.getAll().filter((element) => element.type === "bpmn:StartEvent").sort((one, other) => one.y - other.y || one.x - other.x)[0]
+      const middle = start === undefined ? box.x + box.width / 2 : start.x + start.width / 2
+      const x = Math.min(Math.max(box.x, middle - shown.width / 2), box.x + box.width - shown.width)
+      const y = start === undefined ? box.y : Math.max(box.y, start.y - VIEW_MARGIN)
+      canvas.viewbox({ x, y, ...shown })
+      touchZoom?.settle()
+      return
+    }
     input.canvas.style.width = `${Math.floor(box.width * fittedScale)}px`
     input.canvas.style.height = `${Math.ceil(box.height * fittedScale)}px`
     canvas.resized()
@@ -235,6 +261,7 @@ export const drawWorkflow = async (input: {
   fitButton.className = "jive-fit"
   fitButton.textContent = "Fit"
   fitButton.setAttribute("aria-label", "Fit the whole diagram")
+  /** Fit: the whole diagram and its badges in the frame. */
   const refit = () => {
     canvas.viewbox(box)
     touchZoom?.settle()

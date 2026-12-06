@@ -11,8 +11,9 @@ A browser view of one workflow, read live from the workforce's queries:
   takes the height that needs, and a diagram too wide at 0.85 is wider than its parent, for the parent to scroll. The
   frame holds every badge as well as the drawing. An event's name goes beside its circle on a side no line crosses
   (right, else left, else below or above), and an end state's badge follows its name.
-- **On a touch screen** (the page's main pointer is coarse, or `touch: true`): the diagram fits the parent's width
-  however small that makes it. Two fingers pinch to zoom, up to six times the fitted scale, through the diagram's own
+- **On a touch screen** (the page's main pointer is coarse, or `touch: true`): the diagram fits the parent's width, or,
+  when that would draw its names smaller than 0.75 of their size, opens at 0.75 on its first start event in a frame the
+  parent's width and at most three quarters of the screen high. Two fingers pinch to zoom, up to six times the fitted scale, through the diagram's own
   zoom, so names stay sharp; once zoomed, one finger moves it; a double tap zooms in, or back out when zoomed; and
   **Fit** goes back to the whole diagram. At the fitted scale, one finger scrolls the page.
 - **What the registered graph adds:** a line's limit (`limit` in `Workflow.make`) as a second line under its name,
@@ -24,7 +25,7 @@ A browser view of one workflow, read live from the workforce's queries:
   buttons go back. It draws that workflow's BPMN from `subWorkflowBpmn`, or one written from its graph when none is
   given there, and `view.summary` names each drawn that way. A pie slice always opens its step's panel.
 - **A version that isn't running** (`graphs` instead of `client` and `queries`), such as a proposal: each workflow's
-  graph by name, drawn the same way, with no figures (the pie says why) and panels describing each step from its graph.
+  graph by name, drawn the same way, with no figures or pie, and panels describing each step from its graph.
 - **Current against proposed** (`compare`): `graphDifferences({ current, proposed })` compares two versions by element
   key, and the view marks the differences on the side it draws, each by a tag in words and an outline of its own:
   - **NEW** (proposed side): a thick dashed outline;
