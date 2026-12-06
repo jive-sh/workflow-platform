@@ -104,6 +104,19 @@ export interface IWorkflowPlatformClient {
     readonly at?: TasksAt
     readonly limit: number
   }): Effect.fn.Return<ReadonlyArray<FoundTask>, PlatformCallFailed>
+  /**
+   * The organization's comment functions, called as a run (`WorkflowComments`); none when its server has none, and a
+   * worker then refuses to start for a step that uses them.
+   */
+  commentCalls?(): Option.Option<ICommentCalls>
+}
+
+/** The organization's comment functions, as a run calls them; answers are decoded by the run's `WorkflowComments`. */
+export interface ICommentCalls {
+  get(input: { readonly run: string; readonly comment: string }): Effect.fn.Return<unknown, PlatformCallFailed>
+  react(input: { readonly run: string; readonly comment: string; readonly agent: string; readonly emoji: string; readonly on: boolean }): Effect.fn.Return<void, PlatformCallFailed>
+  reply(input: { readonly run: string; readonly conversation: string; readonly agent: string; readonly text: string; readonly key: string }): Effect.fn.Return<unknown, PlatformCallFailed>
+  edit(input: { readonly run: string; readonly comment: string; readonly text: string }): Effect.fn.Return<void, PlatformCallFailed>
 }
 
 /**
@@ -128,6 +141,13 @@ export interface WorkerFunctions {
   readonly findTasks: FunctionReference<"query">
   /** Each workflow's budget limits (`IWorkflowPlatformClient.budgets`); a workforce without it is asked for every step. */
   readonly budgets?: FunctionReference<"query">
+  /** The organization's comment functions (`IWorkflowPlatformClient.commentCalls`); absent, no step may use `WorkflowComments`. */
+  readonly comments?: {
+    readonly get: FunctionReference<"query">
+    readonly react: FunctionReference<"mutation">
+    readonly reply: FunctionReference<"mutation">
+    readonly edit: FunctionReference<"mutation">
+  }
 }
 
 export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
@@ -141,7 +161,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     private readonly options: { readonly adminKey?: string; readonly authToken?: string } = {},
   ) {}
 
-  private call(name: Exclude<keyof WorkerFunctions, "findTasks" | "budgets">, args: Record<string, unknown>) {
+  private call(name: Exclude<keyof WorkerFunctions, "findTasks" | "budgets" | "comments">, args: Record<string, unknown>) {
     return Effect.tryPromise({
       try: (): Promise<unknown> => this.client.mutation(this.functions[name], args),
       catch: (cause) => new PlatformCallFailed({ call: name, cause }),
@@ -203,5 +223,29 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
       catch: (cause) => new PlatformCallFailed({ call: "findTasks", cause }),
     })
     return yield* Effect.mapError(decodeFound(found), (cause) => new PlatformCallFailed({ call: "findTasks", cause }))
+  }
+
+  commentCalls(): Option.Option<ICommentCalls> {
+    const client = this.client
+    return Option.map(Option.fromUndefinedOr(this.functions.comments), (functions): ICommentCalls => {
+      const query = (call: string, args: Record<string, unknown>) =>
+        Effect.tryPromise({ try: (): Promise<unknown> => client.query(functions.get, args), catch: (cause) => new PlatformCallFailed({ call, cause }) })
+      const mutation = (call: "react" | "reply" | "edit", args: Record<string, unknown>) =>
+        Effect.tryPromise({ try: (): Promise<unknown> => client.mutation(functions[call], args), catch: (cause) => new PlatformCallFailed({ call: `comment ${call}`, cause }) })
+      return {
+        *get(input) {
+          return yield* query("comment get", { ...input })
+        },
+        *react(input) {
+          yield* mutation("react", { ...input })
+        },
+        *reply(input) {
+          return yield* mutation("reply", { ...input })
+        },
+        *edit(input) {
+          yield* mutation("edit", { ...input })
+        },
+      }
+    })
   }
 }

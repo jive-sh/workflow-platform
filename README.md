@@ -19,7 +19,7 @@ It ships its source, and three entry points:
 
 | Import | Holds |
 | --- | --- |
-| `@jive-sh/workflow-platform` | Defining workflows (`Workflow.make`, `TaskSchema.make`), the step services (`AgentRunner`, `FileStore`, `ProgramBuild`, `Tasks`) and the graph types |
+| `@jive-sh/workflow-platform` | Defining workflows (`Workflow.make`, `TaskSchema.make`), the step services (`AgentRunner`, `FileStore`, `ProgramBuild`, `Tasks`, `WorkflowComments`) and the graph types |
 | `@jive-sh/workflow-platform/component/convex.config.js` | The Convex component a workforce installs once per workflow (`app.use(workflowPlatform, { name })`) |
 | `@jive-sh/workflow-platform/worker/index.js` | The worker loop (`workOnce`, `workUntilIdle`, `workForever`) and its Convex client |
 | `@jive-sh/workflow-platform/dashboard/index.js` | The workflow views: a workflow's diagram with tasks, time, tokens or cost on every step and queue, a pie of it by step, and a panel of each step's tasks, access, stats and runs with their transcripts ([dashboard/README.md](dashboard/README.md); 1.2.0; 1.4.1 fits each diagram to its width at a readable scale) |
@@ -79,6 +79,12 @@ worker gives a run only what its step lists.
   re-opened after its parent moved on is kept on the parent as a note.
 - **Agents:** `AgentRunner` with no tools, a reading mode or a working mode with write scopes, a cached input, and a
   turn limit; the organization implements it.
+- **Comments (1.8.0):** `WorkflowComments` reads a comment people left on an element of a workflow's diagram, with its
+  conversation and a link to it, and lets the agent react, reply once per key and edit its own reply. The
+  organization's server keeps the comments (`jive-abstract-organization`), and each call is made as the run that makes
+  it. Like `Tasks`, the worker makes it per run, from its platform client's `commentCalls` (the organization's
+  `commentGet`, `commentReact`, `commentReply` and `commentEdit` worker functions); a client without them refuses to
+  start for a step that lists it.
 - **Builds:** `ProgramBuild` builds the whole program, or (1.4.0) compiles one function's unit with
   `compileUnit({ address })`, saying whether it compiles and the compiler's first error; each unit compile counts as
   one of the step's compiles.

@@ -118,6 +118,12 @@ export const organizationWorkerPlatform = (env: ComputeWorkerEnvironment): Conve
       heartbeat: functionOf<"mutation">("heartbeat"),
       findTasks: functionOf<"query">("findTasks"),
       budgets: functionOf<"query">("budgets"),
+      comments: {
+        get: functionOf<"query">("commentGet"),
+        react: functionOf<"mutation">("commentReact"),
+        reply: functionOf<"mutation">("commentReply"),
+        edit: functionOf<"mutation">("commentEdit"),
+      },
     },
     { authToken: env.JIVE_WORKER_TOKEN },
   )

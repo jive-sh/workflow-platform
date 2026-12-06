@@ -4,17 +4,20 @@ import { FileStore, type IFileStore } from "../src/definition/file-store"
 import { ProgramBuild } from "../src/definition/program-build"
 import { Tasks } from "../src/definition/tasks"
 import type { WorkflowDefinition } from "../src/definition/workflow"
+import { WorkflowComments } from "../src/definition/workflow-comments"
 import { budgetOfStepKind, nothingUsed, noSpend, type StepMeasurements, type TaskFile } from "../src/graph"
 import { type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { type RunHeartbeats, startThreadedHeartbeats } from "./heartbeats"
 import { StepMeter } from "./step-meter"
+import { RunWorkflowComments } from "./run-comments"
 import { RunTasks } from "./worker-tasks"
 
 /**
  * What a worker needs around it: the platform to take tasks from, the file store it keeps steps' files in, and the
- * organization's implementations of every service its workflows' steps declare. `Tasks` it makes itself, per run.
+ * organization's implementations of every service its workflows' steps declare. `Tasks` and `WorkflowComments` it makes
+ * itself, per run.
  */
-export type WorkerServices<Services = never> = WorkflowPlatformClient | FileStore | Exclude<Services, Tasks>
+export type WorkerServices<Services = never> = WorkflowPlatformClient | FileStore | Exclude<Services, Tasks | WorkflowComments>
 
 /** The services the steps of `Workflows` declare, together. */
 export type ServicesOfWorkflows<Workflows extends ReadonlyArray<WorkflowDefinition<any, any, any>>> =
@@ -46,12 +49,21 @@ export class WorkerLacksService extends Data.TaggedError("WorkerLacksService")<{
 /** What one attempt to take a task did. */
 export type WorkResult = { readonly _tag: "Idle" } | { readonly _tag: "Ran"; readonly taken: TakenStep; readonly outcome: "completed" | "failed" | "unreported" }
 
-/** Fails with the first step of `workflows` whose declared services `context` lacks. */
-const checkServices = function* (input: { readonly workflows: ReadonlyArray<WorkflowDefinition<any, any, any>>; readonly context: Context.Context<never> }): Effect.fn.Return<void, WorkerLacksService> {
+/**
+ * Fails with the first step of `workflows` whose declared services `context` lacks. `WorkflowComments` the worker makes
+ * per run, from its platform client's comment calls, so a client without them lacks it.
+ */
+const checkServices = function* (input: {
+  readonly workflows: ReadonlyArray<WorkflowDefinition<any, any, any>>
+  readonly context: Context.Context<WorkflowPlatformClient>
+}): Effect.fn.Return<void, WorkerLacksService> {
+  const client = Context.get(input.context, WorkflowPlatformClient)
+  const hasCommentCalls = Option.isSome(Option.flatten(Option.fromUndefinedOr(client.commentCalls?.())))
   for (const workflow of input.workflows) {
     for (const [step, definition] of Object.entries(workflow.runnableSteps)) {
       for (const service of definition.access.services) {
-        if (Option.isNone(Context.getOption(input.context, service))) {
+        const given = service.key === WorkflowComments.key ? hasCommentCalls : Option.isSome(Context.getOption(input.context, service))
+        if (!given) {
           return yield* Effect.fail(new WorkerLacksService({ workflow: workflow.name, step, service: service.key }))
         }
       }
@@ -128,8 +140,8 @@ const runOnce = function* <Services>(input: {
   const fileStore = options.fileStoreOf === undefined ? yield* FileStore : options.fileStoreOf(taken)
   const meter = yield* Effect.sync(() => new StepMeter())
 
-  // The run sees only what its step declared: those services (the agent runner and program build metered), and its
-  // own `Tasks` when it declared tasks to read or write.
+  // The run sees only what its step declared: those services (the agent runner and program build metered), its own
+  // `Tasks` when it declared tasks to read or write, and its own `WorkflowComments` when it declared that service.
   let granted = Context.pick(...step.access.services)(input.context)
   if (options.fileStoreOf !== undefined && Option.isSome(Context.getOption(granted, FileStore))) granted = Context.add(granted, FileStore, fileStore)
   const maybeAgentRunner = Context.getOption(granted, AgentRunner)
@@ -137,6 +149,10 @@ const runOnce = function* <Services>(input: {
   const maybeProgramBuild = Context.getOption(granted, ProgramBuild)
   if (Option.isSome(maybeProgramBuild)) granted = Context.add(granted, ProgramBuild, meter.meteredProgramBuild(maybeProgramBuild.value))
   if (step.access.tasks !== undefined) granted = Context.add(granted, Tasks, new RunTasks(client, taken))
+  const maybeCommentCalls = Option.flatten(Option.fromUndefinedOr(client.commentCalls?.()))
+  if (step.access.services.some((service) => service.key === WorkflowComments.key) && Option.isSome(maybeCommentCalls)) {
+    granted = Context.add(granted, WorkflowComments, new RunWorkflowComments(maybeCommentCalls.value, taken))
+  }
   const stepContext = granted
 
   // The lease taken with the task covers the first interval, so the first heartbeat waits a third of it.
