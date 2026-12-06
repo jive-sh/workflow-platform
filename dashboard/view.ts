@@ -4,6 +4,7 @@ import NavigatedViewer from "bpmn-js/lib/NavigatedViewer"
 import { activityLookModule } from "./activity-look"
 import type { Badges } from "./figures"
 import { type Box, fittedBox } from "./fit"
+import { attachTouchZoom, type TouchZoom } from "./touch"
 
 interface DiagramElement {
   readonly id: string
@@ -35,6 +36,38 @@ const MAX_SCALE = 1.25
 
 /** The overlay type of the badges, so a new set replaces the old. */
 const BADGE_OVERLAY = "jive-badge"
+
+/** The overlay types of the comparison tags and the comment counts, each replaced as a set. */
+const MARK_OVERLAY = "jive-mark"
+const COMMENT_OVERLAY = "jive-comments"
+
+/** A comment count: a speech bubble with the number, its meaning in words for a screen reader. */
+const commentBadge = (count: number, forElement: string): string => {
+  const node = document.createElement("button")
+  node.className = "jive-comment-badge"
+  node.dataset["comments"] = forElement
+  node.setAttribute("aria-label", count === 0 ? "Comment" : count === 1 ? "1 comment" : `${count} comments`)
+  node.textContent = count === 0 ? "+" : String(count)
+  return node.outerHTML
+}
+
+/** Where an element's corner tags go: above its top left for a box, above a circle or diamond, at a line's middle. */
+const cornerOf = (element: DiagramElement): { readonly top: number; readonly left: number } => {
+  if (element.waypoints !== undefined) {
+    const points = element.waypoints as ReadonlyArray<{ readonly x: number; readonly y: number }>
+    // Halfway along the line, measured by length, so a short last segment never puts the tag on the box it enters.
+    const lengths = points.slice(1).map((point, index) => Math.hypot(point.x - points[index]!.x, point.y - points[index]!.y))
+    let left = lengths.reduce((sum, each) => sum + each, 0) / 2
+    let segment = 0
+    while (segment < lengths.length - 1 && left > lengths[segment]!) left -= lengths[segment++]!
+    const start = points[segment]!
+    const end = points[segment + 1] ?? start
+    const along = lengths[segment] === undefined || lengths[segment] === 0 ? 0 : left / lengths[segment]!
+    const middle = { x: start.x + (end.x - start.x) * along, y: start.y + (end.y - start.y) * along }
+    return { top: middle.y - Math.min(...points.map((point) => point.y)) - 22, left: middle.x - Math.min(...points.map((point) => point.x)) + 6 }
+  }
+  return { top: -22, left: 0 }
+}
 
 /** A badge. Clicking it opens the panel of the element it describes (`forElement`): a line or a step. */
 const badge = (words: string, forElement: string): string => {
@@ -103,6 +136,10 @@ export interface DrawnWorkflow {
   readonly elements: () => ReadonlyArray<DiagramElement>
   readonly importWarnings: ReadonlyArray<string>
   readonly setBadges: (badges: Badges) => void
+  /** Tags elements by their BPMN ids (NEW, REMOVED, CHANGED) and adds the marker class that draws each by shape. */
+  readonly setMarks: (marks: ReadonlyMap<string, { readonly tag: string; readonly marker: string }>) => void
+  /** Shows a comment count beside each element, by BPMN id; a count of zero shows a "+" to start one. */
+  readonly setCommentCounts: (counts: ReadonlyMap<string, number>) => void
   /** Opens the panel of the step whose id is `step`, never the workflow a sub-workflow step runs. */
   readonly openStep: (step: string) => void
   readonly refreshPanel: () => void
@@ -121,6 +158,15 @@ export const drawWorkflow = async (input: {
    * place, such as a sub-workflow step's own workflow, so no panel opens here.
    */
   readonly enterStep: (input: { readonly step: string; readonly name: string }) => boolean
+  /** Called with the element tapped or clicked (a label counts as its element), after any panel opens; never for a sub-workflow step the view entered. */
+  readonly onTap?: (element: DiagramElement) => void
+  /** Called when an element's comment count is tapped. */
+  readonly onCommentBadge?: (element: DiagramElement) => void
+  /**
+   * Drawn for a touch screen: fitted to the parent's width however small that makes it, with pinch, pan and a Fit
+   * control. Otherwise it is never drawn smaller than names and badges can be read at, and the parent scrolls.
+   */
+  readonly touch: boolean
 }): Promise<DrawnWorkflow> => {
   const bpmnRenderer = input.dark
     ? { defaultFillColor: "#22262a", defaultStrokeColor: "#e3e7e4", defaultLabelColor: "#e3e7e4" }
@@ -153,16 +199,19 @@ export const drawWorkflow = async (input: {
   const drawn = canvas.viewbox().inner
   let box: Box = fittedBox({ drawn, badges: [], margin: VIEW_MARGIN })
   let fittedTo = -1
+  let fittedScale = 1
+  let touchZoom: TouchZoom | null = null
   const fitToWidth = () => {
     const available = (input.canvas.parentElement ?? input.canvas).clientWidth
     // Sizing the canvas can resize its parent (a scrollbar comes or goes); refit only when the width changed.
     if (available === fittedTo) return
     fittedTo = available
-    const scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, available / box.width))
-    input.canvas.style.width = `${Math.floor(box.width * scale)}px`
-    input.canvas.style.height = `${Math.ceil(box.height * scale)}px`
+    fittedScale = Math.min(MAX_SCALE, input.touch ? available / box.width : Math.max(MIN_SCALE, available / box.width))
+    input.canvas.style.width = `${Math.floor(box.width * fittedScale)}px`
+    input.canvas.style.height = `${Math.ceil(box.height * fittedScale)}px`
     canvas.resized()
     canvas.viewbox(box)
+    touchZoom?.settle()
   }
   fitToWidth()
   /** Fits the frame again to hold every badge, each measured where it is drawn, in diagram units. */
@@ -180,6 +229,20 @@ export const drawWorkflow = async (input: {
     fitToWidth()
   }
   const parentResized = new ResizeObserver(() => fitToWidth())
+  input.canvas.classList.add("jive-canvas")
+  const fitButton = document.createElement("button")
+  fitButton.className = "jive-fit"
+  fitButton.textContent = "Fit"
+  fitButton.setAttribute("aria-label", "Fit the whole diagram")
+  const refit = () => {
+    canvas.viewbox(box)
+    touchZoom?.settle()
+  }
+  fitButton.addEventListener("click", refit)
+  if (input.touch) {
+    input.canvas.append(fitButton)
+    touchZoom = attachTouchZoom({ element: input.canvas, canvas: viewer.get("canvas") as never, fittedScale: () => fittedScale, fit: refit })
+  }
   if (input.canvas.parentElement !== null) parentResized.observe(input.canvas.parentElement)
 
   let selected: DiagramElement | null = null
@@ -219,9 +282,23 @@ export const drawWorkflow = async (input: {
     void show(element)
   }
   const eventBus = viewer.get("eventBus") as { on: (event: string, callback: (event: { element: DiagramElement }) => void) => void }
-  eventBus.on("element.click", ({ element }) => open(element, { enter: true }))
+  eventBus.on("element.click", ({ element }) => {
+    const target = (element.labelTarget as DiagramElement | undefined) ?? element
+    const step = jiveAttribute(target, "export")
+    const entered = step !== undefined && target.type !== "bpmn:Process" && target.type !== "bpmn:SequenceFlow" && input.enterStep({ step, name: target.businessObject.name ?? step })
+    if (entered) return
+    open(target, { enter: false })
+    input.onTap?.(target)
+  })
   // A badge sits on top of its line or beside its step and opens the same panel.
   const onBadge = (event: Event) => {
+    const commented = (event.target as Element | null)?.closest(".jive-comment-badge[data-comments]")?.getAttribute("data-comments")
+    const commentedElement = commented === null || commented === undefined ? undefined : elementRegistry.get(commented)
+    if (commentedElement !== undefined) {
+      event.stopPropagation()
+      input.onCommentBadge?.(commentedElement)
+      return
+    }
     const counted = (event.target as Element | null)?.closest(".jive-badge[data-element]")?.getAttribute("data-element")
     const element = counted === null || counted === undefined ? undefined : elementRegistry.get(counted)
     if (element !== undefined) open(element, { enter: true })
@@ -236,6 +313,25 @@ export const drawWorkflow = async (input: {
       addBadgeOverlays(overlays, elementRegistry.getAll(), badges)
       refitToBadges()
     },
+    setMarks: (marks) => {
+      overlays.remove({ type: MARK_OVERLAY })
+      for (const element of elementRegistry.getAll()) for (const marker of ["jive-added", "jive-removed", "jive-changed"]) canvas.removeMarker(element.id, marker)
+      for (const [id, mark] of marks) {
+        const element = elementRegistry.get(id)
+        if (element === undefined) continue
+        canvas.addMarker(id, mark.marker)
+        overlays.add(id, MARK_OVERLAY, { position: cornerOf(element), html: `<div class="jive-mark-tag ${mark.marker}-tag">${mark.tag}</div>` })
+      }
+    },
+    setCommentCounts: (counts) => {
+      overlays.remove({ type: COMMENT_OVERLAY })
+      for (const [id, count] of counts) {
+        const element = elementRegistry.get(id)
+        if (element === undefined) continue
+        const position = element.waypoints !== undefined ? { ...cornerOf(element), left: cornerOf(element).left + 64 } : { top: -14, right: -10 }
+        overlays.add(id, COMMENT_OVERLAY, { position, html: commentBadge(count, id) })
+      }
+    },
     openStep: (step) => {
       const element = elementRegistry.getAll().find((candidate) => candidate.type !== "bpmn:Process" && jiveAttribute(candidate, "export") === step)
       if (element !== undefined) open(element, { enter: false })
@@ -245,6 +341,9 @@ export const drawWorkflow = async (input: {
     },
     destroy: () => {
       parentResized.disconnect()
+      touchZoom?.destroy()
+      fitButton.removeEventListener("click", refit)
+      fitButton.remove()
       input.canvas.removeEventListener("click", onBadge)
       viewer.destroy()
     },

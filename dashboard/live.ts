@@ -1,14 +1,18 @@
 // A live view of one workflow: its diagram with the selected metric on every step, queue and end state, a pie of that
 // metric across its steps, and a panel for the clicked step or line. Clicking a sub-workflow step draws the workflow it
 // runs in the same place, with a trail back. Everything shown is read from the workforce's queries, and the view
-// follows the shown workflow's counts as they change.
+// follows the shown workflow's counts as they change. A proposed version, which has no tasks, is drawn from its graph
+// alone, and either version can mark what the other lacks. Tapping an element reports its key for comments.
 import type { ConvexClient } from "convex/browser"
 import type { DefaultFunctionArgs, FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server"
-import type { TaskFile, WorkflowGraph } from "../src/graph"
+import type { GraphStep, TaskFile, WorkflowGraph } from "../src/graph"
 import { annotateBpmnWithGraph } from "./annotate"
+import { type ComparedSide, differenceMark, type Differences, differenceWords } from "./compare"
+import { type ElementKey, elementKeyOf } from "./element-keys"
+import { bpmnOfGraph } from "./graph-bpmn"
 import { figuresOf, linesInto, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksOnLine, tokensOf, type Waits, waitsOf, type WorkflowCounts } from "./figures"
 import { layOutBpmn } from "./layout"
-import { subWorkflowsWithoutDiagram, subWorkflowToEnter } from "./navigation"
+import { subWorkflowsWithoutDiagram } from "./navigation"
 import { escape, linePanel, type PlaceTasks, type StepRun, type StepRuns, stepPanel } from "./panel"
 import { type DiagramShape, platformLinesByFlow, type PlatformLine } from "./places"
 import { drawWorkflow, type PanelSource } from "./view"
@@ -68,18 +72,59 @@ export interface ViewElements {
   readonly pie: HTMLElement
 }
 
-export interface WorkflowViewOptions {
+/** A workflow running on a workforce: read live through its queries. */
+interface LiveSource {
   readonly client: ConvexClient
   readonly queries: WorkforceQueries
+  readonly graphs?: never
+}
+
+/**
+ * A version that isn't running, such as a proposal: each workflow's graph by registered name (the one shown and those
+ * its sub-workflow steps run). It has no tasks, so it is drawn with no figures and its panels describe each step.
+ */
+interface StaticSource {
+  readonly graphs: Readonly<Record<string, WorkflowGraph>>
+  readonly client?: never
+  readonly queries?: never
+}
+
+/** What tapping an element of the shown workflow reports: its workflow, its key and its drawn name. */
+export interface TappedElement {
+  readonly workflow: string
+  readonly key: ElementKey
+  readonly label: string
+}
+
+interface CommonOptions {
   /** The workflow's registered name. */
   readonly workflow: string
-  /** The workflow's BPMN, with the compiler's jive: attributes; it is laid out when the view opens. */
-  readonly bpmn: string
   /**
-   * The BPMN of each workflow its sub-workflow steps run, at any depth, by registered name: clicking such a step draws
-   * that workflow in this view's place. A step whose workflow has none here opens only its panel, and `summary` names it.
+   * The workflow's BPMN, with the compiler's jive: attributes; it is laid out when the view opens. Without it the
+   * diagram is written from the workflow's graph (`bpmnOfGraph`), its names the graph's ids in words.
+   */
+  readonly bpmn?: string
+  /**
+   * The BPMN of each workflow its sub-workflow steps run, at any depth, by registered name. Clicking such a step draws
+   * that workflow in this view's place, from this diagram, or from its graph when none is given here.
    */
   readonly subWorkflowBpmn?: Readonly<Record<string, string>>
+  /**
+   * Marks this version's differences from another: `differences` from `graphDifferences({ current, proposed })`, and
+   * which of the two this view draws. The current version tags what the proposal removes, the proposed one what it adds,
+   * and both what it changes; a tapped element's panel says what changed.
+   */
+  readonly compare?: { readonly differences: Differences; readonly side: ComparedSide }
+  /**
+   * Comments on elements: tapping an element calls `onOpen`, and `counts` puts a count beside each commented element
+   * of the workflow shown (by its key). A sub-workflow step, which a tap opens, always shows its count, "+" at zero.
+   */
+  readonly comments?: {
+    readonly counts: ReadonlyMap<ElementKey, number>
+    readonly onOpen: (element: TappedElement) => void
+  }
+  /** Drawn for a touch screen, with pinch, pan and Fit; by default, when the page's main pointer is coarse. */
+  readonly touch?: boolean
   readonly elements: ViewElements
   readonly dark: boolean
   /** A task's name in the panel, from its fields; its id when absent or when this gives nothing. */
@@ -89,6 +134,8 @@ export interface WorkflowViewOptions {
   /** The organization's own worker services in words, beside the platform's. */
   readonly serviceWords?: Readonly<Record<string, string>>
 }
+
+export type WorkflowViewOptions = (LiveSource | StaticSource) & CommonOptions
 
 /** How many tasks of a place the panel lists; the rest are counted. */
 const PAGE = 20
@@ -106,6 +153,8 @@ export interface WorkflowView {
   readonly selectMetric: (metric: Metric) => void
   /** Opens the panel of a step of the workflow shown now. */
   readonly openStep: (step: string) => void
+  /** The comment counts of `workflow`'s elements, by key; shown when that workflow is, now or once it is opened. */
+  readonly setCommentCounts: (input: { readonly workflow: string; readonly counts: ReadonlyMap<ElementKey, number> }) => void
   readonly destroy: () => void
 }
 
@@ -114,20 +163,25 @@ interface ShownWorkflow {
   readonly summary: string
   readonly selectMetric: (metric: Metric) => void
   readonly openStep: (step: string) => void
+  readonly setCommentCounts: (counts: ReadonlyMap<ElementKey, number>) => void
   readonly destroy: () => void
 }
 
-/** Draws `workflow` from `bpmn` in the view's elements, showing `metric`; `enterStep` is asked first when a step is clicked. */
-const showWorkflow = async (input: {
-  readonly options: WorkflowViewOptions
-  readonly workflow: string
-  readonly bpmn: string
-  readonly metric: Metric
-  readonly onMetric: (metric: Metric) => void
-  readonly enterStep: (input: { readonly step: string; readonly name: string; readonly graph: WorkflowGraph }) => boolean
-}): Promise<ShownWorkflow> => {
-  const { options, workflow } = input
-  const { client, queries } = options
+/** Where the view reads a workflow from: a live workforce, or a version's graphs alone. */
+interface WorkforceReader {
+  readonly live: boolean
+  readonly workflow: (workflow: string) => Promise<{ readonly graph: WorkflowGraph; readonly version: string } | null>
+  readonly counts: (workflow: string) => Promise<WorkflowCounts>
+  readonly tasksAt: (input: { readonly workflow: string; readonly place: Place; readonly cursor: string | null; readonly numItems: number }) => Promise<Page<TaskRow>>
+  readonly stepStats: (input: { readonly workflow: string; readonly step: string }) => Promise<StepStatsResult>
+  readonly stepRuns: (input: { readonly workflow: string; readonly step: string; readonly numItems: number }) => Promise<Page<StepRunRow>>
+  readonly task: (input: { readonly workflow: string; readonly task: string }) => Promise<{ readonly fields: Readonly<Record<string, unknown>> } | null>
+  /** Follows `workflow`'s counts; returns how to stop. */
+  readonly onCounts: (workflow: string, listener: (counts: WorkflowCounts) => void) => () => void
+}
+
+const liveReader = (input: { readonly client: ConvexClient; readonly queries: WorkforceQueries }): WorkforceReader => {
+  const { client, queries } = input
   const query = async <Ref extends FunctionReference<"query">>(ref: Ref, args: FunctionArgs<Ref>): Promise<FunctionReturnType<Ref>> => {
     for (let attempt = 1; ; attempt++) {
       try {
@@ -138,13 +192,70 @@ const showWorkflow = async (input: {
       }
     }
   }
+  return {
+    live: true,
+    workflow: (workflow) => query(queries.workflow, { workflow }),
+    counts: (workflow) => query(queries.counts, { workflow }),
+    tasksAt: ({ workflow, place, cursor, numItems }) => query(queries.tasksAt, { workflow, place, paginationOpts: { numItems, cursor } }),
+    stepStats: ({ workflow, step }) => query(queries.stepStats, { workflow, step, since: 0 }),
+    stepRuns: ({ workflow, step, numItems }) => query(queries.stepRuns, { workflow, step, paginationOpts: { numItems, cursor: null } }),
+    task: ({ workflow, task }) => query(queries.task, { workflow, task }),
+    onCounts: (workflow, listener) => client.onUpdate(queries.counts, { workflow }, listener),
+  }
+}
+
+const NO_TASKS: Page<never> = { page: [], isDone: true, continueCursor: "" }
+const NO_STATS: StepStatsResult = {
+  calls: 0,
+  running: 0,
+  endStates: [],
+  spend: { fresh: 0, cacheWrite: 0, cacheRead: 0, output: 0, costUsd: 0 },
+  wallSeconds: 0,
+  perTask: { wallSeconds: { median: 0, p90: 0 } },
+}
+
+/** A version that isn't running: its graphs, and no tasks, runs or spend. Its version is "proposed". */
+const staticReader = (graphs: Readonly<Record<string, WorkflowGraph>>): WorkforceReader => ({
+  live: false,
+  workflow: async (workflow) => (Object.hasOwn(graphs, workflow) ? { graph: graphs[workflow]!, version: "proposed" } : null),
+  counts: async () => ({ lines: [], steps: [], ends: [] }),
+  tasksAt: async () => NO_TASKS,
+  stepStats: async () => NO_STATS,
+  stepRuns: async () => NO_TASKS,
+  task: async () => null,
+  onCounts: () => () => {},
+})
+
+/** A step of a version that isn't running, described from its graph. */
+const describedStep = (input: { readonly name: string; readonly step: GraphStep; readonly serviceWords: Readonly<Record<string, string>> | undefined }): string => {
+  const { step } = input
+  const kind = step.kind === "agent" ? "An agent step" : step.kind === "code" ? "A code step" : `A step that runs the ${workflowWords(step.workflow!.name)} workflow`
+  return `<h2>Step: ${escape(input.name)}</h2>
+   <p class="jive-sub">${kind}. This version isn't running, so it has no tasks or runs.</p>
+   <h3>End states</h3><ul class="jive-ends">${step.endStates.map((end) => `<li>${escape(end)}</li>`).join("")}</ul>
+   ${accessWords(step, input.serviceWords).map((line) => `<p class="jive-sub">${escape(line)}</p>`).join("")}`
+}
+
+/** Draws `workflow` from `bpmn` in the view's elements, showing `metric`; `enterStep` is asked first when a step is clicked. */
+const showWorkflow = async (input: {
+  readonly options: WorkflowViewOptions
+  readonly workflow: string
+  /** The workflow's BPMN, or undefined to write it from its graph. */
+  readonly bpmn: string | undefined
+  readonly reader: WorkforceReader
+  readonly metric: Metric
+  readonly onMetric: (metric: Metric) => void
+  /** Draws the workflow a sub-workflow step runs in this one's place; true when it did. */
+  readonly enterStep: (input: { readonly step: string; readonly name: string; readonly graph: WorkflowGraph }) => boolean
+  readonly commentCounts: ReadonlyMap<ElementKey, number>
+}): Promise<ShownWorkflow> => {
+  const { options, workflow, reader } = input
   const graphOf = async (name: string) => {
-    const registered = await query(queries.workflow, { workflow: name })
-    if (registered === null) throw new Error(`the workflow ${name} is not registered`)
+    const registered = await reader.workflow(name)
+    if (registered === null) throw new Error(reader.live ? `the workflow ${name} is not registered` : `this version has no workflow ${name}`)
     return registered
   }
-  const pageAt = (name: string, place: Place, cursor: string | null, numItems: number) =>
-    query(queries.tasksAt, { workflow: name, place, paginationOpts: { numItems, cursor } })
+  const pageAt = (name: string, place: Place, cursor: string | null, numItems: number) => reader.tasksAt({ workflow: name, place, cursor, numItems })
   const nameOf = (fields: Readonly<Record<string, unknown>>, id: string) => options.taskName?.(fields) ?? id
   const hrefOf = options.fileHref ?? (() => null)
 
@@ -152,9 +263,9 @@ const showWorkflow = async (input: {
   const graph = running.graph
   const innerGraphs = new Map<string, WorkflowGraph>()
   for (const step of graph.steps) if (step.workflow !== undefined) innerGraphs.set(step.workflow.name, (await graphOf(step.workflow.name)).graph)
-  let latest: WorkflowCounts = await query(queries.counts, { workflow })
+  let latest: WorkflowCounts = await reader.counts(workflow)
 
-  const laidOut = await layOutBpmn(await annotateBpmnWithGraph({ xml: input.bpmn, graph }))
+  const laidOut = await layOutBpmn(await annotateBpmnWithGraph({ xml: input.bpmn ?? bpmnOfGraph(graph), graph }))
   let shapes: ReadonlyArray<DiagramShape> = []
   let linesByFlow: ReadonlyMap<string, ReadonlyArray<PlatformLine>> = new Map()
   const stepName = (step: string) =>
@@ -194,13 +305,13 @@ const showWorkflow = async (input: {
       }
     }
     // Newest started first; a run still going has no end yet, so a page a little larger than the list is read.
-    const page = await query(queries.stepRuns, { workflow: name, step, paginationOpts: { numItems: RUNS * 3, cursor: null } })
+    const page = await reader.stepRuns({ workflow: name, step, numItems: RUNS * 3 })
     const finished = page.page.filter((run) => run.endedAt !== undefined).slice(0, RUNS)
     const spends = graphStep?.kind === "agent"
     const runs: Array<StepRun> = []
     for (const run of finished) {
       // Only the task's id comes with a run; its record gives the name.
-      const record = await query(queries.task, { workflow: name, task: run.task })
+      const record = await reader.task({ workflow: name, task: run.task })
       runs.push({
         taskName: record === null ? run.task : nameOf(record.fields, run.task),
         call: run.call,
@@ -228,18 +339,26 @@ const showWorkflow = async (input: {
     }
     return waitsOf(entered, Date.now())
   }
-  const statsOf = (step: string) => query(queries.stepStats, { workflow, step, since: 0 })
+  const statsOf = (step: string) => reader.stepStats({ workflow, step })
+  /** What the compared version lacks or has differently about an element, as lines at the top of its panel. */
+  const differencesOf = (key: ElementKey | undefined): string => {
+    const difference = key === undefined ? undefined : options.compare?.differences.get(key)
+    if (difference === undefined) return ""
+    const [head, ...rest] = differenceWords(difference)
+    return `<div class="jive-difference"><strong>${escape(head!)}</strong>${rest.map((line) => `<p>${escape(line)}</p>`).join("")}</div>`
+  }
 
   const source: PanelSource = {
     step: async ({ step, name }) => {
       const graphStep = graph.steps.find((each) => each.id === step)
+      if (!reader.live) return differencesOf(`step:${step}`) + (graphStep === undefined ? "" : describedStep({ name, step: graphStep, serviceWords: options.serviceWords }))
       const [page, stats] = await Promise.all([pageAt(workflow, { step }, null, PAGE), statsOf(step)])
       const total = latest.steps.find((each) => each.step === step)?.tasks ?? page.page.length
       const extra: Array<string> = graphStep === undefined ? [] : [...accessWords(graphStep, options.serviceWords)]
       const notes: Array<string> = []
       if (graphStep?.workflow !== undefined) {
         // A sub-workflow step's tasks wait and are worked on inside the sub-workflow.
-        const inner = await query(queries.counts, { workflow: graphStep.workflow.name })
+        const inner = await reader.counts(graphStep.workflow.name)
         const waiting = inner.lines.reduce((sum, line) => sum + line.tasks, 0)
         const working = inner.steps.reduce((sum, each) => sum + each.tasks, 0)
         extra.push(`Inside the ${name} workflow: ${waiting} waiting on its lines, ${working} being worked on in its steps.`)
@@ -248,7 +367,7 @@ const showWorkflow = async (input: {
       const spends = graphStep !== undefined && spendsTokens(graphStep, innerGraphs)
       const spend = stats.spend
       const runs = await runsOf(workflow, graph, step).catch((cause): StepRuns => ({ runs: [], from: `Could not read the runs: ${String(cause)}` }))
-      return stepPanel({
+      return differencesOf(`step:${step}`) + stepPanel({
         name,
         place: placeTasks(total, page.page),
         stats: {
@@ -266,6 +385,9 @@ const showWorkflow = async (input: {
     },
     line: async ({ flowId, into, from }) => {
       const carried = linesByFlow.get(flowId) ?? []
+      const first = carried[0]
+      const lineDifferences = differencesOf(first === undefined ? undefined : `line:${first.id}`)
+      if (!reader.live) return `${lineDifferences}<h2>Line into ${escape(into)}</h2><p class="jive-sub">From ${escape(from)}. This version isn't running, so nothing waits on it.</p>`
       const queues = carried.filter((line) => "step" in line.to)
       const target = queues[0]?.to
       // A drawn line carrying a step's whole queue is paged as that queue, in the order the step takes it.
@@ -285,10 +407,21 @@ const showWorkflow = async (input: {
         carried.length > 1
           ? [`This line carries ${carried.length} of the workflow's lines: ${carried.map((line) => `${lineWords(line)} (${tasksOnLine(latest, line.id)} waiting)`).join("; ")}.`]
           : []
-      return linePanel({ into, from, place: placeTasks(total, rows), now: Date.now(), extra })
+      return lineDifferences + linePanel({ into, from, place: placeTasks(total, rows), now: Date.now(), extra })
     },
   }
 
+  const keyOf = (element: { readonly id: string }) => {
+    const shape = shapes.find((each) => each.id === element.id)
+    return shape === undefined ? undefined : elementKeyOf({ shape, graph, linesByFlow })
+  }
+  const tapped = (element: { readonly id: string; readonly businessObject: { readonly name?: string } }) => {
+    const key = keyOf(element)
+    if (key === undefined || options.comments === undefined) return
+    const step = key.startsWith("step:") ? key.slice("step:".length) : undefined
+    const label = element.businessObject.name ?? (step === undefined ? key : stepName(step))
+    options.comments.onOpen({ workflow, key, label: label === "" ? key : label })
+  }
   const drawn = await drawWorkflow({
     xml: laidOut.xml,
     canvas: options.elements.canvas,
@@ -296,10 +429,41 @@ const showWorkflow = async (input: {
     dark: options.dark,
     source,
     enterStep: (clicked) => input.enterStep({ ...clicked, graph }),
+    onTap: tapped,
+    onCommentBadge: tapped,
+    touch: options.touch ?? matchMedia("(pointer: coarse)").matches,
   })
   shapes = drawn.elements() as ReadonlyArray<DiagramShape>
   const places = platformLinesByFlow({ shapes, graph })
   linesByFlow = places.byFlow
+  const idsByKey = new Map<ElementKey, string>()
+  for (const shape of shapes) {
+    if ((shape as { readonly labelTarget?: unknown }).labelTarget !== undefined) continue
+    const key = elementKeyOf({ shape, graph, linesByFlow })
+    if (key !== undefined && !idsByKey.has(key)) idsByKey.set(key, shape.id)
+  }
+  if (options.compare !== undefined) {
+    const marks = new Map<string, { readonly tag: string; readonly marker: string }>()
+    for (const [key, difference] of options.compare.differences) {
+      const id = idsByKey.get(key)
+      const mark = differenceMark({ difference, side: options.compare.side })
+      if (id !== undefined && mark !== undefined) marks.set(id, mark)
+    }
+    drawn.setMarks(marks)
+  }
+  /** Sub-workflow steps always show their count, since a tap opens their workflow rather than their comments. */
+  const setCommentCounts = (counts: ReadonlyMap<ElementKey, number>) => {
+    if (options.comments === undefined) return
+    const byId = new Map<string, number>()
+    for (const step of graph.steps) if (step.kind === "workflow") byId.set(idsByKey.get(`step:${step.id}`) ?? "", counts.get(`step:${step.id}`) ?? 0)
+    for (const [key, count] of counts) {
+      const id = idsByKey.get(key)
+      if (id !== undefined && count > 0) byId.set(id, count)
+    }
+    byId.delete("")
+    drawn.setCommentCounts(byId)
+  }
+  setCommentCounts(input.commentCounts)
 
   const { picker, pie } = options.elements
   pie.classList.add("jive-pie-box")
@@ -307,7 +471,7 @@ const showWorkflow = async (input: {
   let reading = false
   let again = false
   /** Reads the selected metric again; a change that lands while it reads is read once more after. */
-  const refresh = async (): Promise<void> => {
+  let refresh = async (): Promise<void> => {
     if (reading) {
       again = true
       return
@@ -336,6 +500,14 @@ const showWorkflow = async (input: {
       await refresh()
     }
   }
+  if (!reader.live) {
+    // Nothing runs on a version that isn't running: no figures, and the pie says why.
+    refresh = async () => {
+      drawn.setBadges({ steps: {}, queues: {}, ends: {} })
+      pie.innerHTML = `<h3>No figures</h3><p class="jive-empty">This version isn't running, so it has no tasks, time, tokens or cost.</p>`
+    }
+  }
+  picker.hidden = !reader.live
   picker.innerHTML = METRICS.map((each) => `<option value="${each.metric}">${each.label}</option>`).join("")
   picker.value = metric
   const onPick = () => {
@@ -350,7 +522,7 @@ const showWorkflow = async (input: {
   }
   pie.addEventListener("click", onSlice)
   await refresh()
-  const unsubscribe = client.onUpdate(queries.counts, { workflow }, (counts) => {
+  const unsubscribe = reader.onCounts(workflow, (counts) => {
     latest = counts
     void refresh()
     drawn.refreshPanel()
@@ -359,7 +531,7 @@ const showWorkflow = async (input: {
   const warnings = drawn.importWarnings.length === 0 ? "no import warnings" : `import warnings: ${drawn.importWarnings.join(" | ")}`
   const undrawn = places.undrawn.length === 0 ? "every workflow line is drawn" : `workflow lines with no drawn path: ${places.undrawn.join(", ")}`
   const withoutDiagram = subWorkflowsWithoutDiagram({ graph, diagrams: options.subWorkflowBpmn ?? {} })
-  const inner = withoutDiagram.length === 0 ? "" : `; no diagram given for the sub-workflows ${withoutDiagram.join(", ")}`
+  const inner = withoutDiagram.length === 0 ? "" : `; drawn from their graphs, with no diagram given: the sub-workflows ${withoutDiagram.join(", ")}`
   return {
     summary: `${laidOut.shapes} shapes, ${laidOut.lines} lines; ${warnings}; ${undrawn}${inner}; version ${running.version}`,
     selectMetric: (next) => {
@@ -367,6 +539,7 @@ const showWorkflow = async (input: {
       onPick()
     },
     openStep: drawn.openStep,
+    setCommentCounts,
     destroy: () => {
       unsubscribe()
       picker.removeEventListener("change", onPick)
@@ -379,8 +552,10 @@ const showWorkflow = async (input: {
 
 export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<WorkflowView> => {
   const diagrams = options.subWorkflowBpmn ?? {}
+  const reader = options.graphs !== undefined ? staticReader(options.graphs) : liveReader({ client: options.client, queries: options.queries })
+  const commentCounts = new Map<string, ReadonlyMap<ElementKey, number>>(options.comments === undefined ? [] : [[options.workflow, options.comments.counts]])
   // The workflows from the one the view opened on to the one drawn now; each later one is run by a step of the one before.
-  const trail: Array<{ readonly workflow: string; readonly bpmn: string; readonly name: string }> = [
+  const trail: Array<{ readonly workflow: string; readonly bpmn: string | undefined; readonly name: string }> = [
     { workflow: options.workflow, bpmn: options.bpmn, name: workflowWords(options.workflow) },
   ]
   const nav = document.createElement("nav")
@@ -409,12 +584,14 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
       options,
       workflow: last.workflow,
       bpmn: last.bpmn,
+      reader,
       metric,
       onMetric: (picked) => void (metric = picked),
-      enterStep: ({ step, name, graph }) => {
-        const entered = subWorkflowToEnter({ graph, step, diagrams })
-        if (entered === undefined) return false
-        trail.push({ ...entered, name })
+      commentCounts: commentCounts.get(last.workflow) ?? new Map(),
+      enterStep: ({ step, graph, name }) => {
+        const inner = graph.steps.find((one) => one.id === step)?.workflow?.name
+        if (inner === undefined) return false
+        trail.push({ workflow: inner, bpmn: Object.hasOwn(diagrams, inner) ? diagrams[inner] : undefined, name })
         // After the click that asked for it is handled, since drawing it destroys the diagram the click came from.
         setTimeout(() => void showLast(), 0)
         return true
@@ -436,6 +613,10 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
     summary: first.summary,
     selectMetric: (next) => shown?.selectMetric(next),
     openStep: (step) => shown?.openStep(step),
+    setCommentCounts: ({ workflow, counts }) => {
+      commentCounts.set(workflow, counts)
+      if (trail[trail.length - 1]?.workflow === workflow) shown?.setCommentCounts(counts)
+    },
     destroy: () => {
       nav.removeEventListener("click", onTrail)
       nav.remove()

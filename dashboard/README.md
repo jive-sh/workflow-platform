@@ -2,21 +2,43 @@
 
 A browser view of one workflow, read live from the workforce's queries:
 
-- **The diagram:** the workflow's BPMN, laid out top to bottom when the view opens and drawn like a UML activity
+- **The diagram:** the workflow's BPMN, or with none given, one written from its registered graph (`bpmnOfGraph`:
+  each step named by its id in words, `verifyCase` as "Verify case", and each decision by its step's name with "?"),
+  laid out top to bottom when the view opens and drawn like a UML activity
   diagram. Steps are rounded boxes, and an agent step has a robot. A decision is a plain diamond with its question
   beside it and the end-state names on its lines; a merge is a plain diamond. It fills the width of the canvas's
   parent, never smaller than a scale its names and badges can be read at (0.85), nor larger than 1.25; the canvas
   takes the height that needs, and a diagram too wide at 0.85 is wider than its parent, for the parent to scroll. The
   frame holds every badge as well as the drawing. An event's name goes beside its circle on a side no line crosses
   (right, else left, else below or above), and an end state's badge follows its name.
+- **On a touch screen** (the page's main pointer is coarse, or `touch: true`): the diagram fits the parent's width
+  however small that makes it. Two fingers pinch to zoom, up to six times the fitted scale, through the diagram's own
+  zoom, so names stay sharp; once zoomed, one finger moves it; a double tap zooms in, or back out when zoomed; and
+  **Fit** goes back to the whole diagram. At the fitted scale, one finger scrolls the page.
 - **What the registered graph adds:** a line's limit (`limit` in `Workflow.make`) as a second line under its name,
   "(at most 2 times)"; and for each change event that resumes an end state, its circle beside that end state with a
   dashed arrow from the end state to it, so a parked end state shows what moves it on. The dashed arrow carries no
   tasks and opens no panel.
 - **Sub-workflows in place:** clicking a sub-workflow step, or its badge, draws the workflow it runs in the same view,
   with its own metric, pie and panels, under a trail ("Back to Skill refinement", "Skill refinement › Draft") whose
-  buttons go back. It needs that workflow's BPMN in `subWorkflowBpmn`; a step whose workflow has none opens only its
-  panel, and `view.summary` names it. A pie slice always opens its step's panel.
+  buttons go back. It draws that workflow's BPMN from `subWorkflowBpmn`, or one written from its graph when none is
+  given there, and `view.summary` names each drawn that way. A pie slice always opens its step's panel.
+- **A version that isn't running** (`graphs` instead of `client` and `queries`), such as a proposal: each workflow's
+  graph by name, drawn the same way, with no figures (the pie says why) and panels describing each step from its graph.
+- **Current against proposed** (`compare`): `graphDifferences({ current, proposed })` compares two versions by element
+  key, and the view marks the differences on the side it draws, each by a tag in words and an outline of its own:
+  - **NEW** (proposed side): a thick dashed outline;
+  - **REMOVED** (current side): a dotted outline and, on a step, its name struck through;
+  - **CHANGED** (both sides): a thick solid outline, and the tapped element's panel says what changed ("New end states:
+    "failed".").
+- **Comments** (`comments`): tapping any element (a step, a decision, a line, an end state, a start event) calls
+  `onOpen({ workflow, key, label })`, and each commented element shows a speech bubble with its count
+  (`view.setCommentCounts` updates them). A sub-workflow step, which a tap opens, always shows its bubble, "+" at
+  zero, and the bubble opens its comments.
+- **Element keys** (`elementKeyOf`): every element is named from the graph, never from the diagram: `step:<step id>`,
+  `decision:<step id>`, `end:<end state>`, `event:<event id>` and `line:<line id>`. A drawn line carrying several of the
+  workflow's lines takes the first of them in graph order; a merge has no key. So a key is the same in every version of
+  a workflow, and whether its diagram came from a package or from `bpmnOfGraph`; comments are stored under these keys.
 - **A metric on every box and queue,** picked in a dropdown:
   - **Tasks** (the default): the tasks in each step, queued in front of it, and ended at each end state.
   - **Time:** each step's median time per task, and how long each queue's tasks have waited (median and longest).
@@ -50,13 +72,23 @@ const view = await mountWorkflowView({
   client: new ConvexClient(convexUrl),
   queries: api.workforce, // the workforce functions the app exports
   workflow: "matchAFunction",
-  bpmn: matchAFunctionBpmn, // the workflow package's .bpmn
+  bpmn: matchAFunctionBpmn, // the workflow package's .bpmn; leave it out to draw the registered graph
   subWorkflowBpmn: { decompile: decompileBpmn }, // the .bpmn of each workflow its sub-workflow steps run, by name
   elements: { canvas, panel, picker, pie }, // the diagram's element (the view sizes it), a panel, a <select>, a pie box
   dark: true,
   taskName: (fields) => (typeof fields["address"] === "string" ? fields["address"] : undefined),
   fileHref: (file) => `/files/${file.ref}`, // where the page can open a stored file, such as a transcript
   serviceWords: { DecompRecords: "decomp-service records" }, // the organization's own services, in words
+  comments: { counts: new Map([["step:decompile", 2]]), onOpen: ({ workflow, key, label }) => openComments(workflow, key, label) },
+})
+
+// A proposal beside it: its graphs, compared with the running version's.
+const proposedView = await mountWorkflowView({
+  graphs: { matchAFunction: proposedGraph },
+  workflow: "matchAFunction",
+  elements: proposedElements,
+  dark: true,
+  compare: { differences: graphDifferences({ current: runningGraph, proposed: proposedGraph }), side: "proposed" },
 })
 ```
 
@@ -68,4 +100,4 @@ The BPMN must carry the compiler's `jive:` attributes (`jive:export` on steps, `
 states, `jive:ends` on decisions). A workflow compiled by `jive-abstract-agentic-workflow` has them.
 
 The pure parts are exported too: `annotateBpmnWithGraph` (run before `layOutBpmn`), `layOutBpmn`, `figuresOf`, `platformLinesByFlow`, `stepPanel`, `linePanel`,
-`pieHtml` and the words helpers.
+`pieHtml`, `bpmnOfGraph`, `elementKeyOf`, `graphDifferences`, `differenceMark`, `pinchedScale` and the words helpers.
