@@ -548,12 +548,15 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 | { endState: string; step: string }
                 | { end: string };
               id: string;
+              limit?: { giveUp: string; times: number };
               to: { step: string } | { end: string };
             }>;
             name: string;
+            resources?: Record<string, { provider: string; type: string }>;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               access?: {
+                resources?: Array<string>;
                 services: Array<string>;
                 tasks?: { read: Array<string>; write: Array<string> };
               };
@@ -572,6 +575,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               };
             }>;
           };
+          package?: { name: string; repository?: string; version: string };
           version: string;
         },
         Name
@@ -603,12 +607,15 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 | { endState: string; step: string }
                 | { end: string };
               id: string;
+              limit?: { giveUp: string; times: number };
               to: { step: string } | { end: string };
             }>;
             name: string;
+            resources?: Record<string, { provider: string; type: string }>;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               access?: {
+                resources?: Array<string>;
                 services: Array<string>;
                 tasks?: { read: Array<string>; write: Array<string> };
               };
@@ -631,6 +638,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             startSubWorkflowTasks: string;
             subWorkflowTaskEnded: string;
           };
+          package?: { name: string; repository?: string; version: string };
         },
         null,
         Name

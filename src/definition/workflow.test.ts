@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Schema } from "effect"
+import { Option, Schema } from "effect"
 import { problemsOf, versionOf } from "../graph"
 import { AgentRunner } from "./agent-runner"
 import * as TaskSchema from "./task-schema"
@@ -103,5 +103,33 @@ describe("a workflow's resources", () => {
       expect(JSON.stringify(workflow.graph)).toBe(JSON.stringify(before))
       expect(versionOf(workflow.graph)).toBe(versionOf(before))
     }
+  })
+})
+
+describe("the package a workflow comes from", () => {
+  const settings = {
+    name: "packaged",
+    task: Fn,
+    endStates: ["written"],
+    budgets: { agents: 1, cpu: 1 },
+    events: { arrive: { kind: "task" } },
+    steps: () => ({ write }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "write" } },
+      { from: { step: "write", endState: "written" }, to: { end: "written" } },
+    ],
+  } as const
+  const writing = { name: "jive-agentic-workflow-writing", version: "1.2.3", repository: "https://github.com/jive-sh/jive-agentic-workflow-writing" }
+
+  test("is carried on its definition, for an organization to record when it registers it", () => {
+    expect(Workflow.make({ ...settings, package: writing }).package).toEqual(Option.some(writing))
+  })
+
+  test("is none for a workflow defined outside a package build", () => {
+    expect(Workflow.make(settings).package).toEqual(Option.none())
+  })
+
+  test("stays out of its graph, so a new release of its package with the same diagram keeps the version it runs", () => {
+    expect(versionOf(Workflow.make({ ...settings, package: writing }).graph)).toEqual(versionOf(Workflow.make({ ...settings, package: { ...writing, version: "1.2.4" } }).graph))
   })
 })

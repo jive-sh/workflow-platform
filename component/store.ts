@@ -15,6 +15,7 @@ import {
   versionOf,
   type WorkflowGraph,
   type WorkforceHooks,
+  type WorkflowPackage,
 } from "../src/graph"
 import { internal } from "./_generated/api"
 import { notesOf } from "./notes"
@@ -38,8 +39,18 @@ export type SubWorkflowTaskRow = Doc<"subWorkflowTasks">
 export interface IWorkflowStore {
   readonly now: number
   getWorkflow(name: string): Effect.fn.Return<Option.Option<WorkflowRow>>
-  insertWorkflow(input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }): Effect.fn.Return<WorkflowRow>
-  replaceGraph(input: { readonly workflow: WorkflowRow; readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }): Effect.fn.Return<WorkflowRow>
+  insertWorkflow(input: {
+    readonly graph: WorkflowGraph
+    readonly hooks: Option.Option<WorkforceHooks>
+    readonly package: Option.Option<WorkflowPackage>
+  }): Effect.fn.Return<WorkflowRow>
+  /** Replaces the graph, hooks and package; a registration naming no package leaves the workflow with none. */
+  replaceGraph(input: {
+    readonly workflow: WorkflowRow
+    readonly graph: WorkflowGraph
+    readonly hooks: Option.Option<WorkforceHooks>
+    readonly package: Option.Option<WorkflowPackage>
+  }): Effect.fn.Return<WorkflowRow>
   setBudgets(input: { readonly workflow: WorkflowRow; readonly budgets: Budgets }): Effect.fn.Return<void>
   startTimers(input: { readonly workflow: WorkflowRow }): Effect.fn.Return<void>
   /** Schedules a timer's next tick in its workflow's current generation, writing nothing, so a tick never contends with a call on its workflow. */
@@ -158,7 +169,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     return Option.fromNullishOr(row)
   }
 
-  *insertWorkflow(input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }) {
+  *insertWorkflow(input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks>; readonly package: Option.Option<WorkflowPackage> }) {
     const id = yield* Effect.promise(() =>
       this.ctx.db.insert("workflows", {
         name: input.graph.name,
@@ -167,18 +178,32 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         timerGeneration: 0,
         version: versionOf(input.graph),
         ...(Option.isSome(input.hooks) ? { hooks: input.hooks.value } : {}),
+        ...(Option.isSome(input.package) ? { package: input.package.value } : {}),
       }),
     )
     return yield* this.reload(id, "workflow")
   }
 
-  *replaceGraph(input: { readonly workflow: WorkflowRow; readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }) {
+  *replaceGraph(input: {
+    readonly workflow: WorkflowRow
+    readonly graph: WorkflowGraph
+    readonly hooks: Option.Option<WorkforceHooks>
+    readonly package: Option.Option<WorkflowPackage>
+  }) {
     const hooks = Option.getOrUndefined(input.hooks)
+    const workflowPackage = Option.getOrUndefined(input.package)
     const version = versionOf(input.graph)
-    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { graph: input.graph, hooks, version }))
-    // A workflow registered outside a workforce keeps no hooks.
-    const { hooks: _replaced, ...rest } = input.workflow
-    const replaced: WorkflowRow = { ...rest, graph: input.graph, version, ...(hooks !== undefined ? { hooks } : {}) }
+    // Patching a field to undefined removes it: a workflow registered outside a workforce keeps no hooks, and one whose
+    // registration names no package keeps none, never the one an earlier registration named.
+    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { graph: input.graph, hooks, version, package: workflowPackage }))
+    const { hooks: _replacedHooks, package: _replacedPackage, ...rest } = input.workflow
+    const replaced: WorkflowRow = {
+      ...rest,
+      graph: input.graph,
+      version,
+      ...(hooks !== undefined ? { hooks } : {}),
+      ...(workflowPackage !== undefined ? { package: workflowPackage } : {}),
+    }
     return replaced
   }
 

@@ -191,6 +191,15 @@ export const graphValidator = v.object({
 })
 export type WorkflowGraph = Infer<typeof graphValidator>
 
+/**
+ * The npm package a workflow comes from, as that package's build recorded it: its name and version from its
+ * `package.json`, and its source repository's web address (`https://github.com/<owner>/<repo>`), absent when the build
+ * found none. An organization records it when it registers the workflow, so whoever reads the workflow sees where it
+ * comes from.
+ */
+export const workflowPackageValidator = v.object({ name: v.string(), version: v.string(), repository: v.optional(v.string()) })
+export type WorkflowPackage = Infer<typeof workflowPackageValidator>
+
 export const taskFileValidator = v.object({ name: v.string(), ref: v.string() })
 export type TaskFile = Infer<typeof taskFileValidator>
 

@@ -1,16 +1,19 @@
 import { v } from "convex/values"
 import { Option } from "effect"
-import { budgetsValidator, graphValidator, workforceHooksValidator } from "../src/graph"
+import { budgetsValidator, graphValidator, workforceHooksValidator, workflowPackageValidator } from "../src/graph"
 import { mutation, query } from "./_generated/server"
 import * as Engine from "./engine"
 import { runEngine } from "./runEngine"
 
-/** Registers a workflow, or replaces its graph; tasks already in it keep their places. Its budgets stay as they were. */
+/**
+ * Registers a workflow, or replaces its graph and the package it comes from; tasks already in it keep their places. Its
+ * budgets stay as they were.
+ */
 export const register = mutation({
-  args: { graph: graphValidator, hooks: v.optional(workforceHooksValidator) },
+  args: { graph: graphValidator, hooks: v.optional(workforceHooksValidator), package: v.optional(workflowPackageValidator) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.register({ graph: args.graph, hooks: Option.fromNullishOr(args.hooks) }))
+    await runEngine(ctx, Engine.register({ graph: args.graph, hooks: Option.fromNullishOr(args.hooks), package: Option.fromNullishOr(args.package) }))
     return null
   },
 })
@@ -24,13 +27,20 @@ export const setBudgets = mutation({
   },
 })
 
-/** The graph a workflow runs now, with its `version` (the one every new step run records) and its budgets; null if not registered. */
+/**
+ * The graph a workflow runs now, with its `version` (the one every new step run records), its budgets and the package
+ * its registration said it comes from (absent when it named none); null if not registered.
+ */
 export const get = query({
   args: { workflow: v.string() },
-  returns: v.union(v.null(), v.object({ graph: graphValidator, version: v.string(), budgets: budgetsValidator })),
+  returns: v.union(
+    v.null(),
+    v.object({ graph: graphValidator, version: v.string(), budgets: budgetsValidator, package: v.optional(workflowPackageValidator) }),
+  ),
   handler: async (ctx, args) => {
     const workflow = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", args.workflow)).unique()
-    return workflow === null ? null : { graph: workflow.graph, version: workflow.version, budgets: workflow.budgets }
+    if (workflow === null) return null
+    return { graph: workflow.graph, version: workflow.version, budgets: workflow.budgets, ...(workflow.package !== undefined ? { package: workflow.package } : {}) }
   },
 })
 

@@ -10,6 +10,7 @@ import {
   type Retention,
   type StepAccessGraph,
   type WorkflowGraph,
+  type WorkflowPackage,
 } from "../graph"
 import type {
   AnyStep,
@@ -28,10 +29,13 @@ import type { FieldsSchema, TaskSchema } from "./task-schema"
 /**
  * One workflow: its task schema, the steps tasks go through, the lines between them, the events that start flows,
  * the end states it names and its budget defaults. `graph` is the form the Convex component runs; `runnableSteps` is
- * what workers run, and `Services` what its steps require of the worker running them.
+ * what workers run, and `Services` what its steps require of the worker running them. `package` is the npm package it
+ * comes from, as that package's build recorded it, which an organization records when it registers the workflow; none
+ * for a workflow defined outside a package build.
  */
 export interface WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, EndState extends string = string, Services = any> {
   readonly name: string
+  readonly package: Option.Option<WorkflowPackage>
   readonly task: TaskSchema<Fields>
   readonly endStates: ReadonlyArray<EndState>
   readonly graph: WorkflowGraph
@@ -222,6 +226,11 @@ export const make = <
   const Steps extends Record<string, AnyStep<Fields["Type"]>>,
 >(input: {
   readonly name: string
+  /**
+   * The npm package it comes from. A workflow package's build writes it from the package's own `package.json` and
+   * repository (`jive-abstract-agentic-workflow`); it is never written by hand.
+   */
+  readonly package?: WorkflowPackage
   readonly task: TaskSchema<Fields>
   readonly endStates: ReadonlyArray<EndState>
   readonly budgets: Budgets
@@ -272,6 +281,7 @@ export const make = <
   }
   return {
     name: input.name,
+    package: Option.fromNullishOr(input.package),
     task: input.task,
     endStates: input.endStates,
     runnableSteps,

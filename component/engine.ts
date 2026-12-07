@@ -35,7 +35,7 @@ import {
   WorkflowNotRegistered,
 } from "./errors"
 import { type FlowRow, type TaskRow, type WorkflowRow, WorkflowStore } from "./store"
-import type { ParentRef, WorkforceHooks } from "../src/graph"
+import type { ParentRef, WorkforceHooks, WorkflowPackage } from "../src/graph"
 
 /**
  * The workflow engine: every decision about where a task goes next. Code and agent steps are run by workers, which
@@ -487,15 +487,19 @@ export const sweepSubWorkflowSteps = function* (input: { readonly workflow: stri
   return { restarted, continued }
 }
 
-export const register = function* (input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks> }): Run<void> {
+export const register = function* (input: {
+  readonly graph: WorkflowGraph
+  readonly hooks: Option.Option<WorkforceHooks>
+  readonly package: Option.Option<WorkflowPackage>
+}): Run<void> {
   const store = yield* WorkflowStore
   const graph = input.graph
   const problems = problemsOf(graph)
   if (problems.length > 0) return yield* Effect.fail(new InvalidGraph({ workflow: graph.name, problems }))
   const maybeExisting = yield* store.getWorkflow(graph.name)
   const workflow = Option.isSome(maybeExisting)
-    ? yield* store.replaceGraph({ workflow: maybeExisting.value, graph, hooks: input.hooks })
-    : yield* store.insertWorkflow({ graph, hooks: input.hooks })
+    ? yield* store.replaceGraph({ workflow: maybeExisting.value, graph, hooks: input.hooks, package: input.package })
+    : yield* store.insertWorkflow({ graph, hooks: input.hooks, package: input.package })
   yield* store.startTimers({ workflow })
   yield* advance(graph.name)
 }

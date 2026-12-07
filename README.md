@@ -63,6 +63,13 @@ A step's `access` lists what its code may use: services (the platform's or an or
 tasks it may read and write. Nothing listed grants nothing, a `run` that uses anything else fails to compile, and the
 worker gives a run only what its step lists.
 
+A workflow carries the npm package it comes from (1.11.0): `Workflow.make({ package: { name, version, repository } })`,
+which the definition holds as `package` (an `Option`, none when not given). A workflow package's build writes it from
+the package's own `package.json` and git remote (`jive-abstract-agentic-workflow` 0.4.0), so no one writes it by hand.
+It stays out of the graph, so a release of the package that leaves the diagram as it was keeps the workflow's
+`version`. The component's `workflows.register` takes it as `package` and keeps it on the workflow, `workflows.get`
+returns it, and a registration naming none leaves the workflow with none rather than the package an earlier one named.
+
 ## What a workflow can do
 
 - **Events:** a task, a request, a change to a field (which can resume a task waiting at an end state), a timer (whose

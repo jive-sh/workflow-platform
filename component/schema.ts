@@ -11,6 +11,7 @@ import {
   taskFileValidator,
   travelledValidator,
   workforceHooksValidator,
+  workflowPackageValidator,
 } from "../src/graph"
 
 export const stepRunStatusValidator = v.union(v.literal("running"), v.literal("ended"), v.literal("failed"))
@@ -31,6 +32,8 @@ export default defineSchema({
     hooks: v.optional(workforceHooksValidator),
     /** `versionOf` its current graph. */
     version: v.string(),
+    /** The package the last registration said the workflow comes from; absent when it named none. */
+    package: v.optional(workflowPackageValidator),
   }).index("by_name", ["name"]),
 
   /** A task's data: its attribute fields (encoded by the workflow's task schema) and references to its files. */
