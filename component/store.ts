@@ -58,6 +58,11 @@ export interface IWorkflowStore {
   /** Schedules a timer's turn at once, as a mutation apart from its tick (`Engine.timerTurn`), in the workflow's current generation. */
   scheduleTimerTurn(input: { readonly workflow: WorkflowRow; readonly event: string }): Effect.fn.Return<void>
 
+  /** Keeps why a timer's turn started no task, counting the turns skipped in a row. */
+  recordSkippedTimerTurn(input: { readonly workflow: string; readonly event: string; readonly reason: string }): Effect.fn.Return<void>
+  /** Clears a timer event's skipped turns, once one of its turns starts a task. */
+  clearSkippedTimerTurns(input: { readonly workflow: string; readonly event: string }): Effect.fn.Return<void>
+
   getTask(id: Id<"tasks">): Effect.fn.Return<Option.Option<TaskRow>>
   insertTask(input: {
     readonly workflow: string
@@ -235,6 +240,24 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     yield* Effect.promise(() =>
       this.ctx.scheduler.runAfter(0, internal.events.timerTurn, { workflow: input.workflow.name, event: input.event, generation: input.workflow.timerGeneration }),
     )
+  }
+
+  private *skippedTurnOf(input: { readonly workflow: string; readonly event: string }) {
+    return yield* Effect.promise(() =>
+      this.ctx.db.query("skippedTimerTurns").withIndex("by_workflow_event", (q) => q.eq("workflow", input.workflow).eq("event", input.event)).unique(),
+    )
+  }
+
+  *recordSkippedTimerTurn(input: { readonly workflow: string; readonly event: string; readonly reason: string }) {
+    const row = yield* this.skippedTurnOf(input)
+    const at = Date.now()
+    if (row === null) yield* Effect.promise(() => this.ctx.db.insert("skippedTimerTurns", { ...input, at, skipped: 1 }))
+    else yield* Effect.promise(() => this.ctx.db.patch(row._id, { reason: input.reason, at, skipped: row.skipped + 1 }))
+  }
+
+  *clearSkippedTimerTurns(input: { readonly workflow: string; readonly event: string }) {
+    const row = yield* this.skippedTurnOf(input)
+    if (row !== null) yield* Effect.promise(() => this.ctx.db.delete(row._id))
   }
 
   *getTask(id: Id<"tasks">) {
@@ -577,7 +600,8 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         yield* Effect.promise(() => this.ctx.db.delete(note._id))
       }
     }
-    for (const row of [...runs, ...flows, ...tasks]) yield* Effect.promise(() => this.ctx.db.delete(row._id))
+    const skipped = yield* Effect.promise(() => this.ctx.db.query("skippedTimerTurns").withIndex("by_workflow_event", (q) => q.eq("workflow", name)).collect())
+    for (const row of [...runs, ...flows, ...tasks, ...skipped]) yield* Effect.promise(() => this.ctx.db.delete(row._id))
     yield* Effect.promise(() => this.ctx.db.delete(workflow._id))
   }
 }

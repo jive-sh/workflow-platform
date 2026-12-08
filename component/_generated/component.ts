@@ -23,6 +23,29 @@ import type { FunctionReference } from "convex/server";
  */
 export type ComponentApi<Name extends string | undefined = string | undefined> =
   {
+    events: {
+      refuseTimerTurn: FunctionReference<
+        "mutation",
+        "internal",
+        { event: string; generation?: number; reason: string; workflow: string },
+        null,
+        Name
+      >;
+      skippedTimerTurns: FunctionReference<
+        "query",
+        "internal",
+        { workflow: string },
+        Array<{ at: number; event: string; reason: string; skipped: number }>,
+        Name
+      >;
+      startTimerTurn: FunctionReference<
+        "mutation",
+        "internal",
+        { event: string; generation?: number; workflow: string },
+        null,
+        Name
+      >;
+    };
     places: {
       tasksAt: FunctionReference<
         "query",
@@ -637,6 +660,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           hooks?: {
             startSubWorkflowTasks: string;
             subWorkflowTaskEnded: string;
+            timerTurnDue?: string;
           };
           package?: { name: string; repository?: string; version: string };
         },

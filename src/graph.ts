@@ -240,6 +240,15 @@ export const sameStart = (a: LineStart, b: LineStart) =>
 export const lineFrom = (graph: WorkflowGraph, start: LineStart): Option.Option<GraphLine> =>
   Option.fromNullishOr(graph.lines.find((line) => sameStart(line.from, start)))
 
+/** The first step a new task can enter, including when an end state serves as its queue. */
+export const entryStepOfEvent = (graph: WorkflowGraph, event: string): GraphStep | undefined => {
+  const line = Option.getOrUndefined(lineFrom(graph, { event }))
+  if (line === undefined) return undefined
+  const entry = "end" in line.to ? Option.getOrUndefined(lineFrom(graph, { end: line.to.end })) : line
+  const to = entry?.to
+  return to !== undefined && "step" in to ? graph.steps.find((step) => step.id === to.step) : undefined
+}
+
 export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray<string> =>
   graph.lines.filter((line) => "step" in line.to && line.to.step === step).map(placeAtStartOf)
 
@@ -390,9 +399,11 @@ export type ParentRef = Infer<typeof parentRefValidator>
 
 /**
  * The workforce mutations (Convex function handles) a workflow component schedules to reach another workflow's
- * component: one creates sub-workflow tasks, the other tells a parent that one of them ended.
+ * component: one creates sub-workflow tasks, the other tells a parent that one of them ended. `timerTurnDue` is asked
+ * before a timer's turn starts a task, so the workforce can refuse a turn that could not make progress (a resource
+ * unbound); without it, a turn its budgets admit starts at once.
  */
-export const workforceHooksValidator = v.object({ startSubWorkflowTasks: v.string(), subWorkflowTaskEnded: v.string() })
+export const workforceHooksValidator = v.object({ startSubWorkflowTasks: v.string(), subWorkflowTaskEnded: v.string(), timerTurnDue: v.optional(v.string()) })
 export type WorkforceHooks = Infer<typeof workforceHooksValidator>
 
 /**

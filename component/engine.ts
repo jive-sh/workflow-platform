@@ -5,6 +5,7 @@ import {
   createsTasks,
   everySubWorkflowTaskEnded,
   endStateOfPlace,
+  entryStepOfEvent,
   type GraphLine,
   type GraphStep,
   inputPlacesOf,
@@ -510,15 +511,25 @@ export const setBudgets = function* (input: { readonly workflow: string; readonl
   yield* store.setBudgets({ workflow, budgets: input.budgets })
 }
 
-export const createTask = function* (input: {
-  readonly workflow: string
-  readonly event: Option.Option<string>
+type NewTask = {
   readonly fields: unknown
   readonly files: ReadonlyArray<TaskFile>
   /** Set when a sub-workflow step of another workflow made this task. */
   readonly parent: Option.Option<ParentRef>
-}): Run<Id<"tasks">> {
+}
+
+const startTaskAtEvent = function* (input: NewTask & { readonly workflow: WorkflowRow; readonly event: string }): Run<Id<"tasks">> {
   const store = yield* WorkflowStore
+  const task = yield* store.insertTask({ workflow: input.workflow.name, fields: input.fields, files: input.files, parent: input.parent, listedAs: Option.none() })
+  yield* startFlow({ workflow: input.workflow, task, event: input.event })
+  yield* advance(input.workflow.name)
+  return task._id
+}
+
+export const createTask = function* (input: NewTask & {
+  readonly workflow: string
+  readonly event: Option.Option<string>
+}): Run<Id<"tasks">> {
   const workflow = yield* workflowNamed(input.workflow)
   const maybeEventId = input.event
   const event = Option.isSome(maybeEventId)
@@ -527,10 +538,7 @@ export const createTask = function* (input: {
   if (event === undefined || event.kind === "list") {
     return yield* Effect.fail(new UnknownEvent({ workflow: input.workflow, event: Option.getOrElse(input.event, () => "task") }))
   }
-  const task = yield* store.insertTask({ workflow: workflow.name, fields: input.fields, files: input.files, parent: input.parent, listedAs: Option.none() })
-  yield* startFlow({ workflow, task, event: event.id })
-  yield* advance(workflow.name)
-  return task._id
+  return yield* startTaskAtEvent({ ...input, workflow, event: event.id })
 }
 
 export const timerFired = function* (input: { readonly workflow: string; readonly event: string; readonly generation?: number | undefined }): Run<void> {
@@ -547,17 +555,81 @@ export const timerFired = function* (input: { readonly workflow: string; readonl
   yield* store.scheduleTimerTurn({ workflow, event: event.id })
 }
 
-/** A timer's turn (`timerFired`): a new task with the event's fields, unless its registration was replaced since. */
-export const timerTurn = function* (input: { readonly workflow: string; readonly event: string; readonly generation?: number | undefined }): Run<void> {
+type TimerTurn = { readonly workflow: string; readonly event: string; readonly generation?: number | undefined }
+
+/** The workflow and timer event of a turn, unless the workflow was removed or its registration replaced since. */
+const currentTimer = function* (input: TimerTurn): Run<Option.Option<{ readonly workflow: WorkflowRow; readonly event: string; readonly fields: unknown }>> {
   const store = yield* WorkflowStore
   const maybeWorkflow = yield* store.getWorkflow(input.workflow)
-  if (Option.isNone(maybeWorkflow) || maybeWorkflow.value.timerGeneration !== input.generation) return
-  const workflow = maybeWorkflow.value
-  const event = workflow.graph.events.find((candidate) => candidate.id === input.event)
-  if (event === undefined || event.kind !== "timer") return
-  const task = yield* store.insertTask({ workflow: workflow.name, fields: event.fields, files: [], parent: Option.none(), listedAs: Option.none() })
-  yield* startFlow({ workflow, task, event: event.id })
-  yield* advance(workflow.name)
+  if (Option.isNone(maybeWorkflow) || maybeWorkflow.value.timerGeneration !== input.generation) return Option.none()
+  const event = maybeWorkflow.value.graph.events.find((candidate) => candidate.id === input.event)
+  if (event === undefined || event.kind !== "timer") return Option.none()
+  return Option.some({ workflow: maybeWorkflow.value, event: event.id, fields: event.fields })
+}
+
+/** Whether the first step of a timer turn would have to wait for its workflow budget. */
+const whyTimerTurnCannotProgress = function* (input: { readonly workflow: WorkflowRow; readonly event: string }): Run<Option.Option<string>> {
+  const store = yield* WorkflowStore
+  const step = entryStepOfEvent(input.workflow.graph, input.event)
+  if (step === undefined) return Option.none()
+  const budget = budgetOfStepKind(step.kind)
+  if (budget === "none") return Option.none()
+  const limit = input.workflow.budgets[budget]
+  const running = limit === 0 ? 0 : yield* store.countRunning({ workflow: input.workflow.name, budget, upTo: limit })
+  return running < limit ? Option.none() : Option.some(`${step.id} uses ${running} of its ${budget} budget of ${limit}`)
+}
+
+/** Starts a timer's turn task with the event's fields, and clears the event's skipped turns. */
+const startTimerTask = function* (input: { readonly workflow: WorkflowRow; readonly event: string; readonly fields: unknown }): Run<void> {
+  const store = yield* WorkflowStore
+  yield* store.clearSkippedTimerTurns({ workflow: input.workflow.name, event: input.event })
+  yield* startTaskAtEvent({ ...input, files: [], parent: Option.none() })
+}
+
+/**
+ * A timer's turn (`timerFired`), unless its registration was replaced since. A RUN STARTS ONLY WHEN IT CAN MAKE PROGRESS:
+ * a turn no step could take now, by the workflow's budgets, starts no task and is kept as skipped, with why. Otherwise
+ * a workflow its workforce registered asks the workforce first (`timerTurnDue`), which starts the task through
+ * `startTimerTurn` or refuses it through `refuseTimerTurn`. A standalone timer can start when it declares no resources.
+ */
+export const timerTurn = function* (input: TimerTurn): Run<void> {
+  const store = yield* WorkflowStore
+  const maybeTimer = yield* currentTimer(input)
+  if (Option.isNone(maybeTimer)) return
+  const timer = maybeTimer.value
+  const blocked = yield* whyTimerTurnCannotProgress(timer)
+  if (Option.isSome(blocked)) return yield* store.recordSkippedTimerTurn({ workflow: timer.workflow.name, event: timer.event, reason: blocked.value })
+  const due = timer.workflow.hooks?.timerTurnDue
+  if (due !== undefined) {
+    return yield* store.scheduleHook({ hook: due, args: { workflow: timer.workflow.name, event: timer.event, generation: timer.workflow.timerGeneration } })
+  }
+  if (Object.keys(timer.workflow.graph.resources ?? {}).length > 0) {
+    return yield* store.recordSkippedTimerTurn({
+      workflow: input.workflow,
+      event: input.event,
+      reason: "register the workflow with its organization to check its resource bindings",
+    })
+  }
+  yield* startTimerTask(timer)
+}
+
+/** The workforce admitted a timer's turn (`timerTurnDue`): its task starts, unless its registration was replaced since. */
+export const startTimerTurn = function* (input: TimerTurn): Run<void> {
+  const store = yield* WorkflowStore
+  const maybeTimer = yield* currentTimer(input)
+  if (Option.isNone(maybeTimer) || maybeTimer.value.workflow.hooks?.timerTurnDue === undefined) return
+  const timer = maybeTimer.value
+  // The budget may have filled between the turn scheduling the hook and the hook admitting it.
+  const blocked = yield* whyTimerTurnCannotProgress(timer)
+  if (Option.isSome(blocked)) return yield* store.recordSkippedTimerTurn({ workflow: input.workflow, event: input.event, reason: blocked.value })
+  yield* startTimerTask(timer)
+}
+
+/** The workforce refused a timer's turn (`timerTurnDue`): it starts no task, and is kept as skipped with `reason`. */
+export const refuseTimerTurn = function* (input: TimerTurn & { readonly reason: string }): Run<void> {
+  const store = yield* WorkflowStore
+  const maybeTimer = yield* currentTimer(input)
+  if (Option.isSome(maybeTimer)) yield* store.recordSkippedTimerTurn({ workflow: input.workflow, event: input.event, reason: input.reason })
 }
 
 export const setTaskFields = function* (input: { readonly task: Id<"tasks">; readonly fields: Record<string, unknown>; readonly files: Option.Option<ReadonlyArray<TaskFile>> }): Run<void> {

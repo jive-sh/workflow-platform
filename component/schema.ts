@@ -138,4 +138,13 @@ export default defineSchema({
     task: v.optional(v.string()),
     endedAs: v.optional(v.string()),
   }).index("by_flow_entry", ["flow", "entryIndex"]),
+
+  /**
+   * The newest timer turn of each timer event that started no task, and why: its budgets could take nothing, or the
+   * workforce refused it (`timerTurnDue`). `skipped` counts the turns skipped in a row; a turn that starts a task clears it.
+   */
+  skippedTimerTurns: defineTable({ workflow: v.string(), event: v.string(), reason: v.string(), at: v.number(), skipped: v.number() }).index("by_workflow_event", [
+    "workflow",
+    "event",
+  ]),
 })

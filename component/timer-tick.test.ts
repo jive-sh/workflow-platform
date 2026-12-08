@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test"
+import { convexTest } from "convex-test"
 import { Effect, Option, pipe } from "effect"
-import { timerFired } from "./engine"
+import { lineIdOf, type WorkflowGraph } from "../src/graph"
+import { api, internal } from "./_generated/api"
+import { timerFired, timerTurn } from "./engine"
+import schema from "./schema"
 import { type IWorkflowStore, WorkflowStore } from "./store"
 
 /** A workflow row with one 15-minute timer, in timer generation 7. */
@@ -40,4 +44,104 @@ test("a tick of a replaced registration schedules nothing", async () => {
   const { calls, store } = recordingStore()
   await fire(store, 6)
   expect(calls).toEqual([])
+})
+
+/** A workflow whose 15-minute timer starts its `check` code step, registered by a workforce that is asked before each turn. */
+const checking = (input: { readonly cpu: number; readonly kind?: "code" | "agent" | "workflow" }) => ({
+  name: "recheck",
+  timerGeneration: 7,
+  budgets: { agents: 1, cpu: input.cpu },
+  hooks: { startSubWorkflowTasks: "start", subWorkflowTaskEnded: "ended", timerTurnDue: "due" },
+  graph: {
+    events: [{ id: "timer.15.minute", kind: "timer", everyMs: 900_000, fields: {} }],
+    steps: [{ id: "check", kind: input.kind ?? "code" }],
+    lines: [{ id: "in", from: { event: "timer.15.minute" }, to: { step: "check" } }],
+  },
+})
+
+/** A store for a turn: `running` steps of the workflow hold its budget now; every other call it records, and fails on any it doesn't expect. */
+const turnStore = (input: { readonly workflow: ReturnType<typeof checking>; readonly running: number }) => {
+  const calls: Array<{ readonly name: string; readonly args: unknown }> = []
+  const store = new Proxy({} as IWorkflowStore, {
+    get: (_target, name) => {
+      if (name === "getWorkflow") return () => Effect.succeed(Option.some(input.workflow))
+      if (name === "countRunning") return (args: { upTo: number }) => Effect.succeed(Math.min(input.running, args.upTo))
+      if (name === "scheduleHook" || name === "recordSkippedTimerTurn") return (args: unknown) => Effect.sync(() => void calls.push({ name: String(name), args }))
+      return () => Effect.die(new Error(`a timer turn called ${String(name)}`))
+    },
+  })
+  return { calls, store }
+}
+
+const turn = (store: IWorkflowStore) =>
+  Effect.runPromise(pipe(Effect.gen(() => timerTurn({ workflow: "recheck", event: "timer.15.minute", generation: 7 })), Effect.provideService(WorkflowStore, store)))
+
+test("a turn its step's budget can take asks the workforce whether to start it", async () => {
+  const { calls, store } = turnStore({ workflow: checking({ cpu: 2 }), running: 1 })
+  await turn(store)
+  expect(calls).toEqual([{ name: "scheduleHook", args: { hook: "due", args: { workflow: "recheck", event: "timer.15.minute", generation: 7 } } }])
+})
+
+test.each([
+  { name: "at its budget's limit", cpu: 1, running: 1, reason: "check uses 1 of its cpu budget of 1" },
+  { name: "with a budget of 0", cpu: 0, running: 0, reason: "check uses 0 of its cpu budget of 0" },
+])("a turn whose step is $name starts no task, asks nobody, and is kept as skipped with why", async ({ cpu, running, reason }) => {
+  const { calls, store } = turnStore({ workflow: checking({ cpu }), running })
+  await turn(store)
+  expect(calls).toEqual([{ name: "recordSkippedTimerTurn", args: { workflow: "recheck", event: "timer.15.minute", reason } }])
+})
+
+test("a turn that starts a sub-workflow step takes no budget of its own, so it goes to the workforce", async () => {
+  const { calls, store } = turnStore({ workflow: checking({ cpu: 0, kind: "workflow" }), running: 0 })
+  await turn(store)
+  expect(calls.map((call) => call.name)).toEqual(["scheduleHook"])
+})
+
+test("a turn of a replaced registration does nothing", async () => {
+  const { calls, store } = turnStore({ workflow: { ...checking({ cpu: 1 }), timerGeneration: 8 }, running: 0 })
+  await turn(store)
+  expect(calls).toEqual([])
+})
+
+const modules = Object.fromEntries(
+  [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)]
+    .filter((path) => !path.endsWith(".test.ts"))
+    .map((path) => [`./${path}`, () => import(`./${path}`)]),
+)
+
+test("a normal timer turn creates a takeable task, and a second turn skips when that task holds the budget", async () => {
+  const t = convexTest(schema, modules)
+  const event = "tick"
+  const step = "check"
+  const fields = { name: "timer input" }
+  const arrival = { from: { event }, to: { step } }
+  const exit = { from: { step, endState: "done" }, to: { end: "done" } }
+  const graph: WorkflowGraph = {
+    name: "recheck",
+    events: [{ id: event, kind: "timer", everyMs: 900_000, fields }],
+    steps: [{ id: step, kind: "code", endStates: ["done"] }],
+    endStates: ["done"],
+    lines: [arrival, exit].map((line) => ({ ...line, id: lineIdOf(line) })),
+    budgets: { agents: 0, cpu: 1 },
+  }
+  await t.mutation(api.workflows.register, { graph })
+  const { timerGeneration: generation } = await t.run(async (ctx) => (await ctx.db.query("workflows").first())!)
+  const tick = { workflow: graph.name, event, generation }
+  const take = { worker: "worker", steps: [{ workflow: graph.name, step }], leaseMs: 60_000 }
+
+  await t.mutation(internal.events.timerTurn, tick)
+  const taken = await t.mutation(api.worker.take, take)
+  expect(taken?.task.fields).toEqual(fields)
+  expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([])
+
+  await t.mutation(internal.events.timerTurn, tick)
+  expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([
+    { event, reason: "check uses 1 of its cpu budget of 1", skipped: 1, at: expect.any(Number) },
+  ])
+  expect(await t.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(1)
+
+  await t.mutation(api.worker.complete, { workflow: graph.name, run: taken!.run, endState: "done" })
+  await t.mutation(internal.events.timerTurn, tick)
+  expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([])
+  expect((await t.mutation(api.worker.take, take))?.task.fields).toEqual(fields)
 })
