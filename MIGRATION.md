@@ -220,7 +220,7 @@ One task per turn: a timer event creates it, or a request event does. Each is it
 
 **P14: the spending limit, partly built (1.13.0).** The old platform stops agent steps when the account's weekly usage
 runs ahead of its pace (`spending`). The new platform now has one limit across every workflow (`SpendingLimit`, held in
-the organization's `take`, `jive-abstract-organization` 0.14.0): at or past it, no agent step is given out. Still open:
+the organization's `take`, `jive-abstract-organization` 0.15.0): at or past it, no agent step is given out. Still open:
 what a reading measures (the account's week, as the old platform judged it, or the US dollars the step records hold) and
 what records each reading.
 

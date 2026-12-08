@@ -184,7 +184,7 @@ it, no agent step of any workflow is given out, and code steps go on. `SpendingL
 - `spendingLimitStateValidator` is the shape a page reads.
 
 The organization keeps the limit and its readings and holds agent steps back in its `take`
-(`jive-abstract-organization` 0.14.0). A step already running when the limit is reached runs to its end. What a
+(`jive-abstract-organization` 0.15.0). A step already running when the limit is reached runs to its end. What a
 reading measures, and what records it, is not built yet: [MIGRATION.md](MIGRATION.md) P14 says what is open.
 
 ## Developing it
