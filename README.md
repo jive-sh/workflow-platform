@@ -123,8 +123,46 @@ machines for the tasks queued in front of those steps. Each machine runs `worker
 environment (`ComputeWorkerEnvironment`: the organization's addresses, the worker functions' module, the worker's own
 token and id, the workflow, the module exporting it and the compute resource), takes only those steps' tasks with that
 token, keeps each run's files through the organization's `/worker/files` routes, and exits once none is left, so the
-machine is removed. A step whose services the machine lacks (an `AgentRunner`, a `ProgramBuild`) stops the worker at
-start (`WorkerLacksService`).
+machine is removed. A step on the machine reaches what it declares in one of two ways:
+
+- **A resource** (a repository, a model, a store) through the API of the connector the organization bound it to, with
+  `Resources` (below). The credential stays with the connector.
+- **What the machine itself holds**, such as a toolchain on the organization's image (Wine and a compiler, emsdk), which
+  the step runs directly. Setup a step needs once per machine (a Wine prefix per compiler) it keeps on the machine's
+  disk, so the next run on that machine reuses it.
+
+A worker checks only the steps it takes: one of its steps listing a service the machine lacks (an `AgentRunner`, a
+`ProgramBuild`) stops it at start (`WorkerLacksService`), while a step on another compute resource is not its concern
+(1.12.0).
+
+## A step's resources (1.12.0)
+
+A workflow declares each resource with what its steps do with it, in its provider's own permission words, and a step
+lists the resources it uses and the `Resources` service:
+
+```ts
+resources: { source: { provider: "git-host", type: "repository", permissions: ["read"] } },
+// in a code or agent step:
+access: { services: [Resources.Resources], resources: ["source"] },
+run: function* () {
+  const resources = yield* Resources.Resources
+  const answer = yield* resources.call({ resource: "source", module: "repositories", function: "get", args: { id } })
+  // ...
+},
+```
+
+1. Binding the resource (`jive-abstract-organization`) grants the workflow, as the holder `workflow:<name>`, exactly
+   the declared permissions on the bound instance at the connector.
+2. `call` sends the resource's name, the provider's resource function (`module` and `function`) and its own
+   arguments to the organization's `resourceCall` as the run's (`IWorkflowPlatformClient.resourceCalls`). A resource
+   the step's access doesn't list is refused before anything is sent.
+3. The organization's server checks that the run is the worker's, that the step lists the resource and that it is
+   bound, then runs the connector's function on the bound connection as `workflow:<name>`.
+4. The connector checks the grant, opens its sealed credential, does the work, and answers. The answer, a
+   `{ status: "refused", reason }` included, is the step's to read, typically through its provider's typed client.
+
+A worker whose organization has no `resourceCall` refuses to start for a step that lists `Resources`. A compute worker
+resource declares no permissions: the organization's launcher grants its machines itself.
 
 `worker/compute-check.ts` (1.7.0) is a workflow an organization installs to prove that path: each request's one step
 runs on a machine the launcher starts, writes a file through the organization and reads it back, keeps `machine.json`

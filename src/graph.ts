@@ -160,9 +160,12 @@ export type Budgets = Infer<typeof budgetsValidator>
 /**
  * A resource a workflow works on: the kind of connector that provides it and its resource type (`git-host`,
  * `repository`). The workflow never names an instance: the organization running it binds each one to a resource of one
- * of its connections, and a workforce starts no task of a workflow with one unbound.
+ * of its connections, and a workforce starts no task of a workflow with one unbound. `permissions` are what its steps
+ * do with it through the connector's API (`Resources`), in the provider's own words (`read`, `write`): binding the
+ * resource grants the workflow exactly those on the bound instance, and the connector refuses every call they don't
+ * cover. A compute worker resource declares none: the organization's launcher grants its machines.
  */
-export const resourceDeclarationValidator = v.object({ provider: v.string(), type: v.string() })
+export const resourceDeclarationValidator = v.object({ provider: v.string(), type: v.string(), permissions: v.optional(v.array(v.string())) })
 export type ResourceDeclaration = Infer<typeof resourceDeclarationValidator>
 
 /** A declared resource as the organization bound it. It names the resource and is no credential for it. */
@@ -339,6 +342,12 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
     // Convex stores the names as field names, which start with a letter and hold only ASCII.
     if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name)) problems.push(`resource ${name} has a name that is not a letter followed by letters, digits and underscores`)
     if (resource.provider.length === 0 || resource.type.length === 0) problems.push(`resource ${name} names no provider or no type`)
+    const isComputeWorker = resource.provider === computeWorker.provider && resource.type === computeWorker.type
+    if (isComputeWorker && resource.permissions !== undefined) problems.push(`resource ${name} is a compute worker, whose grants the organization's launcher makes, so it declares no permissions`)
+    for (const permission of resource.permissions ?? []) {
+      if (!/^[A-Za-z][A-Za-z0-9_-]{0,60}$/.test(permission)) problems.push(`resource ${name} declares the permission "${permission}", which is not a word of letters, digits, underscores and hyphens`)
+    }
+    if (resource.permissions !== undefined && new Set(resource.permissions).size !== resource.permissions.length) problems.push(`resource ${name} declares a permission twice`)
   }
   if (graph.inProgress !== undefined && !(Number.isInteger(graph.inProgress.limit) && graph.inProgress.limit >= 1)) problems.push("the workflow lets at least one task be in progress at once")
   for (const [who, retention] of [["the workflow", graph.retention] as const, ...graph.steps.map((step) => [`step ${step.id}`, step.retention] as const)]) {

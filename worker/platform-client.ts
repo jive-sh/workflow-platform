@@ -109,6 +109,22 @@ export interface IWorkflowPlatformClient {
    * worker then refuses to start for a step that uses them.
    */
   commentCalls?(): Option.Option<ICommentCalls>
+  /**
+   * The organization's resource call, made as a run (`Resources`); none when its server has none, and a worker then
+   * refuses to start for a step that uses it.
+   */
+  resourceCalls?(): Option.Option<IResourceCalls>
+}
+
+/** The organization's resource call, as a run makes it: one resource function of the connector its resource is bound to. */
+export interface IResourceCalls {
+  call(input: {
+    readonly run: string
+    readonly resource: string
+    readonly module: string
+    readonly function: string
+    readonly args: Readonly<Record<string, unknown>>
+  }): Effect.fn.Return<unknown, PlatformCallFailed>
 }
 
 /** The organization's comment functions, as a run calls them; answers are decoded by the run's `WorkflowComments`. */
@@ -148,6 +164,8 @@ export interface WorkerFunctions {
     readonly reply: FunctionReference<"mutation">
     readonly edit: FunctionReference<"mutation">
   }
+  /** The organization's resource call (`IWorkflowPlatformClient.resourceCalls`); absent, no step may use `Resources`. */
+  readonly resourceCall?: FunctionReference<"action">
 }
 
 export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
@@ -161,7 +179,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     private readonly options: { readonly adminKey?: string; readonly authToken?: string } = {},
   ) {}
 
-  private call(name: Exclude<keyof WorkerFunctions, "findTasks" | "budgets" | "comments">, args: Record<string, unknown>) {
+  private call(name: Exclude<keyof WorkerFunctions, "findTasks" | "budgets" | "comments" | "resourceCall">, args: Record<string, unknown>) {
     return Effect.tryPromise({
       try: (): Promise<unknown> => this.client.mutation(this.functions[name], args),
       catch: (cause) => new PlatformCallFailed({ call: name, cause }),
@@ -247,5 +265,17 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
         },
       }
     })
+  }
+
+  resourceCalls(): Option.Option<IResourceCalls> {
+    const client = this.client
+    return Option.map(Option.fromUndefinedOr(this.functions.resourceCall), (resourceCall): IResourceCalls => ({
+      *call(input) {
+        return yield* Effect.tryPromise({
+          try: (): Promise<unknown> => client.action(resourceCall, { ...input, args: { ...input.args } }),
+          catch: (cause) => new PlatformCallFailed({ call: `resource call ${input.module}.${input.function}`, cause }),
+        })
+      },
+    }))
   }
 }

@@ -2,6 +2,7 @@ import { Cause, Context, Data, Duration, Effect, Exit, Option, pipe, Result, Sch
 import { AgentRunner } from "../src/definition/agent-runner"
 import { FileStore, type IFileStore } from "../src/definition/file-store"
 import { ProgramBuild } from "../src/definition/program-build"
+import { Resources } from "../src/definition/resources"
 import { Tasks } from "../src/definition/tasks"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { WorkflowComments } from "../src/definition/workflow-comments"
@@ -10,14 +11,15 @@ import { type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, type 
 import { type RunHeartbeats, startThreadedHeartbeats } from "./heartbeats"
 import { StepMeter } from "./step-meter"
 import { RunWorkflowComments } from "./run-comments"
+import { RunResources } from "./run-resources"
 import { RunTasks } from "./worker-tasks"
 
 /**
  * What a worker needs around it: the platform to take tasks from, the file store it keeps steps' files in, and the
- * organization's implementations of every service its workflows' steps declare. `Tasks` and `WorkflowComments` it makes
- * itself, per run.
+ * organization's implementations of every service its workflows' steps declare. `Tasks`, `WorkflowComments` and
+ * `Resources` it makes itself, per run.
  */
-export type WorkerServices<Services = never> = WorkflowPlatformClient | FileStore | Exclude<Services, Tasks | WorkflowComments>
+export type WorkerServices<Services = never> = WorkflowPlatformClient | FileStore | Exclude<Services, Tasks | WorkflowComments | Resources>
 
 /** The services the steps of `Workflows` declare, together. */
 export type ServicesOfWorkflows<Workflows extends ReadonlyArray<WorkflowDefinition<any, any, any>>> =
@@ -50,19 +52,25 @@ export class WorkerLacksService extends Data.TaggedError("WorkerLacksService")<{
 export type WorkResult = { readonly _tag: "Idle" } | { readonly _tag: "Ran"; readonly taken: TakenStep; readonly outcome: "completed" | "failed" | "unreported" }
 
 /**
- * Fails with the first step of `workflows` whose declared services `context` lacks. `WorkflowComments` the worker makes
- * per run, from its platform client's comment calls, so a client without them lacks it.
+ * Fails with the first step this worker takes (`steps`, or every runnable step of `workflows`) whose declared services
+ * `context` lacks. A step it never takes, such as one on another compute resource, is not checked. `WorkflowComments`
+ * and `Resources` the worker makes per run, from its platform client's comment and resource calls, so a client without
+ * them lacks them.
  */
 const checkServices = function* (input: {
   readonly workflows: ReadonlyArray<WorkflowDefinition<any, any, any>>
+  readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> | undefined
   readonly context: Context.Context<WorkflowPlatformClient>
 }): Effect.fn.Return<void, WorkerLacksService> {
   const client = Context.get(input.context, WorkflowPlatformClient)
   const hasCommentCalls = Option.isSome(Option.flatten(Option.fromUndefinedOr(client.commentCalls?.())))
+  const hasResourceCalls = Option.isSome(Option.flatten(Option.fromUndefinedOr(client.resourceCalls?.())))
+  const madePerRun = new Map<string, boolean>([[WorkflowComments.key, hasCommentCalls], [Resources.key, hasResourceCalls]])
   for (const workflow of input.workflows) {
     for (const [step, definition] of Object.entries(workflow.runnableSteps)) {
+      if (input.steps !== undefined && !input.steps.some((one) => one.workflow === workflow.name && one.step === step)) continue
       for (const service of definition.access.services) {
-        const given = service.key === WorkflowComments.key ? hasCommentCalls : Option.isSome(Context.getOption(input.context, service))
+        const given = madePerRun.get(service.key) ?? Option.isSome(Context.getOption(input.context, service))
         if (!given) {
           return yield* Effect.fail(new WorkerLacksService({ workflow: workflow.name, step, service: service.key }))
         }
@@ -101,7 +109,7 @@ export const workOnce = function* <const Workflows extends ReadonlyArray<Workflo
   options: WorkerOptions<Workflows>,
 ): Effect.fn.Return<WorkResult, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
   const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>()
-  yield* checkServices({ workflows: options.workflows, context })
+  yield* checkServices({ workflows: options.workflows, steps: options.steps, context })
   return yield* runOnce({ options, context })
 }
 
@@ -141,7 +149,7 @@ const runOnce = function* <Services>(input: {
   const meter = yield* Effect.sync(() => new StepMeter())
 
   // The run sees only what its step declared: those services (the agent runner and program build metered), its own
-  // `Tasks` when it declared tasks to read or write, and its own `WorkflowComments` when it declared that service.
+  // `Tasks` when it declared tasks to read or write, and its own `WorkflowComments` and `Resources` when it declared them.
   let granted = Context.pick(...step.access.services)(input.context)
   if (options.fileStoreOf !== undefined && Option.isSome(Context.getOption(granted, FileStore))) granted = Context.add(granted, FileStore, fileStore)
   const maybeAgentRunner = Context.getOption(granted, AgentRunner)
@@ -152,6 +160,10 @@ const runOnce = function* <Services>(input: {
   const maybeCommentCalls = Option.flatten(Option.fromUndefinedOr(client.commentCalls?.()))
   if (step.access.services.some((service) => service.key === WorkflowComments.key) && Option.isSome(maybeCommentCalls)) {
     granted = Context.add(granted, WorkflowComments, new RunWorkflowComments(maybeCommentCalls.value, taken))
+  }
+  const maybeResourceCalls = Option.flatten(Option.fromUndefinedOr(client.resourceCalls?.()))
+  if (step.access.services.some((service) => service.key === Resources.key) && Option.isSome(maybeResourceCalls)) {
+    granted = Context.add(granted, Resources, new RunResources(maybeResourceCalls.value, taken, step.access.resources ?? []))
   }
   const stepContext = granted
 
@@ -280,7 +292,7 @@ export const workUntilIdle = function* <const Workflows extends ReadonlyArray<Wo
   options: WorkerOptions<Workflows>,
 ): Effect.fn.Return<ReadonlyArray<WorkResult>, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
   const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>()
-  yield* checkServices({ workflows: options.workflows, context })
+  yield* checkServices({ workflows: options.workflows, steps: options.steps, context })
   const results: Array<WorkResult> = []
   while (true) {
     const result = yield* runOnce({ options, context })
@@ -294,7 +306,7 @@ export const workForever = function* <const Workflows extends ReadonlyArray<Work
   options: WorkerOptions<Workflows> & { readonly idleMs: number },
 ): Effect.fn.Return<never, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
   const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>()
-  yield* checkServices({ workflows: options.workflows, context })
+  yield* checkServices({ workflows: options.workflows, steps: options.steps, context })
   while (true) {
     // Convex unreachable even after `take`'s retries: the loop waits and asks again rather than ending.
     const attempt = yield* Effect.result(Effect.gen(() => runOnce({ options, context })))

@@ -5,6 +5,7 @@ export { DirectoryFileStore, directoryFileStoreLayer } from "./directory-file-st
 export {
   ConvexWorkflowPlatformClient,
   type HeartbeatTarget,
+  type IResourceCalls,
   type IWorkflowPlatformClient,
   PlatformCallFailed,
   type CompleteInput,

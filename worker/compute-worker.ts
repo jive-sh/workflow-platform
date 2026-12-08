@@ -3,7 +3,9 @@
  * server starts the machine (`jive-abstract-organization`'s compute launcher) with everything this needs in its
  * environment, and this takes that workflow's tasks for the steps on the machine's compute resource until none is left,
  * then exits, so the machine is removed. It calls the organization's worker functions with the worker's own token, which
- * names only this worker and this workflow, and keeps each run's files through the organization's worker file routes.
+ * names only this worker and this workflow, keeps each run's files through the organization's worker file routes, and
+ * sends each run's `Resources` calls to the organization's `resourceCall`, which passes them to the connector the
+ * resource is bound to. What the machine itself holds (a toolchain on its image) is the step's to use directly.
  */
 import { ConvexHttpClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
@@ -108,7 +110,7 @@ const noSharedFileStore: IFileStore = {
 export const organizationWorkerPlatform = (env: ComputeWorkerEnvironment): ConvexWorkflowPlatformClient => {
   const convex = new ConvexHttpClient(env.JIVE_ORGANIZATION_URL, { logger: false })
   convex.setAuth(env.JIVE_WORKER_TOKEN)
-  const functionOf = <Kind extends "mutation" | "query">(name: string) => makeFunctionReference<Kind>(`${env.JIVE_WORKER_MODULE}:${name}`)
+  const functionOf = <Kind extends "mutation" | "query" | "action">(name: string) => makeFunctionReference<Kind>(`${env.JIVE_WORKER_MODULE}:${name}`)
   return new ConvexWorkflowPlatformClient(
     convex,
     {
@@ -124,6 +126,7 @@ export const organizationWorkerPlatform = (env: ComputeWorkerEnvironment): Conve
         reply: functionOf<"mutation">("commentReply"),
         edit: functionOf<"mutation">("commentEdit"),
       },
+      resourceCall: functionOf<"action">("resourceCall"),
     },
     { authToken: env.JIVE_WORKER_TOKEN },
   )

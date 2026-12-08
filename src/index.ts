@@ -1,6 +1,7 @@
 export * as AgentRunner from "./definition/agent-runner"
 export * as FileStore from "./definition/file-store"
 export * as ProgramBuild from "./definition/program-build"
+export * as Resources from "./definition/resources"
 export * as Tasks from "./definition/tasks"
 export * as TaskSchema from "./definition/task-schema"
 export * as Workflow from "./definition/workflow"

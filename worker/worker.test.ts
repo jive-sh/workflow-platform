@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test"
 import { Effect, Option, pipe, Schema } from "effect"
 import { AgentRunFailed, AgentRunner } from "../src/definition/agent-runner"
 import { FileStore, FileStoreError } from "../src/definition/file-store"
+import { Resources } from "../src/definition/resources"
 import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
 import { problemsOf, type StepMeasurements, type TaskFile } from "../src/graph"
-import { type IWorkflowPlatformClient, PlatformCallFailed, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
+import { type IResourceCalls, type IWorkflowPlatformClient, PlatformCallFailed, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { admittedSteps, workOnce } from "./worker"
 
 const counted = Workflow.make({
@@ -382,5 +383,123 @@ describe("a step's bound resources", () => {
     expect(await runWith({ ...taken, resources: { source: bound } })).toMatchObject({ outcome: "completed" })
     expect(await runWith(taken)).toMatchObject({ outcome: "completed" })
     expect(given).toEqual([{ source: bound }, undefined])
+  })
+})
+
+describe("a worker narrowed to some steps", () => {
+  const asksForAgents = function* () {
+    const agents = yield* AgentRunner
+    yield* agents.run({ prompt: "hello", files: [] })
+    return { endState: "done" as const }
+  }
+  const split = Workflow.make({
+    name: "counted",
+    task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
+    endStates: ["done"],
+    budgets: { agents: 1, cpu: 1 },
+    events: { arrive: { kind: "task" } },
+    steps: (step) => ({
+      count: step.code({ endStates: ["done"], run: function* () { return { endState: "done" as const } } }),
+      think: step.agent({ endStates: ["done"], access: { services: [AgentRunner] }, run: asksForAgents }),
+    }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "count" } },
+      { from: { step: "count", endState: "done" }, to: { step: "think" } },
+      { from: { step: "think", endState: "done" }, to: { end: "done" } },
+    ],
+  })
+  const workOn = (steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>) => {
+    const platform = new FakePlatform({ complete: true, fail: true })
+    return Effect.runPromiseExit(
+      // @ts-expect-error the worker holds no agent runner, which only a step it may not take lists
+      pipe(
+        Effect.gen(() => workOnce({ worker: "w", workflows: [split], steps, leaseMs: 60_000 })),
+        Effect.provideService(WorkflowPlatformClient, platform),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+      ),
+    )
+  }
+
+  test("starts without a service that only a step it never takes lists", async () => {
+    const exit = await workOn([{ workflow: "counted", step: "count" }])
+    expect(exit._tag).toBe("Success")
+  })
+
+  test("refuses to start without a service that one of its own steps lists", async () => {
+    const exit = await workOn([{ workflow: "counted", step: "think" }])
+    expect(String(exit)).toContain("this worker cannot run step think of counted: the step uses AgentRunner, which the worker was not given")
+  })
+})
+
+describe("a step's resource calls", () => {
+  /** A platform whose organization answers each resource call with what it was asked, recording it. */
+  class ResourcePlatform extends FakePlatform {
+    readonly resourceCallsMade: Array<unknown> = []
+    resourceCalls() {
+      const made = this.resourceCallsMade
+      const calls: IResourceCalls = {
+        *call(input) {
+          made.push(input)
+          return { status: "found", resource: { id: input.args["id"] } }
+        },
+      }
+      return Option.some(calls)
+    }
+  }
+  const answers: Array<unknown> = []
+  const calling = Workflow.make({
+    name: "counted",
+    task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
+    endStates: ["done"],
+    budgets: { agents: 0, cpu: 1 },
+    resources: { source: { provider: "git-host", type: "repository", permissions: ["read"] } },
+    events: { arrive: { kind: "task" } },
+    steps: (step) => ({
+      count: step.code({
+        endStates: ["done"],
+        access: { services: [Resources], resources: ["source"] },
+        run: function* () {
+          const resources = yield* Resources
+          answers.push(yield* resources.call({ resource: "source", module: "repositories", function: "get", args: { id: "jive-sh/docs" } }))
+          const undeclared = yield* Effect.result(Effect.gen(() => resources.call({ resource: "other", module: "repositories", function: "get" })))
+          answers.push(undeclared._tag === "Failure" ? undeclared.failure.message : "answered")
+          return { endState: "done" as const }
+        },
+      }),
+    }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "count" } },
+      { from: { step: "count", endState: "done" }, to: { end: "done" } },
+    ],
+  })
+
+  test("go to the organization as the run's, for the resources its access lists only", async () => {
+    const platform = new ResourcePlatform({ complete: true, fail: true })
+    const result = await Effect.runPromise(
+      pipe(
+        Effect.gen(() => workOnce({ worker: "w", workflows: [calling], leaseMs: 60_000 })),
+        Effect.provideService(WorkflowPlatformClient, platform),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+      ),
+    )
+    expect(result).toMatchObject({ outcome: "completed" })
+    expect(platform.resourceCallsMade).toEqual([{ run: "run-1", resource: "source", module: "repositories", function: "get", args: { id: "jive-sh/docs" } }])
+    expect(answers).toEqual([
+      { status: "found", resource: { id: "jive-sh/docs" } },
+      "the call repositories.get on resource other failed: step count does not list the resource other in its access",
+    ])
+  })
+
+  test("a worker whose organization has no resource call refuses to start a step that makes them", async () => {
+    const platform = new FakePlatform({ complete: true, fail: true })
+    const exit = await Effect.runPromiseExit(
+      pipe(
+        Effect.gen(() => workOnce({ worker: "w", workflows: [calling], leaseMs: 60_000 })),
+        Effect.provideService(WorkflowPlatformClient, platform),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+      ),
+    )
+    expect(String(exit)).toContain("this worker cannot run step count of counted: the step uses Resources, which the worker was not given")
+    expect(platform.calls).toEqual([])
   })
 })

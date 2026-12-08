@@ -296,7 +296,14 @@ export const make = <
       ...(input.inProgress !== undefined ? { inProgress: { ...input.inProgress } } : {}),
       // Left out when empty, so a workflow that depends on none keeps the graph, and so the version, it had.
       ...(input.resources !== undefined && Object.keys(input.resources).length > 0
-        ? { resources: Object.fromEntries(Object.entries(input.resources).map(([name, { provider, type }]) => [name, { provider, type }])) }
+        ? {
+            resources: Object.fromEntries(
+              Object.entries(input.resources).map(([name, { provider, type, permissions }]) => [
+                name,
+                { provider, type, ...(permissions !== undefined ? { permissions: [...permissions] } : {}) },
+              ]),
+            ),
+          }
         : {}),
     },
   }
