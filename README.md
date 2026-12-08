@@ -171,6 +171,22 @@ runs on a machine the launcher starts, writes a file through the organization an
 The worker loop's options take the same narrowing: `steps` limits a worker to some steps, and `fileStoreOf` gives each
 run its own file store.
 
+## The organization's spending limit (1.13.0)
+
+Each workflow's budgets limit how many of its steps run at once. The spending limit is one number for the whole
+organization, across every workflow: while the newest good reading of what the organization has spent is at or past
+it, no agent step of any workflow is given out, and code steps go on. `SpendingLimit` is the rule:
+
+- `judgeSpending({ limit, reading, failedSince })` says whether it holds. A reading and the limit are in one unit.
+  Nothing is held with no limit set or no good reading yet. A read that fails never lifts a hold, because the newest
+  good reading still decides.
+- `spendingHoldReason` gives the reason in words, and `isValidSpendingLimit` accepts a finite number, 0 or more.
+- `spendingLimitStateValidator` is the shape a page reads.
+
+The organization keeps the limit and its readings and holds agent steps back in its `take`
+(`jive-abstract-organization` 0.14.0). A step already running when the limit is reached runs to its end. What a
+reading measures, and what records it, is not built yet: [MIGRATION.md](MIGRATION.md) P14 says what is open.
+
 ## Developing it
 
 `bun run typecheck` checks `src`, `component` and `worker` (`tsconfig.check.json`), and `dashboard` with the DOM

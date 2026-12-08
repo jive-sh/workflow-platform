@@ -211,16 +211,18 @@ One task per turn: a timer event creates it, or a request event does. Each is it
 | Reaper | Returns expired claims | Goes away: leases expire in the engine (`expireLease`) |
 | Health figures, Funnel history, Machine use, Disk use | Measures | Health and funnel become queries over `counts` and `stepStats`. Machine and disk use stay as an organization workflow. |
 | Agent transcripts, Token split, Usage split | Read Claude Code's transcripts and split their tokens | Go away: every run's spend and transcript are on its step record (`AgentRunner`, `stepStats`) |
-| Usage pacing | Reads the account's usage for the spending limit | Stays, using `AccountUsage`; the spending limit itself is missing on the new platform (P14 below) |
+| Usage pacing | Reads the account's usage for the spending limit | Stays, using `AccountUsage`; it is what would record the spending limit's readings, if the limit judges the account's week (P14 below) |
 | Declared work | Syncs every workflow's item list into tasks | Becomes P6 |
 | Migration snapshot | A snapshot for this migration | Goes away after the change |
 | Checkpoint logs | Checkpoints SQLite's WAL | Goes away: Convex holds the state |
 | Supervisor checks | Service and dashboard probes, power guard, firewall, draining runners | The service-level checks stay with the machine (organization workflow); draining runners goes away |
 | Retention (the platform's own) | Prunes step records past 7 days | P12 |
 
-**P14 also missing: the spending limit.** The old platform stops agent steps when the account's weekly usage runs ahead
-of its pace (`spending`). The new platform has agent budgets per workflow, but no limit across workflows tied to the
-account's usage.
+**P14: the spending limit, partly built (1.13.0).** The old platform stops agent steps when the account's weekly usage
+runs ahead of its pace (`spending`). The new platform now has one limit across every workflow (`SpendingLimit`, held in
+the organization's `take`, `jive-abstract-organization` 0.14.0): at or past it, no agent step is given out. Still open:
+what a reading measures (the account's week, as the old platform judged it, or the US dollars the step records hold) and
+what records each reading.
 
 ### Not workflows today: the processes around them
 
