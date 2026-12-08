@@ -1,9 +1,10 @@
-import { v } from "convex/values"
+import { ConvexError, v } from "convex/values"
 import { Option } from "effect"
 import { budgetsValidator, graphValidator, workforceHooksValidator, workflowPackageValidator } from "../src/graph"
 import { mutation, query } from "./_generated/server"
 import * as Engine from "./engine"
 import { runEngine } from "./runEngine"
+import { admissionPlaces, inProgressTasks, runLimitsOf } from "./admission"
 
 /**
  * Registers a workflow, or replaces its graph and the package it comes from; tasks already in it keep their places. Its
@@ -23,6 +24,19 @@ export const setBudgets = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.setBudgets(args))
+    return null
+  },
+})
+
+/** Overrides the workflow-wide cap, or restores the workflow definition with null. */
+export const setRunLimit = mutation({
+  args: { workflow: v.string(), limit: v.union(v.number(), v.null()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    if (args.limit !== null && (!Number.isSafeInteger(args.limit) || args.limit < 1)) {
+      throw new ConvexError({ tag: "InvalidRunLimit", message: "The run limit must be a whole number of at least 1." })
+    }
+    await runEngine(ctx, Engine.setRunLimit(args))
     return null
   },
 })
@@ -55,6 +69,10 @@ export const counts = query({
     steps: v.array(v.object({ step: v.string(), tasks: v.number() })),
     ends: v.array(v.object({ end: v.string(), tasks: v.number() })),
     budgets: v.object({ agents: v.object({ inUse: v.number(), limit: v.number() }), cpu: v.object({ inUse: v.number(), limit: v.number() }) }),
+    runLimit: v.object({
+      inProgress: v.number(), limit: v.union(v.number(), v.null()), overridden: v.boolean(),
+      per: v.union(v.object({ field: v.string(), limit: v.number() }), v.null()),
+    }),
   }),
   handler: async (ctx, args) => {
     const workflow = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", args.workflow)).unique()
@@ -73,6 +91,7 @@ export const counts = query({
       })),
       steps: workflow.graph.steps.map((step) => ({ step: step.id, tasks: tasksAt(`step:${step.id}`) })),
       ends: workflow.graph.endStates.map((end) => ({ end, tasks: tasksAt(`end:${end}`) })),
+      runLimit: { ...runLimitsOf(workflow), inProgress: inProgressTasks(admissionPlaces(workflow.graph), flows).size },
       budgets: {
         agents: { inUse: (await running("agents")).length, limit: workflow.budgets.agents },
         cpu: { inUse: (await running("cpu")).length, limit: workflow.budgets.cpu },

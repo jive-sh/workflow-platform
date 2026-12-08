@@ -538,6 +538,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           };
           ends: Array<{ end: string; tasks: number }>;
           lines: Array<{ line: string; tasks: number }>;
+          runLimit: {
+            inProgress: number;
+            limit: number | null;
+            overridden: boolean;
+            per: { field: string; limit: number } | null;
+          };
           steps: Array<{ step: string; tasks: number }>;
         },
         Name
@@ -678,6 +684,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         { budgets: { agents: number; cpu: number }; workflow: string },
+        null,
+        Name
+      >;
+      setRunLimit: FunctionReference<
+        "mutation",
+        "internal",
+        { limit: number | null; workflow: string },
         null,
         Name
       >;

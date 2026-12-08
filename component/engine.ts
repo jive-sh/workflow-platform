@@ -37,6 +37,7 @@ import {
 } from "./errors"
 import { type FlowRow, type TaskRow, type WorkflowRow, WorkflowStore } from "./store"
 import type { ParentRef, WorkforceHooks, WorkflowPackage } from "../src/graph"
+import { admissionPlaces, inProgressTasks, runLimitsOf } from "./admission"
 
 /**
  * The workflow engine: every decision about where a task goes next. Code and agent steps are run by workers, which
@@ -92,34 +93,25 @@ const ADMISSION_DEPTH = 50
  */
 const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<(flow: FlowRow) => Run<boolean>>> {
   const store = yield* WorkflowStore
-  const inProgress = workflow.graph.inProgress
-  if (inProgress === undefined) return Option.none()
-  const graph = workflow.graph
-  const arrivalEvents = new Set(graph.events.filter(createsTasks).map((event) => event.id))
-  const arrivalPlaces = new Set(graph.lines.filter((line) => "event" in line.from).map((line) => `line:${line.id}`))
-  const progressPlaces = [
-    ...graph.steps.map((step) => `step:${step.id}`),
-    ...graph.lines.filter((line) => !("event" in line.from) && "step" in line.to).map((line) => `line:${line.id}`),
-    ...graph.endStates.filter((end) => Option.isSome(lineFrom(graph, { end }))).map((end) => `end:${end}`),
-  ]
-  const keyOf = function* (task: Id<"tasks">): Run<string> {
-    if (inProgress.per === undefined) return ""
+  const { limit, per } = runLimitsOf(workflow)
+  if (limit === null && per === null) return Option.none()
+  const places = admissionPlaces(workflow.graph)
+  const flows: FlowRow[] = []
+  for (const place of places.progressPlaces) flows.push(...(yield* store.flowsAt({ workflow: workflow.name, place })))
+  const active = inProgressTasks(places, flows)
+  const keyOf = function* (task: Id<"tasks">, field: string): Run<string> {
     const row = yield* taskWithId(task)
-    return JSON.stringify((row.fields as Record<string, unknown>)[inProgress.per])
+    return JSON.stringify((row.fields as Record<string, unknown>)[field])
   }
   const counts = new Map<string, number>()
-  const counted = new Set<string>()
-  for (const place of progressPlaces) {
-    for (const flow of yield* store.flowsAt({ workflow: workflow.name, place })) {
-      if (!arrivalEvents.has(flow.startedBy) || counted.has(flow.task)) continue
-      counted.add(flow.task)
-      const key = yield* keyOf(flow.task)
-      counts.set(key, (counts.get(key) ?? 0) + 1)
-    }
+  if (per !== null) for (const task of active) {
+    const key = yield* keyOf(task, per.field)
+    counts.set(key, (counts.get(key) ?? 0) + 1)
   }
   return Option.some(function* (flow: FlowRow) {
-    if (!arrivalPlaces.has(flow.place)) return true
-    return (counts.get(yield* keyOf(flow.task)) ?? 0) < inProgress.limit
+    if (!places.arrivalPlaces.has(flow.place)) return true
+    if (limit !== null && active.size >= limit) return false
+    return per === null || (counts.get(yield* keyOf(flow.task, per.field)) ?? 0) < per.limit
   })
 }
 
@@ -509,6 +501,13 @@ export const setBudgets = function* (input: { readonly workflow: string; readonl
   const store = yield* WorkflowStore
   const workflow = yield* workflowNamed(input.workflow)
   yield* store.setBudgets({ workflow, budgets: input.budgets })
+}
+
+export const setRunLimit = function* (input: { readonly workflow: string; readonly limit: number | null }): Run<void> {
+  const store = yield* WorkflowStore
+  const workflow = yield* workflowNamed(input.workflow)
+  yield* store.setRunLimit({ workflow, limit: input.limit })
+  yield* advance(input.workflow)
 }
 
 type NewTask = {

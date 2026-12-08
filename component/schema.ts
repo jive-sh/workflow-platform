@@ -22,6 +22,7 @@ export default defineSchema({
     name: v.string(),
     graph: graphValidator,
     budgets: budgetsValidator,
+    runLimit: v.optional(v.number()),
     /** The current registration's timer ticks carry this; a tick scheduled under another stops (`Engine.timerFired`). */
     timerGeneration: v.number(),
     /** The next retention pass (`retention.ts`), scheduled a day after the last; absent until the workflow is registered. */
