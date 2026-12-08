@@ -109,6 +109,8 @@ interface CommonOptions {
    * that workflow in this view's place, from this diagram, or from its graph when none is given here.
    */
   readonly subWorkflowBpmn?: Readonly<Record<string, string>>
+  /** Let the host open a sub-workflow by its parent step instead of using this view's in-place trail. */
+  readonly onOpenSubWorkflow?: (step: string) => void
   /**
    * Marks this version's differences from another: `differences` from `graphDifferences({ current, proposed })`, and
    * which of the two this view draws. The current version tags what the proposal removes, the proposed one what it adds,
@@ -262,7 +264,11 @@ const showWorkflow = async (input: {
   const running = await graphOf(workflow)
   const graph = running.graph
   const innerGraphs = new Map<string, WorkflowGraph>()
-  for (const step of graph.steps) if (step.workflow !== undefined) innerGraphs.set(step.workflow.name, (await graphOf(step.workflow.name)).graph)
+  for (const name of new Set(graph.steps.flatMap((step) => step.workflow === undefined ? [] : [step.workflow.name]))) {
+    // A host that owns navigation can explain an unavailable child when its address is opened.
+    const inner = options.onOpenSubWorkflow === undefined ? await graphOf(name) : await reader.workflow(name).catch(() => null)
+    if (inner !== null) innerGraphs.set(name, inner.graph)
+  }
   let latest: WorkflowCounts = await reader.counts(workflow)
 
   const laidOut = await layOutBpmn(await annotateBpmnWithGraph({ xml: input.bpmn ?? bpmnOfGraph(graph), graph }))
@@ -591,6 +597,10 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
       enterStep: ({ step, graph, name }) => {
         const inner = graph.steps.find((one) => one.id === step)?.workflow?.name
         if (inner === undefined) return false
+        if (options.onOpenSubWorkflow !== undefined) {
+          options.onOpenSubWorkflow(step)
+          return true
+        }
         trail.push({ workflow: inner, bpmn: Object.hasOwn(diagrams, inner) ? diagrams[inner] : undefined, name })
         // After the click that asked for it is handled, since drawing it destroys the diagram the click came from.
         setTimeout(() => void showLast(), 0)
