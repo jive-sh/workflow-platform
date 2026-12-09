@@ -148,7 +148,7 @@ export interface DrawnWorkflow {
   readonly importWarnings: ReadonlyArray<string>
   readonly setBadges: (badges: Badges) => void
   readonly setModelPriority: (priority: ReadonlyMap<string, ReadonlyArray<string>>) => void
-  /** Tags elements by their BPMN ids (NEW, REMOVED, CHANGED) and adds the marker class that draws each by shape. */
+  /** Marks elements by their BPMN ids, with a shape and an optional tag. */
   readonly setMarks: (marks: ReadonlyMap<string, { readonly tag?: string; readonly marker: string }>) => void
   /** Shows a comment count beside each element, by BPMN id; a count of zero shows a "+" to start one. */
   readonly setCommentCounts: (counts: ReadonlyMap<string, number>) => void
@@ -223,12 +223,16 @@ export const drawWorkflow = async (input: {
       (event: "element.click", callback: (event: { element: DiagramElement }) => void): void
       (event: "canvas.viewbox.changed", callback: () => void): void
     }
+    off: (event: "canvas.viewbox.changed", callback: () => void) => void
   }
   const panning = input.panGroup === undefined ? undefined : linkDiagramPanning({
     group: input.panGroup,
     viewport: () => ({ ...canvas.scroll(), scale: canvas.viewbox().scale }),
     scroll: (delta) => canvas.scroll(delta),
-    onViewportChange: (listener) => eventBus.on("canvas.viewbox.changed", listener),
+    onViewportChange: (listener) => {
+      eventBus.on("canvas.viewbox.changed", listener)
+      return () => eventBus.off("canvas.viewbox.changed", listener)
+    },
   })
   const setViewport = (box: Box) => {
     if (panning === undefined) canvas.viewbox(box)

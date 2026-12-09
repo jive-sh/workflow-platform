@@ -19,7 +19,7 @@ export function linkDiagramPanning(input: {
   readonly group: DiagramPanGroup
   readonly viewport: () => Viewport
   readonly scroll: Pan
-  readonly onViewportChange: (listener: () => void) => void
+  readonly onViewportChange: (listener: () => void) => () => void
 }) {
   let previous = input.viewport()
   let local = false
@@ -34,7 +34,7 @@ export function linkDiagramPanning(input: {
   }
   const follow: Pan = (delta) => locally(() => input.scroll(delta))
   input.group.add(follow)
-  input.onViewportChange(() => {
+  const unsubscribe = input.onViewportChange(() => {
     const before = previous
     previous = input.viewport()
     if (local || before.scale !== previous.scale) return
@@ -43,5 +43,11 @@ export function linkDiagramPanning(input: {
     if (dx === 0 && dy === 0) return
     for (const pan of input.group) if (pan !== follow) pan({ dx, dy })
   })
-  return { locally, destroy: () => input.group.delete(follow) }
+  return {
+    locally,
+    destroy: () => {
+      unsubscribe()
+      input.group.delete(follow)
+    },
+  }
 }
