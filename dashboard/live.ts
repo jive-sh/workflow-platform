@@ -275,7 +275,7 @@ const showWorkflow = async (input: {
     ? installedModels(latest)
     : new Map(graph.steps.map((step) => [step.id, generativeResourceNames(graph, step)]))
 
-  const laidOut = await layOutBpmn(await annotateBpmnWithGraph({ xml: input.bpmn ?? bpmnOfGraph(graph), graph }))
+  const laidOut = await layOutBpmn(await annotateBpmnWithGraph({ xml: input.bpmn ?? bpmnOfGraph(graph), graph }), { reserveBadgeSpace: reader.live })
   let shapes: ReadonlyArray<DiagramShape> = []
   let linesByFlow: ReadonlyMap<string, ReadonlyArray<PlatformLine>> = new Map()
   const stepName = (step: string) =>

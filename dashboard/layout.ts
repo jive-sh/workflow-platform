@@ -4,6 +4,7 @@
 // when a view opens, so a workflow's .bpmn needs no layout of its own.
 import { BpmnModdle } from "bpmn-moddle"
 import ELK, { type ElkExtendedEdge, type ElkNode } from "elkjs/lib/elk.bundled.js"
+import { BADGE_ROOM } from "./badge-room"
 import { flowLabelLines, nodeShape, textWidth, type NodeShape } from "./shapes"
 
 interface BpmnElement {
@@ -32,7 +33,6 @@ const layoutOptions: Record<string, string> = {
   "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
   "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
   "elk.layered.spacing.nodeNodeBetweenLayers": "44",
-  // Room beside each box for its badge, which ELK doesn't know about.
   "elk.spacing.nodeNode": "96",
   "elk.spacing.edgeNode": "20",
   "elk.spacing.edgeEdge": "14",
@@ -138,9 +138,9 @@ export const eventLabelRect = (input: { readonly shape: Placed; readonly width: 
 
 /**
  * Lays out the first process of `xml` and returns the document with that layout as its only diagram. Its lines are its
- * sequence flows and its associations (the dashed arrows `annotateBpmnWithGraph` adds), in the file's order.
+ * sequence flows and its associations (the dashed arrows `annotateBpmnWithGraph` adds), in the file's order. Set `reserveBadgeSpace: false` for a diagram without metric badges.
  */
-export const layOutBpmn = async (xml: string): Promise<LaidOut> => {
+export const layOutBpmn = async (xml: string, options: { readonly reserveBadgeSpace?: boolean } = {}): Promise<LaidOut> => {
   const moddle = new BpmnModdle()
   const parsed = await moddle.fromXML(xml)
   const definitions = parsed.rootElement as unknown as { rootElements?: ReadonlyArray<BpmnElement>; diagrams: Array<unknown> }
@@ -154,7 +154,13 @@ export const layOutBpmn = async (xml: string): Promise<LaidOut> => {
   const graph: ElkNode = {
     id: process.id,
     layoutOptions,
-    children: nodes.map((node) => ({ id: node.id, ...elkBox(shapes.get(node.id)!) })),
+    children: nodes.map((node) => {
+      const { width, height } = elkBox(shapes.get(node.id)!)
+      const hasBadge = node.$attrs?.["jive:export"] !== undefined || node.$attrs?.["jive:end"] !== undefined
+      // Keep the shape centred on the box so its routes still attach at the centre.
+      const extra = options.reserveBadgeSpace !== false && hasBadge ? 2 * BADGE_ROOM : 0
+      return { id: node.id, width: width + extra, height }
+    }),
     edges: connections.map((connection): ElkExtendedEdge => {
       const lines = flowLabelLines(connection)
       return {

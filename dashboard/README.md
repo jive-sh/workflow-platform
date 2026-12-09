@@ -12,7 +12,8 @@ A browser view of one workflow, read live from the workforce's queries:
   parent, never smaller than a scale its names and badges can be read at (0.85), nor larger than 1.25; the canvas
   takes the height that needs, and a diagram too wide at 0.85 is wider than its parent, for the parent to scroll. The
   frame holds every badge as well as the drawing. An event's name goes beside its circle on a side no line crosses
-  (right, else left, else below or above), and an end state's badge follows its name.
+  (right, else left, else below or above), and an end state's badge follows its name. Live diagrams reserve room beside steps and end states. If a figure
+  would cover a line, label or another badge, it moves to the nearest clear spot on its row.
 - **On a touch screen** (the page's main pointer is coarse, or `touch: true`): the diagram fits the parent's width, or,
   when that would draw its names smaller than 0.75 of their size, opens at 0.75 on its first start event in a frame the
   parent's width and at most three quarters of the screen high. Two fingers pinch to zoom, up to six times the fitted scale, through the diagram's own

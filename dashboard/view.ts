@@ -2,6 +2,7 @@
 // diagram as badges (diagram-js overlays), and opens a panel when a step, a line or a badge is clicked.
 import NavigatedViewer from "bpmn-js/lib/NavigatedViewer"
 import { activityLookModule } from "./activity-look"
+import { clearBadge } from "./badge-room"
 import type { Badges } from "./figures"
 import { type Box, fittedBox } from "./fit"
 import { attachTouchZoom, type TouchZoom } from "./touch"
@@ -17,7 +18,7 @@ interface DiagramElement {
   readonly label?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
   readonly incoming: ReadonlyArray<{ readonly id: string; readonly waypoints: ReadonlyArray<{ readonly x: number; readonly y: number }> }>
   readonly outgoing?: ReadonlyArray<unknown>
-  readonly waypoints?: ReadonlyArray<unknown>
+  readonly waypoints?: ReadonlyArray<{ readonly x: number; readonly y: number }>
   readonly source?: { readonly businessObject: { readonly name?: string } }
   readonly target?: { readonly businessObject: { readonly name?: string } }
   readonly businessObject: { readonly name?: string; readonly $attrs?: Readonly<Record<string, string>> }
@@ -63,7 +64,7 @@ const commentBadge = (count: number, forElement: string): string => {
 /** Where an element's corner tags go: above its top left for a box, above a circle or diamond, at a line's middle. */
 const cornerOf = (element: DiagramElement): { readonly top: number; readonly left: number } => {
   if (element.waypoints !== undefined) {
-    const points = element.waypoints as ReadonlyArray<{ readonly x: number; readonly y: number }>
+    const points = element.waypoints
     // Halfway along the line, measured by length, so a short last segment never puts the tag on the box it enters.
     const lengths = points.slice(1).map((point, index) => Math.hypot(point.x - points[index]!.x, point.y - points[index]!.y))
     let left = lengths.reduce((sum, each) => sum + each, 0) / 2
@@ -252,20 +253,51 @@ export const drawWorkflow = async (input: {
     touchZoom?.settle()
   }
   fitToWidth()
-  /** Fits the frame again to hold every badge, each measured where it is drawn, in diagram units. */
-  const refitToBadges = () => {
+  /** Reads a rendered overlay in the same units as the shapes and routes. */
+  const inDiagram = (node: Element): Box => {
     const viewbox = canvas.viewbox()
     const origin = input.canvas.getBoundingClientRect()
-    // Figures, comparison tags and comment counts all sit beside the drawing, and the frame holds every one.
-    const badges = Array.from(input.canvas.querySelectorAll(".jive-badge, .jive-mark-tag, .jive-comment-badge")).map((node): Box => {
-      const rect = node.getBoundingClientRect()
-      return { x: viewbox.x + (rect.left - origin.left) / viewbox.scale, y: viewbox.y + (rect.top - origin.top) / viewbox.scale, width: rect.width / viewbox.scale, height: rect.height / viewbox.scale }
-    })
+    const rect = node.getBoundingClientRect()
+    return { x: viewbox.x + (rect.left - origin.left) / viewbox.scale, y: viewbox.y + (rect.top - origin.top) / viewbox.scale, width: rect.width / viewbox.scale, height: rect.height / viewbox.scale }
+  }
+  const otherBadges = () => Array.from(input.canvas.querySelectorAll(".jive-mark-tag, .jive-comment-badge"))
+  const figureBadges = () => Array.from(input.canvas.querySelectorAll<HTMLElement>(".jive-badge"))
+  /** Fits the frame again to hold every badge. */
+  const refitToBadges = () => {
+    const badges = [...figureBadges(), ...otherBadges()].map(inDiagram)
     const next = fittedBox({ drawn, badges, margin: VIEW_MARGIN })
     if (Math.abs(next.x - box.x) < 1 && Math.abs(next.y - box.y) < 1 && Math.abs(next.width - box.width) < 1 && Math.abs(next.height - box.height) < 1) return
     box = next
     fittedTo = -1
     fitToWidth()
+  }
+  const separateBadges = () => {
+    const badges = figureBadges()
+    if (badges.length === 0) return
+    for (const badge of badges) badge.style.transform = ""
+    const boxes = badges.map(inDiagram)
+    const shapes = elementRegistry.getAll().filter((element) =>
+      element.waypoints === undefined && element.type !== "bpmn:Process" && element.width > 0 && element.height > 0)
+    const lines = elementRegistry.getAll().flatMap((element) => {
+      const points = element.waypoints ?? []
+      return points.slice(1).map((point, i) => {
+        const from = points[i]!
+        return {
+          id: element.id,
+          x: Math.min(from.x, point.x), y: Math.min(from.y, point.y),
+          width: Math.abs(point.x - from.x), height: Math.abs(point.y - from.y),
+        }
+      })
+    })
+    const occupied: Box[] = [...shapes, ...otherBadges().map(inDiagram)]
+    for (const [index, badge] of badges.entries()) {
+      const box = boxes[index]!
+      // A queue badge can intentionally sit on the horizontal line it describes.
+      const ownLine = badge.parentElement?.classList.contains("jive-on-line") ? badge.dataset["element"] : undefined
+      const placed = clearBadge(box, [...occupied, ...lines.filter((line) => line.id !== ownLine)])
+      if (placed.x !== box.x) badge.style.transform = `translateX(${placed.x - box.x}px)`
+      occupied.push(placed)
+    }
   }
   const parentResized = new ResizeObserver(() => fitToWidth())
   input.canvas.classList.add("jive-canvas")
@@ -353,6 +385,7 @@ export const drawWorkflow = async (input: {
     setBadges: (badges) => {
       overlays.remove({ type: BADGE_OVERLAY })
       addBadgeOverlays(overlays, elementRegistry.getAll(), badges)
+      separateBadges()
       refitToBadges()
     },
     setModelPriority: (next) => {
@@ -377,6 +410,7 @@ export const drawWorkflow = async (input: {
         canvas.addMarker(id, mark.marker)
         overlays.add(id, MARK_OVERLAY, { position: cornerOf(element), html: `<div class="jive-mark-tag ${mark.marker}-tag">${mark.tag}</div>` })
       }
+      separateBadges()
       refitToBadges()
     },
     setCommentCounts: (counts) => {
@@ -387,6 +421,7 @@ export const drawWorkflow = async (input: {
         const position = element.waypoints !== undefined ? { ...cornerOf(element), left: cornerOf(element).left + 64 } : { top: -14, right: -10 }
         overlays.add(id, COMMENT_OVERLAY, { position, html: commentBadge(count, id) })
       }
+      separateBadges()
       refitToBadges()
     },
     openStep: (step) => {

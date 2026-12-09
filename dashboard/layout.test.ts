@@ -52,6 +52,15 @@ describe("laying out a workflow's BPMN", () => {
     expect(di.get("backInLine")!.label).toBeUndefined()
   })
 
+  test("reserves space between adjacent end states without enlarging their circles", async () => {
+    const reserved = await diagramOf((await layOutBpmn(bpmn)).xml)
+    const plain = await diagramOf((await layOutBpmn(bpmn, { reserveBadgeSpace: false })).xml)
+    const distance = (diagram: ReadonlyMap<string, Di>) =>
+      Math.abs(diagram.get("endPassed")!.bounds!.x - diagram.get("endFailed")!.bounds!.x)
+    expect(distance(reserved)).toBeGreaterThan(distance(plain) + 100)
+    expect(reserved.get("endPassed")!.bounds!.width).toBe(plain.get("endPassed")!.bounds!.width)
+  })
+
   test("refuses a document with no process", async () => {
     const empty = `<?xml version="1.0" encoding="UTF-8"?><bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d" targetNamespace="x"></bpmn:definitions>`
     await expect(layOutBpmn(empty)).rejects.toThrow("no process")
