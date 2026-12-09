@@ -599,6 +599,7 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
   options.elements.canvas.before(nav)
   let metric: Metric = "tasks"
   let shown: ShownWorkflow | null = null
+  let drawGeneration = 0
 
   const drawTrail = (newWorkflow: boolean) => {
     nav.hidden = trail.length < 2
@@ -611,6 +612,7 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
   }
   /** Draws the workflow at the end of the trail in place of the one drawn now. */
   const showLast = async (): Promise<ShownWorkflow> => {
+    const generation = ++drawGeneration
     const last = trail[trail.length - 1]!
     shown?.destroy()
     shown = null
@@ -637,11 +639,14 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
         }
         trail.push({ workflow: inner, bpmn: Object.hasOwn(diagrams, inner) ? diagrams[inner] : undefined, name })
         // After the click that asked for it is handled, since drawing it destroys the diagram the click came from.
-        setTimeout(() => void showLast(), 0)
+        setTimeout(() => {
+          if (generation === drawGeneration) void showLast()
+        }, 0)
         return true
       },
     })
-    shown = next
+    if (generation === drawGeneration) shown = next
+    else next.destroy()
     return next
   }
   const onTrail = (event: Event) => {
@@ -662,6 +667,7 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
       if (trail[trail.length - 1]?.workflow === workflow) shown?.setCommentCounts(counts)
     },
     destroy: () => {
+      drawGeneration++
       nav.removeEventListener("click", onTrail)
       nav.remove()
       shown?.destroy()
