@@ -180,12 +180,16 @@ classification steps through their own connector.
 A worker whose organization has no `resourceCall` refuses to start for a step that lists `Resources`. A compute worker
 resource declares no permissions: the organization's launcher grants its machines itself.
 
-`worker/compute-check.ts` (1.7.0) is a workflow an organization installs to prove that path: each request's one step
+[`jive-agentic-workflow-compute-check`](https://github.com/jive-sh/jive-agentic-workflow-compute-check) provides a workflow
+an organization installs to prove that path. Each request's one step
 runs on a machine the launcher starts, writes a file through the organization and reads it back, keeps `machine.json`
 (the machine's worker id, CPUs, memory and Bun version) on its task, and ends `checked`.
 
 The worker loop's options take the same narrowing: `steps` limits a worker to some steps, and `fileStoreOf` gives each
 run its own file store.
+
+`2.0.0` removes the bundled `worker/compute-check` module. Install `jive-agentic-workflow-compute-check` in the
+organization and on its compute machines, and import its `/workflows` export before upgrading the platform.
 
 ## The organization's spending limit (1.13.0)
 
