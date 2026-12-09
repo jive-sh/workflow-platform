@@ -17,7 +17,7 @@ export const METRICS: ReadonlyArray<{ readonly metric: Metric; readonly label: s
 /** The workforce's `counts`: the tasks on every line, in every step and at every end state. */
 export interface WorkflowCounts {
   readonly lines: ReadonlyArray<{ readonly line: string; readonly tasks: number }>
-  readonly steps: ReadonlyArray<{ readonly step: string; readonly tasks: number }>
+  readonly steps: ReadonlyArray<{ readonly step: string; readonly tasks: number; readonly blockedReason?: string; readonly modelPriority?: ReadonlyArray<string> }>
   readonly ends: ReadonlyArray<{ readonly end: string; readonly tasks: number }>
 }
 
@@ -84,7 +84,14 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
   const slices: Array<PieSlice> = []
   const pieOf = (title: string, wordsOf: (value: number) => string, empty: string) =>
     pieHtml({ title, slices: topSlices({ slices, wordsOf }), dark: input.dark, empty })
-  const done = (pie: string) => ({ badges: { steps, queues, ends }, pie })
+  const done = (pie: string) => {
+    for (const { step, blockedReason } of input.counts.steps) {
+      if (blockedReason === undefined) continue
+      const figure = steps[step]
+      steps[step] = figure === undefined ? "Blocked" : `Blocked · ${figure}`
+    }
+    return { badges: { steps, queues, ends }, pie }
+  }
 
   if (input.metric === "tasks") {
     for (const step of input.graph.steps) {

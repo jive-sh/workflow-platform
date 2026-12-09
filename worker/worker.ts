@@ -6,7 +6,7 @@ import { Resources } from "../src/definition/resources"
 import { Tasks } from "../src/definition/tasks"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { WorkflowComments } from "../src/definition/workflow-comments"
-import { budgetOfStepKind, nothingUsed, noSpend, type StepMeasurements, type TaskFile } from "../src/graph"
+import { budgetOfStepKind, generativeResourceNames, nothingUsed, noSpend, type StepMeasurements, type TaskFile } from "../src/graph"
 import { type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { type RunHeartbeats, startThreadedHeartbeats } from "./heartbeats"
 import { StepMeter } from "./step-meter"
@@ -69,6 +69,13 @@ const checkServices = function* (input: {
   for (const workflow of input.workflows) {
     for (const [step, definition] of Object.entries(workflow.runnableSteps)) {
       if (input.steps !== undefined && !input.steps.some((one) => one.workflow === workflow.name && one.step === step)) continue
+      const graphStep = workflow.graph.steps.find((candidate) => candidate.id === step)
+      if (graphStep !== undefined && generativeResourceNames(workflow.graph, graphStep).length > 0) {
+        const runner = Context.getOption(input.context, AgentRunner)
+        if (!hasResourceCalls || Option.isNone(runner) || runner.value.forResource === undefined) {
+          return yield* Effect.fail(new WorkerLacksService({ workflow: workflow.name, step, service: "a connector-backed AgentRunner" }))
+        }
+      }
       for (const service of definition.access.services) {
         const given = madePerRun.get(service.key) ?? Option.isSome(Context.getOption(input.context, service))
         if (!given) {
@@ -127,10 +134,14 @@ const runOnce = function* <Services>(input: {
   if (Result.isFailure(read)) yield* Effect.logWarning(`worker ${options.worker} could not read the budgets, so it asks for every step: ${read.failure.message}`)
   const steps = admittedSteps({ steps: all, workflows: options.workflows, budgets: Result.isSuccess(read) ? read.success : Option.none() })
   if (steps.length === 0) return { _tag: "Idle" }
+  // Leave the argument absent for older deployments whose workflows use the organization's shared runner.
+  const modelPriority = options.workflows.some((workflow) => workflow.graph.steps.some((step) =>
+    generativeResourceNames(workflow.graph, step).length > 0 && steps.some((candidate) => candidate.workflow === workflow.name && candidate.step === step.id),
+  ))
   // Workers racing for one queue head can exhaust Convex's own retries; the loser asks again after a jittered wait,
   // for about 5 seconds in all, since a loaded machine can take a second over each take.
   const taken = yield* pipe(
-    Effect.gen(() => client.take({ worker: options.worker, steps, leaseMs: options.leaseMs })),
+    Effect.gen(() => client.take({ worker: options.worker, steps, leaseMs: options.leaseMs, ...(modelPriority ? { modelPriority: true } : {}) })),
     Effect.retry({ schedule: Schedule.jittered(Schedule.exponential(Duration.millis(20))), times: 8 }),
   )
   if (taken === null) return { _tag: "Idle" }
@@ -153,7 +164,29 @@ const runOnce = function* <Services>(input: {
   let granted = Context.pick(...step.access.services)(input.context)
   if (options.fileStoreOf !== undefined && Option.isSome(Context.getOption(granted, FileStore))) granted = Context.add(granted, FileStore, fileStore)
   const maybeAgentRunner = Context.getOption(granted, AgentRunner)
-  if (Option.isSome(maybeAgentRunner)) granted = Context.add(granted, AgentRunner, meter.meteredAgentRunner(maybeAgentRunner.value))
+  const maybeResourceCalls = Option.flatten(Option.fromUndefinedOr(client.resourceCalls?.()))
+  const graphStep = workflow.graph.steps.find((candidate) => candidate.id === taken.step)
+  const candidates = graphStep === undefined ? [] : generativeResourceNames(workflow.graph, graphStep)
+  if (candidates.length > 0 || taken.modelResource !== undefined) {
+    const resource = taken.modelResource
+    const binding = resource === undefined ? undefined : taken.resources?.[resource]
+    const declaration = resource === undefined ? undefined : workflow.graph.resources?.[resource]
+    if (resource === undefined || !candidates.includes(resource) || binding === undefined || declaration === undefined ||
+        binding.type !== declaration.type || binding.provider !== declaration.provider || Option.isNone(maybeResourceCalls) ||
+        Option.isNone(maybeAgentRunner) || maybeAgentRunner.value.forResource === undefined) {
+      const reported = yield* reportFailure({
+        taken,
+        error: "the organization and worker do not agree on a bound inference resource for this step",
+        measurements: { spend: noSpend, used: nothingUsed, files: [], transcripts: [] },
+      })
+      return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
+    }
+    const resources = new RunResources(maybeResourceCalls.value, taken, [resource])
+    const runner = maybeAgentRunner.value.forResource({ resource, binding, resources })
+    granted = Context.add(granted, AgentRunner, meter.meteredAgentRunner(runner))
+  } else if (Option.isSome(maybeAgentRunner)) {
+    granted = Context.add(granted, AgentRunner, meter.meteredAgentRunner(maybeAgentRunner.value))
+  }
   const maybeProgramBuild = Context.getOption(granted, ProgramBuild)
   if (Option.isSome(maybeProgramBuild)) granted = Context.add(granted, ProgramBuild, meter.meteredProgramBuild(maybeProgramBuild.value))
   if (step.access.tasks !== undefined) granted = Context.add(granted, Tasks, new RunTasks(client, taken))
@@ -161,7 +194,6 @@ const runOnce = function* <Services>(input: {
   if (step.access.services.some((service) => service.key === WorkflowComments.key) && Option.isSome(maybeCommentCalls)) {
     granted = Context.add(granted, WorkflowComments, new RunWorkflowComments(maybeCommentCalls.value, taken))
   }
-  const maybeResourceCalls = Option.flatten(Option.fromUndefinedOr(client.resourceCalls?.()))
   if (step.access.services.some((service) => service.key === Resources.key) && Option.isSome(maybeResourceCalls)) {
     granted = Context.add(granted, Resources, new RunResources(maybeResourceCalls.value, taken, step.access.resources ?? []))
   }

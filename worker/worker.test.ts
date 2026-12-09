@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Option, pipe, Schema } from "effect"
-import { AgentRunFailed, AgentRunner } from "../src/definition/agent-runner"
+import { AgentRunFailed, AgentRunner, type IAgentRunner } from "../src/definition/agent-runner"
 import { FileStore, FileStoreError } from "../src/definition/file-store"
 import { Resources } from "../src/definition/resources"
 import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
-import { problemsOf, type StepMeasurements, type TaskFile } from "../src/graph"
+import { noSpend, problemsOf, type StepMeasurements, type TaskFile } from "../src/graph"
 import { type IResourceCalls, type IWorkflowPlatformClient, PlatformCallFailed, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { admittedSteps, workOnce } from "./worker"
 
@@ -501,5 +501,81 @@ describe("a step's resource calls", () => {
     )
     expect(String(exit)).toContain("this worker cannot run step count of counted: the step uses Resources, which the worker was not given")
     expect(platform.calls).toEqual([])
+  })
+})
+
+describe("a step using prioritized inference resources", () => {
+  const declaration = { provider: "agentic", type: "generative-inference" }
+  const workflow = Workflow.make({
+    name: "counted",
+    task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
+    endStates: ["done"],
+    budgets: { agents: 1, cpu: 0 },
+    resources: { primary: declaration, secondary: declaration, classify: { provider: "classifier", type: "classifier" } },
+    events: { arrive: { kind: "task" } },
+    steps: (step) => ({
+      count: step.agent({
+        endStates: ["done"],
+        access: { services: [AgentRunner], resources: ["primary", "classify", "secondary"] },
+        run: function* () {
+          const runner = yield* AgentRunner
+          for (const prompt of ["draft", "revise"]) yield* runner.run({ prompt, files: [] })
+          return { endState: "done" as const }
+        },
+      }),
+    }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "count" } },
+      { from: { step: "count", endState: "done" }, to: { end: "done" } },
+    ],
+  })
+  const binding = { ...declaration, connection: "installation-2", instance: "resource-2" }
+
+  const execute = async (selection: Partial<TakenStep>) => {
+    const calls: unknown[] = []
+    class Connected extends FakePlatform {
+      resourceCalls() {
+        const api: IResourceCalls = { *call(input) { calls.push(input); return {} } }
+        return Option.some(api)
+      }
+    }
+    const platform = new Connected({ complete: true, fail: true })
+    platform.handsOut = { ...taken, resources: { secondary: binding }, ...selection }
+    const runner: IAgentRunner = {
+      *run() { throw new Error("ambient runner called") },
+      forResource(selected) {
+        return { *run(input) {
+          yield* Effect.mapError(
+            Effect.gen(() => selected.resources.call({ resource: selected.resource, module: "inference", function: "generate", args: { id: selected.binding.instance, prompt: input.prompt } })),
+            (cause) => new AgentRunFailed({ cause }),
+          )
+          return { output: "reply", agent: "test", transcript: { name: "log", ref: "ref" }, stoppedAtTurnLimit: false, spend: noSpend }
+        } }
+      },
+    }
+    await Effect.runPromise(pipe(
+      Effect.gen(() => workOnce({ worker: "w", workflows: [workflow], leaseMs: 60_000 })),
+      Effect.provideService(WorkflowPlatformClient, platform),
+      Effect.provideService(FileStore, new UnusedFileStore()),
+      Effect.provideService(AgentRunner, runner),
+    ))
+    return { calls, platform }
+  }
+
+  test("every inference request in a run uses the selected installed resource", async () => {
+    const { calls, platform } = await execute({ modelResource: "secondary" })
+    expect(platform.calls).toEqual(["complete"])
+    expect(calls).toEqual(["draft", "revise"].map((prompt) => ({
+      run: taken.run, resource: "secondary", module: "inference", function: "generate", args: { id: binding.instance, prompt },
+    })))
+  })
+
+  test("missing, unbound and classification selections refuse the step before its code runs", async () => {
+    for (const selection of [{}, { modelResource: "primary" }, { modelResource: "classify" }, { modelResource: "undeclared" }]) {
+      const { calls, platform } = await execute(selection)
+      expect(calls).toEqual([])
+      expect(platform.failures).toHaveLength(1)
+      expect(platform.failures[0]).toContain("bound inference resource")
+    }
   })
 })

@@ -5,7 +5,7 @@
 // alone, and either version can mark what the other lacks. Tapping an element reports its key for comments.
 import type { ConvexClient } from "convex/browser"
 import type { DefaultFunctionArgs, FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server"
-import type { GraphStep, TaskFile, WorkflowGraph } from "../src/graph"
+import { generativeResourceNames, type GraphStep, type TaskFile, type WorkflowGraph } from "../src/graph"
 import { annotateBpmnWithGraph } from "./annotate"
 import { type ComparedSide, differenceMark, type Differences, differenceWords } from "./compare"
 import { type ElementKey, elementKeyOf } from "./element-keys"
@@ -229,13 +229,13 @@ const staticReader = (graphs: Readonly<Record<string, WorkflowGraph>>): Workforc
 })
 
 /** A step of a version that isn't running, described from its graph. */
-const describedStep = (input: { readonly name: string; readonly step: GraphStep; readonly serviceWords: Readonly<Record<string, string>> | undefined }): string => {
+const describedStep = (input: { readonly name: string; readonly step: GraphStep; readonly access: ReadonlyArray<string> }): string => {
   const { step } = input
   const kind = step.kind === "agent" ? "An agent step" : step.kind === "code" ? "A code step" : `A step that runs the ${workflowWords(step.workflow!.name)} workflow`
   return `<h2>Step: ${escape(input.name)}</h2>
    <p class="jive-sub">${kind}. This version isn't running, so it has no tasks or runs.</p>
    <h3>End states</h3><ul class="jive-ends">${step.endStates.map((end) => `<li>${escape(end)}</li>`).join("")}</ul>
-   ${accessWords(step, input.serviceWords).map((line) => `<p class="jive-sub">${escape(line)}</p>`).join("")}`
+   ${input.access.map((line) => `<p class="jive-sub">${escape(line)}</p>`).join("")}`
 }
 
 /** Draws `workflow` from `bpmn` in the view's elements, showing `metric`; `enterStep` is asked first when a step is clicked. */
@@ -270,6 +270,10 @@ const showWorkflow = async (input: {
     if (inner !== null) innerGraphs.set(name, inner.graph)
   }
   let latest: WorkflowCounts = await reader.counts(workflow)
+  const installedModels = (counts: WorkflowCounts) => new Map(counts.steps.map(({ step, modelPriority }) => [step, modelPriority ?? []]))
+  let modelPriority = reader.live
+    ? installedModels(latest)
+    : new Map(graph.steps.map((step) => [step.id, generativeResourceNames(graph, step)]))
 
   const laidOut = await layOutBpmn(await annotateBpmnWithGraph({ xml: input.bpmn ?? bpmnOfGraph(graph), graph }))
   let shapes: ReadonlyArray<DiagramShape> = []
@@ -357,10 +361,14 @@ const showWorkflow = async (input: {
   const source: PanelSource = {
     step: async ({ step, name }) => {
       const graphStep = graph.steps.find((each) => each.id === step)
-      if (!reader.live) return differencesOf(`step:${step}`) + (graphStep === undefined ? "" : describedStep({ name, step: graphStep, serviceWords: options.serviceWords }))
+      const extra = graphStep === undefined ? [] : [...accessWords(graphStep, options.serviceWords)]
+      const names = modelPriority.get(step) ?? []
+      if (names.length > 0) extra.push(`Model priority: ${names.join(" → ")}`)
+      if (!reader.live) return differencesOf(`step:${step}`) + (graphStep === undefined ? "" : describedStep({ name, step: graphStep, access: extra }))
       const [page, stats] = await Promise.all([pageAt(workflow, { step }, null, PAGE), statsOf(step)])
-      const total = latest.steps.find((each) => each.step === step)?.tasks ?? page.page.length
-      const extra: Array<string> = graphStep === undefined ? [] : [...accessWords(graphStep, options.serviceWords)]
+      const count = latest.steps.find((each) => each.step === step)
+      const total = count?.tasks ?? page.page.length
+      if (count?.blockedReason !== undefined) extra.unshift(`Blocked: ${count.blockedReason}`)
       const notes: Array<string> = []
       if (graphStep?.workflow !== undefined) {
         // A sub-workflow step's tasks wait and are worked on inside the sub-workflow.
@@ -430,6 +438,7 @@ const showWorkflow = async (input: {
   }
   const drawn = await drawWorkflow({
     xml: laidOut.xml,
+    modelPriority,
     canvas: options.elements.canvas,
     panel: options.elements.panel,
     dark: options.dark,
@@ -530,6 +539,8 @@ const showWorkflow = async (input: {
   await refresh()
   const unsubscribe = reader.onCounts(workflow, (counts) => {
     latest = counts
+    modelPriority = installedModels(counts)
+    drawn.setModelPriority(modelPriority)
     void refresh()
     drawn.refreshPanel()
   })

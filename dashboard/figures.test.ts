@@ -82,6 +82,14 @@ describe("the figures of each metric", () => {
     expect(pie).toContain("Decompile")
   })
 
+  test("a step waiting for model capacity shows Blocked on each metric until it can run again", () => {
+    const counts = { ...base.counts, steps: [{ step: "learnFromBlocked", tasks: 0, blockedReason: "All models are busy." }] }
+    for (const metric of ["tasks", "time", "tokens", "cost"] as const) {
+      expect(figuresOf({ ...base, counts, metric }).badges.steps["learnFromBlocked"]).toStartWith("Blocked")
+      expect(figuresOf({ ...base, metric }).badges.steps["learnFromBlocked"]).not.toContain("Blocked")
+    }
+  })
+
   test("time: the median per task on each step that finished a run, and how long its queue has waited", () => {
     const { badges, pie } = figuresOf({ ...base, metric: "time" })
     expect(badges.steps["decompile"]).toBe("median 2 min")

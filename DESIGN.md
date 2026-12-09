@@ -169,7 +169,7 @@ package's `src/index.ts`, never by its display text, through attributes in the `
 | A timer | timer start event | `jive:kind="timer"` |
 | A request | signal start event | `jive:kind="request"` |
 | A code step | service task | `jive:kind="code"`, `jive:export` |
-| An agent step | task, drawn with a robot | `jive:kind="agent"`, `jive:export` |
+| An agent step | task with its generative model resources drawn in priority order | `jive:kind="agent"`, `jive:export` |
 | A sub-workflow | call activity; parallel multi-instance for one task per list entry | `jive:kind="workflow"`, `jive:export`, `jive:each` |
 | A decision on a step's end state | exclusive gateway, drawn as a plain diamond | `jive:ends` (the step), each outgoing flow named by an end state |
 | An end state | end event | `jive:end` |

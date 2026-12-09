@@ -25,6 +25,7 @@ const TakenStep = Schema.Struct({
   step: Schema.String,
   task: Schema.Struct({ id: Schema.String, fields: Schema.Unknown, files: Schema.Array(File), notes: Schema.Array(TaskNote) }),
   lastFingerprint: Schema.optionalKey(Schema.String),
+  modelResource: Schema.optionalKey(Schema.String),
   resources: Schema.optionalKey(
     Schema.Record(Schema.String, Schema.Struct({ connection: Schema.String, provider: Schema.String, type: Schema.String, instance: Schema.String })),
   ),
@@ -85,7 +86,7 @@ export interface IWorkflowPlatformClient {
    * answers it from its cache. None when the workforce has no `budgets` function: the worker then asks for every step.
    */
   budgets(): Effect.fn.Return<Option.Option<WorkflowBudgets>, PlatformCallFailed>
-  take(input: { readonly worker: string; readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>; readonly leaseMs: number }): Effect.fn.Return<TakenStep | null, PlatformCallFailed>
+  take(input: { readonly worker: string; readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>; readonly leaseMs: number; readonly modelPriority?: true }): Effect.fn.Return<TakenStep | null, PlatformCallFailed>
   complete(input: CompleteInput): Effect.fn.Return<void, PlatformCallFailed>
   fail(input: { readonly workflow: string; readonly run: string; readonly error: string; readonly measurements: StepMeasurements }): Effect.fn.Return<void, PlatformCallFailed>
   heartbeat(input: { readonly workflow: string; readonly run: string; readonly leaseMs: number }): Effect.fn.Return<void, PlatformCallFailed>
@@ -196,7 +197,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     return Option.some(yield* Effect.mapError(decodeBudgets(read), (cause) => new PlatformCallFailed({ call: "budgets", cause })))
   }
 
-  *take(input: { readonly worker: string; readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>; readonly leaseMs: number }) {
+  *take(input: { readonly worker: string; readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>; readonly leaseMs: number; readonly modelPriority?: true }) {
     const taken = yield* this.call("take", { ...input, steps: [...input.steps] })
     return yield* Effect.mapError(decodeTaken(taken), (cause) => new PlatformCallFailed({ call: "take", cause }))
   }

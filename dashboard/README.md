@@ -5,8 +5,10 @@ A browser view of one workflow, read live from the workforce's queries:
 - **The diagram:** the workflow's BPMN, or with none given, one written from its registered graph (`bpmnOfGraph`:
   each step named by its id in words, `verifyCase` as "Verify case", and each decision by its step's name with "?"),
   laid out top to bottom when the view opens and drawn like a UML activity
-  diagram. Steps are rounded boxes, and an agent step has a robot. A decision is a plain diamond with its question
-  beside it and the end-state names on its lines; a merge is a plain diamond. It fills the width of the canvas's
+  diagram. Steps are rounded boxes. An agent step shows its installed generative model resources as overlapping
+  cards, with the first choice in front on the left. A proposed version uses the names in its resource declarations. Hover over the cards or open the step to read the full priority
+  order. A step waiting for model capacity shows **Blocked** alongside its selected figure. Open the step for the reason.
+  A decision is a plain diamond with its question beside it and the end-state names on its lines; a merge is a plain diamond. It fills the width of the canvas's
   parent, never smaller than a scale its names and badges can be read at (0.85), nor larger than 1.25; the canvas
   takes the height that needs, and a diagram too wide at 0.85 is wider than its parent, for the parent to scroll. The
   frame holds every badge as well as the drawing. An event's name goes beside its circle on a side no line crosses

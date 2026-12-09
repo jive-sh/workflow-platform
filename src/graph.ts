@@ -1,3 +1,4 @@
+import { AgentRunner } from "./definition/agent-runner"
 import { Option } from "effect"
 import { type Infer, v } from "convex/values"
 
@@ -251,6 +252,15 @@ export const entryStepOfEvent = (graph: WorkflowGraph, event: string): GraphStep
 
 export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray<string> =>
   graph.lines.filter((line) => "step" in line.to && line.to.step === step).map(placeAtStartOf)
+
+/** The generative resources a step may use, in the order its author listed them in access.resources. */
+export const generativeResourceNames = (graph: WorkflowGraph, step: GraphStep): ReadonlyArray<string> => {
+  if (step.kind !== "agent" || !step.access?.services.includes(AgentRunner.key)) return []
+  return (step.access.resources ?? []).filter((name) => {
+    const resource = graph.resources?.[name]
+    return resource?.provider === "agentic" && resource.type === "generative-inference"
+  })
+}
 
 /** The resource a workflow declares for the machines its steps run on: a compute provider's worker. */
 export const computeWorker: ResourceDeclaration = { provider: "compute", type: "worker" }

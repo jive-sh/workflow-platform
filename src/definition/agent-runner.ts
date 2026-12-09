@@ -1,5 +1,6 @@
 import { Context, Data, type Effect } from "effect"
-import type { TaskFile } from "../graph"
+import type { IResources } from "./resources"
+import type { BoundResource, TaskFile } from "../graph"
 
 export class AgentRunFailed extends Data.TaggedError("AgentRunFailed")<{ readonly cause: unknown }> {
   override get message() {
@@ -53,6 +54,8 @@ export interface AgentRunInput {
  * adds every run's spend and transcript to the step's record.
  */
 export interface IAgentRunner {
+  /** A runner using the selected connector for every inference request in this step. Its calls are scoped to this run and resource. */
+  forResource?(input: { readonly resource: string; readonly binding: BoundResource; readonly resources: IResources }): IAgentRunner
   run(input: AgentRunInput): Effect.fn.Return<AgentRunResult, AgentRunFailed>
 }
 

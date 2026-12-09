@@ -145,6 +145,7 @@ export interface DrawnWorkflow {
   readonly elements: () => ReadonlyArray<DiagramElement>
   readonly importWarnings: ReadonlyArray<string>
   readonly setBadges: (badges: Badges) => void
+  readonly setModelPriority: (priority: ReadonlyMap<string, ReadonlyArray<string>>) => void
   /** Tags elements by their BPMN ids (NEW, REMOVED, CHANGED) and adds the marker class that draws each by shape. */
   readonly setMarks: (marks: ReadonlyMap<string, { readonly tag: string; readonly marker: string }>) => void
   /** Shows a comment count beside each element, by BPMN id; a count of zero shows a "+" to start one. */
@@ -158,6 +159,7 @@ export interface DrawnWorkflow {
 /** Draws `xml` (already laid out) in `canvas`; clicking a step, line or badge opens its panel in `panel`. */
 export const drawWorkflow = async (input: {
   readonly xml: string
+  readonly modelPriority?: ReadonlyMap<string, ReadonlyArray<string>>
   readonly canvas: HTMLElement
   readonly panel: HTMLElement
   readonly dark: boolean
@@ -183,9 +185,19 @@ export const drawWorkflow = async (input: {
   input.panel.classList.add("jive-panel")
   input.panel.classList.toggle("jive-dark", input.dark)
   input.panel.hidden = true
-  const viewer = new NavigatedViewer({ container: input.canvas, bpmnRenderer, additionalModules: [activityLookModule] })
+  let modelPriority = input.modelPriority
+  const viewer = new NavigatedViewer({
+    container: input.canvas,
+    bpmnRenderer: { ...bpmnRenderer, modelPriority: (step: string) => modelPriority?.get(step) },
+    additionalModules: [activityLookModule],
+  })
   const imported = await viewer.importXML(input.xml)
-  const elementRegistry = viewer.get("elementRegistry") as { getAll: () => ReadonlyArray<DiagramElement>; get: (id: string) => DiagramElement | undefined }
+  const elementRegistry = viewer.get("elementRegistry") as {
+    getAll: () => ReadonlyArray<DiagramElement>
+    get: (id: string) => DiagramElement | undefined
+    getGraphics: (id: string) => SVGElement
+  }
+  const graphics = viewer.get("graphicsFactory") as { update: (type: "shape", element: DiagramElement, gfx: SVGElement) => void }
   const overlays = viewer.get("overlays") as Overlays
   const canvas = viewer.get("canvas") as {
     addMarker: (id: string, marker: string) => void
@@ -274,6 +286,7 @@ export const drawWorkflow = async (input: {
   if (input.canvas.parentElement !== null) parentResized.observe(input.canvas.parentElement)
 
   let selected: DiagramElement | null = null
+  let panelRequest = 0
   const close = () => {
     if (selected !== null) canvas.removeMarker(selected.id, "jive-selected")
     selected = null
@@ -291,11 +304,12 @@ export const drawWorkflow = async (input: {
     return null
   }
   const show = async (element: DiagramElement) => {
+    const request = ++panelRequest
     const contents = contentsOf(element)
     if (contents === null) return close()
     const html = await contents.catch((cause) => `<p class="jive-empty">Could not read this from the workflow platform: ${String(cause).replaceAll("<", "&lt;")}</p>`)
-    // A later click may have chosen another element while this one was read.
-    if (selected?.id !== element.id) return
+    // A new counts reading can refresh this same panel while the previous request is still running.
+    if (request !== panelRequest || selected?.id !== element.id) return
     input.panel.innerHTML = `<button class="jive-close" aria-label="Close">Close</button>${html}`
     input.panel.querySelector(".jive-close")?.addEventListener("click", close)
     input.panel.hidden = false
@@ -341,6 +355,19 @@ export const drawWorkflow = async (input: {
       addBadgeOverlays(overlays, elementRegistry.getAll(), badges)
       refitToBadges()
     },
+    setModelPriority: (next) => {
+      const previous = modelPriority
+      modelPriority = next
+      for (const element of elementRegistry.getAll()) {
+        if (element.labelTarget !== undefined || jiveAttribute(element, "kind") !== "agent") continue
+        const step = jiveAttribute(element, "export")
+        if (step === undefined) continue
+        const before = previous?.get(step) ?? []
+        const after = next.get(step) ?? []
+        if (before.length === after.length && before.every((name, index) => name === after[index])) continue
+        graphics.update("shape", element, elementRegistry.getGraphics(element.id))
+      }
+    },
     setMarks: (marks) => {
       overlays.remove({ type: MARK_OVERLAY })
       for (const element of elementRegistry.getAll()) for (const marker of ["jive-added", "jive-removed", "jive-changed"]) canvas.removeMarker(element.id, marker)
@@ -370,6 +397,7 @@ export const drawWorkflow = async (input: {
       if (selected !== null) void show(selected)
     },
     destroy: () => {
+      panelRequest++
       parentResized.disconnect()
       touchZoom?.destroy()
       fitButton.removeEventListener("click", refit)

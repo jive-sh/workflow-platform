@@ -1,6 +1,6 @@
 // Draws BPMN elements the way a UML activity diagram does, on top of bpmn-js's own renderer: a decision is a plain
 // diamond with no X and its question as a label beside it, a merge is a plain diamond with no label, a step is a thin rounded box that keeps BPMN's
-// own markers (gear, boxed plus, three bars), and an agent step gets a robot. A line with a limit shows it under its
+// own markers (gear, boxed plus, three bars), and an agent step shows its model resources in priority order. A line with a limit shows it under its
 // name, and the arrow from an end state to the change event that resumes it is dashed, so it never reads as a line
 // tasks travel.
 import BaseRenderer from 'diagram-js/lib/draw/BaseRenderer';
@@ -17,6 +17,7 @@ interface RendererConfig {
   readonly defaultStrokeColor?: string;
   readonly defaultFillColor?: string;
   readonly defaultLabelColor?: string;
+  readonly modelPriority?: (step: string) => ReadonlyArray<string> | undefined;
 }
 
 const STEP_TYPES = new Set(['bpmn:Task', 'bpmn:ServiceTask', 'bpmn:CallActivity', 'bpmn:UserTask', 'bpmn:ScriptTask']);
@@ -38,23 +39,30 @@ const polygon = (element: LookElement): string => {
   return `M ${w / 2} 0 L ${w} ${h / 2} L ${w / 2} ${h} L 0 ${h / 2} Z`;
 };
 
-/** A robot head in a step's upper-left corner, where BPMN puts a task type's marker. */
-export const drawRobot = (parent: SVGElement, stroke: string) => {
-  const robot = svgCreate('g');
-  svgAttr(robot, { transform: 'translate(7, 6)', fill: 'none', stroke, 'stroke-width': 1.5 });
-  const parts: ReadonlyArray<{ readonly tag: string; readonly attrs: Readonly<Record<string, string | number>> }> = [
-    { tag: 'rect', attrs: { x: 1, y: 5, width: 14, height: 10, rx: 3 } },
-    { tag: 'line', attrs: { x1: 8, y1: 5, x2: 8, y2: 2 } },
-    { tag: 'circle', attrs: { cx: 8, cy: 1.5, r: 1.2 } },
-    { tag: 'circle', attrs: { cx: 5, cy: 10, r: 1.3, fill: stroke } },
-    { tag: 'circle', attrs: { cx: 11, cy: 10, r: 1.3, fill: stroke } },
-  ];
-  for (const part of parts) {
-    const node = svgCreate(part.tag);
-    svgAttr(node, part.attrs);
-    svgAppend(robot, node);
-  }
-  svgAppend(parent, robot);
+/** Configured model resources, first choice at the front. The full order is available on hover and to screen readers. */
+const drawModels = (parent: SVGElement, names: ReadonlyArray<string>, stroke: string, fill: string, width: number) => {
+  if (names.length === 0) return;
+  const group = svgCreate('g');
+  const label = `Model priority: ${names.join(' → ')}`;
+  svgAttr(group, { transform: 'translate(7, 3)', role: 'img', 'aria-label': label });
+  const title = svgCreate('title');
+  title.textContent = label;
+  svgAppend(group, title);
+  const stride = Math.min(12, (width - 32) / Math.max(1, names.length - 1));
+  names.forEach((name, index) => {
+    const x = index * stride;
+    const icon = svgCreate('rect');
+    svgAttr(icon, { x, y: 0, width: 15, height: 13, rx: 3, fill, stroke, 'stroke-width': 1 });
+    const initial = svgCreate('text');
+    svgAttr(initial, { x: x + 7.5, y: 10, fill: stroke, 'text-anchor': 'middle', 'font-size': 10, 'font-family': 'sans-serif' });
+    initial.textContent = Array.from(name)[0]?.toUpperCase() ?? '';
+    // Paint the first choice last, so the next card tucks under it on the right.
+    const card = svgCreate('g');
+    svgAppend(card, icon);
+    svgAppend(card, initial);
+    group.insertBefore(card, title.nextSibling);
+  });
+  svgAppend(parent, group);
 };
 
 class ActivityLookRenderer extends BaseRenderer {
@@ -129,7 +137,8 @@ class ActivityLookRenderer extends BaseRenderer {
     }
     const shape = this.bpmnRenderer.drawShape(parent, element) as SVGElement;
     svgAttr(shape, { rx: 12, ry: 12, 'stroke-width': 1.5 });
-    if (element.businessObject.$attrs?.['jive:kind'] === 'agent') drawRobot(parent, stroke);
+    const priority = this.config.modelPriority?.(element.businessObject.$attrs?.['jive:export']);
+    if (priority !== undefined) drawModels(parent, priority, stroke, fill, element.width);
     return shape;
   }
 

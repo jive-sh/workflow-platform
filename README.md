@@ -161,6 +161,22 @@ run: function* () {
 4. The connector checks the grant, opens its sealed credential, does the work, and answers. The answer, a
    `{ status: "refused", reason }` included, is the step's to read, typically through its provider's typed client.
 
+### Model account priority
+
+An agent step that uses `AgentRunner` can list its generative resources in preferred order alongside the other
+resources it needs. Each name has an ordinary workflow declaration with provider `agentic`, type
+`generative-inference` and the connector's generation permission. Bind each declaration to an installed connection
+and resource ID in the organization. For example, a step listing `["primary", "repository", "backup"]` tries
+`primary` then `backup` when those two declarations provide generation.
+
+The organization selects an account before starting the run. When all accounts are busy or exhausted the step stays
+on its queue, and the dashboard shows it as blocked. Workers continue polling. A run keeps its selected account
+across its inference calls, and the organization's spending limit still applies to new agent runs.
+
+The worker needs an `AgentRunner.forResource` adapter for the installed generative connector. The adapter uses the
+run's scoped resource client for inference and returns the usual transcript and spend. Classifier resources serve
+classification steps through their own connector.
+
 A worker whose organization has no `resourceCall` refuses to start for a step that lists `Resources`. A compute worker
 resource declares no permissions: the organization's launcher grants its machines itself.
 
