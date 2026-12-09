@@ -1,6 +1,7 @@
 // Draws a laid-out BPMN workflow with bpmn-js in the activity-diagram look, puts the selected metric's words on the
 // diagram as badges (diagram-js overlays), and opens a panel when a step, a line or a badge is clicked.
 import NavigatedViewer from "bpmn-js/lib/NavigatedViewer"
+import OutlineModule from "bpmn-js/lib/features/outline"
 import { activityLookModule } from "./activity-look"
 import { clearBadge } from "./badge-room"
 import type { Badges } from "./figures"
@@ -192,7 +193,7 @@ export const drawWorkflow = async (input: {
   const viewer = new NavigatedViewer({
     container: input.canvas,
     bpmnRenderer: { ...bpmnRenderer, modelPriority: (step: string) => modelPriority?.get(step) },
-    additionalModules: [activityLookModule],
+    additionalModules: [activityLookModule, OutlineModule],
   })
   const imported = await viewer.importXML(input.xml)
   const elementRegistry = viewer.get("elementRegistry") as {
