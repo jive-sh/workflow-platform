@@ -23,6 +23,8 @@ export default defineSchema({
     graph: graphValidator,
     budgets: budgetsValidator,
     runLimit: v.optional(v.number()),
+    /** Held for its organization. Absent on registrations made before pause was supported. */
+    paused: v.optional(v.boolean()),
     /** The current registration's timer ticks carry this; a tick scheduled under another stops (`Engine.timerFired`). */
     timerGeneration: v.number(),
     /** The next retention pass (`retention.ts`), scheduled a day after the last; absent until the workflow is registered. */

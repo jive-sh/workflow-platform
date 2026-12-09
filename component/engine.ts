@@ -323,8 +323,9 @@ const changeTask = function* (input: { readonly workflow: WorkflowRow; readonly 
 }
 
 /** Moves every task waiting in front of a sub-workflow step into it, creating its sub-workflow tasks. */
-const advance = function* (workflowName: string): Run<void> {
+export const advance = function* (workflowName: string): Run<void> {
   const workflow = yield* workflowNamed(workflowName)
+  if (workflow.paused === true) return
   for (const step of workflow.graph.steps) {
     if (step.workflow === undefined) continue
     while (true) {
@@ -482,6 +483,7 @@ export const sweepSubWorkflowSteps = function* (input: { readonly workflow: stri
 
 export const register = function* (input: {
   readonly graph: WorkflowGraph
+  readonly paused?: boolean
   readonly hooks: Option.Option<WorkforceHooks>
   readonly package: Option.Option<WorkflowPackage>
 }): Run<void> {
@@ -493,6 +495,7 @@ export const register = function* (input: {
   const workflow = Option.isSome(maybeExisting)
     ? yield* store.replaceGraph({ workflow: maybeExisting.value, graph, hooks: input.hooks, package: input.package })
     : yield* store.insertWorkflow({ graph, hooks: input.hooks, package: input.package })
+  if (input.paused !== undefined) yield* store.setPaused({ workflow, paused: input.paused })
   yield* store.startTimers({ workflow })
   yield* advance(graph.name)
 }
@@ -569,6 +572,7 @@ const currentTimer = function* (input: TimerTurn): Run<Option.Option<{ readonly 
 /** Whether the first step of a timer turn would have to wait for its workflow budget. */
 const whyTimerTurnCannotProgress = function* (input: { readonly workflow: WorkflowRow; readonly event: string }): Run<Option.Option<string>> {
   const store = yield* WorkflowStore
+  if (input.workflow.paused === true) return Option.some("new work is stopped by the organization")
   const step = entryStepOfEvent(input.workflow.graph, input.event)
   if (step === undefined) return Option.none()
   const budget = budgetOfStepKind(step.kind)
@@ -778,6 +782,7 @@ const nextTakeable = function* (
   let maybeChoice: Option.Option<{ readonly workflow: WorkflowRow; readonly step: GraphStep; readonly budget: keyof Budgets; readonly flow: FlowRow }> = Option.none()
   for (const wanted of steps) {
     const workflow = yield* workflowNamed(wanted.workflow)
+    if (workflow.paused === true) continue
     const step = yield* stepNamed({ workflow, step: wanted.step })
     const budget = budgetOfStepKind(step.kind)
     if (budget === "none") continue

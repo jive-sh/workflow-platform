@@ -669,6 +669,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             timerTurnDue?: string;
           };
           package?: { name: string; repository?: string; version: string };
+          paused?: boolean;
         },
         null,
         Name
@@ -691,6 +692,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         { limit: number | null; workflow: string },
+        null,
+        Name
+      >;
+      setPaused: FunctionReference<
+        "mutation",
+        "internal",
+        { paused: boolean; workflow: string },
         null,
         Name
       >;

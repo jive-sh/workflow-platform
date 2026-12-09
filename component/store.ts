@@ -53,6 +53,7 @@ export interface IWorkflowStore {
   }): Effect.fn.Return<WorkflowRow>
   setBudgets(input: { readonly workflow: WorkflowRow; readonly budgets: Budgets }): Effect.fn.Return<void>
   setRunLimit(input: { readonly workflow: WorkflowRow; readonly limit: number | null }): Effect.fn.Return<void>
+  setPaused(input: { readonly workflow: WorkflowRow; readonly paused: boolean }): Effect.fn.Return<void>
   startTimers(input: { readonly workflow: WorkflowRow }): Effect.fn.Return<void>
   /** Schedules a timer's next tick in its workflow's current generation, writing nothing, so a tick never contends with a call on its workflow. */
   rescheduleTimer(input: { readonly workflow: WorkflowRow; readonly event: string; readonly everyMs: number }): Effect.fn.Return<void>
@@ -219,6 +220,10 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *setRunLimit(input: { readonly workflow: WorkflowRow; readonly limit: number | null }) {
     yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { runLimit: input.limit ?? undefined }))
+  }
+
+  *setPaused(input: { readonly workflow: WorkflowRow; readonly paused: boolean }) {
+    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { paused: input.paused || undefined }))
   }
 
   *startTimers(input: { readonly workflow: WorkflowRow }) {
