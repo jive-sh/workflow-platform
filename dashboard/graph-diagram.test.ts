@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { BpmnModdle } from "bpmn-moddle"
 import { lineIdOf, type GraphLine, type WorkflowGraph } from "../src/graph"
-import { computeCheck } from "../worker/compute-check"
 import { annotateBpmnWithGraph } from "./annotate"
 import { differenceMark, graphDifferences } from "./compare"
 import { elementKeyOf } from "./element-keys"
@@ -81,10 +80,21 @@ describe("bpmnOfGraph", () => {
     expect(laidOut.lines).toBeGreaterThan(0)
   })
 
-  test("draws a code-defined workflow with no package diagram: the compute check", async () => {
-    const xml = bpmnOfGraph(computeCheck.graph)
+  test("draws a request and code step without a package diagram", async () => {
+    const graph: WorkflowGraph = {
+      name: "checkMachine",
+      endStates: ["done"],
+      budgets: { agents: 0, cpu: 1 },
+      events: [{ id: "request", kind: "request" }],
+      steps: [{ id: "onMachine", kind: "code", endStates: ["done"], access: { services: [] } }],
+      lines: [
+        line({ event: "request" }, { step: "onMachine" }),
+        line({ step: "onMachine", endState: "done" }, { end: "done" }),
+      ],
+    }
+    const xml = bpmnOfGraph(graph)
     const shapes = await shapesOf(xml)
-    expect(platformLinesByFlow({ shapes, graph: computeCheck.graph }).undrawn).toEqual([])
+    expect(platformLinesByFlow({ shapes, graph }).undrawn).toEqual([])
     expect(shapes.find((shape) => shape.businessObject.$attrs?.["jive:export"] === "onMachine")?.businessObject.name).toBe("On machine")
     expect(shapes.find((shape) => shape.type === "bpmn:StartEvent")?.businessObject.name).toBe("a request")
   })
