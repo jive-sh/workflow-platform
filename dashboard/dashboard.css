@@ -3,7 +3,7 @@
 .jive-badge { background: #5fd38d; color: #0d1410; font: bold 12px Arial, sans-serif; padding: 2px 8px; border-radius: 10px; white-space: nowrap; cursor: pointer; }
 .jive-on-line { transform: translate(-50%, 30%); }
 .jive-beside-line { transform: translate(8px, -50%); }
-.jive-selected.djs-shape .djs-visual > :first-child, .jive-selected.djs-connection .djs-visual > path { stroke-width: 5px !important; stroke-dasharray: 8 4 !important; }
+.jive-canvas .jive-selected.djs-shape > .djs-outline { visibility: visible; stroke: var(--element-selected-outline-stroke-color); stroke-width: 3px; stroke-dasharray: none; }
 
 .jive-panel { padding: 14px 16px; border: 1px solid #c8cfca; border-radius: 8px; background: #ffffff; color: #16201a; font: 13px/1.4 Arial, sans-serif; }
 .jive-panel.jive-dark { background: #22262a; color: #e3e7e4; border-color: #4a524c; }
@@ -31,11 +31,12 @@
 .jive-slice { cursor: pointer; }
 
 /* The trail above a sub-workflow's diagram: the workflows from the one the view opened on, each a button back to it. */
-.jive-trail { position: sticky; left: 0; display: flex; align-items: center; gap: 10px; padding: 8px 10px; font: 13px Arial, sans-serif; }
+.jive-trail { position: sticky; left: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 10px; font: 13px Arial, sans-serif; }
 .jive-trail button { font: inherit; cursor: pointer; }
 .jive-trail .jive-back { font-weight: bold; }
 .jive-trail .jive-path button { border: none; background: none; padding: 0; color: inherit; text-decoration: underline; }
 .jive-trail[hidden] { display: none; }
+.jive-new-workflow { border: 1px dashed currentColor; border-radius: 3px; padding: 2px 6px; font-weight: bold; }
 
 /* Phones: the diagram zooms and pans inside its frame (touch.ts), and Fit puts it back. */
 .jive-canvas { position: relative; overscroll-behavior: contain; }
@@ -49,6 +50,7 @@
 .jive-removed.djs-shape .djs-visual > :first-child, .jive-removed.djs-connection .djs-visual > path { stroke-width: 3px !important; stroke-dasharray: 2 5 !important; }
 .jive-removed .djs-visual text { text-decoration: line-through; }
 .jive-changed.djs-shape .djs-visual > :first-child, .jive-changed.djs-connection .djs-visual > path { stroke-width: 4px !important; }
+.jive-canvas .jive-selected.djs-connection .djs-visual > path { stroke: var(--element-selected-outline-stroke-color) !important; stroke-width: 5px !important; stroke-dasharray: none !important; }
 .jive-mark-tag { font: bold 11px Arial, sans-serif; letter-spacing: 0.04em; padding: 1px 6px; border-radius: 3px; border: 2px solid #16201a; white-space: nowrap; pointer-events: none; }
 .jive-added-tag { background: #123a8c; color: #ffffff; border-color: #123a8c; }
 .jive-removed-tag { background: #ffffff; color: #16201a; border-style: dashed; }

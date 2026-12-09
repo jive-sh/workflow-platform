@@ -7,7 +7,7 @@ import type { ConvexClient } from "convex/browser"
 import type { DefaultFunctionArgs, FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server"
 import { generativeResourceNames, type GraphStep, type TaskFile, type WorkflowGraph } from "../src/graph"
 import { annotateBpmnWithGraph } from "./annotate"
-import { type ComparedSide, differenceMark, type Differences, differenceWords } from "./compare"
+import { type ComparedSide, differenceMark, type Differences, differenceWords, graphDifferences } from "./compare"
 import { type ElementKey, elementKeyOf } from "./element-keys"
 import { bpmnOfGraph } from "./graph-bpmn"
 import { figuresOf, linesInto, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksOnLine, tokensOf, type Waits, waitsOf, type WorkflowCounts } from "./figures"
@@ -16,6 +16,7 @@ import { subWorkflowsWithoutDiagram } from "./navigation"
 import { escape, linePanel, type PlaceTasks, type StepRun, type StepRuns, stepPanel } from "./panel"
 import { type DiagramShape, platformLinesByFlow, type PlatformLine } from "./places"
 import { drawWorkflow, type PanelSource } from "./view"
+import type { DiagramPanGroup } from "./linked-panning"
 import { accessWords, dollars, workflowWords } from "./words"
 
 type Query<Args extends DefaultFunctionArgs, Result> = FunctionReference<"query", "public", Args, Result>
@@ -116,7 +117,14 @@ interface CommonOptions {
    * which of the two this view draws. The current version tags what the proposal removes, the proposed one what it adds,
    * and both what it changes; a tapped element's panel says what changed.
    */
-  readonly compare?: { readonly differences: Differences; readonly side: ComparedSide }
+  readonly compare?: {
+    readonly differences: Differences
+    readonly side: ComparedSide
+    /** Graphs of the other version, for comparison when opening a sub-workflow. */
+    readonly otherGraphs?: Readonly<Record<string, WorkflowGraph>>
+  }
+  /** Diagrams that mirror this one's pans while keeping their own zoom. */
+  readonly panGroup?: DiagramPanGroup
   /**
    * Comments on elements: tapping an element calls `onOpen`, and `counts` puts a count beside each commented element
    * of the workflow shown (by its key). A sub-workflow step, which a tap opens, always shows its count, "+" at zero.
@@ -249,6 +257,7 @@ const showWorkflow = async (input: {
   readonly onMetric: (metric: Metric) => void
   /** Draws the workflow a sub-workflow step runs in this one's place; true when it did. */
   readonly enterStep: (input: { readonly step: string; readonly name: string; readonly graph: WorkflowGraph }) => boolean
+  readonly newWorkflow: boolean
   readonly commentCounts: ReadonlyMap<ElementKey, number>
 }): Promise<ShownWorkflow> => {
   const { options, workflow, reader } = input
@@ -350,9 +359,14 @@ const showWorkflow = async (input: {
     return waitsOf(entered, Date.now())
   }
   const statsOf = (step: string) => reader.stepStats({ workflow, step })
+  const comparison = options.compare
+  const otherGraph = comparison?.otherGraphs?.[workflow]
+  const differences = workflow === options.workflow ? comparison?.differences
+    : otherGraph === undefined ? undefined
+    : graphDifferences(comparison?.side === "proposed" ? { current: otherGraph, proposed: graph } : { current: graph, proposed: otherGraph })
   /** What the compared version lacks or has differently about an element, as lines at the top of its panel. */
   const differencesOf = (key: ElementKey | undefined): string => {
-    const difference = key === undefined ? undefined : options.compare?.differences.get(key)
+    const difference = key === undefined ? undefined : differences?.get(key)
     if (difference === undefined) return ""
     const [head, ...rest] = differenceWords(difference)
     return `<div class="jive-difference"><strong>${escape(head!)}</strong>${rest.map((line) => `<p>${escape(line)}</p>`).join("")}</div>`
@@ -447,6 +461,7 @@ const showWorkflow = async (input: {
     onTap: tapped,
     onCommentBadge: tapped,
     touch: options.touch ?? matchMedia("(pointer: coarse)").matches,
+    ...(options.panGroup === undefined ? {} : { panGroup: options.panGroup }),
   })
   shapes = drawn.elements() as ReadonlyArray<DiagramShape>
   const places = platformLinesByFlow({ shapes, graph })
@@ -457,11 +472,14 @@ const showWorkflow = async (input: {
     const key = elementKeyOf({ shape, graph, linesByFlow })
     if (key !== undefined && !idsByKey.has(key)) idsByKey.set(key, shape.id)
   }
-  if (options.compare !== undefined) {
-    const marks = new Map<string, { readonly tag: string; readonly marker: string }>()
-    for (const [key, difference] of options.compare.differences) {
+  if (comparison !== undefined) {
+    const marks = new Map<string, { readonly tag?: string; readonly marker: string }>()
+    if (input.newWorkflow) {
+      for (const id of idsByKey.values()) marks.set(id, { marker: "jive-added" })
+    }
+    for (const [key, difference] of differences ?? []) {
       const id = idsByKey.get(key)
-      const mark = differenceMark({ difference, side: options.compare.side })
+      const mark = differenceMark({ difference, side: comparison.side })
       if (id !== undefined && mark !== undefined) marks.set(id, mark)
     }
     drawn.setMarks(marks)
@@ -582,13 +600,14 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
   let metric: Metric = "tasks"
   let shown: ShownWorkflow | null = null
 
-  const drawTrail = () => {
+  const drawTrail = (newWorkflow: boolean) => {
     nav.hidden = trail.length < 2
     const back = trail[trail.length - 2]
     const crumbs = trail
       .map((each, depth) => (depth === trail.length - 1 ? `<strong>${escape(each.name)}</strong>` : `<button data-depth="${depth}">${escape(each.name)}</button>`))
       .join(" › ")
-    nav.innerHTML = back === undefined ? "" : `<button class="jive-back" data-depth="${trail.length - 2}">Back to ${escape(back.name)}</button> <span class="jive-path">${crumbs}</span>`
+    const note = newWorkflow ? '<span class="jive-new-workflow">New workflow</span>' : ""
+    nav.innerHTML = back === undefined ? "" : `<button class="jive-back" data-depth="${trail.length - 2}">Back to ${escape(back.name)}</button> <span class="jive-path">${crumbs}</span>${note}`
   }
   /** Draws the workflow at the end of the trail in place of the one drawn now. */
   const showLast = async (): Promise<ShownWorkflow> => {
@@ -596,13 +615,17 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
     shown?.destroy()
     shown = null
     options.elements.panel.hidden = true
-    drawTrail()
+    const otherGraphs = options.compare?.otherGraphs
+    const newWorkflow = trail.length > 1 && options.compare?.side === "proposed"
+      && otherGraphs !== undefined && !Object.hasOwn(otherGraphs, last.workflow)
+    drawTrail(newWorkflow)
     const next = await showWorkflow({
       options,
       workflow: last.workflow,
       bpmn: last.bpmn,
       reader,
       metric,
+      newWorkflow,
       onMetric: (picked) => void (metric = picked),
       commentCounts: commentCounts.get(last.workflow) ?? new Map(),
       enterStep: ({ step, graph, name }) => {

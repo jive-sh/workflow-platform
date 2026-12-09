@@ -17,3 +17,4 @@ export { type ComparedSide, type Difference, differenceMark, type Differences, d
 export { type ElementKey, elementKeyOf } from "./element-keys"
 export { bpmnOfGraph } from "./graph-bpmn"
 export { attachTouchZoom, pinchedScale, type TouchZoom, type ZoomableCanvas } from "./touch"
+export { type DiagramPanGroup } from "./linked-panning"

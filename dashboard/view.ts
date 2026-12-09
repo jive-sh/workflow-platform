@@ -5,6 +5,7 @@ import { activityLookModule } from "./activity-look"
 import { clearBadge } from "./badge-room"
 import type { Badges } from "./figures"
 import { type Box, fittedBox } from "./fit"
+import { linkDiagramPanning, type DiagramPanGroup } from "./linked-panning"
 import { attachTouchZoom, type TouchZoom } from "./touch"
 
 interface DiagramElement {
@@ -148,7 +149,7 @@ export interface DrawnWorkflow {
   readonly setBadges: (badges: Badges) => void
   readonly setModelPriority: (priority: ReadonlyMap<string, ReadonlyArray<string>>) => void
   /** Tags elements by their BPMN ids (NEW, REMOVED, CHANGED) and adds the marker class that draws each by shape. */
-  readonly setMarks: (marks: ReadonlyMap<string, { readonly tag: string; readonly marker: string }>) => void
+  readonly setMarks: (marks: ReadonlyMap<string, { readonly tag?: string; readonly marker: string }>) => void
   /** Shows a comment count beside each element, by BPMN id; a count of zero shows a "+" to start one. */
   readonly setCommentCounts: (counts: ReadonlyMap<string, number>) => void
   /** Opens the panel of the step whose id is `step`, never the workflow a sub-workflow step runs. */
@@ -179,6 +180,7 @@ export const drawWorkflow = async (input: {
    * control. Otherwise it is never drawn smaller than names and badges can be read at, and the parent scrolls.
    */
   readonly touch: boolean
+  readonly panGroup?: DiagramPanGroup
 }): Promise<DrawnWorkflow> => {
   const bpmnRenderer = input.dark
     ? { defaultFillColor: "#22262a", defaultStrokeColor: "#e3e7e4", defaultLabelColor: "#e3e7e4" }
@@ -200,10 +202,12 @@ export const drawWorkflow = async (input: {
   }
   const graphics = viewer.get("graphicsFactory") as { update: (type: "shape", element: DiagramElement, gfx: SVGElement) => void }
   const overlays = viewer.get("overlays") as Overlays
+  const outline = viewer.get("outline") as { createOutline: (element: DiagramElement) => void }
   const canvas = viewer.get("canvas") as {
     addMarker: (id: string, marker: string) => void
     removeMarker: (id: string, marker: string) => void
     resized: () => void
+    scroll: (delta?: { readonly dx: number; readonly dy: number }) => { readonly x: number; readonly y: number }
     viewbox: (box?: { x: number; y: number; width: number; height: number }) => {
       readonly x: number
       readonly y: number
@@ -213,6 +217,22 @@ export const drawWorkflow = async (input: {
       /** The bounds of everything drawn. */
       readonly inner: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
     }
+  }
+  const eventBus = viewer.get("eventBus") as {
+    on: {
+      (event: "element.click", callback: (event: { element: DiagramElement }) => void): void
+      (event: "canvas.viewbox.changed", callback: () => void): void
+    }
+  }
+  const panning = input.panGroup === undefined ? undefined : linkDiagramPanning({
+    group: input.panGroup,
+    viewport: () => ({ ...canvas.scroll(), scale: canvas.viewbox().scale }),
+    scroll: (delta) => canvas.scroll(delta),
+    onViewportChange: (listener) => eventBus.on("canvas.viewbox.changed", listener),
+  })
+  const setViewport = (box: Box) => {
+    if (panning === undefined) canvas.viewbox(box)
+    else panning.locally(() => canvas.viewbox(box))
   }
   // The diagram fills the width of the canvas's parent, at a scale between MIN_SCALE and MAX_SCALE, and the canvas takes
   // the height that needs, so the page scrolls instead of the diagram shrinking until its names and badges can't be read.
@@ -242,14 +262,14 @@ export const drawWorkflow = async (input: {
       const middle = start === undefined ? box.x + box.width / 2 : start.x + start.width / 2
       const x = Math.min(Math.max(box.x, middle - shown.width / 2), box.x + box.width - shown.width)
       const y = start === undefined ? box.y : Math.max(box.y, start.y - VIEW_MARGIN)
-      canvas.viewbox({ x, y, ...shown })
+      setViewport({ x, y, ...shown })
       touchZoom?.settle()
       return
     }
     input.canvas.style.width = `${Math.floor(box.width * fittedScale)}px`
     input.canvas.style.height = `${Math.ceil(box.height * fittedScale)}px`
     canvas.resized()
-    canvas.viewbox(box)
+    setViewport(box)
     touchZoom?.settle()
   }
   fitToWidth()
@@ -307,7 +327,7 @@ export const drawWorkflow = async (input: {
   fitButton.setAttribute("aria-label", "Fit the whole diagram")
   /** Fit: the whole diagram and its badges in the frame. */
   const refit = () => {
-    canvas.viewbox(box)
+    setViewport(box)
     touchZoom?.settle()
   }
   fitButton.addEventListener("click", refit)
@@ -338,7 +358,10 @@ export const drawWorkflow = async (input: {
   const show = async (element: DiagramElement) => {
     const request = ++panelRequest
     const contents = contentsOf(element)
-    if (contents === null) return close()
+    if (contents === null) {
+      input.panel.hidden = true
+      return
+    }
     const html = await contents.catch((cause) => `<p class="jive-empty">Could not read this from the workflow platform: ${String(cause).replaceAll("<", "&lt;")}</p>`)
     // A new counts reading can refresh this same panel while the previous request is still running.
     if (request !== panelRequest || selected?.id !== element.id) return
@@ -349,13 +372,13 @@ export const drawWorkflow = async (input: {
   const open = (element: DiagramElement, how: { readonly enter: boolean }) => {
     const step = jiveAttribute(element, "export")
     if (how.enter && step !== undefined && element.type !== "bpmn:Process" && input.enterStep({ step, name: element.businessObject.name ?? step })) return
-    if (contentsOf(element) === null) return close()
+    if (element.type === "bpmn:Process") return close()
     if (selected !== null) canvas.removeMarker(selected.id, "jive-selected")
     selected = element
+    if (element.waypoints === undefined) outline.createOutline(element)
     canvas.addMarker(element.id, "jive-selected")
     void show(element)
   }
-  const eventBus = viewer.get("eventBus") as { on: (event: string, callback: (event: { element: DiagramElement }) => void) => void }
   eventBus.on("element.click", ({ element }) => {
     const target = (element.labelTarget as DiagramElement | undefined) ?? element
     const step = jiveAttribute(target, "export")
@@ -370,6 +393,7 @@ export const drawWorkflow = async (input: {
     const commentedElement = commented === null || commented === undefined ? undefined : elementRegistry.get(commented)
     if (commentedElement !== undefined) {
       event.stopPropagation()
+        open(commentedElement, { enter: false })
       input.onCommentBadge?.(commentedElement)
       return
     }
@@ -408,7 +432,9 @@ export const drawWorkflow = async (input: {
         const element = elementRegistry.get(id)
         if (element === undefined) continue
         canvas.addMarker(id, mark.marker)
-        overlays.add(id, MARK_OVERLAY, { position: cornerOf(element), html: `<div class="jive-mark-tag ${mark.marker}-tag">${mark.tag}</div>` })
+        if (mark.tag !== undefined) {
+          overlays.add(id, MARK_OVERLAY, { position: cornerOf(element), html: `<div class="jive-mark-tag ${mark.marker}-tag">${mark.tag}</div>` })
+        }
       }
       separateBadges()
       refitToBadges()
@@ -434,6 +460,7 @@ export const drawWorkflow = async (input: {
     destroy: () => {
       panelRequest++
       parentResized.disconnect()
+      panning?.destroy()
       touchZoom?.destroy()
       fitButton.removeEventListener("click", refit)
       fitButton.remove()
