@@ -1,10 +1,10 @@
 import type { WorkflowGraph } from "../src/graph"
 
-/** The part of an element the description writes: its text, and whether it shows. */
-export interface DescriptionElement {
-  textContent: string | null
-  hidden: boolean
-}
+/**
+ * The part of an element the description writes: its text, and whether it shows. It is the DOM's own, so a host passes
+ * a real element whichever DOM types it compiles with (TypeScript 6's `hidden` is `boolean | "until-found"`).
+ */
+export type DescriptionElement = Pick<HTMLElement, "textContent" | "hidden">
 
 /**
  * Shows the drawn workflow's description (`graph.description`) in `element`, at the top of its view, as plain text; a

@@ -82,7 +82,8 @@ returns it, and a registration naming none leaves the workflow with none rather 
   still waits to be taken (2.1.0; before, a timer no worker took from added a waiting turn every period, 659 of them on
   one 5-minute timer). A turn that starts none is kept as skipped with why (`events.skippedTimerTurns`).
 - **Description (2.1.0):** `description` in `Workflow.make`, the words its diagram's process documentation holds, goes
-  into the graph as `description`; the workflow views show it at the top, above the diagram.
+  into the graph as `description`; the workflow views show it at the top, above the diagram, unless the host passes
+  `showDescription: false` because its own page shows it (2.2.0).
 - **Steps:** code, an agent, a sub-workflow (`step.workflow`, or `step.each` with `collect`), an inputs gate
   (`step.inputsChanged`), retries with a delay and a give-up end state, notes on a task that later steps read, and
   writes to other tasks (`StepOutcome.others`) in the same transaction as the step's own result. A note written that

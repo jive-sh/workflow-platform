@@ -3,7 +3,8 @@
 A browser view of one workflow, read live from the workforce's queries:
 
 - **Its description** at the top, above the trail and the diagram: the drawn workflow's `graph.description` (its
-  diagram's process documentation) as plain text, hidden when it has none (`description.ts`, 2.1.0).
+  diagram's process documentation) as plain text, hidden when it has none (`description.ts`, 2.1.0). A host that shows
+  the description on its own page passes `showDescription: false`, and the view leaves it out (2.2.0).
 
 - **The diagram:** the workflow's BPMN, or with none given, one written from its registered graph (`bpmnOfGraph`:
   each step named by its id in words, `verifyCase` as "Verify case", and each decision by its step's name with "?"),

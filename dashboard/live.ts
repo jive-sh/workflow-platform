@@ -114,6 +114,11 @@ interface CommonOptions {
   /** Let the host open a sub-workflow by its parent step instead of using this view's in-place trail. */
   readonly onOpenSubWorkflow?: (step: string) => void
   /**
+   * Whether the view shows the drawn workflow's description above its diagram, as it does by default; false for a host
+   * that shows the description on its own page.
+   */
+  readonly showDescription?: boolean
+  /**
    * Marks this version's differences from another: `differences` from `graphDifferences({ current, proposed })`, and
    * which of the two this view draws. The current version tags what the proposal removes, the proposed one what it adds,
    * and both what it changes; a tapped element's panel says what changed.
@@ -601,11 +606,11 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
   nav.className = "jive-trail"
   nav.setAttribute("aria-label", "Workflows shown")
   options.elements.canvas.before(nav)
-  // What the drawn workflow does, above everything else the view draws for it.
+  // What the drawn workflow does, above everything else the view draws for it, unless the host shows it itself.
   const description = document.createElement("p")
   description.className = "jive-description"
   description.hidden = true
-  nav.before(description)
+  if (options.showDescription !== false) nav.before(description)
   let metric: Metric = "tasks"
   let shown: ShownWorkflow | null = null
   let drawGeneration = 0
