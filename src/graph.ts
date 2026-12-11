@@ -192,6 +192,8 @@ export const graphValidator = v.object({
   inProgress: v.optional(v.object({ limit: v.number(), per: v.optional(v.string()) })),
   /** The resources it depends on, by the name its steps' access uses. Absent depends on none. */
   resources: v.optional(v.record(v.string(), resourceDeclarationValidator)),
+  /** What the workflow does, in words, for the top of its page: its diagram's process documentation. Absent says nothing. */
+  description: v.optional(v.string()),
 })
 export type WorkflowGraph = Infer<typeof graphValidator>
 

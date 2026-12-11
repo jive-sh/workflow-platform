@@ -569,12 +569,23 @@ const currentTimer = function* (input: TimerTurn): Run<Option.Option<{ readonly 
   return Option.some({ workflow: maybeWorkflow.value, event: event.id, fields: event.fields })
 }
 
-/** Whether the first step of a timer turn would have to wait for its workflow budget. */
+/**
+ * Why a timer turn could make no progress now: its workflow is paused, an earlier turn of the same timer still waits to
+ * be taken (a turn's task is the same every time, so a second one waiting behind it would only repeat its work), or its
+ * first step would have to wait for its workflow budget.
+ */
 const whyTimerTurnCannotProgress = function* (input: { readonly workflow: WorkflowRow; readonly event: string }): Run<Option.Option<string>> {
   const store = yield* WorkflowStore
   if (input.workflow.paused === true) return Option.some("new work is stopped by the organization")
   const step = entryStepOfEvent(input.workflow.graph, input.event)
   if (step === undefined) return Option.none()
+  const line = Option.getOrUndefined(lineFrom(input.workflow.graph, { event: input.event }))
+  if (line !== undefined) {
+    const place = placeAtEndOf(line)
+    if (yield* store.isWaitingStartedBy({ workflow: input.workflow.name, place, startedBy: input.event })) {
+      return Option.some(`an earlier turn still waits to be taken by ${step.id}`)
+    }
+  }
   const budget = budgetOfStepKind(step.kind)
   if (budget === "none") return Option.none()
   const limit = input.workflow.budgets[budget]

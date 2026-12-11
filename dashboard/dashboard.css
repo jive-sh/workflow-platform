@@ -37,6 +37,9 @@
 .jive-trail .jive-path button { border: none; background: none; padding: 0; color: inherit; text-decoration: underline; }
 .jive-trail[hidden] { display: none; }
 .jive-new-workflow { border: 1px dashed currentColor; border-radius: 3px; padding: 2px 6px; font-weight: bold; }
+/* What the drawn workflow does, at the top of its view (description.ts). */
+.jive-description { position: sticky; left: 0; margin: 0; padding: 10px 10px 4px; max-width: 70ch; font: 15px/1.4 Arial, sans-serif; }
+.jive-description[hidden] { display: none; }
 
 /* Phones: the diagram zooms and pans inside its frame (touch.ts), and Fit puts it back. */
 .jive-canvas { position: relative; isolation: isolate; overscroll-behavior: contain; }

@@ -61,7 +61,7 @@ const taskList = (place: PlaceTasks, now: number, waiting: boolean): string => {
     .map(
       (task, index) => `<li>
         <div class="jive-task-head"><span class="jive-task-name">${waiting ? `${index + 1}. ` : ""}${escape(task.name)}</span>
-          <span class="jive-task-age">${waiting ? "waiting" : "in it"} ${duration(now - task.enteredAt)}</span></div>
+          <span class="jive-task-age">${waiting ? "waiting" : "running"} ${duration(now - task.enteredAt)}</span></div>
         ${task.detail === undefined ? "" : `<div class="jive-task-note">${escape(task.detail)}</div>`}
         <div class="jive-task-note">${noteOf(task.lastNote)}</div>
       </li>`,

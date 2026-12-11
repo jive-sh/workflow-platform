@@ -95,12 +95,12 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
 
   if (input.metric === "tasks") {
     for (const step of input.graph.steps) {
-      const inIt = input.counts.steps.find((each) => each.step === step.id)?.tasks ?? 0
-      steps[step.id] = `${inIt} in it`
+      const running = input.counts.steps.find((each) => each.step === step.id)?.tasks ?? 0
+      steps[step.id] = `${running} running`
       queues[step.id] = `${linesInto(input.graph, step.id).reduce((total, line) => total + tasksOnLine(input.counts, line.id), 0)} queued`
-      slices.push({ step: step.id, label: input.stepName(step.id), value: inIt, words: `${inIt} ${inIt === 1 ? "task" : "tasks"}` })
+      slices.push({ step: step.id, label: input.stepName(step.id), value: running, words: `${running} ${running === 1 ? "task" : "tasks"}` })
     }
-    for (const end of input.counts.ends) ends[end.end] = `${end.tasks} ended here`
+    for (const end of input.counts.ends) ends[end.end] = `${end.tasks}`
     return done(pieOf("Tasks in each step now", (n) => `${n} tasks`, "No task is in a step now."))
   }
 

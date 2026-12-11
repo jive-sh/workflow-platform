@@ -2,6 +2,9 @@
 
 A browser view of one workflow, read live from the workforce's queries:
 
+- **Its description** at the top, above the trail and the diagram: the drawn workflow's `graph.description` (its
+  diagram's process documentation) as plain text, hidden when it has none (`description.ts`, 2.1.0).
+
 - **The diagram:** the workflow's BPMN, or with none given, one written from its registered graph (`bpmnOfGraph`:
   each step named by its id in words, `verifyCase` as "Verify case", and each decision by its step's name with "?"),
   laid out top to bottom when the view opens and drawn like a UML activity
@@ -44,7 +47,8 @@ A browser view of one workflow, read live from the workforce's queries:
   workflow's lines takes the first of them in graph order; a merge has no key. So a key is the same in every version of
   a workflow, and whether its diagram came from a package or from `bpmnOfGraph`; comments are stored under these keys.
 - **A metric on every box and queue,** picked in a dropdown:
-  - **Tasks** (the default): the tasks in each step, queued in front of it, and ended at each end state.
+  - **Tasks** (the default): the tasks running in each step ("3 running"), queued in front of it ("2 queued"), and
+    ended at each end state (the number alone).
   - **Time:** each step's median time per task, and how long each queue's tasks have waited (median and longest).
   - **Tokens** and **Cost:** each step's totals, on agent steps and on sub-workflow steps whose workflow has agent
     steps. Code steps and queues get no badge.

@@ -42,14 +42,16 @@ export interface WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, 
   readonly runnableSteps: Readonly<Record<string, RunnableStep<Fields["Type"], string, Services>>>
 }
 
-export type EventDefinition<Fields> =
+export type EventDefinition<Fields, Encoded = Record<string, unknown>> =
   | { readonly kind: "task" }
   | { readonly kind: "change"; readonly field: keyof Fields & string; readonly resumes?: string }
   /**
-   * A turn every `everyMs`: a new task whose fields are what the task schema decodes from `{}`, so every field of a
-   * workflow a timer starts needs a default. One that has none is refused when the workflow is registered.
+   * A turn every `everyMs`: a new task whose fields are what the task schema decodes from `fields`, as stored (encoded),
+   * or from `{}` when it names none. Every field `fields` leaves out needs a default, so a workflow whose other events
+   * bring tasks with required fields names its turn's values here and its schema keeps refusing a task without them. A
+   * timer whose turn cannot be decoded, or names a field the schema doesn't have, is refused when the workflow is registered.
    */
-  | { readonly kind: "timer"; readonly everyMs: number }
+  | { readonly kind: "timer"; readonly everyMs: number; readonly fields?: Partial<Encoded> }
   | { readonly kind: "request" }
   /**
    * A declared item list, kept as tasks by the step that syncs it (`syncList`): each item's task arrives here, keyed by its
@@ -210,10 +212,20 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
  */
 export const stepsOf = <Fields extends FieldsSchema>(_task: TaskSchema<Fields>): StepBuilder<Fields["Type"]> => stepBuilder<Fields["Type"]>()
 
-/** A timer's turn task: what the task schema decodes from `{}`, encoded as Convex stores it, or why it cannot be made. */
-const turnFieldsOf = (fields: FieldsSchema): { readonly fields: unknown } | { readonly fieldsProblem: string } => {
-  const decoded = Schema.decodeUnknownExit(fields)({})
-  if (Exit.isFailure(decoded)) return { fieldsProblem: `its task schema cannot make a task from {}, so some field has no default: ${Cause.pretty(decoded.cause)}` }
+/**
+ * A timer's turn task: what the task schema decodes from the fields the timer names (`{}` when none), encoded as Convex
+ * stores it, or why it cannot be made. A named field the schema doesn't have is refused, so a misspelt one never vanishes.
+ */
+const turnFieldsOf = (input: { readonly schema: FieldsSchema; readonly named: Option.Option<Readonly<Record<string, unknown>>> }): { readonly fields: unknown } | { readonly fieldsProblem: string } => {
+  const fields = input.schema
+  const decoded = Schema.decodeUnknownExit(fields)(Option.getOrElse(input.named, () => ({})), { onExcessProperty: "error" })
+  if (Exit.isFailure(decoded)) {
+    return {
+      fieldsProblem: Option.isSome(input.named)
+        ? `its task schema cannot make a task from the fields the timer names: ${Cause.pretty(decoded.cause)}`
+        : `its task schema cannot make a task from {}, so some field has no default: ${Cause.pretty(decoded.cause)}`,
+    }
+  }
   const encoded = Schema.encodeUnknownExit(fields)(decoded.value)
   if (Exit.isFailure(encoded)) return { fieldsProblem: `the task its schema makes from {} cannot be encoded: ${Cause.pretty(encoded.cause)}` }
   return { fields: encoded.value }
@@ -222,7 +234,7 @@ const turnFieldsOf = (fields: FieldsSchema): { readonly fields: unknown } | { re
 export const make = <
   Fields extends FieldsSchema,
   const EndState extends string,
-  const Events extends Record<string, EventDefinition<Fields["Type"]>>,
+  const Events extends Record<string, EventDefinition<Fields["Type"], Fields["Encoded"]>>,
   const Steps extends Record<string, AnyStep<Fields["Type"]>>,
 >(input: {
   readonly name: string
@@ -243,6 +255,8 @@ export const make = <
   readonly inProgress?: { readonly limit: number; readonly per?: keyof Fields["Type"] & string }
   /** The resources it depends on, by the name its steps' `access.resources` uses; the organization binds each. */
   readonly resources?: Readonly<Record<string, ResourceDeclaration>>
+  /** What the workflow does, in words, shown at the top of its page; a compiled diagram's process documentation. */
+  readonly description?: string
   readonly events: Events
   readonly steps: (step: StepBuilder<Fields["Type"]>) => Steps
   readonly lines: ReadonlyArray<LineDefinition<NoInfer<Steps>, NoInfer<Events>, NoInfer<EndState>>>
@@ -250,7 +264,7 @@ export const make = <
   const steps = input.steps(stepBuilder<Fields["Type"]>())
   const events: Array<GraphEvent> = Object.entries(input.events).map(([id, event]): GraphEvent =>
     event.kind === "timer"
-      ? { id, kind: "timer", everyMs: event.everyMs, ...turnFieldsOf(input.task.fields) }
+      ? { id, kind: "timer", everyMs: event.everyMs, ...turnFieldsOf({ schema: input.task.fields, named: Option.fromUndefinedOr(event.fields) }) }
       : event.kind === "change"
         ? { id, kind: "change", field: event.field, ...(event.resumes !== undefined ? { resumes: event.resumes } : {}) }
         : event.kind === "list"
@@ -305,6 +319,8 @@ export const make = <
             ),
           }
         : {}),
+      // Left out when absent, so a workflow with none keeps the graph, and so the version, it had.
+      ...(input.description !== undefined ? { description: input.description } : {}),
     },
   }
 }

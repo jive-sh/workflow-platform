@@ -72,8 +72,17 @@ returns it, and a registration naming none leaves the workflow with none rather 
 
 ## What a workflow can do
 
-- **Events:** a task, a request, a change to a field (which can resume a task waiting at an end state), a timer (whose
-  turn task is what the schema decodes from `{}`), and a declared item list kept in step by `step.syncList`.
+- **Events:** a task, a request, a change to a field (which can resume a task waiting at an end state), a timer, and a
+  declared item list kept in step by `step.syncList`. A workflow may have any number of them, of any kinds. A timer's
+  turn task is what the schema decodes from the fields the timer names (`{ kind: "timer", everyMs, fields }`, as
+  stored), or from `{}` when it names none; so a workflow whose items arrive with required fields names its turn's
+  values on the timer and its schema keeps refusing an item without them (2.1.0). A named field the schema lacks, or a
+  required one left out, refuses the workflow at registration. A timer's turn starts a task only when it can make
+  progress: not while the workflow is paused, its first step's budget is full, or an earlier turn of the same timer
+  still waits to be taken (2.1.0; before, a timer no worker took from added a waiting turn every period, 659 of them on
+  one 5-minute timer). A turn that starts none is kept as skipped with why (`events.skippedTimerTurns`).
+- **Description (2.1.0):** `description` in `Workflow.make`, the words its diagram's process documentation holds, goes
+  into the graph as `description`; the workflow views show it at the top, above the diagram.
 - **Steps:** code, an agent, a sub-workflow (`step.workflow`, or `step.each` with `collect`), an inputs gate
   (`step.inputsChanged`), retries with a delay and a give-up end state, notes on a task that later steps read, and
   writes to other tasks (`StepOutcome.others`) in the same transaction as the step's own result. A note written that

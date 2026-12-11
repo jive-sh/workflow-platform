@@ -18,6 +18,7 @@ import { type DiagramShape, platformLinesByFlow, type PlatformLine } from "./pla
 import { drawWorkflow, type PanelSource } from "./view"
 import type { DiagramPanGroup } from "./linked-panning"
 import { accessWords, dollars, workflowWords } from "./words"
+import { showDescription } from "./description"
 
 type Query<Args extends DefaultFunctionArgs, Result> = FunctionReference<"query", "public", Args, Result>
 
@@ -259,6 +260,8 @@ const showWorkflow = async (input: {
   readonly enterStep: (input: { readonly step: string; readonly name: string; readonly graph: WorkflowGraph }) => boolean
   readonly newWorkflow: boolean
   readonly commentCounts: ReadonlyMap<ElementKey, number>
+  /** The element at the top of the view that holds the drawn workflow's description. */
+  readonly description: HTMLElement
 }): Promise<ShownWorkflow> => {
   const { options, workflow, reader } = input
   const graphOf = async (name: string) => {
@@ -272,6 +275,7 @@ const showWorkflow = async (input: {
 
   const running = await graphOf(workflow)
   const graph = running.graph
+  showDescription({ element: input.description, graph })
   const innerGraphs = new Map<string, WorkflowGraph>()
   for (const name of new Set(graph.steps.flatMap((step) => step.workflow === undefined ? [] : [step.workflow.name]))) {
     // A host that owns navigation can explain an unavailable child when its address is opened.
@@ -597,6 +601,11 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
   nav.className = "jive-trail"
   nav.setAttribute("aria-label", "Workflows shown")
   options.elements.canvas.before(nav)
+  // What the drawn workflow does, above everything else the view draws for it.
+  const description = document.createElement("p")
+  description.className = "jive-description"
+  description.hidden = true
+  nav.before(description)
   let metric: Metric = "tasks"
   let shown: ShownWorkflow | null = null
   let drawGeneration = 0
@@ -630,6 +639,7 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
       newWorkflow,
       onMetric: (picked) => void (metric = picked),
       commentCounts: commentCounts.get(last.workflow) ?? new Map(),
+      description,
       enterStep: ({ step, graph, name }) => {
         const inner = graph.steps.find((one) => one.id === step)?.workflow?.name
         if (inner === undefined) return false
@@ -670,6 +680,7 @@ export const mountWorkflowView = async (options: WorkflowViewOptions): Promise<W
       drawGeneration++
       nav.removeEventListener("click", onTrail)
       nav.remove()
+      description.remove()
       shown?.destroy()
     },
   }

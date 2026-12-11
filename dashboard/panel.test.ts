@@ -29,7 +29,7 @@ describe("a step's panel", () => {
   test("lists its tasks, the rest counted, with its access and stats", () => {
     const html = panel([])
     expect(html).toContain("3 tasks in this step")
-    expect(html).toContain("in it 13 s")
+    expect(html).toContain("running 13 s")
     expect(html).toContain("and 2 more, in queue order")
     expect(html).toContain("Can use: agents.")
     expect(html).toContain("452,743 tokens (435,072 in, 17,671 out)")

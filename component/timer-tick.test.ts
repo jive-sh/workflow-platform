@@ -59,13 +59,17 @@ const checking = (input: { readonly cpu: number; readonly kind?: "code" | "agent
   },
 })
 
-/** A store for a turn: `running` steps of the workflow hold its budget now; every other call it records, and fails on any it doesn't expect. */
-const turnStore = (input: { readonly workflow: ReturnType<typeof checking>; readonly running: number }) => {
+/**
+ * A store for a turn: `running` steps of the workflow hold its budget now, and an earlier turn waits on the timer's line
+ * when `earlierTurnWaits`; every other call it records, and fails on any it doesn't expect.
+ */
+const turnStore = (input: { readonly workflow: ReturnType<typeof checking>; readonly running: number; readonly earlierTurnWaits?: boolean }) => {
   const calls: Array<{ readonly name: string; readonly args: unknown }> = []
   const store = new Proxy({} as IWorkflowStore, {
     get: (_target, name) => {
       if (name === "getWorkflow") return () => Effect.succeed(Option.some(input.workflow))
       if (name === "countRunning") return (args: { upTo: number }) => Effect.succeed(Math.min(input.running, args.upTo))
+      if (name === "isWaitingStartedBy") return (args: { place: string; startedBy: string }) => Effect.succeed(input.earlierTurnWaits === true && args.place === "line:in" && args.startedBy === "timer.15.minute")
       if (name === "scheduleHook" || name === "recordSkippedTimerTurn") return (args: unknown) => Effect.sync(() => void calls.push({ name: String(name), args }))
       return () => Effect.die(new Error(`a timer turn called ${String(name)}`))
     },
@@ -89,6 +93,12 @@ test.each([
   const { calls, store } = turnStore({ workflow: checking({ cpu }), running })
   await turn(store)
   expect(calls).toEqual([{ name: "recordSkippedTimerTurn", args: { workflow: "recheck", event: "timer.15.minute", reason } }])
+})
+
+test("a turn behind an earlier turn of its timer that no worker has taken starts no task, asks nobody, and is kept as skipped with why", async () => {
+  const { calls, store } = turnStore({ workflow: checking({ cpu: 1 }), running: 0, earlierTurnWaits: true })
+  await turn(store)
+  expect(calls).toEqual([{ name: "recordSkippedTimerTurn", args: { workflow: "recheck", event: "timer.15.minute", reason: "an earlier turn still waits to be taken by check" } }])
 })
 
 test("a turn that starts a sub-workflow step takes no budget of its own, so it goes to the workforce", async () => {
@@ -144,4 +154,37 @@ test("a normal timer turn creates a takeable task, and a second turn skips when 
   await t.mutation(internal.events.timerTurn, tick)
   expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([])
   expect((await t.mutation(api.worker.take, take))?.task.fields).toEqual(fields)
+})
+
+test("with no worker taking turns, turns of a timer never pile up: one waits, and each later one is kept as skipped", async () => {
+  const t = convexTest(schema, modules)
+  const event = "tick"
+  const step = "check"
+  const arrival = { from: { event }, to: { step } }
+  const exit = { from: { step, endState: "done" }, to: { end: "done" } }
+  const graph: WorkflowGraph = {
+    name: "requeue",
+    events: [{ id: event, kind: "timer", everyMs: 300_000, fields: {} }],
+    steps: [{ id: step, kind: "code", endStates: ["done"] }],
+    endStates: ["done"],
+    lines: [arrival, exit].map((line) => ({ ...line, id: lineIdOf(line) })),
+    budgets: { agents: 0, cpu: 1 },
+  }
+  await t.mutation(api.workflows.register, { graph })
+  const { timerGeneration: generation } = await t.run(async (ctx) => (await ctx.db.query("workflows").first())!)
+  const tick = { workflow: graph.name, event, generation }
+
+  await t.mutation(internal.events.timerTurn, tick)
+  await t.mutation(internal.events.timerTurn, tick)
+  await t.mutation(internal.events.timerTurn, tick)
+  expect(await t.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(1)
+  expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([
+    { event, reason: "an earlier turn still waits to be taken by check", skipped: 2, at: expect.any(Number) },
+  ])
+
+  const taken = await t.mutation(api.worker.take, { worker: "worker", steps: [{ workflow: graph.name, step }], leaseMs: 60_000 })
+  await t.mutation(api.worker.complete, { workflow: graph.name, run: taken!.run, endState: "done" })
+  await t.mutation(internal.events.timerTurn, tick)
+  expect(await t.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(2)
+  expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([])
 })

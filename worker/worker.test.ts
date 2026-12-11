@@ -243,6 +243,54 @@ describe("timer turns", () => {
     const withoutDefaults = ticking(TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }))
     expect(problemsOf(withoutDefaults.graph).join("\n")).toContain("timer event tick cannot start a turn: its task schema cannot make a task from {}, so some field has no default")
   })
+
+  /** A workflow whose items arrive by a task event with a required `item`, and whose timer names its turn's `item`. */
+  const itemsAndTicks = (turn: Record<string, unknown>) => {
+    const Item = TaskSchema.make({ fields: Schema.Struct({ item: Schema.String, n: Schema.Number.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))) }) })
+    return {
+      Item,
+      workflow: Workflow.make({
+        name: "itemsAndTicks",
+        task: Item,
+        endStates: ["done"],
+        budgets: { agents: 0, cpu: 1 },
+        events: { arrive: { kind: "task" }, tick: { kind: "timer", everyMs: 1000, fields: turn } },
+        steps: (step) => ({ count: step.code({ endStates: ["done"], run: function* () { return { endState: "done" as const } } }) }),
+        lines: [
+          { from: { event: "arrive" }, to: { step: "count" } },
+          { from: { event: "tick" }, to: { step: "count" } },
+          { from: { step: "count", endState: "done" }, to: { end: "done" } },
+        ],
+      }),
+    }
+  }
+
+  test("a workflow's description goes into its graph, and a workflow with none has no description key, so its version stays", () => {
+    const Count = TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))) }) })
+    const described = Workflow.make({ name: "ticking", task: Count, endStates: ["done"], budgets: { agents: 0, cpu: 1 }, description: "Counts once a second.",
+      events: { tick: { kind: "timer", everyMs: 1000 } },
+      steps: (step) => ({ count: step.code({ endStates: ["done"], run: function* () { return { endState: "done" as const } } }) }),
+      lines: [{ from: { event: "tick" }, to: { step: "count" } }, { from: { step: "count", endState: "done" }, to: { end: "done" } }] })
+    expect(described.graph.description).toBe("Counts once a second.")
+    expect(problemsOf(described.graph)).toEqual([])
+    expect("description" in ticking(Count).graph).toBe(false)
+  })
+
+  test("a timer names its turn task's fields, so the task schema keeps refusing an item without its required field", () => {
+    const { Item, workflow } = itemsAndTicks({ item: "turn" })
+    expect(workflow.graph.events).toEqual([{ id: "arrive", kind: "task" }, { id: "tick", kind: "timer", everyMs: 1000, fields: { item: "turn", n: 0 } }])
+    expect(problemsOf(workflow.graph)).toEqual([])
+    expect(() => Schema.decodeUnknownSync(Item.fields)({})).toThrow()
+  })
+
+  test.each([
+    { name: "leaves out a field with no default", turn: {}, problem: "Missing key" },
+    { name: "names a field the task schema doesn't have", turn: { item: "turn", itme: "typo" }, problem: "itme" },
+  ])("a timer whose named turn fields $name is refused, saying so", ({ turn, problem }) => {
+    const problems = problemsOf(itemsAndTicks(turn).workflow.graph).join("\n")
+    expect(problems).toContain("timer event tick cannot start a turn: its task schema cannot make a task from the fields the timer names")
+    expect(problems).toContain(problem)
+  })
 })
 
 describe("a heartbeat the platform fails once", () => {
