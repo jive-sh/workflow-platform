@@ -27,7 +27,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       refuseTimerTurn: FunctionReference<
         "mutation",
         "internal",
-        { event: string; generation?: number; reason: string; workflow: string },
+        {
+          event: string;
+          generation?: number;
+          reason: string;
+          workflow: string;
+        },
         null,
         Name
       >;
@@ -303,6 +308,29 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         Name
       >;
+      ids: FunctionReference<
+        "query",
+        "internal",
+        {
+          paginationOpts: {
+            cursor: string | null;
+            endCursor?: string | null;
+            id?: number;
+            maximumBytesRead?: number;
+            maximumRowsRead?: number;
+            numItems: number;
+          };
+          workflow: string;
+        },
+        {
+          continueCursor: string;
+          isDone: boolean;
+          page: Array<string>;
+          pageStatus?: "SplitRecommended" | "SplitRequired" | null;
+          splitCursor?: string | null;
+        },
+        Name
+      >;
       moveToFront: FunctionReference<
         "mutation",
         "internal",
@@ -556,6 +584,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           budgets: { agents: number; cpu: number };
           graph: {
             budgets: { agents: number; cpu: number };
+            description?: string;
             endStates: Array<string>;
             events: Array<
               | { id: string; kind: "task" }
@@ -581,7 +610,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               to: { step: string } | { end: string };
             }>;
             name: string;
-            resources?: Record<string, { provider: string; type: string }>;
+            resources?: Record<
+              string,
+              { permissions?: Array<string>; provider: string; type: string }
+            >;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               access?: {
@@ -615,6 +647,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           graph: {
             budgets: { agents: number; cpu: number };
+            description?: string;
             endStates: Array<string>;
             events: Array<
               | { id: string; kind: "task" }
@@ -640,7 +673,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               to: { step: string } | { end: string };
             }>;
             name: string;
-            resources?: Record<string, { provider: string; type: string }>;
+            resources?: Record<
+              string,
+              { permissions?: Array<string>; provider: string; type: string }
+            >;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               access?: {
@@ -688,17 +724,17 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
-      setRunLimit: FunctionReference<
-        "mutation",
-        "internal",
-        { limit: number | null; workflow: string },
-        null,
-        Name
-      >;
       setPaused: FunctionReference<
         "mutation",
         "internal",
         { paused: boolean; workflow: string },
+        null,
+        Name
+      >;
+      setRunLimit: FunctionReference<
+        "mutation",
+        "internal",
+        { limit: number | null; workflow: string },
         null,
         Name
       >;
