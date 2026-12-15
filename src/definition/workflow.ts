@@ -1,3 +1,4 @@
+import type { MachineSpec } from "../compute/machine"
 import { Cause, Effect, Exit, Option, Schema } from "effect"
 import {
   type Budgets,
@@ -71,6 +72,7 @@ type SharedFieldOf<Fields, Child> = { [K in keyof Fields & keyof Child]: Child[K
 /** A step's code: what it may use (`access`), and its `run`, which may require only that. */
 interface RunnableStepInput<Fields, EndState extends string, Services extends ReadonlyArray<ServiceKey>, Grant extends TasksGrant | undefined> {
   readonly endStates: ReadonlyArray<EndState>
+  readonly machine?: MachineSpec
   readonly access?: StepAccess<Services, Grant>
   readonly run: (input: StepInput<Fields>) => Effect.fn.Return<StepOutcome<NoInfer<EndState>, Fields>, unknown, NoInfer<Granted<Services, Grant>>>
   readonly retries?: { readonly limit: number; readonly delayMs: number; readonly giveUp: NoInfer<EndState> }
@@ -103,6 +105,7 @@ export interface StepBuilder<Fields> {
    * do its work only when its inputs changed.
    */
   inputsChanged<const Services extends ReadonlyArray<ServiceKey> = [], const Grant extends TasksGrant | undefined = undefined>(input: {
+    readonly machine?: MachineSpec
     readonly access?: StepAccess<Services, Grant>
     readonly read: (input: StepInput<Fields>) => Effect.fn.Return<string, unknown, NoInfer<Granted<Services, Grant>>>
     readonly settledBy: ReadonlyArray<string>
@@ -113,6 +116,7 @@ export interface StepBuilder<Fields> {
    * ended in the event's `leftAs`). Put in a workflow a timer starts, it keeps the list's tasks in step as it changes.
    */
   syncList<const Services extends ReadonlyArray<ServiceKey> = [], const Grant extends TasksGrant | undefined = undefined>(input: {
+    readonly machine?: MachineSpec
     readonly access?: StepAccess<Services, Grant>
     readonly list: string
     readonly read: (input: StepInput<Fields>) => Effect.fn.Return<ReadonlyArray<Fields>, unknown, NoInfer<Granted<Services, Grant>>>
@@ -157,6 +161,7 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     kind: "code",
     endStates: ["synced"],
     access: accessOf(input.access),
+    ...(input.machine === undefined ? {} : { machine: input.machine }),
     syncs: input.list,
     run: function* (task) {
       return { endState: "synced" as const, listed: yield* input.read(task) }
@@ -166,6 +171,7 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     kind: "code",
     endStates: ["changed", "unchanged"],
     access: accessOf(input.access),
+    ...(input.machine === undefined ? {} : { machine: input.machine }),
     inputsSettledBy: [...input.settledBy],
     run: function* (task) {
       const fingerprint = yield* input.read(task)
@@ -177,6 +183,7 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     kind: "code",
     endStates: input.endStates,
     access: accessOf(input.access),
+    ...(input.machine === undefined ? {} : { machine: input.machine }),
     run: input.run,
     ...(input.retries !== undefined ? { retries: input.retries } : {}),
     ...(input.retention !== undefined ? { retention: input.retention } : {}),
@@ -185,6 +192,7 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     kind: "agent",
     endStates: input.endStates,
     access: accessOf(input.access),
+    ...(input.machine === undefined ? {} : { machine: input.machine }),
     run: input.run,
     ...(input.retries !== undefined ? { retries: input.retries } : {}),
     ...(input.retention !== undefined ? { retention: input.retention } : {}),
@@ -281,6 +289,17 @@ export const make = <
     return {
       id,
       kind: step.kind,
+      ...(step.machine === undefined ? {} : {
+        machine: {
+          ...step.machine,
+          command: [...step.machine.command],
+          filesystems: step.machine.filesystems.map((mount) => ({ ...mount })),
+          network: step.machine.network.kind === "addresses" ? {
+            kind: "addresses", addresses: [...step.machine.network.addresses],
+            ...(step.machine.network.ports === undefined ? {} : { ports: [...step.machine.network.ports] }),
+          } : { ...step.machine.network },
+        },
+      }),
       endStates: [...step.endStates],
       access,
       ...(step.retries !== undefined ? { retries: { ...step.retries } } : {}),

@@ -119,6 +119,7 @@ export interface IWorkflowStore {
   flowsOfWorkflow(workflow: string): Effect.fn.Return<ReadonlyArray<FlowRow>>
 
   /** Counts running step runs up to `upTo`, so a full budget is known without reading every run. */
+  runningInBudget(input: { readonly workflow: string; readonly budget: BudgetName }): Effect.fn.Return<ReadonlyArray<StepRunRow>>
   countRunning(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }): Effect.fn.Return<number>
   insertStepRun(input: {
     readonly flow: FlowRow
@@ -463,6 +464,12 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     return yield* Effect.promise(() =>
       this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow)).collect(),
     )
+  }
+
+  *runningInBudget(input: { readonly workflow: string; readonly budget: BudgetName }) {
+    return yield* Effect.promise(() => this.ctx.db.query("stepRuns")
+      .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", input.workflow).eq("budget", input.budget).eq("status", "running"))
+      .collect())
   }
 
   *countRunning(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }) {

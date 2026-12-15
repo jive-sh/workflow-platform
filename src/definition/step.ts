@@ -1,3 +1,4 @@
+import type { MachineSpec } from "../compute/machine"
 import type { Context, Effect, Option } from "effect"
 import type { BoundResource, Retention, Retries, SubWorkflow, TaskFile, TaskNote } from "../graph"
 import type { Tasks } from "./tasks"
@@ -83,6 +84,7 @@ export type Granted<Services extends ReadonlyArray<ServiceKey>, Grant extends Ta
  */
 export interface RunnableStep<Fields, EndState extends string, Services = never> {
   readonly kind: "code" | "agent"
+  readonly machine?: MachineSpec
   readonly endStates: ReadonlyArray<EndState>
   readonly run: (input: StepInput<Fields>) => Effect.fn.Return<StepOutcome<EndState, Fields>, unknown, Services>
   /** What the step declared it uses; the worker provides exactly these services. */

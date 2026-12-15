@@ -116,34 +116,114 @@ returns it, and a registration naming none leaves the workflow with none rather 
   CPU and memory, files and agent transcripts, read through the workforce's `stepStats`, `stepRuns`, `tasksAt`,
   `counts` and `task` queries.
 
-## Steps on compute workers (1.6.0)
+## Steps on compute workers (2.3.0)
 
-A workflow runs steps on machines its organization starts for it by declaring a compute worker resource and listing it
-in those steps' access:
+A workflow can specify a machine for each code or agent step. The organization binds the names in the workflow to
+a worker pool and filesystems on one compute connection. The platform starts machines for waiting tasks and removes
+them when the step has no queued or running work.
+
+For example, this workflow runs its report step on a Bun image with a read-only source directory and a writable
+output directory. The image must contain the workflow module and the platform worker at the paths the command uses.
 
 ```ts
-resources: { machines: { provider: "compute", type: "worker" } },
-// in a code or agent step:
-access: { resources: ["machines"] },
+import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
+import { Schema } from "effect"
+
+export const reports = Workflow.make({
+  name: "reports",
+  task: TaskSchema.make({ fields: Schema.Struct({ title: Schema.String }) }),
+  endStates: ["done"],
+  budgets: { agents: 0, cpu: 2 },
+  events: { arrive: { kind: "task" } },
+  resources: {
+    machines: { provider: "compute", type: "worker" },
+    source: { provider: "compute", type: "filesystem", permissions: ["mount"] },
+    output: { provider: "compute", type: "filesystem", permissions: ["mount"] },
+  },
+  steps: (step) => ({
+    report: step.code({
+      access: { resources: ["machines", "source", "output"] },
+      machine: {
+        image: "registry.example.org/reports:1", module: "reports/workflows", most: 2,
+        command: ["bun", "/work/node_modules/@jive-sh/workflow-platform/worker/compute-worker.ts"],
+        cpus: 2, memoryGib: 4, network: { kind: "internet" }, timeoutSeconds: 600,
+        filesystems: [
+          { filesystem: "source", path: "/source", readOnly: true },
+          { filesystem: "output", path: "/output" },
+        ],
+      },
+      endStates: ["done"],
+      run: function* ({ fields }) { return { endState: "done" as const, note: fields.title } },
+    }),
+  }),
+  lines: [
+    { from: { event: "arrive" }, to: { step: "report" } },
+    { from: { step: "report", endState: "done" }, to: { end: "done" } },
+  ],
+})
 ```
 
-`computeResourcesOf(graph)` names each such resource with the steps that use it; a step may use at most one. The
-organization binds the resource to its compute connection, and its launcher (`jive-abstract-organization`) starts
-machines for the tasks queued in front of those steps. Each machine runs `worker/compute-worker.ts`, which reads its
-environment (`ComputeWorkerEnvironment`: the organization's addresses, the worker functions' module, the worker's own
-token and id, the workflow, the module exporting it and the compute resource), takes only those steps' tasks with that
-token, keeps each run's files through the organization's `/worker/files` routes, and exits once none is left, so the
-machine is removed. A step on the machine reaches what it declares in one of two ways:
+List exactly one worker resource in the step's access. List each mounted filesystem there too. A mount needs
+`mount` permission. Use `filesystems: []` for no mounts. Omitting `readOnly` or setting it to `false` permits writes.
+The network can be `none`, `internet`, or `addresses` with an address list and optional ports. The worker needs
+access to the organization's Convex and HTTP endpoints. A command that installs packages also needs registry access.
+`machineCommand(packages)` builds a Bun install command for versioned packages including the platform.
 
-- **A resource** (a repository, a model, a store) through the API of the connector the organization bound it to, with
-  `Resources` (below). The credential stays with the connector.
-- **What the machine itself holds**, such as a toolchain on the organization's image (Wine and a compiler, emsdk), which
-  the step runs directly. Setup a step needs once per machine (a Wine prefix per compiler) it keeps on the machine's
-  disk, so the next run on that machine reuses it.
+### Bind the launcher in the organization
 
-A worker checks only the steps it takes: one of its steps listing a service the machine lacks (an `AgentRunner`, a
-`ProgramBuild`) stops it at start (`WorkerLacksService`), while a step on another compute resource is not its concern
-(1.12.0).
+Bind `machines` to a pool and each filesystem to its `<pool>/<name>` ID on the same connection, for example
+`computeDigitalOcean:<connection>`. The workflow names no connection, credential or provider function.
+The optional `machine.module` defaults to `<registered package name>/workflows`. Supply it explicitly for
+an unpackaged workflow. Set `machine.most` to preserve a lower resource cap. All machine declarations on one
+worker resource must agree on that cap. Without a cap the workflow budgets apply. The provider receives neither field.
+
+The organization adapter supplies `computeLauncherFunctions` with its installed workflows, bindings, inventory,
+spending check, worker token signer and mounted components. Spread `computeLauncherTables` into the app schema.
+Export `launch`, `check`, `worker`, `launched`, `claim` and `settle` as internal functions in the configured launcher
+module. Schedule only `launch`. The platform creates Convex function handles for the mounted provider's
+`workers.create`, `workers.get` and `workers.remove`. A claim reserves capacity, writes the machine record, updates
+the holder's grants on that connection and schedules the action in one transaction.
+
+The platform counts running steps and pending machines against the corresponding CPU or agent budget. Pauses,
+retry delays, run limits and the machine cap still apply. A step takes one budget unit regardless of its CPU size.
+The worker calls the organization's usual authenticated `take`, file and result functions. Its token names the
+worker and workflow and expires at the recorded deadline. The app must reject ended, draining or expired rows
+and call `computeTakeAllowed({ db: ctx.db, device: who.device, steps: args.steps })` inside the authenticated
+compute worker's take transaction. Return `null` if it refuses. Heartbeats and completion continue to check
+ownership of the original run. The worker reads `JIVE_COMPUTE_STEP` and `JIVE_COMPUTE_RESOURCE`
+from its environment. Only services available to that step can run on the machine.
+
+A later turn checks the scheduled action before looking up the worker. An interrupted create is reconciled by
+worker ID. A terminal result and exit code survive cleanup retries. The connector retains output for
+`worker({ worker })`. A refused removal keeps the row draining until the connector confirms removal or absence.
+`check({ pool })` schedules a separate diagnostic under the check holder and returns the worker ID.
+
+### Limit a test deployment to one pool
+
+Use the connector's trusted component setting `WORKER_SCOPED_POOL` for a pool-scoped deployment. Forward the
+same value as `workerScopedPool` to both `computeLauncherFunctions` and `computeTakeAllowed` from the app.
+Never read it from a task or worker request. For `jive-compute-test`, bind only that exact pool and filesystem IDs
+such as `jive-compute-test/source`. Use only grants for those IDs.
+
+The launcher leaves other pools' rows untouched. It skips new starts for a workflow with live foreign rows
+because replacing the holder's grants could revoke access needed for cleanup. A foreign row still appears in
+`launched({ active: true })`. Reconcile it in the deployment that owns its pool before switching. Existing
+workers need no connector record migration. The connector owns cleanup and excludes legacy untagged orphans
+from its scoped sweep. Verify the signed connector release and foreign-pool CI controls before deployment.
+
+### Upgrade an existing launcher
+
+1. Stop the old launcher trigger and check the deployment's function logs for zero unfinished old launch actions.
+   Use the old launcher’s `plans({})` and `liveFor` to record active IDs, connections, holders and deadlines.
+   Check the connector for workers of retired resources too. Leave worker requests enabled.
+2. Keep the same connector mount, app table, signing key and worker routes. Replace the old launcher exports and
+   register the updated graphs before enabling the single launch trigger. Never run the two launchers together.
+3. Use `launched({ active: true })` and `launched({ worker })` to verify that each prior ID still has its original ownership and deadline or a recorded end. Older rows
+   without a step can finish a run they own. They count against the resource until cleanup and cannot take
+   another task. A step without a machine declaration remains available to managed workers. Keep historical rows.
+4. Check the first turn against the waiting tasks and existing limits. Confirm that all old IDs eventually end
+   and that the connector reports no remaining machines for drained queues. Before removing a workflow component,
+   require zero active runs and zero starting or running rows for it. A missing component cannot prove quiescence.
 
 ## A step's resources (1.12.0)
 
@@ -188,7 +268,7 @@ run's scoped resource client for inference and returns the usual transcript and 
 classification steps through their own connector.
 
 A worker whose organization has no `resourceCall` refuses to start for a step that lists `Resources`. A compute worker
-resource declares no permissions: the organization's launcher grants its machines itself.
+resource declares no permissions: the platform grants its machines through the organization.
 
 [`jive-agentic-workflow-compute-check`](https://github.com/jive-sh/jive-agentic-workflow-compute-check) provides a workflow
 an organization installs to prove that path. Each request's one step
