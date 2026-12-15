@@ -49,10 +49,21 @@ export type SubWorkflow = Infer<typeof subWorkflowValidator>
 /**
  * How a code or agent step treats a failed run: the task goes back to the front of its queue, and no worker takes it
  * again until `delayMs` has passed. After `limit` failed runs in a row it leaves the step through `giveUp`, one of the
- * step's own end states, with why as a task note. A step with none is tried again at once, however often it fails.
+ * step's own end states, with why as a task note. A step with none waits `failureDelayMs` after each failure. A run an
+ * outside service failed (`OutsideServiceUnavailable`) is no failed run here: it neither counts toward `limit` nor ends
+ * a run of them.
  */
 export const retriesValidator = v.object({ limit: v.number(), delayMs: v.number(), giveUp: v.string() })
 export type Retries = Infer<typeof retriesValidator>
+
+/** A run an outside service failed, as the worker reports it and its record keeps it (`OutsideServiceUnavailable`). */
+export const outsideFailureValidator = v.object({
+  service: v.string(),
+  reason: v.string(),
+  /** When the service said it can do the work again, in unix milliseconds; absent when it said nothing. */
+  retryAt: v.optional(v.number()),
+})
+export type OutsideFailure = Infer<typeof outsideFailureValidator>
 
 /**
  * What a code or agent step's code may use, as its definition declares it: the services the worker gives its runs (by

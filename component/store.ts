@@ -6,6 +6,7 @@ import {
   nothingUsed,
   noSpend,
   type NoteWriter,
+  type OutsideFailure,
   type ParentRef,
   type SkippedOther,
   type StepMeasurements,
@@ -145,6 +146,8 @@ export interface IWorkflowStore {
     readonly error: Option.Option<string>
     readonly measurements: Option.Option<StepMeasurements>
     readonly note: Option.Option<string>
+    /** Set on a failed run an outside service failed: it is no try (`Engine.fail`). */
+    readonly outside: Option.Option<OutsideFailure>
   }): Effect.fn.Return<void>
   extendLease(input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }): Effect.fn.Return<void>
   leaseExpiryOf(run: Id<"stepRuns">): Effect.fn.Return<Option.Option<number>>
@@ -570,6 +573,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     readonly error: Option.Option<string>
     readonly measurements: Option.Option<StepMeasurements>
     readonly note: Option.Option<string>
+    readonly outside: Option.Option<OutsideFailure>
     }) {
     yield* Effect.promise(() =>
       this.ctx.db.patch(input.run, {
@@ -578,6 +582,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         ...(Option.isSome(input.endState) ? { endState: input.endState.value } : {}),
         ...(Option.isSome(input.error) ? { error: errorKept(input.error.value) } : {}),
         ...(Option.isSome(input.note) ? { note: input.note.value } : {}),
+        ...(Option.isSome(input.outside) ? { outside: input.outside.value } : {}),
         ...(Option.isSome(input.measurements)
           ? {
               spend: input.measurements.value.spend,

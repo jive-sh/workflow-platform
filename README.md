@@ -93,6 +93,15 @@ returns it, and a registration naming none leaves the workflow with none rather 
   through `giveUp`, another of the step's end states, with why as a task note, and the run records `giveUp` as its end
   state. The count starts over when a change event resumes the flow. The dashboard shows the limit under the line's
   name.
+- **Outside failures (2.5.0):** a run that failed because a service outside it could not do the work (a usage or rate
+  limit, an overload, an outage) is no try, as in 0.x. The step fails with
+  `OutsideServiceUnavailable({ service, reason, retryAt })`, where `retryAt` is an `Option` of the time in unix
+  milliseconds when the service said it can work again. The worker reports it, and the run's record keeps it as
+  `outside`. The run never counts toward the step's `retries.limit`, and never ends a streak of failed runs. Its task
+  goes back to the place it held in its queue, ahead of every task that entered after it. No worker takes it before
+  `retryAt`. When the service named no time, or one already past, it waits a minute after its first such failure in a
+  row, doubling each time up to half an hour. Every other failure counts as a try, as before. The organization's `fail`
+  worker function has to pass `outside` on to the component's `worker.fail`.
 - **Sub-workflows (1.3.0):** a child at an end state one of its change events resumes is parked, not done. Its
   parent's step waits on, at no budget cost, and that end is no end of the step, so a parent line out of it is refused.
   `tasksAt` says where each parked child waits, in words (`inside`). `step.workflow({ workflow, returns })` copies

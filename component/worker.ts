@@ -1,6 +1,6 @@
 import { v } from "convex/values"
 import { Option } from "effect"
-import { skippedOtherValidator, stepMeasurementsValidator, taskFileValidator, taskNoteValidator } from "../src/graph"
+import { outsideFailureValidator, skippedOtherValidator, stepMeasurementsValidator, taskFileValidator, taskNoteValidator } from "../src/graph"
 import { internal } from "./_generated/api"
 import { internalMutation, mutation, query } from "./_generated/server"
 import * as Engine from "./engine"
@@ -64,11 +64,15 @@ export const complete = mutation({
   },
 })
 
+/** Reports a failed run; `outside` when an outside service failed it, so it is no try (`Engine.fail`). */
 export const fail = mutation({
-  args: { run: v.id("stepRuns"), error: v.string(), measurements: v.optional(stepMeasurementsValidator) },
+  args: { run: v.id("stepRuns"), error: v.string(), measurements: v.optional(stepMeasurementsValidator), outside: v.optional(outsideFailureValidator) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.fail({ run: args.run, error: args.error, measurements: Option.fromNullishOr(args.measurements) }))
+    await runEngine(
+      ctx,
+      Engine.fail({ run: args.run, error: args.error, measurements: Option.fromNullishOr(args.measurements), outside: Option.fromNullishOr(args.outside) }),
+    )
     return null
   },
 })

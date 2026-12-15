@@ -8,6 +8,7 @@ import {
   stepUsedValidator,
   skippedOtherValidator,
   noteWriterValidator,
+  outsideFailureValidator,
   taskFileValidator,
   travelledValidator,
   workforceHooksValidator,
@@ -107,6 +108,8 @@ export default defineSchema({
     endedAt: v.optional(v.number()),
     endState: v.optional(v.string()),
     error: v.optional(v.string()),
+    /** Set on a failed run an outside service failed (`OutsideServiceUnavailable`): it is no try of its task. */
+    outside: v.optional(outsideFailureValidator),
     /** The graph version (`versionOf`) the run ran under. */
     version: v.string(),
     /** Which try of this task in this step the run is, counting from 1. */

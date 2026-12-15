@@ -2,7 +2,7 @@ import type { ConvexHttpClient } from "convex/browser"
 import { type FunctionReference, getFunctionName } from "convex/server"
 import { Context, Data, Effect, Option, Schema } from "effect"
 import type { FoundTask, TasksAt } from "../src/definition/tasks"
-import type { StepMeasurements, TaskFile } from "../src/graph"
+import type { OutsideFailure, StepMeasurements, TaskFile } from "../src/graph"
 
 export class PlatformCallFailed extends Data.TaggedError("PlatformCallFailed")<{ readonly call: string; readonly cause: unknown }> {
   override get message() {
@@ -69,6 +69,14 @@ export interface CompleteInput {
   readonly others?: ReadonlyArray<ReportedOtherWrite>
 }
 
+export interface FailInput {
+  readonly workflow: string
+  readonly run: string
+  readonly error: string
+  readonly measurements: StepMeasurements
+  readonly outside?: OutsideFailure
+}
+
 const WorkflowBudgets = Schema.Array(
   Schema.Struct({ workflow: Schema.String, budgets: Schema.NullOr(Schema.Struct({ agents: Schema.Number, cpu: Schema.Number })) }),
 )
@@ -88,7 +96,8 @@ export interface IWorkflowPlatformClient {
   budgets(): Effect.fn.Return<Option.Option<WorkflowBudgets>, PlatformCallFailed>
   take(input: { readonly worker: string; readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>; readonly leaseMs: number; readonly modelPriority?: true }): Effect.fn.Return<TakenStep | null, PlatformCallFailed>
   complete(input: CompleteInput): Effect.fn.Return<void, PlatformCallFailed>
-  fail(input: { readonly workflow: string; readonly run: string; readonly error: string; readonly measurements: StepMeasurements }): Effect.fn.Return<void, PlatformCallFailed>
+  /** Reports a failed run; `outside`, sent only when an outside service failed it, makes it no try. */
+  fail(input: FailInput): Effect.fn.Return<void, PlatformCallFailed>
   heartbeat(input: { readonly workflow: string; readonly run: string; readonly leaseMs: number }): Effect.fn.Return<void, PlatformCallFailed>
   /**
    * Where a thread of its own can send this client's heartbeats (`heartbeat-thread.ts`): the deployment's URL and the
@@ -211,8 +220,8 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     })
   }
 
-  *fail(input: { readonly workflow: string; readonly run: string; readonly error: string; readonly measurements: StepMeasurements }) {
-    yield* this.call("fail", input)
+  *fail(input: FailInput) {
+    yield* this.call("fail", { ...input })
   }
 
   heartbeatTarget() {

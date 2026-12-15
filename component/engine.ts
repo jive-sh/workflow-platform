@@ -17,6 +17,7 @@ import {
   lineOutOfStep,
   type LineStart,
   type NoteWriter,
+  type OutsideFailure,
   placeAtEndOf,
   problemsOf,
   stepOfPlace,
@@ -294,7 +295,15 @@ const leaveStep = function* (input: {
     })
   }
   if (Option.isSome(maybeRun)) {
-    yield* store.finishStepRun({ run: maybeRun.value._id, status: "ended", endState: Option.some(route.endState), error: Option.none(), measurements: input.measurements, note: input.note })
+    yield* store.finishStepRun({
+      run: maybeRun.value._id,
+      status: "ended",
+      endState: Option.some(route.endState),
+      error: Option.none(),
+      measurements: input.measurements,
+      note: input.note,
+      outside: Option.none(),
+    })
   }
   if (input.step.workflow !== undefined) yield* store.clearSubWorkflowTasks(input.flow._id)
   const moved = yield* store.moveFlow({ flow: input.flow._id, place: placeAtEndOf(route.line), enteredAt: store.now, travelled: route.travelled })
@@ -1157,25 +1166,58 @@ const syncListFrom = function* (
  */
 export const failureDelayMs = (failuresInARow: number): number => Math.min(60_000 * 2 ** Math.max(0, failuresInARow - 1), 30 * 60_000)
 
+/** How many of `runs`, newest first, are in a row from the newest that `counts`. Pure. */
+const inARow = <R>(runs: ReadonlyArray<R>, counts: (run: R) => boolean): number => {
+  const first = runs.findIndex((run) => !counts(run))
+  return first === -1 ? runs.length : first
+}
+
 /**
- * Records the failure and puts the task back at the front of the queue it was taken from, to be taken again: after
- * the step's `retries.delayMs`, or, with no `retries`, after `failureDelayMs`. At the step's `retries.limit` of failed
- * runs in a row it leaves through `retries.giveUp` instead.
+ * Records the failure and puts the task back at the place it held in the queue it was taken from, to be taken again:
+ * after the step's `retries.delayMs`, or, with no `retries`, after `failureDelayMs`. At the step's `retries.limit` of
+ * failed runs in a row it leaves through `retries.giveUp` instead. A run an outside service failed (`outside`) is no
+ * try: it is skipped when failed runs are counted, and its task waits until the service's `retryAt`, or, when the
+ * service named none or one already past, `failureDelayMs` of such failures in a row.
  */
-export const fail = function* (input: { readonly run: Id<"stepRuns">; readonly error: string; readonly measurements: Option.Option<StepMeasurements> }): Run<void> {
+export const fail = function* (input: {
+  readonly run: Id<"stepRuns">
+  readonly error: string
+  readonly measurements: Option.Option<StepMeasurements>
+  readonly outside: Option.Option<OutsideFailure>
+}): Run<void> {
   const store = yield* WorkflowStore
   const run = yield* runningRun(input.run)
-  yield* store.finishStepRun({ run: run._id, status: "failed", endState: Option.none(), error: Option.some(input.error), measurements: input.measurements, note: Option.none() })
+  yield* store.finishStepRun({
+    run: run._id,
+    status: "failed",
+    endState: Option.none(),
+    error: Option.some(input.error),
+    measurements: input.measurements,
+    note: Option.none(),
+    outside: input.outside,
+  })
   const workflow = yield* workflowNamed(run.workflow)
   const step = yield* stepNamed({ workflow, step: run.step })
   const retries = step.retries
-  // The failed runs in a row of this flow in this step, this one included.
-  const runs = (yield* store.stepRunsOfTask(run.task)).filter((candidate) => candidate.flow === run.flow && candidate.step === run.step)
-  const inARow = [...runs].sort((a, b) => b.startedAt - a.startedAt || b._creationTime - a._creationTime).findIndex((candidate) => candidate.status !== "failed")
+  // This flow's runs in this step, newest first, this one included.
+  const runs = (yield* store.stepRunsOfTask(run.task))
+    .filter((candidate) => candidate.flow === run.flow && candidate.step === run.step)
+    .sort((a, b) => b.startedAt - a.startedAt || b._creationTime - a._creationTime)
+  const backAtItsPlace = (notBefore: number) =>
+    store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt, notBefore })
+  if (Option.isSome(input.outside)) {
+    const retryAt = input.outside.value.retryAt
+    const outsideFailures = inARow(runs, (candidate) => candidate.status === "failed" && candidate.outside !== undefined)
+    yield* backAtItsPlace(retryAt !== undefined && retryAt > store.now ? retryAt : store.now + failureDelayMs(outsideFailures))
+    return yield* advance(run.workflow)
+  }
   const flow = yield* flowWithId(run.flow)
-  const failures = inARow === -1 ? runs.length + (flow.priorFailures ?? 0) : inARow
+  // An imported flow's failures before its import count only while every run since has failed too.
+  const ownRuns = runs.filter((candidate) => candidate.outside === undefined)
+  const ownFailures = inARow(ownRuns, (candidate) => candidate.status === "failed")
+  const failures = ownFailures === ownRuns.length ? ownFailures + (flow.priorFailures ?? 0) : ownFailures
   if (retries === undefined) {
-    yield* store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt, notBefore: store.now + failureDelayMs(failures) })
+    yield* backAtItsPlace(store.now + failureDelayMs(failures))
     return yield* advance(run.workflow)
   }
   if (failures >= retries.limit) {
@@ -1183,7 +1225,7 @@ export const fail = function* (input: { readonly run: Id<"stepRuns">; readonly e
     yield* leaveStep({ workflow, flow, step, endState: retries.giveUp, measurements: Option.none(), note: Option.none() })
     return yield* advance(run.workflow)
   }
-  yield* store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt, notBefore: store.now + retries.delayMs })
+  yield* backAtItsPlace(store.now + retries.delayMs)
   yield* advance(run.workflow)
 }
 
@@ -1202,7 +1244,7 @@ export const expireLease = function* (input: { readonly run: Id<"stepRuns"> }): 
   const maybeExpiry = yield* store.leaseExpiryOf(run._id)
   if (Option.isNone(maybeExpiry)) return
   if (maybeExpiry.value > store.now) return yield* store.scheduleLeaseCheck({ run: run._id, at: maybeExpiry.value })
-  yield* fail({ run: run._id, error: `lease expired: worker ${run.worker ?? "unknown"} stopped reporting`, measurements: Option.none() })
+  yield* fail({ run: run._id, error: `lease expired: worker ${run.worker ?? "unknown"} stopped reporting`, measurements: Option.none(), outside: Option.none() })
 }
 
 /** Retires a workflow: it and everything in it are deleted. */

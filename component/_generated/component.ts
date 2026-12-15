@@ -519,6 +519,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               peakMemoryMb: number;
             };
           };
+          outside?: { reason: string; retryAt?: number; service: string };
           run: string;
         },
         null,

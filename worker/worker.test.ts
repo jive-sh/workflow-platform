@@ -5,7 +5,8 @@ import { FileStore, FileStoreError } from "../src/definition/file-store"
 import { Resources } from "../src/definition/resources"
 import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
-import { noSpend, problemsOf, type StepMeasurements, type TaskFile } from "../src/graph"
+import { OutsideServiceUnavailable } from "../src/definition/outside-service"
+import { noSpend, type OutsideFailure, problemsOf, type StepMeasurements, type TaskFile } from "../src/graph"
 import { type IResourceCalls, type IWorkflowPlatformClient, PlatformCallFailed, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { admittedSteps, workOnce } from "./worker"
 
@@ -37,6 +38,8 @@ const timedOut = (call: string) => new PlatformCallFailed({ call, cause: "Functi
 class FakePlatform implements IWorkflowPlatformClient {
   readonly calls: Array<string> = []
   readonly failures: Array<string> = []
+  /** The outside failure each reported failure carried, or undefined for one it didn't. */
+  readonly outsides: Array<OutsideFailure | undefined> = []
   readonly takes: Array<ReadonlyArray<{ readonly workflow: string; readonly step: string }>> = []
   /** How many heartbeats time out first, as a loaded backend's did (2026-11-29). */
   heartbeatsFailing = 0
@@ -58,9 +61,10 @@ class FakePlatform implements IWorkflowPlatformClient {
     this.calls.push("complete")
     if (!this.answers.complete) return yield* Effect.fail(timedOut("complete"))
   }
-  *fail(input: { readonly error: string; readonly measurements: StepMeasurements }) {
+  *fail(input: { readonly error: string; readonly measurements: StepMeasurements; readonly outside?: OutsideFailure }) {
     this.calls.push("fail")
     this.failures.push(input.error)
+    this.outsides.push(input.outside)
     if (!this.answers.fail) return yield* Effect.fail(timedOut("fail"))
   }
   *heartbeat() {
@@ -104,6 +108,53 @@ describe("a worker reporting to a platform that times out", () => {
     const result = await workWith(platform)
     expect(result).toEqual({ _tag: "Ran", taken, outcome: "unreported" })
     expect(platform.calls.filter((call) => call === "fail")).toHaveLength(5)
+  })
+})
+
+describe("a step an outside service failed", () => {
+  /** `counted` with a step whose run fails with `error`. */
+  const failingWith = (error: unknown) => ({
+    ...counted,
+    runnableSteps: { count: { kind: "code" as const, endStates: ["done"], access: { services: [] }, run: function* () { return yield* Effect.fail(error) } } },
+  })
+  /** What the worker reported for a run of the step failing with `error`. */
+  const reportedFor = async (error: unknown) => {
+    const platform = new FakePlatform({ complete: true, fail: true })
+    const result = await Effect.runPromise(
+      pipe(
+        Effect.gen(() => workOnce({ worker: "w", workflows: [failingWith(error)], leaseMs: 60_000 })),
+        Effect.provideService(WorkflowPlatformClient, platform),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+      ),
+    )
+    return { result, calls: platform.calls, outsides: platform.outsides }
+  }
+
+  test.each([
+    {
+      name: "with the time the service stated",
+      error: new OutsideServiceUnavailable({ service: "claude", reason: "You've hit your weekly limit", retryAt: Option.some(1_796_000_000_000) }),
+      outside: { service: "claude", reason: "You've hit your weekly limit", retryAt: 1_796_000_000_000 },
+    },
+    {
+      name: "with no time stated",
+      error: new OutsideServiceUnavailable({ service: "jev", reason: "429 Too Many Requests", retryAt: Option.none() }),
+      outside: { service: "jev", reason: "429 Too Many Requests" },
+    },
+    {
+      name: "made from another copy of the class, as a step importing the package's bundle makes it",
+      error: { _tag: "OutsideServiceUnavailable", service: "jev", reason: "overloaded", retryAt: Option.none() },
+      outside: { service: "jev", reason: "overloaded" },
+    },
+  ])("is reported as an outside failure $name", async ({ error, outside }) => {
+    const reported = await reportedFor(error)
+    expect(reported.result).toEqual({ _tag: "Ran", taken, outcome: "failed" })
+    expect(reported.calls).toEqual(["fail"])
+    expect(reported.outsides).toEqual([outside])
+  })
+
+  test("any other failure is reported without one", async () => {
+    expect((await reportedFor(new AgentRunFailed({ cause: "the draft did not parse" }))).outsides).toEqual([undefined])
   })
 })
 

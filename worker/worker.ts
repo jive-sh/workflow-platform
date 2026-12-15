@@ -6,7 +6,7 @@ import { Resources } from "../src/definition/resources"
 import { Tasks } from "../src/definition/tasks"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { WorkflowComments } from "../src/definition/workflow-comments"
-import { budgetOfStepKind, generativeResourceNames, nothingUsed, noSpend, type StepMeasurements, type TaskFile } from "../src/graph"
+import { budgetOfStepKind, generativeResourceNames, nothingUsed, noSpend, type OutsideFailure, type StepMeasurements, type TaskFile } from "../src/graph"
 import { type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { type RunHeartbeats, startThreadedHeartbeats } from "./heartbeats"
 import { StepMeter } from "./step-meter"
@@ -153,6 +153,7 @@ const runOnce = function* <Services>(input: {
       taken,
       error: `worker ${options.worker} has no code for step ${taken.step} of ${taken.workflow}`,
       measurements: { spend: noSpend, used: nothingUsed, files: [], transcripts: [] },
+      outside: Option.none(),
     })
     return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
   }
@@ -178,6 +179,7 @@ const runOnce = function* <Services>(input: {
         taken,
         error: "the organization and worker do not agree on a bound inference resource for this step",
         measurements: { spend: noSpend, used: nothingUsed, files: [], transcripts: [] },
+        outside: Option.none(),
       })
       return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
     }
@@ -266,7 +268,7 @@ const runOnce = function* <Services>(input: {
   )
   if (Exit.isFailure(exit)) {
     const measurements = yield* meter.measurements({ files: [], reported: {}, fingerprint: Option.none() })
-    const reported = yield* reportFailure({ taken, error: Cause.pretty(exit.cause), measurements })
+    const reported = yield* reportFailure({ taken, error: Cause.pretty(exit.cause), measurements, outside: outsideFailureOf(exit.cause) })
     return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
   }
   const completed = yield* reportedWithRetries(() =>
@@ -288,6 +290,7 @@ const runOnce = function* <Services>(input: {
     taken,
     error: `its end state ${exit.value.endState} could not be reported: ${completed.failure.message}`,
     measurements: exit.value.measurements,
+    outside: Option.none(),
   })
   return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
 }
@@ -304,16 +307,49 @@ const reportedWithRetries = <A>(report: () => Effect.fn.Return<A, PlatformCallFa
   )
 
 /**
- * Reports a failed run. When even that cannot reach Convex, the run is left to its lease, which fails it once this
- * worker stops heartbeating, and the worker carries on with other tasks. Says whether the report got through.
+ * `OutsideServiceUnavailable` matched by its tag and fields: a step imports the class from the package's bundle, and
+ * this worker from its source, so the two are different classes and `instanceof` would miss it.
+ */
+const OutsideServiceFailure = Schema.Struct({
+  _tag: Schema.Literal("OutsideServiceUnavailable"),
+  service: Schema.String,
+  reason: Schema.String,
+  retryAt: Schema.Option(Schema.Finite),
+})
+
+/** What the step's run failed with, when it failed with `OutsideServiceUnavailable`, as `fail` takes it. Pure. */
+const outsideFailureOf = (cause: Cause.Cause<unknown>): Option.Option<OutsideFailure> =>
+  pipe(
+    Cause.findErrorOption(cause),
+    Option.flatMap((error) => Schema.decodeUnknownOption(OutsideServiceFailure)(error)),
+    Option.map((failure) => ({
+      service: failure.service,
+      reason: failure.reason,
+      ...(Option.isSome(failure.retryAt) ? { retryAt: failure.retryAt.value } : {}),
+    })),
+  )
+
+/**
+ * Reports a failed run, with `outside` when an outside service failed it, so it is no try. When even that cannot reach
+ * Convex, the run is left to its lease, which fails it once this worker stops heartbeating, and the worker carries on
+ * with other tasks. Says whether the report got through.
  */
 const reportFailure = function* (input: {
   readonly taken: TakenStep
   readonly error: string
   readonly measurements: StepMeasurements
+  readonly outside: Option.Option<OutsideFailure>
 }): Effect.fn.Return<boolean, never, WorkflowPlatformClient> {
   const client = yield* WorkflowPlatformClient
-  const failed = yield* reportedWithRetries(() => client.fail({ workflow: input.taken.workflow, run: input.taken.run, error: input.error, measurements: input.measurements }))
+  const failed = yield* reportedWithRetries(() =>
+    client.fail({
+      workflow: input.taken.workflow,
+      run: input.taken.run,
+      error: input.error,
+      measurements: input.measurements,
+      ...(Option.isSome(input.outside) ? { outside: input.outside.value } : {}),
+    }),
+  )
   if (Result.isSuccess(failed)) return true
   yield* Effect.logWarning(`run ${input.taken.run} of ${input.taken.workflow} step ${input.taken.step} could not be reported, so it is left to its lease: ${failed.failure.message}`)
   return false
