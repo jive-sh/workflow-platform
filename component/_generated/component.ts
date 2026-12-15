@@ -309,6 +309,29 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         Name
       >;
+      ids: FunctionReference<
+        "query",
+        "internal",
+        {
+          paginationOpts: {
+            cursor: string | null;
+            endCursor?: string | null;
+            id?: number;
+            maximumBytesRead?: number;
+            maximumRowsRead?: number;
+            numItems: number;
+          };
+          workflow: string;
+        },
+        {
+          continueCursor: string;
+          isDone: boolean;
+          page: Array<string>;
+          pageStatus?: "SplitRecommended" | "SplitRequired" | null;
+          splitCursor?: string | null;
+        },
+        Name
+      >;
       importTask: FunctionReference<
         "mutation",
         "internal",
@@ -349,6 +372,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         { workflow: string },
         { generation: number; id: string; version: string; workflow: string },
+        Name
+      >;
+      moveTo: FunctionReference<
+        "mutation",
+        "internal",
+        { step: string; task: string; workflow: string },
+        null | { status: "active"; step: string },
         Name
       >;
       moveToFront: FunctionReference<

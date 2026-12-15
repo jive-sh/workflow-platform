@@ -270,8 +270,28 @@ export const entryStepOfEvent = (graph: WorkflowGraph, event: string): GraphStep
   return to !== undefined && "step" in to ? graph.steps.find((step) => step.id === to.step) : undefined
 }
 
+/** A manual move to a step with several inputs travels none of its declared lines. The prefix is outside lineIdOf's namespace. */
+export const manualEntryQueue = (step: string) => {
+  const line = `manual>step.${step}`
+  return { step, line, place: `line:${line}` }
+}
+
+/** A step keeps reading its manual queue even if a later registration leaves it with only one declared input. */
+export const inputQueuesOf = (graph: WorkflowGraph) => [
+  ...graph.lines.flatMap((line) => "step" in line.to ? [{ step: line.to.step, line: line.id, place: placeAtStartOf(line) }] : []),
+  ...graph.steps.map((step) => manualEntryQueue(step.id)),
+]
+
 export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray<string> =>
-  graph.lines.filter((line) => "step" in line.to && line.to.step === step).map(placeAtStartOf)
+  inputQueuesOf(graph).filter((queue) => queue.step === step).map((queue) => queue.place)
+
+/** A line returned by task lookup or counts can be used directly to read that queue. */
+export const placeOfLine = (input: { readonly graph: WorkflowGraph; readonly line: string }): Option.Option<string> => {
+  const declared = input.graph.lines.find((line) => line.id === input.line)
+  if (declared !== undefined) return Option.some(placeAtStartOf(declared))
+  const manual = input.graph.steps.map((step) => manualEntryQueue(step.id)).find((queue) => queue.line === input.line)
+  return Option.fromNullishOr(manual?.place)
+}
 
 /** The generative resources a step may use, in the order its author listed them in access.resources. */
 export const generativeResourceNames = (graph: WorkflowGraph, step: GraphStep): ReadonlyArray<string> => {
@@ -370,7 +390,7 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
     for (const endState of step.endStates) {
       if (Option.isNone(lineFrom(graph, { step: step.id, endState }))) problems.push(`end state ${endState} of step ${step.id} has nowhere to go`)
     }
-    if (inputPlacesOf(graph, step.id).length === 0) problems.push(`step ${step.id} has no line into it`)
+    if (!graph.lines.some((line) => "step" in line.to && line.to.step === step.id)) problems.push(`step ${step.id} has no line into it`)
   }
   // A worker started for one compute resource takes only its steps, so a step can't run on two kinds of machine.
   const workers = computeResourcesOf(graph)

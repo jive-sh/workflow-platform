@@ -109,12 +109,15 @@ export interface IWorkflowStore {
    */
   moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number; readonly travelled?: Travelled }): Effect.fn.Return<FlowRow>
   releaseDueRetries(input: { readonly workflow: string; readonly upTo: number }): Effect.fn.Return<boolean>
-  interruptedAt(input: { readonly workflow: string; readonly step: string }): Effect.fn.Return<Option.Option<FlowRow>>
-  headOf(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
+  interruptedAt(input: { readonly workflow: string; readonly step: string; readonly upTo: number; readonly startedBy: ReadonlySet<string> }): Effect.fn.Return<ReadonlyArray<FlowRow>>
+  /** If restricted to current arrivals, skip retained flows whose start event no longer brings in tasks. */
+  headOf(input: { readonly workflow: string; readonly place: string; readonly startedBy?: ReadonlySet<string> }): Effect.fn.Return<Option.Option<FlowRow>>
   /** The first `upTo` flows waiting at a place that a worker may take now, oldest first. */
-  headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number; readonly retriesReleased?: boolean }): Effect.fn.Return<ReadonlyArray<FlowRow>>
+  headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number; readonly retriesReleased?: boolean; readonly startedBy?: ReadonlySet<string> }): Effect.fn.Return<ReadonlyArray<FlowRow>>
   /** The flow that has waited longest at a place, whatever its retry delay. */
   firstAt(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
+  /** A redirected flow keeps its creation time, which would put an older task ahead of peers on a clock tie. */
+  queueTailTime(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<number>
   /** Whether a flow one event started waits at a place, whatever its retry delay. */
   isWaitingStartedBy(input: { readonly workflow: string; readonly place: string; readonly startedBy: string }): Effect.fn.Return<boolean>
   /** Every flow at a place. */
@@ -416,35 +419,47 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     })
   }
 
-  *interruptedAt(input: { readonly workflow: string; readonly step: string }) {
-    const flow = yield* Effect.promise(async () => {
+  *interruptedAt(input: { readonly workflow: string; readonly step: string; readonly upTo: number; readonly startedBy: ReadonlySet<string> }) {
+    return yield* Effect.promise(async () => {
+      // Taking a checkpoint clears resumeFrom in the same transaction that creates the run.
       const queue = this.ctx.db.query("flows").withIndex("by_resume", (q) => q.eq("workflow", input.workflow).eq("resumeFrom.step", input.step))
-      for await (const candidate of queue) if (candidate.notBefore === undefined || candidate.notBefore <= this.now) return candidate
-      return null
+      const ready: FlowRow[] = []
+      for await (const candidate of queue) {
+        if (!input.startedBy.has(candidate.startedBy)) continue
+        if (candidate.notBefore !== undefined && candidate.notBefore > this.now) continue
+        ready.push(candidate)
+        if (ready.length >= input.upTo) break
+      }
+      return ready
     })
-    return Option.fromNullishOr(flow)
   }
 
-  *headOf(input: { readonly workflow: string; readonly place: string }) {
+  *headOf(input: { readonly workflow: string; readonly place: string; readonly startedBy?: ReadonlySet<string> }) {
     const heads = yield* this.headsOf({ ...input, upTo: 1 })
     return Option.fromNullishOr(heads[0])
   }
 
-  *headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number; readonly retriesReleased?: boolean }) {
+  *headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number; readonly retriesReleased?: boolean; readonly startedBy?: ReadonlySet<string> }) {
     return yield* Effect.promise(async () => {
-      const ready = await this.ctx.db.query("flows").withIndex("by_workflow_place_retry", (q) => q.eq("workflow", input.workflow)
-        .eq("place", input.place).eq("notBefore", undefined)).take(input.upTo)
+      const startedBy = input.startedBy
+      if (startedBy?.size === 0) return []
+      const readyQueue = this.ctx.db.query("flows").withIndex("by_workflow_place_retry", (q) => q.eq("workflow", input.workflow)
+        .eq("place", input.place).eq("notBefore", undefined))
+      // Restrict the query before taking a page so retired arrivals cannot hide current ones.
+      const current = (queue: typeof readyQueue) => startedBy === undefined ? queue
+        : queue.filter((q) => q.or(...Array.from(startedBy, (event) => q.eq(q.field("startedBy"), event))))
+      const ready = await current(readyQueue).take(input.upTo)
       if (input.retriesReleased) return ready
       // Retry time and queue order are independent. Merge a small backlog directly.
-      const due = await this.ctx.db.query("flows").withIndex("by_workflow_place_retry", (q) => q.eq("workflow", input.workflow)
-        .eq("place", input.place).gt("notBefore", undefined).lte("notBefore", this.now)).take(MACHINE_BATCH + 1)
+      const due = await current(this.ctx.db.query("flows").withIndex("by_workflow_place_retry", (q) => q.eq("workflow", input.workflow)
+        .eq("place", input.place).gt("notBefore", undefined).lte("notBefore", this.now))).take(MACHINE_BATCH + 1)
       if (!due.length) return ready
       if (due.length <= MACHINE_BATCH) {
         return ready.concat(due).sort((a, b) => a.enteredAt - b.enteredAt || a._creationTime - b._creationTime).slice(0, input.upTo)
       }
       // A large due queue normally has a complete, immediately usable prefix.
-      const prefix = await this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) =>
-        q.eq("workflow", input.workflow).eq("place", input.place)).take(input.upTo + MACHINE_BATCH)
+      const prefix = await current(this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) =>
+        q.eq("workflow", input.workflow).eq("place", input.place))).take(input.upTo + MACHINE_BATCH)
       const eligible = prefix.filter((flow) => flow.notBefore === undefined || flow.notBefore <= this.now)
       if (eligible.length >= input.upTo || prefix.length < input.upTo + MACHINE_BATCH) return eligible.slice(0, input.upTo)
       // A long mix of future and due rows can hide the true oldest task. Reindex
@@ -461,6 +476,13 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place)).first(),
       ),
     )
+  }
+
+  *queueTailTime(input: { readonly workflow: string; readonly place: string }) {
+    const last = yield* Effect.promise(() =>
+      this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place)).order("desc").first(),
+    )
+    return last === null ? this.now : Math.max(this.now, last.enteredAt + 1)
   }
 
   *isWaitingStartedBy(input: { readonly workflow: string; readonly place: string; readonly startedBy: string }) {

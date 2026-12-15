@@ -54,6 +54,12 @@ export class TaskInProgress extends Data.TaggedError("TaskInProgress")<{ readonl
   }
 }
 
+export class TaskMoveRefused extends Data.TaggedError("TaskMoveRefused")<{ readonly reason: string }> {
+  override get message() {
+    return this.reason
+  }
+}
+
 export type EngineError =
   | WorkflowNotRegistered
   | InvalidGraph
@@ -64,3 +70,4 @@ export type EngineError =
   | InvalidTaskFields
   | StepRunNotRunning
   | TaskInProgress
+  | TaskMoveRefused

@@ -1,6 +1,6 @@
 import { ConvexError, v } from "convex/values"
 import { Option } from "effect"
-import { budgetsValidator, graphValidator, workforceHooksValidator, workflowPackageValidator } from "../src/graph"
+import { budgetsValidator, graphValidator, manualEntryQueue, workforceHooksValidator, workflowPackageValidator } from "../src/graph"
 import { internal } from "./_generated/api"
 import { internalMutation, mutation, query } from "./_generated/server"
 import * as Engine from "./engine"
@@ -109,10 +109,17 @@ export const counts = query({
         .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", args.workflow).eq("budget", budget).eq("status", "running"))
         .collect()
     return {
-      lines: workflow.graph.lines.map((line) => ({
-        line: line.id,
-        tasks: "end" in line.from ? tasksAt(`end:${line.from.end}`) : "end" in line.to ? 0 : tasksAt(`line:${line.id}`),
-      })),
+      lines: [
+        ...workflow.graph.lines.map((line) => ({
+          line: line.id,
+          tasks: "end" in line.from ? tasksAt(`end:${line.from.end}`) : "end" in line.to ? 0 : tasksAt(`line:${line.id}`),
+        })),
+        ...workflow.graph.steps.flatMap((step) => {
+          const { line, place } = manualEntryQueue(step.id)
+          const tasks = tasksAt(place)
+          return tasks === 0 ? [] : [{ line, tasks }]
+        }),
+      ],
       steps: workflow.graph.steps.map((step) => ({ step: step.id, tasks: tasksAt(`step:${step.id}`) })),
       ends: workflow.graph.endStates.map((end) => ({ end, tasks: tasksAt(`end:${end}`) })),
       runLimit: { ...runLimitsOf(workflow), inProgress: inProgressTasks(admissionPlaces(workflow.graph), flows).size },
