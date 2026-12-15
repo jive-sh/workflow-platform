@@ -3,6 +3,7 @@ import {
   budgetOfStepKind,
   type Budgets,
   createsTasks,
+  computeResourcesOf,
   everySubWorkflowTaskEnded,
   endStateOfPlace,
   entryStepOfEvent,
@@ -91,6 +92,7 @@ const ADMISSION_DEPTH = 50
 interface Admission {
   readonly places: ReturnType<typeof admissionPlaces>
   hasRoomFor(task: Id<"tasks">): Run<boolean>
+  reserve(task: Id<"tasks">): Run<void>
 }
 
 /**
@@ -117,6 +119,13 @@ const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<Admissi
   }
   return Option.some({
     places,
+    *reserve(task: Id<"tasks">): Run<void> {
+      active.add(task)
+      if (per !== null) {
+        const key = yield* keyOf(task, per.field)
+        counts.set(key, (counts.get(key) ?? 0) + 1)
+      }
+    },
     *hasRoomFor(task: Id<"tasks">): Run<boolean> {
       if (limit !== null && active.size >= limit) return false
       return per === null || (counts.get(yield* keyOf(task, per.field)) ?? 0) < per.limit
@@ -888,6 +897,90 @@ const nextTakeable = function* (
     }
   }
   return maybeChoice
+}
+
+/**
+ * Reserve capacity for machines in queue order without taking a lease before the worker boots.
+ * The caller writes the corresponding launch rows in this same transaction. A later take still
+ * has to pass the ordinary admission checks, including any budget change since launch.
+ */
+export const machineDemand = function* (input: {
+  workflow: string
+  live: Array<{ worker: string; resource: string; step?: string; draining?: boolean }>
+  available: Array<{ resource: string; most?: number; steps: string[] }>
+}): Run<{ start: string[]; drain: string[] }> {
+  const store = yield* WorkflowStore
+  const workflow = yield* workflowNamed(input.workflow)
+  const resources = computeResourcesOf(workflow.graph)
+  const room = { ...workflow.budgets }
+  const busy = new Set<string>()
+  const occupied = new Set<string>()
+  for (const budget of ["cpu", "agents"] as const) {
+    const runs = yield* store.runningInBudget({ workflow: workflow.name, budget })
+    room[budget] -= runs.length
+    for (const run of runs) {
+      occupied.add(run.step)
+      if (run.worker !== undefined) busy.add(run.worker)
+    }
+  }
+  const admission = yield* admissionOf(workflow)
+  const candidates: Array<{ step: string; resource: string; flow: FlowRow; budget: keyof Budgets }> = []
+  const slots = new Map(input.available.map(({ resource, most }) => [resource, most ?? Infinity]))
+  for (const { resource, steps } of resources) {
+    const available = input.available.find((one) => one.resource === resource)
+    for (const step of steps) {
+      const budget = budgetOfStepKind((yield* stepNamed({ workflow, step })).kind)
+      if (budget === "none") continue
+      for (const place of inputPlacesOf(workflow.graph, step)) {
+        if (Option.isNone(yield* store.firstAt({ workflow: workflow.name, place }))) continue
+        occupied.add(step)
+        if (workflow.paused || !available?.steps.includes(step) || room[budget] <= 0) continue
+        const upTo = Option.isSome(admission) ? ADMISSION_DEPTH : room[budget]
+        for (const flow of yield* store.headsOf({ workflow: workflow.name, place, upTo })) candidates.push({ step, resource, flow, budget })
+      }
+    }
+  }
+  candidates.sort((a, b) => a.flow.enteredAt - b.flow.enteredAt || a.flow._creationTime - b.flow._creationTime)
+  const drain: string[] = []
+  const pending = new Set(input.live)
+  for (const row of input.live) {
+    slots.set(row.resource, (slots.get(row.resource) ?? 0) - 1)
+    if (busy.has(`compute:${row.worker}`)) {
+      pending.delete(row)
+      continue
+    }
+    const steps = resources.find((one) => one.resource === row.resource)?.steps ?? []
+    const serves = row.step === undefined ? steps : [row.step]
+    if (row.step === undefined || row.draining || !serves.some((step) => occupied.has(step))) drain.push(row.worker)
+    // Pre-cutover rows serve a whole resource. Until the next take identifies the
+    // budget, allow for that machine in each kind of step it can take.
+    const kinds = new Set(workflow.graph.steps.filter((step) => serves.includes(step.id)).map((step) => budgetOfStepKind(step.kind)))
+    for (const kind of kinds) if (kind !== "none") room[kind]--
+  }
+  const start: string[] = []
+  // Pending machines already occupy budget slots. Assign their queue positions first,
+  // so a second cron turn cannot start another machine for the same waiting task.
+  const covered = new Set<FlowRow>()
+  for (const existing of [true, false]) {
+    for (const { step, resource, flow, budget } of candidates) {
+      if (covered.has(flow)) continue
+      const slot = slots.get(resource) ?? 0
+      const match = existing ? [...pending].find((row) => !row.draining && row.resource === resource && row.step === step) : undefined
+      if (existing ? match === undefined : room[budget] <= 0 || slot <= 0) continue
+      if (Option.isSome(admission) && admission.value.places.arrivalPlaces.has(flow.place)) {
+        if (!(yield* admission.value.hasRoomFor(flow.task))) continue
+        yield* admission.value.reserve(flow.task)
+      }
+      covered.add(flow)
+      if (match !== undefined) pending.delete(match)
+      else {
+        start.push(step)
+        room[budget]--
+        slots.set(resource, slot - 1)
+      }
+    }
+  }
+  return { start, drain }
 }
 
 const runningRun = function* (run: Id<"stepRuns">) {

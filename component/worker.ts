@@ -107,3 +107,14 @@ export const runOf = query({
     return run === null ? null : { workflow: run.workflow, step: run.step, task: run.task, status: run.status }
   },
 })
+
+/** Only the host launcher supplies live reservations, as part of its claim mutation. */
+export const machineDemand = mutation({
+  args: {
+    workflow: v.string(),
+    live: v.array(v.object({ worker: v.string(), resource: v.string(), step: v.optional(v.string()), draining: v.optional(v.boolean()) })),
+    available: v.array(v.object({ resource: v.string(), most: v.optional(v.number()), steps: v.array(v.string()) })),
+  },
+  returns: v.object({ start: v.array(v.string()), drain: v.array(v.string()) }),
+  handler: (ctx, args) => runEngine(ctx, Engine.machineDemand(args)),
+})

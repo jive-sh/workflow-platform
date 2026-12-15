@@ -1,6 +1,6 @@
 /**
  * A COMPUTE WORKER: the process a compute connector's machine runs for one workflow of an organization. The organization's
- * server starts the machine (`jive-abstract-organization`'s compute launcher) with everything this needs in its
+ * server runs the platform launcher with everything this needs in its
  * environment, and this takes that workflow's tasks for the steps on the machine's compute resource until none is left,
  * then exits, so the machine is removed. It calls the organization's worker functions with the worker's own token, which
  * names only this worker and this workflow, keeps each run's files through the organization's worker file routes, and
@@ -34,6 +34,7 @@ export const ComputeWorkerEnvironment = Schema.Struct({
   JIVE_WORKFLOW_MODULE: Schema.String,
   /** The compute resource of the workflow whose steps this machine runs. */
   JIVE_COMPUTE_RESOURCE: Schema.String,
+  JIVE_COMPUTE_STEP: Schema.optionalKey(Schema.String),
 })
 export type ComputeWorkerEnvironment = typeof ComputeWorkerEnvironment.Type
 
@@ -54,8 +55,10 @@ export const workflowOf = (input: { readonly exports: Readonly<Record<string, un
   Object.values(input.exports).find((value): value is WorkflowDefinition<any, any, never> => isWorkflowDefinition(value) && value.name === input.workflow) ?? null
 
 /** The steps of `workflow` on its compute resource `resource`, as `workUntilIdle` takes them. */
-export const computeStepsOf = (input: { readonly workflow: WorkflowDefinition<any, any, any>; readonly resource: string }) =>
-  (computeResourcesOf(input.workflow.graph).find((one) => one.resource === input.resource)?.steps ?? []).map((step) => ({ workflow: input.workflow.name, step }))
+export const computeStepsOf = (input: { readonly workflow: WorkflowDefinition<any, any, any>; readonly resource: string; readonly step?: string }) =>
+  (computeResourcesOf(input.workflow.graph).find((one) => one.resource === input.resource)?.steps ?? [])
+    .filter((step) => input.step === undefined ? input.workflow.runnableSteps[step]?.machine === undefined : step === input.step)
+    .map((step) => ({ workflow: input.workflow.name, step }))
 
 const Receipt = Schema.Struct({ name: Schema.String, ref: Schema.String })
 
@@ -147,7 +150,7 @@ export const runComputeWorker = function* (input: {
   })
   const workflow = workflowOf({ exports, workflow: env.JIVE_WORKFLOW })
   if (workflow === null) return yield* Effect.fail(new ComputeWorkerMisconfigured({ reason: `${env.JIVE_WORKFLOW_MODULE} exports no workflow named ${env.JIVE_WORKFLOW}` }))
-  const steps = computeStepsOf({ workflow, resource: env.JIVE_COMPUTE_RESOURCE })
+  const steps = computeStepsOf({ workflow, resource: env.JIVE_COMPUTE_RESOURCE, ...(env.JIVE_COMPUTE_STEP === undefined ? {} : { step: env.JIVE_COMPUTE_STEP }) })
   if (steps.length === 0) return yield* Effect.fail(new ComputeWorkerMisconfigured({ reason: `no step of ${env.JIVE_WORKFLOW} uses the compute resource ${env.JIVE_COMPUTE_RESOURCE}` }))
 
   const http = yield* HttpClient.HttpClient

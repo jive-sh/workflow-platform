@@ -518,6 +518,17 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      machineDemand: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          available: Array<{ most?: number; resource: string; steps: Array<string> }>;
+          live: Array<{ draining?: boolean; resource: string; step?: string; worker: string }>;
+          workflow: string;
+        },
+        { drain: Array<string>; start: Array<string> },
+        Name
+      >;
       oldestTakeable: FunctionReference<
         "mutation",
         "internal",
@@ -632,6 +643,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               id: string;
               inputsSettledBy?: Array<string>;
               kind: "code" | "agent" | "workflow";
+              machine?: {
+                command: Array<string>;
+                cpus: number;
+                filesystems: Array<{ filesystem: string; path: string; readOnly?: boolean }>;
+                image: string;
+                memoryGib: number;
+                module?: string;
+                most?: number;
+                network:
+                  | { kind: "none" }
+                  | { kind: "internet" }
+                  | { addresses: Array<string>; kind: "addresses"; ports?: Array<number> };
+                timeoutSeconds: number;
+              };
               retention?: { days?: number; keepAtLeastRuns?: number };
               retries?: { delayMs: number; giveUp: string; limit: number };
               syncs?: string;
@@ -695,6 +720,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               id: string;
               inputsSettledBy?: Array<string>;
               kind: "code" | "agent" | "workflow";
+              machine?: {
+                command: Array<string>;
+                cpus: number;
+                filesystems: Array<{ filesystem: string; path: string; readOnly?: boolean }>;
+                image: string;
+                memoryGib: number;
+                module?: string;
+                most?: number;
+                network:
+                  | { kind: "none" }
+                  | { kind: "internet" }
+                  | { addresses: Array<string>; kind: "addresses"; ports?: Array<number> };
+                timeoutSeconds: number;
+              };
               retention?: { days?: number; keepAtLeastRuns?: number };
               retries?: { delayMs: number; giveUp: string; limit: number };
               syncs?: string;
