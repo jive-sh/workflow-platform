@@ -2,7 +2,7 @@ name: Check CLI and migration declarations and package
 
 on:
   push:
-    branches: [check/jive-cli-v2-outside-failure-20261215]
+    branches: [check/jive-cli-v2-platform-share-20261215]
 
 permissions:
   contents: read
@@ -155,10 +155,10 @@ jobs:
         run: bun run jive:cicd:audit
 
       # Fetch the published API independently of the branch's shallow history.
-      - name: Read the workflow-platform 2.5.0 API
+      - name: Read the workflow-platform 2.5.1 API
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 9ed78282b714788996d46643586977ad3d2e300c
+          ref: d343d08d6114153cdfb0f6892e295e2f91e491f0
           persist-credentials: false
           fetch-depth: 1
           path: .baseline
