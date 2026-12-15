@@ -39,9 +39,16 @@ export default defineSchema({
     package: v.optional(workflowPackageValidator),
   }).index("by_name", ["name"]),
 
+  /** Immutable input and one binding per source operation, independent of subsequent live task edits. */
+  taskImports: defineTable({
+    workflow: v.string(), key: v.string(), task: v.id("tasks"), snapshot: v.string(),
+  }).index("by_key", ["workflow", "key"]),
+  importSources: defineTable({
+    workflow: v.string(), sourceId: v.string(), task: v.id("tasks"),
+  }).index("by_source", ["workflow", "sourceId"]),
+
   /** A task's data: its attribute fields (encoded by the workflow's task schema) and references to its files. */
   tasks: defineTable({
-    sourceId: v.optional(v.string()),
     createdAt: v.optional(v.number()),
     workflow: v.string(),
     fields: v.any(),
@@ -56,7 +63,6 @@ export default defineSchema({
      */
     listedAs: v.optional(v.object({ event: v.string(), key: v.string(), leftWhileEnded: v.optional(v.boolean()) })),
   })
-    .index("by_source", ["workflow", "sourceId"])
     .index("by_workflow", ["workflow"])
     .index("by_listed", ["workflow", "listedAs.event", "listedAs.key"])
     .index("by_parent_step", ["parent.workflow", "parent.step"]),
@@ -68,7 +74,7 @@ export default defineSchema({
    */
   flows: defineTable({
     /** An interrupted step has no run yet. Its first real run retries from this queue. */
-    resumeFrom: v.optional(v.string()),
+    resumeFrom: v.optional(v.object({ step: v.string(), place: v.string() })),
     workflow: v.string(),
     task: v.id("tasks"),
     startedBy: v.string(),
@@ -79,7 +85,7 @@ export default defineSchema({
     /** How often the flow has travelled each limited line (`LineLimit`) since it started or was last resumed. */
     travelled: v.optional(travelledValidator),
   })
-    .index("by_resume", ["workflow", "place", "resumeFrom", "enteredAt"])
+    .index("by_resume", ["workflow", "resumeFrom.step", "enteredAt"])
     .index("by_workflow_place_entered", ["workflow", "place", "enteredAt"])
     .index("by_task_started_by", ["task", "startedBy"]),
 

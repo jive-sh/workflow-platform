@@ -2,18 +2,20 @@ import { internalMutationGeneric, type FunctionReference } from "convex/server"
 import { ConvexError, type Infer, v } from "convex/values"
 import { noteWriterValidator, taskFileValidator } from "./graph"
 
-export const migrationOwnerValidator = v.object({ workflow: v.string(), id: v.string(), version: v.string() })
+export const migrationOwnerValidator = v.object({ workflow: v.string(), id: v.string(), version: v.string(), generation: v.number() })
 export type MigrationOwner = Infer<typeof migrationOwnerValidator>
 export const migrationArgs = {
   workflow: v.string(),
   sourceId: v.string(),
+  key: v.optional(v.string()),
+  sourceKeys: v.optional(v.array(v.string())),
   fields: v.any(),
   files: v.optional(v.array(taskFileValidator)),
   startedBy: v.string(),
   at: v.union(v.object({ end: v.string() }), v.object({ line: v.string() }), v.object({ step: v.string(), from: v.string() })),
   enteredAt: v.number(),
   createdAt: v.optional(v.number()),
-  notes: v.array(v.object({ at: v.number(), note: v.string(), step: v.optional(v.string()), by: v.optional(noteWriterValidator) })),
+  notes: v.array(v.object({ ordinal: v.optional(v.number()), at: v.number(), note: v.string(), step: v.optional(v.string()), by: v.optional(noteWriterValidator) })),
 }
 const snapshot = v.object(migrationArgs)
 export type TaskSnapshot = Infer<typeof snapshot>

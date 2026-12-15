@@ -1,5 +1,5 @@
 import { migrationArgs, migrationOwnerValidator } from "../src/migration"
-import { ConvexError, v } from "convex/values"
+import { ConvexError, convexToJson, v } from "convex/values"
 import { Option } from "effect"
 import {
   createsTasks,
@@ -350,7 +350,7 @@ export const migrationOwner = query({
   handler: async (ctx, { workflow }) => {
     const row = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", workflow)).unique()
     if (row === null) throw new ConvexError("Missing migration owner")
-    return { workflow, id: row._id, version: row.version }
+    return { workflow, id: row._id, version: row.version, generation: row.timerGeneration }
   },
 })
 
@@ -359,21 +359,51 @@ export const importTask = mutation({
   args: { ...migrationArgs, owner: migrationOwnerValidator },
   returns: v.id("tasks"),
   handler: async (ctx, args) => {
-    const { workflow, owner, sourceId, startedBy, at, enteredAt, createdAt, notes } = args
+    const { owner, ...snapshot } = args
+    const { workflow, sourceId, key = sourceId, startedBy, at, enteredAt, createdAt, notes } = snapshot
     const row = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", workflow)).unique()
-    if (row === null || !workflow.trim() || workflow !== owner.workflow || row._id !== owner.id || row.version !== owner.version) {
+    if (row === null || !workflow.trim() || workflow !== owner.workflow || row._id !== owner.id || row.version !== owner.version || row.timerGeneration !== owner.generation) {
       throw new ConvexError("Invalid or stale migration owner")
     }
-    if (!sourceId.trim()) throw new ConvexError("Missing migration source identity")
-    const existing = await ctx.db.query("tasks").withIndex("by_source", (q) => q.eq("workflow", workflow).eq("sourceId", sourceId)).unique()
-    if (existing !== null) return existing._id
+    if (row.paused !== true) throw new ConvexError("Migration requires a paused workflow")
+    for (const budget of ["agents", "cpu", "none"] as const) {
+      const running = await ctx.db.query("stepRuns").withIndex("by_workflow_budget_status", (q) =>
+        q.eq("workflow", workflow).eq("budget", budget).eq("status", "running"),
+      ).first()
+      if (running !== null) throw new ConvexError("Migration requires a quiescent workflow")
+    }
+    // Components are installed once per workflow. Even an orphan lease makes this destination unsafe.
+    if (await ctx.db.query("leases").first() !== null) throw new ConvexError("Migration requires a lease-free component")
+    const sources = [sourceId, ...(snapshot.sourceKeys ?? [])]
+    if (!key.trim() || sources.some((id) => !id.trim()) || new Set(sources).size !== sources.length) {
+      throw new ConvexError("Invalid migration source identity")
+    }
+    const canonical = JSON.stringify(convexToJson(snapshot))
+    const receipt = await ctx.db.query("taskImports").withIndex("by_key", (q) => q.eq("workflow", workflow).eq("key", key)).unique()
+    if (receipt !== null) {
+      const task = await ctx.db.get(receipt.task)
+      if (task?.workflow !== workflow || receipt.snapshot !== canonical) throw new ConvexError("Conflicting migration snapshot")
+      return task._id
+    }
+    for (const id of sources) {
+      const prior = await ctx.db.query("importSources").withIndex("by_source", (q) => q.eq("workflow", workflow).eq("sourceId", id)).first()
+      if (prior !== null) throw new ConvexError("Conflicting migration source identity")
+    }
 
     const graph = row.graph
     const event = graph.events.find((candidate) => candidate.id === startedBy)
-    if (event?.kind !== "task" && event?.kind !== "request") throw new ConvexError("Invalid migration arrival event")
+    if (event?.kind !== "task" && event?.kind !== "request" && event?.kind !== "list") throw new ConvexError("Invalid migration arrival event")
+    const listedAs = event.kind === "list" ? { event: startedBy, key } : undefined
+    if (event.kind === "list") {
+      if (args.fields?.[event.key] !== key) throw new ConvexError("Invalid migration list key")
+      const listed = await ctx.db.query("tasks").withIndex("by_listed", (q) =>
+        q.eq("workflow", workflow).eq("listedAs.event", startedBy).eq("listedAs.key", key),
+      ).first()
+      if (listed !== null) throw new ConvexError("Existing list task")
+    }
     if (![enteredAt, createdAt ?? enteredAt, ...notes.map((note) => note.at)].every(Number.isFinite)) throw new ConvexError("Invalid migration timestamp")
     let place: string
-    let resumeFrom: string | undefined
+    let resumeFrom: { step: string; place: string } | undefined
     let endedAs: string | undefined
     if ("end" in at) {
       if (!graph.endStates.includes(at.end)) throw new ConvexError("Invalid migration end place")
@@ -386,16 +416,23 @@ export const importTask = mutation({
       if ("step" in at) {
         const step = graph.steps.find((candidate) => candidate.id === at.step)
         if (line.to.step !== at.step || step === undefined || step.kind === "workflow") throw new ConvexError("Invalid migration step place")
-        resumeFrom = place
+        resumeFrom = { step: at.step, place }
         place = `step:${at.step}`
       }
     }
-    const task = await ctx.db.insert("tasks", { workflow, sourceId, fields: args.fields, files: args.files ?? [],
+    const ordered = notes.map(({ ordinal, ...note }, index) => ({ ordinal: ordinal ?? index, note }))
+    if (ordered.some(({ ordinal }) => !Number.isSafeInteger(ordinal) || ordinal < 0)) throw new ConvexError("Invalid note ordinal")
+    ordered.sort((a, b) => a.note.at - b.note.at || a.ordinal - b.ordinal)
+    const task = await ctx.db.insert("tasks", {
+      workflow, fields: args.fields, files: args.files ?? [],
+      ...(listedAs === undefined ? {} : { listedAs }),
       ...(createdAt === undefined ? {} : { createdAt }),
       ...(endedAs === undefined ? {} : { endedAs }),
     })
     await ctx.db.insert("flows", { workflow, task, startedBy, place, enteredAt, ...(resumeFrom === undefined ? {} : { resumeFrom }) })
-    for (const note of notes) await ctx.db.insert("taskNotes", { task, ...note })
+    for (const { note } of ordered) await ctx.db.insert("taskNotes", { task, ...note })
+    await ctx.db.insert("taskImports", { workflow, key, task, snapshot: canonical })
+    for (const id of sources) await ctx.db.insert("importSources", { workflow, sourceId: id, task })
     return task
   },
 })

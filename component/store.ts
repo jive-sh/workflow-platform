@@ -105,7 +105,7 @@ export interface IWorkflowStore {
    * when given, replaces its counts of limited lines travelled; otherwise they stay.
    */
   moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number; readonly travelled?: Travelled }): Effect.fn.Return<FlowRow>
-  interruptedAt(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
+  interruptedAt(input: { readonly workflow: string; readonly step: string }): Effect.fn.Return<Option.Option<FlowRow>>
   headOf(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
   /** The first `upTo` flows waiting at a place that a worker may take now, oldest first. */
   headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<FlowRow>>
@@ -397,9 +397,9 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     return yield* this.reload(input.flow, "flow")
   }
 
-  *interruptedAt(input: { readonly workflow: string; readonly place: string }) {
+  *interruptedAt(input: { readonly workflow: string; readonly step: string }) {
     const flow = yield* Effect.promise(() =>
-      this.ctx.db.query("flows").withIndex("by_resume", (q) => q.eq("workflow", input.workflow).eq("place", input.place).gt("resumeFrom", undefined)).first(),
+      this.ctx.db.query("flows").withIndex("by_resume", (q) => q.eq("workflow", input.workflow).eq("resumeFrom.step", input.step)).first(),
     )
     return Option.fromNullishOr(flow)
   }
@@ -501,7 +501,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         budget: input.budget,
         status: "running",
         startedAt: this.now,
-        takenFrom: { place: input.flow.resumeFrom ?? input.flow.place, enteredAt: input.flow.enteredAt },
+        takenFrom: { place: input.flow.resumeFrom?.place ?? input.flow.place, enteredAt: input.flow.enteredAt },
         version: input.version,
         call: earlier.filter((run) => run.step === input.step).length + 1,
         spend: noSpend,
@@ -628,8 +628,10 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         yield* Effect.promise(() => this.ctx.db.delete(note._id))
       }
     }
+    const imports = yield* Effect.promise(() => this.ctx.db.query("taskImports").withIndex("by_key", (q) => q.eq("workflow", name)).collect())
+    const sources = yield* Effect.promise(() => this.ctx.db.query("importSources").withIndex("by_source", (q) => q.eq("workflow", name)).collect())
     const skipped = yield* Effect.promise(() => this.ctx.db.query("skippedTimerTurns").withIndex("by_workflow_event", (q) => q.eq("workflow", name)).collect())
-    for (const row of [...runs, ...flows, ...tasks, ...skipped]) yield* Effect.promise(() => this.ctx.db.delete(row._id))
+    for (const row of [...runs, ...flows, ...tasks, ...skipped, ...imports, ...sources]) yield* Effect.promise(() => this.ctx.db.delete(row._id))
     yield* Effect.promise(() => this.ctx.db.delete(workflow._id))
   }
 }
