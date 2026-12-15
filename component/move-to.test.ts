@@ -41,6 +41,12 @@ const graph: WorkflowGraph = {
   ],
 }
 
+const multiplePublishInputs: WorkflowGraph = {
+  ...graph,
+  events: [...graph.events, { id: "direct", kind: "request" }],
+  lines: [...graph.lines, line({ from: { event: "direct" }, to: { step: "publish" } })],
+}
+
 async function fixture(definition: WorkflowGraph = graph) {
   const t = convexTest(schema, modules)
   await t.mutation(api.workflows.register, { graph: definition })
@@ -57,8 +63,10 @@ async function fixture(definition: WorkflowGraph = graph) {
     finish: (run: Id<"stepRuns">, endState: string) => t.mutation(api.worker.complete, { workflow, run, endState, note: "retained" }),
     refuse: async (input: { task: Id<"tasks">; step: string; reason: string }) => {
       const before = await state(input.task)
+      const previousCounts = await counts()
       await expect(move(input.task, input.step)).rejects.toThrow(input.reason)
       expect(await state(input.task)).toEqual(before)
+      expect(await counts()).toEqual(previousCounts)
     },
     active: async (input: { task: Id<"tasks">; run: Id<"stepRuns">; current: string; destination: string }) => {
       const snapshot = async () => ({
@@ -237,6 +245,91 @@ test("a consumed end is a queue, and moving a finished task backwards retains it
   expect(await f.take("publish")).toBeNull()
 })
 
+test("a manual queue survives removal and restoration of the step, fewer inputs and a worker retry", async () => {
+  const f = await fixture(multiplePublishInputs)
+  const task = await f.create()
+  await f.move(task, "publish")
+  const queued = await f.state(task)
+  const previous = queued.flows[0]!
+  const manual = { line: "manual>step.publish", tasks: 1 }
+  expect(previous.place).toBe("line:manual>step.publish")
+  expect((await f.counts()).lines.filter((row) => row.tasks > 0)).toEqual([manual])
+  expect((await f.counts()).ends).toContainEqual({ end: "ready", tasks: 0 })
+
+  await f.t.mutation(api.workflows.register, { graph: {
+    ...graph,
+    steps: graph.steps.filter((step) => step.id !== "publish"),
+    lines: graph.lines.filter(({ from, to }) => !("step" in from && from.step === "publish") && !("step" in to && to.step === "publish")),
+  } })
+  await f.refuse({ task, step: "review", reason: "queue is no longer" })
+  expect(await f.state(task)).toEqual(queued)
+  expect(await f.take("review")).toBeNull()
+  expect((await f.counts()).lines.filter((row) => row.tasks > 0)).toEqual([])
+
+  await f.t.mutation(api.workflows.register, { graph: {
+    ...graph,
+    steps: graph.steps.map((step) => step.id === "publish" ? { ...step, retries: { limit: 2, delayMs: 0, giveUp: "published" } } : step),
+  } })
+  await f.move(task, "publish")
+  expect(await f.state(task)).toEqual(queued)
+  expect((await f.counts()).lines.filter((row) => row.tasks > 0)).toEqual([manual])
+  const first = (await f.take("publish"))!
+  expect(first.task.id).toBe(task)
+  await f.t.mutation(api.worker.fail, { run: first.run, error: "retry" })
+  expect(await f.flows(task)).toMatchObject([{ _id: previous._id, place: previous.place, enteredAt: previous.enteredAt }])
+  const retry = (await f.take("publish"))!
+  expect(retry.task.id).toBe(task)
+  await f.finish(retry.run, "published")
+  const ended = await f.state(task)
+  expect(ended.task?.endedAs).toBe("done")
+  expect(ended.task?.stepRuns.map((run) => run.status)).toEqual(["failed", "ended"])
+  await f.move(task, "prepare")
+  const reopened = await f.state(task)
+  expect(reopened.flows).toMatchObject([{ _id: previous._id, startedBy: "arrives", place: "line:manual>step.prepare" }])
+  expect(reopened.task?.endedAs).toBeUndefined()
+  expect(reopened.task?.stepRuns).toEqual(ended.task!.stepRuns)
+  expect(reopened.notes.slice(0, -1)).toEqual(ended.notes)
+  await f.move(task, "publish")
+  expect((await f.get(task))?.places).toEqual([{ startedBy: "arrives", place: "end:ready" }])
+  expect(await f.take("prepare")).toBeNull()
+})
+
+test("only an earlier turn of the same timer in the manual entry queue blocks a tick", async () => {
+  const event = "tick"
+  const f = await fixture({
+    ...graph,
+    events: [...graph.events, { id: event, kind: "timer", everyMs: 900_000, fields: { group: "timer" } }],
+    lines: [...graph.lines, line({ from: { event }, to: { step: "prepare" } })],
+  })
+  const { timerGeneration: generation } = await f.t.run(async (ctx) => (await ctx.db.query("workflows").first())!)
+  const tick = () => f.t.mutation(internal.events.timerTurn, { workflow, event, generation })
+  const turns = () => f.t.query(api.tasks.find, { workflow, where: { group: "timer" }, limit: 10 })
+  const other = await f.create()
+  await f.move(other, "prepare")
+  await tick()
+  const task = (await turns())[0]!.taskId
+  await f.move(task, "prepare")
+  const waiting = await f.state(task)
+  await tick()
+  expect(await f.state(task)).toEqual(waiting)
+  expect(await turns()).toHaveLength(1)
+  expect(await f.t.query(api.events.skippedTimerTurns, { workflow })).toMatchObject([
+    { event, reason: "an earlier turn still waits to be taken by prepare", skipped: 1 },
+  ])
+  const normal = (await f.take("prepare"))!
+  expect(normal.task.id).toBe(other)
+  const timer = (await f.take("prepare"))!
+  expect(timer.task.id).toBe(task)
+  await f.finish(normal.run, "prepared")
+  await f.finish(timer.run, "prepared")
+  await f.move(task, "publish")
+  await f.finish((await f.take("publish"))!.run, "published")
+  await f.refuse({ task, step: "prepare", reason: "timer operation" })
+  await tick()
+  expect(await turns()).toHaveLength(2)
+  expect(await f.t.query(api.events.skippedTimerTurns, { workflow })).toEqual([])
+})
+
 test("a move cannot displace a worker or a queued or running change flow", async () => {
   const f = await fixture()
   const task = await f.create()
@@ -246,6 +339,8 @@ test("a move cannot displace a worker or a queued or running change flow", async
   await f.active({ task, run: audit.run, current: "audit", destination: "prepare" })
   await f.finish(audit.run, "audited")
   const prepare = (await f.take("prepare"))!
+  await f.t.mutation(api.workflows.register, { graph: { ...graph, name: "other" } })
+  await expect(f.t.mutation(api.tasks.moveTo, { workflow: "other", task, step: "publish" })).rejects.toThrow("TaskNotFound")
   await f.active({ task, run: prepare.run, current: "prepare", destination: "publish" })
   await f.finish(prepare.run, "prepared")
   await f.move(task, "publish")
@@ -275,12 +370,20 @@ test("direct admission respects both caps, while an admitted task can change que
   const second = await f.create()
   const third = await f.create("b")
   const fourth = await f.create("c")
+  await f.move(first, "prepare")
+  expect((await f.counts()).runLimit.inProgress).toBe(1)
+  await f.refuse({ task: second, step: "prepare", reason: "in-progress limit" })
   await f.move(first, "review")
   await f.refuse({ task: second, step: "publish", reason: "in-progress limit" })
   await f.move(third, "publish")
+  await f.refuse({ task: fourth, step: "prepare", reason: "in-progress limit" })
   await f.refuse({ task: fourth, step: "review", reason: "in-progress limit" })
-  await f.move(first, "publish")
+  await f.move(first, "prepare")
   expect((await f.t.query(api.workflows.counts, { workflow })).runLimit.inProgress).toBe(2)
+  const running = (await f.take("prepare"))!
+  expect(running.task.id).toBe(first)
+  await f.finish(running.run, "prepared")
+  await f.move(first, "publish")
   await f.finish((await f.take("publish"))!.run, "published")
   await f.move(fourth, "review")
 })
@@ -309,18 +412,24 @@ test("moving across a limited line consumes its allowance without resetting the 
   const f = await fixture(limited)
   const task = await f.create()
   await f.move(task, "review")
+  const travelled = (await f.flows(task))[0]!.travelled
+  await f.move(task, "prepare")
+  expect((await f.flows(task))[0]!.travelled).toEqual(travelled)
   await f.move(task, "publish")
   await f.refuse({ task, step: "review", reason: "traversal limit" })
   expect((await f.take("publish"))?.task.id).toBe(task)
 })
 
-test("a move to a sub-workflow runs the ordinary advance path and rolls back on invalid input", async () => {
+test.each([
+  { name: "one input", definition: graph },
+  { name: "multiple inputs", definition: multiplePublishInputs },
+])("a sub-workflow with $name advances on a move and rolls back on invalid input", async ({ definition }) => {
   const f = await fixture({
-    ...graph,
-    steps: graph.steps.map<GraphStep>((step) => step.id === "publish"
+    ...definition,
+    steps: definition.steps.map<GraphStep>((step) => step.id === "publish"
       ? { ...step, kind: "workflow", workflow: { name: "child", each: "entries" }, endStates: ["ended"] }
       : step),
-    lines: graph.lines.map((one) => "step" in one.from && one.from.step === "publish"
+    lines: definition.lines.map((one) => "step" in one.from && one.from.step === "publish"
       ? line({ from: { step: "publish", endState: "ended" }, to: { end: "done" } })
       : one),
   })
