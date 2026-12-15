@@ -80,6 +80,7 @@ export const get = query({
     v.null(),
     v.object({
       id: v.id("tasks"),
+      createdAt: v.optional(v.number()),
       workflow: v.string(),
       fields: v.any(),
       files: v.array(taskFileValidator),
@@ -99,6 +100,7 @@ export const get = query({
     const runs = await ctx.db.query("stepRuns").withIndex("by_task", (q) => q.eq("task", task._id)).collect()
     return {
       id: task._id,
+      ...(task.createdAt === undefined ? {} : { createdAt: task.createdAt }),
       workflow: task.workflow,
       fields: task.fields,
       files: task.files,
@@ -388,8 +390,11 @@ export const importTask = mutation({
         place = `step:${at.step}`
       }
     }
-    const task = await ctx.db.insert("tasks", { workflow, sourceId, createdAt, fields: args.fields, files: args.files ?? [], endedAs })
-    await ctx.db.insert("flows", { workflow, task, startedBy, place, enteredAt, resumeFrom })
+    const task = await ctx.db.insert("tasks", { workflow, sourceId, fields: args.fields, files: args.files ?? [],
+      ...(createdAt === undefined ? {} : { createdAt }),
+      ...(endedAs === undefined ? {} : { endedAs }),
+    })
+    await ctx.db.insert("flows", { workflow, task, startedBy, place, enteredAt, ...(resumeFrom === undefined ? {} : { resumeFrom }) })
     for (const note of notes) await ctx.db.insert("taskNotes", { task, ...note })
     return task
   },
