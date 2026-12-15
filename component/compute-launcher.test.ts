@@ -4,7 +4,8 @@ import { v } from "convex/values"
 import { convexTest } from "convex-test"
 import { Schema } from "effect"
 import {
-  computeLauncherFunctions, computeLauncherTables, computeTakeAllowed, problemsOf, TaskSchema, Workflow, MACHINE_BATCH, type MachineSpec,
+  AgentRunner, computeLauncherFunctions, computeLauncherTables, computeTakeAllowed, computeWorkerGrants, COMPUTE_WORKER_ENTRY,
+  machineCommand, MAX_COMPUTE_GRANTS, RESULT_GRACE_MS, problemsOf, TaskSchema, Workflow, MACHINE_BATCH, type MachineSpec,
 } from "../src"
 import type { LauncherComponent, Requirement } from "../src/compute/bindings"
 import { computeStepsOf } from "../worker/compute-worker"
@@ -58,6 +59,7 @@ afterEach(() => {
 
 async function fixture(options: {
   otherConnection?: boolean; workerPool?: string; filesystemPool?: string; most?: number; brokenFirst?: boolean
+  models?: boolean; extraGrants?: number
 } = {}) {
   const components: Record<string, object> = componentsGeneric()
   // Keep the library's src-only references assignable from the actual generated component.
@@ -67,6 +69,18 @@ async function fixture(options: {
     steps: definition.graph.steps.map((step) => step.machine && options.most !== undefined
       ? { ...step, machine: { ...step.machine, most: options.most } } : step),
   } }
+  const models = ["renderModel", "publishModel"]
+  const unavailable = new Set<string>()
+  const control = { active: true, enforceReadGrant: false, beforeCreate: () => {} }
+  if (options.models) {
+    installed.graph.resources = { ...installed.graph.resources, ...Object.fromEntries(models.map((name) =>
+      [name, { provider: "agentic", type: "generative-inference" }])) }
+    installed.graph.steps = installed.graph.steps.map((step) => !step.machine ? step : {
+      ...step, kind: "agent" as const, access: {
+        services: [AgentRunner.AgentRunner.key], resources: [...(step.access?.resources ?? []), step.id + "Model"],
+      },
+    })
+  }
   const broken = { ...installed, name: "broken", graph: { ...installed.graph, name: "broken" } }
   const reconciled: Array<{ workflow: string; connection: string }> = []
   let attempts = 0
@@ -78,18 +92,29 @@ async function fixture(options: {
   const result = { state: "running", exitCode: null as number | null, refuseRemoval: false, refuseCreation: false }
   const connection = "computeDigitalOcean:fixture"
   const bound = { resourceType: "filesystem", instance: `${options.filesystemPool ?? workerScopedPool}/data`, permission: "mount" }
-  const requirementsFor = async (): Promise<Requirement[]> => [
-    { name: "machines", status: "bound", binding: { provider: "compute", type: "worker", connection, instance: options.workerPool ?? workerScopedPool } },
-    { name: "data", status: "bound", binding: { provider: "compute", type: "filesystem", connection: options.otherConnection ? "computeDigitalOcean:elsewhere" : connection, instance: bound.instance } },
-  ]
+  const requirementsFor = async (): Promise<Requirement[]> => {
+    if (!control.active) throw new Error("inactive installation")
+    return [
+      ...(options.models ? models.map((name) => ({ name, status: "bound" as const,
+        binding: { connection: "inference:fixture", provider: "agentic", type: "generative-inference", instance: name },
+      })) : []),
+      { name: "machines", status: "bound", binding: { provider: "compute", type: "worker", connection, instance: options.workerPool ?? workerScopedPool } },
+      { name: "data", status: "bound", binding: { provider: "compute", type: "filesystem", connection: options.otherConnection ? "computeDigitalOcean:elsewhere" : connection, instance: bound.instance } },
+    ]
+  }
   const launcher = computeLauncherFunctions({
     module: "launcher", organization: "org", mount: "computeDigitalOcean", workerModule: "workers",
     workflows: options.brokenFirst ? [broken, installed] : [installed], components, workerScopedPool,
     inventory: { connections: async () => [{ connection }] },
     resources: {
       requirementsFor,
+      firstAvailableModel: async (_, _workflow, names, bindings) => {
+        const name = names.find((entry) => !unavailable.has(entry))
+        return name ? { binding: bindings[name]! } : null
+      },
       reconcileGrants: async (_, args) => { reconciled.push(args) },
-      grantsOn: async () => [bound],
+      grantsOn: async () => [bound, ...Array.from({ length: options.extraGrants ?? 0 }, (_, index) =>
+        ({ resourceType: "other", instance: String(index), permission: "read" }))],
     },
     readSpendingLimit: async () => ({ holds: false }),
     workflowHolder: (name) => {
@@ -98,7 +123,11 @@ async function fixture(options: {
     },
     organizationIssuer: () => "https://fixture.convex.site",
     signingKey: () => "synthetic",
-    signWorkerToken: async ({ worker, workflow, expiresAt }) => { signed.push({ worker, workflow, expiresAt }); return "synthetic-token" },
+    signWorkerToken: async ({ worker, workflow, expiresAt }) => {
+      signed.push({ worker, workflow, expiresAt })
+      control.beforeCreate()
+      return "synthetic-token"
+    },
   })
   const t = convexTest(defineSchema(computeLauncherTables), {
     "./_generated/api.ts": async () => ({}),
@@ -124,7 +153,10 @@ async function fixture(options: {
       }),
       get: actionGeneric({ args: lookup, handler: (_, { id }) => {
         inspected.push(id)
-        return { status: "found", resource: { state: result.state, exitCode: result.exitCode } }
+        if (control.enforceReadGrant && !grants.some((g) => g.resourceType === "worker" && g.instance === id && g.permission === "run")) {
+          return { status: "refused" }
+        }
+        return { status: "found", resource: { state: result.state, exitCode: result.exitCode, output: "fixture output" } }
       } }),
       remove: actionGeneric({ args: lookup, handler: (_, { id }) => {
         removed.push(id)
@@ -137,7 +169,7 @@ async function fixture(options: {
   const finish = () => t.finishAllScheduledFunctions(() => {})
   return {
     t, created, signed, grants, removed, inspected, result, component, launch, finish, installed, bound, reconciled,
-    failedAttempts: () => attempts,
+    control, unavailable, failedAttempts: () => attempts,
     // The organization supplies the authenticated device. The step list comes from the request.
     take: (device: string, step: string) => t.run(async (ctx) => {
       const steps = [{ workflow, step }]
@@ -382,7 +414,7 @@ test("rebinding the same filesystem name blocks another take but preserves an ac
   expect(f.created).toHaveLength(1)
   await f.turn()
   expect(f.created[1]!.spec.filesystems).toEqual(machine.filesystems.map((entry) => ({ ...entry, filesystem: f.bound.instance })))
-  expect(f.grants.map((grant) => grant.instance)).not.toContain(row.worker)
+  expect(f.grants.map((grant) => grant.instance)).toContain(row.worker)
   const next = (await f.rows())[1]!
   expect(await f.take(`compute:${next.worker}`, "render")).not.toBeNull()
 })
@@ -447,4 +479,141 @@ test("a failed claim and failed refresh leave the next workflow eligible in the 
   expect(turns[0]).toEqual({ workflow: "broken", status: "claim and refresh failed" })
   expect(turns[1].workflow).toBe(workflow)
   expect(f.created).toHaveLength(1)
+})
+
+test.each(["rebind", "deactivate", "model occupied"])("a scheduled create rechecks %s after signing and before provider dispatch", async (change) => {
+  const f = await fixture({ models: change === "model occupied" })
+  await f.enqueue()
+  f.control.beforeCreate = () => {
+    if (change === "rebind") f.bound.instance = `${workerScopedPool}/new`
+    if (change === "deactivate") f.control.active = false
+    if (change === "model occupied") f.unavailable.add("renderModel")
+  }
+  await f.turn()
+  expect(f.signed).toHaveLength(1)
+  expect(f.created).toEqual([])
+  expect((await f.rows())[0]).toMatchObject({ state: "ended", result: "not started: assignment unavailable" })
+  expect(f.reconciled).toEqual([{ workflow, connection: "computeDigitalOcean:fixture" }])
+  f.control.active = true
+  f.unavailable.clear()
+  f.control.beforeCreate = () => {}
+  await f.turn()
+  expect(f.created).toHaveLength(1)
+  expect(f.created[0]!.spec.filesystems[0]!.filesystem).toBe(f.bound.instance)
+})
+
+test("an occupied first model cannot consume the only agent slot ahead of runnable work", async () => {
+  const f = await fixture({ models: true })
+  f.unavailable.add("renderModel")
+  await f.enqueue()
+  await f.enqueue("send")
+  await f.turn()
+  expect(f.created).toHaveLength(1)
+  expect(f.created[0]!.spec.environment["JIVE_COMPUTE_STEP"]).toBe("publish")
+  expect(f.created[0]!.spec.command).toEqual(machine.command)
+})
+
+test("only a bundled worker requesting AgentRunner is refused", () => {
+  const problems = (command: readonly string[], needsRunner: boolean) => problemsOf({
+    ...definition.graph,
+    steps: definition.graph.steps.map((step) => step.id === "render" && step.machine ? {
+      ...step, kind: "agent" as const,
+      machine: { ...step.machine, command: [...command] },
+      access: { ...step.access, services: needsRunner ? [AgentRunner.AgentRunner.key] : [] },
+    } : step),
+  })
+  for (const command of [
+    machineCommand(["@jive-sh/workflow-platform@2.3.0"]), ["bun", "/work/" + COMPUTE_WORKER_ENTRY],
+  ]) {
+    expect(problems(command, true).join(" ")).toContain("bundled compute worker does not provide")
+    expect(problems(command, false)).toEqual([])
+  }
+  expect(problems(["bun", "custom-worker.ts", COMPUTE_WORKER_ENTRY], true)).toEqual([])
+})
+
+test("a full connector list admits the last worker that fits and keeps current and historical grants", async () => {
+  // One filesystem, one running ID, one historical ID, a pool and the final new ID.
+  const f = await fixture({ most: 10, extraGrants: MAX_COMPUTE_GRANTS - 5 })
+  const old = {
+    workflow, resource: "machines", holder: "workflow:reports", connection: "fixture", startedAt: 1,
+    deadline: Date.now() + 60_000, worker: `${workerScopedPool}/previous`,
+  }
+  await f.t.run(async (ctx) => {
+    await ctx.db.insert("computeLaunches", { ...old, state: "ended", result: "succeeded" })
+    await ctx.db.insert("computeLaunches", { ...old, state: "running", worker: `${workerScopedPool}/live` })
+  })
+  await f.enqueue()
+  await f.enqueue()
+  await f.turn()
+  expect(f.created).toHaveLength(1)
+  expect(f.grants).toHaveLength(MAX_COMPUTE_GRANTS)
+  const ids = f.grants.filter((grant) => grant.resourceType === "worker").map((grant) => grant.instance)
+  expect(ids).toContain(old.worker)
+  expect(ids).toContain(workerScopedPool)
+  expect(ids).toContain(`${workerScopedPool}/live`)
+  expect(ids).toContain(f.signed[0]!.worker)
+  expect(f.grants).toContainEqual(f.bound)
+}, 30_000)
+
+test("historical access ends ten minutes after the deadline and a moved pool retains cleanup IDs only", async () => {
+  const f = await fixture()
+  const holder = "workflow:reports"
+  const input = { workflow, holder, mount: "computeDigitalOcean", connection: "fixture", workerScopedPool, bound: [] }
+  const old = { workflow, holder, resource: "machines", connection: "fixture", startedAt: 1, state: "ended" as const, result: "succeeded" }
+  const recent = `${workerScopedPool}/recent`
+  const expired = `${workerScopedPool}/expired`
+  const live = `${workerScopedPool}/cleanup`
+  await f.t.run(async (ctx) => {
+    await ctx.db.insert("computeLaunches", { ...old, worker: recent, deadline: Date.now() - 1000 })
+    await ctx.db.insert("computeLaunches", { ...old, worker: expired, deadline: Date.now() - RESULT_GRACE_MS - 1 })
+    await ctx.db.insert("computeLaunches", { ...old, worker: live, deadline: 1, state: "running", draining: true })
+  })
+  const list = (pools: string[]) => f.t.run((ctx) => computeWorkerGrants({ ...input, db: ctx.db, pools }))
+  expect((await list([workerScopedPool])).map((one) => one.instance)).toEqual([live, recent])
+  expect((await list([])).map((one) => one.instance)).toEqual([live])
+  const read = makeFunctionReference<"action">("launcher:worker")
+  expect(await f.t.action(read, { worker: recent })).toMatchObject({ status: "found" })
+  expect(await f.t.action(read, { worker: expired })).toEqual({ status: "missing" })
+  expect(f.inspected).toEqual([recent])
+})
+
+test("delayed queue prefixes cannot hide ready work and due retries return in bounded pages", async () => {
+  const t = convexTest(schema, modules)
+  await t.mutation(api.workflows.register, { graph: definition.graph })
+  const create = () => t.mutation(api.tasks.create, { workflow, fields: { group: "a" } })
+  const count = MACHINE_BATCH * 2 + 1
+  for (let i = 0; i < count; i++) await create()
+  const delayed = await t.run((ctx) => ctx.db.query("flows").collect())
+  const delay = (until: number) => t.run(async (ctx) => {
+    for (const flow of delayed) await ctx.db.patch(flow._id, { notBefore: until })
+  })
+  await delay(Date.now() + 600_000)
+  const ready = await create()
+  const demand = () => t.mutation(api.worker.machineDemand, {
+    workflow, available: [{ resource: "machines", most: 1, steps: ["render"] }], live: [],
+  })
+  expect((await demand()).start).toEqual(["render"])
+  const taken = await t.mutation(api.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 })
+  expect(taken!.task.id).toBe(ready)
+  await delay(Date.now() - 1)
+  expect(await demand()).toMatchObject({ start: [], more: true })
+  expect(await demand()).toMatchObject({ start: [], more: true })
+  expect(await demand()).toMatchObject({ start: ["render"], more: false })
+  const retry = await t.mutation(api.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 })
+  expect(retry!.task.id).toBe(delayed[0]!.task)
+}, 30_000)
+
+test("the next launch preserves authorized connector output for a finished machine", async () => {
+  const f = await fixture()
+  f.control.enforceReadGrant = true
+  await f.enqueue()
+  await f.turn()
+  const worker = f.signed[0]!.worker
+  f.result.state = "succeeded"
+  await f.turn()
+  expect((await f.rows())[0]!.state).toBe("ended")
+  await f.turn()
+  expect(f.created).toHaveLength(2)
+  expect(await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker }))
+    .toMatchObject({ status: "found", resource: { output: "fixture output" } })
 })

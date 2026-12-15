@@ -1,3 +1,4 @@
+import { runsBundledWorker } from "./compute/command"
 import { machineValidator } from "./compute/machine"
 import { AgentRunner } from "./definition/agent-runner"
 import { Option } from "effect"
@@ -362,6 +363,9 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
     const machine = step.machine
     if (machine === undefined) continue
     if (!computeSteps.includes(step.id)) problems.push(`step ${step.id} needs a compute worker resource for its machine`)
+    if (step.access?.services.includes(AgentRunner.key) && runsBundledWorker(machine.command)) {
+      problems.push(`step ${step.id} requires AgentRunner, which the bundled compute worker does not provide. Use a custom worker with AgentRunner`)
+    }
     if (machine.module !== undefined && !machine.module.trim()) problems.push(`step ${step.id} needs a nonempty workflow module`)
     if (machine.most !== undefined && (!Number.isSafeInteger(machine.most) || machine.most < 0)) problems.push(`step ${step.id} needs a nonnegative whole machine limit`)
     if (!machine.image.trim() || !machine.command[0]?.trim()) problems.push(`step ${step.id} needs a machine image and command`)

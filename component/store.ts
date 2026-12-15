@@ -105,9 +105,10 @@ export interface IWorkflowStore {
    * when given, replaces its counts of limited lines travelled; otherwise they stay.
    */
   moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number; readonly travelled?: Travelled }): Effect.fn.Return<FlowRow>
+  releaseDueRetries(input: { readonly workflow: string; readonly upTo: number }): Effect.fn.Return<boolean>
   headOf(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
   /** The first `upTo` flows waiting at a place that a worker may take now, oldest first. */
-  headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<FlowRow>>
+  headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number; readonly retriesReleased?: boolean }): Effect.fn.Return<ReadonlyArray<FlowRow>>
   /** The flow that has waited longest at a place, whatever its retry delay. */
   firstAt(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
   /** Whether a flow one event started waits at a place, whatever its retry delay. */
@@ -398,34 +399,37 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     return yield* this.reload(input.flow, "flow")
   }
 
-  /** The flow that has waited longest at a place and may be taken now: a flow a failed run delayed is passed over until its time. */
-  *headOf(input: { readonly workflow: string; readonly place: string }) {
-    const now = this.now
-    const head = yield* Effect.promise(async () => {
-      const queue = this.ctx.db
-        .query("flows")
-        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
-        .order("asc")
-      for await (const flow of queue) if (flow.notBefore === undefined || flow.notBefore <= now) return flow
-      return null
+  /** Restore due retries to the ready index without changing their original position in the queue. */
+  *releaseDueRetries(input: { readonly workflow: string; readonly upTo: number }) {
+    return yield* Effect.promise(async () => {
+      const page = await this.ctx.db.query("flows").withIndex("by_workflow_retry", (q) =>
+        q.eq("workflow", input.workflow).gt("notBefore", undefined).lte("notBefore", this.now)).take(input.upTo + 1)
+      for (const flow of page.slice(0, input.upTo)) await this.ctx.db.patch(flow._id, { notBefore: undefined })
+      return page.length > input.upTo
     })
-    return Option.fromNullishOr(head)
   }
 
-  *headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number }) {
-    const now = this.now
+  *headOf(input: { readonly workflow: string; readonly place: string }) {
+    const heads = yield* this.headsOf({ ...input, upTo: 1 })
+    return Option.fromNullishOr(heads[0])
+  }
+
+  *headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number; readonly retriesReleased?: boolean }) {
     return yield* Effect.promise(async () => {
-      const heads: Array<FlowRow> = []
-      const queue = this.ctx.db
-        .query("flows")
-        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
-        .order("asc")
-      for await (const flow of queue) {
-        if (flow.notBefore !== undefined && flow.notBefore > now) continue
-        heads.push(flow)
-        if (heads.length >= input.upTo) break
+      const ready = await this.ctx.db.query("flows").withIndex("by_workflow_place_retry", (q) => q.eq("workflow", input.workflow)
+        .eq("place", input.place).eq("notBefore", undefined)).take(input.upTo)
+      if (input.retriesReleased) return ready
+      // Managed workers may poll before the launcher. Preserve the original queue order for due retries.
+      const due = this.ctx.db.query("flows").withIndex("by_workflow_place_retry", (q) => q.eq("workflow", input.workflow)
+        .eq("place", input.place).gt("notBefore", undefined).lte("notBefore", this.now))
+      const oldest = (a: FlowRow, b: FlowRow) => a.enteredAt - b.enteredAt || a._creationTime - b._creationTime
+      for await (const flow of due) {
+        if (ready.length === input.upTo && oldest(flow, ready[ready.length - 1]!) >= 0) continue
+        ready.push(flow)
+        ready.sort(oldest)
+        if (ready.length > input.upTo) ready.pop()
       }
-      return heads
+      return ready
     })
   }
 

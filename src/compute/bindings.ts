@@ -1,7 +1,7 @@
 import type { FunctionReference, GenericMutationCtx } from "convex/server"
 import { compareValues, convexToJson, type Infer } from "convex/values"
 import type { WorkflowDefinition } from "../definition/workflow"
-import { computeResourcesOf, type BoundResource, type WorkflowGraph, type WorkflowPackage } from "../graph"
+import { computeResourcesOf, generativeResourceNames, type BoundResource, type WorkflowGraph, type WorkflowPackage } from "../graph"
 import type { providerMachineValidator } from "./machine"
 
 export interface Grant {
@@ -24,6 +24,8 @@ export interface ComputeLauncherInput {
   readonly components: Readonly<Record<string, object>>
   readonly resources: {
     requirementsFor(ctx: GenericMutationCtx<any>, workflow: string): Promise<ReadonlyArray<Requirement>>
+    firstAvailableModel(ctx: GenericMutationCtx<any>, workflow: string, names: ReadonlyArray<string>,
+      bound: Readonly<Record<string, BoundResource>>): Promise<{ binding: BoundResource } | null>
     reconcileGrants(ctx: GenericMutationCtx<any>, input: { workflow: string; connection: string }): Promise<void>
     grantsOn(ctx: GenericMutationCtx<any>, input: { workflow: string; connection: string }): Promise<ReadonlyArray<Grant>>
   }
@@ -70,6 +72,7 @@ export async function boundMachines(input: {
   requirements: ReadonlyArray<Requirement>
   mount: string
   holdAgents: boolean
+  modelAvailable?: (names: ReadonlyArray<string>, bound: Readonly<Record<string, BoundResource>>) => Promise<boolean>
   workerScopedPool?: string | undefined
 }) {
   const available: Capacity[] = []
@@ -120,7 +123,10 @@ export async function boundMachines(input: {
       const digest = await crypto.subtle.digest("SHA-256", bytes)
       const identity = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")
       byStep.set(id, { ...resolved, identity })
-      if (!input.holdAgents || step.kind !== "agent") ready.push(id)
+      if (input.holdAgents && step.kind === "agent") continue
+      const models = generativeResourceNames(graph, step)
+      if (models.length && input.modelAvailable && !await input.modelAvailable(models, Object.fromEntries(bindings))) continue
+      ready.push(id)
     }
     available.push({ resource, ...(most === undefined ? {} : { most }), steps: ready })
   }

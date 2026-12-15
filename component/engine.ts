@@ -840,6 +840,9 @@ export const machineDemand = function* (input: {
   const store = yield* WorkflowStore
   const workflow = yield* workflowNamed(input.workflow)
   const resources = computeResourcesOf(workflow.graph)
+  if (!input.refreshOnly && input.available.length && (yield* store.releaseDueRetries({ workflow: workflow.name, upTo: MACHINE_BATCH }))) {
+    return { start: [], drain: [], more: true }
+  }
   const room = { ...workflow.budgets }
   const busy = new Set<string>()
   const occupied = new Set<string>()
@@ -870,7 +873,7 @@ export const machineDemand = function* (input: {
         if (input.refreshOnly || workflow.paused || !available?.steps.includes(step) || room[budget] <= 0) continue
         const pending = input.live.filter((row) => row.step === step && !row.draining && !busy.has(`compute:${row.worker}`)).length
         const upTo = Option.isSome(admission) ? pending + ADMISSION_DEPTH : Math.min(room[budget], pending + MACHINE_BATCH + 1)
-        for (const flow of yield* store.headsOf({ workflow: workflow.name, place, upTo })) candidates.push({ step, resource, flow, budget })
+        for (const flow of yield* store.headsOf({ workflow: workflow.name, place, upTo, retriesReleased: true })) candidates.push({ step, resource, flow, budget })
       }
     }
   }

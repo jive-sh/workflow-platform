@@ -1,7 +1,7 @@
 import { defineTable, defineSchema, type DataModelFromSchemaDefinition, type GenericDatabaseReader } from "convex/server"
 import { compareValues, v } from "convex/values"
 import type { WorkflowDefinition } from "../definition/workflow"
-import { boundMachines, type BoundMachine, type Registration, type Requirement } from "./bindings"
+import { boundMachines, type BoundMachine, type Grant, type Registration, type Requirement } from "./bindings"
 import { providerMachineValidator } from "./machine"
 
 /** The table the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
@@ -40,12 +40,63 @@ export const computeLauncherTables = {
     .index("by_workflow_state_worker", ["workflow", "state", "worker"])
     .index("by_state_workflow", ["state", "workflow"])
     .index("by_holder", ["holder"])
+    .index("by_holder_connection_state_deadline", ["holder", "connection", "state", "deadline"])
     .index("by_holder_deadline", ["holder", "deadline"]),
 }
 
 const schema = defineSchema(computeLauncherTables)
 export type LauncherModel = DataModelFromSchemaDefinition<typeof schema>
 export type Launch = LauncherModel["computeLaunches"]["document"]
+
+export const MAX_COMPUTE_GRANTS = 8192
+export const RESULT_GRACE_MS = 10 * 60_000
+
+/** Complete replacement list for one holder and connector-local connection. Never truncate cleanup grants. */
+export async function computeWorkerGrants(input: {
+  db: GenericDatabaseReader<LauncherModel>
+  workflow: string | null
+  holder: string
+  mount: string
+  connection: string
+  workerScopedPool?: string | undefined
+  pools: Iterable<string>
+  bound: ReadonlyArray<Grant>
+}): Promise<Grant[]> {
+  const { db, holder, connection, mount, workerScopedPool } = input
+  const pools = new Set(input.pools)
+  const instances = new Set<string>()
+  const grants = new Map<string, Grant>()
+  for (const grant of input.bound) {
+    if (workerScopedPool !== undefined && (grant.resourceType === "filesystem" || grant.resourceType === "worker")
+      && (!grant.instance.startsWith(workerScopedPool + "/") || !/^[^/*]+\/[^/*]+$/.test(grant.instance))) {
+      throw new Error("grant outside connector pool scope")
+    }
+    grants.set(JSON.stringify([grant.resourceType, grant.instance, grant.permission]), grant)
+  }
+  if (grants.size > MAX_COMPUTE_GRANTS) throw new Error("Too many bound grants")
+  for (const state of ["starting", "running", "ended"] as const) {
+    // An unbound connection keeps only live IDs for cleanup. Never restore a pool after it moves.
+    if (state === "ended" && !pools.size) continue
+    const rows = await db.query("computeLaunches").withIndex("by_holder_connection_state_deadline", (q) => {
+      const prefix = q.eq("holder", holder).eq("connection", connection).eq("state", state)
+      return state === "ended" ? prefix.gt("deadline", Date.now() - RESULT_GRACE_MS) : prefix
+    }).take(MAX_COMPUTE_GRANTS + 1)
+    if (rows.length > MAX_COMPUTE_GRANTS) throw new Error("Too many worker grants to replace safely")
+    for (const row of rows) {
+      if (row.workflow !== input.workflow || (row.assignment && row.assignment.mount !== mount)) continue
+      const pool = row.worker.slice(0, row.worker.indexOf("/"))
+      if (!/^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(row.worker) || (workerScopedPool !== undefined && pool !== workerScopedPool)) {
+        if (state === "ended") continue
+        throw new Error("Cannot replace grants outside the installed scope")
+      }
+      if (state === "ended" && (!pools.has(pool) || row.result?.startsWith("not started:"))) continue
+      if (state === "starting" && row.assignment && !row.draining && pools.has(pool)) instances.add(pool)
+      instances.add(row.worker)
+    }
+  }
+  if (instances.size + grants.size > MAX_COMPUTE_GRANTS) throw new Error("Too many compute grants to replace safely")
+  return [...[...instances].map((instance) => ({ resourceType: "worker", permission: "run", instance })), ...grants.values()]
+}
 
 export function matchesAssignment(row: Launch, mount: string, current: (BoundMachine & { identity: string }) | undefined) {
   return current !== undefined && row.assignment?.mount === mount && row.assignment.identity === current.identity

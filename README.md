@@ -168,6 +168,10 @@ List exactly one worker resource in the step's access. List each mounted filesys
 The network can be `none`, `internet`, or `addresses` with an address list and optional ports. The worker needs
 access to the organization's Convex and HTTP endpoints. A command that installs packages also needs registry access.
 `machineCommand(packages)` builds a Bun install command for versioned packages including the platform.
+The bundled worker has no `AgentRunner`. A step that declares that service needs a custom worker command
+that provides it. For a model bound through a connector, the runner must implement `forResource`. The graph
+validator recognizes the bundled entry point and the generated install command. A custom wrapper is responsible
+for providing the services its steps declare.
 
 ### Bind the launcher in the organization
 
@@ -185,11 +189,20 @@ module. Schedule only `launch`. The platform creates Convex function handles for
 the holder's grants on that connection and schedules the action in one transaction. The record includes
 the module and resolved provider spec, including filesystem IDs. It never contains a signed token.
 
+For steps that use model accounts, supply the organization's existing
+`resources.firstAvailableModel(ctx, workflow, names, bound)`. The launcher skips steps without capacity.
+Immediately before provider creation it reads the active installation, assignment, spending hold and model
+availability again. A changed or unavailable assignment ends the reservation without issuing a create.
+Model selection at launch reserves no account. The authenticated take must still select and claim the account
+transactionally. A provider action runs outside the database transaction, so the connector must also enforce
+the caller's current grants.
+
 Each transaction schedules up to 32 starts and 32 refreshes. When there are more active workers, the launcher
 refreshes them in worker ID order before admitting new starts. Each continuation runs from a durable scheduled
 function and reads the current reservations and budgets again before starting machines. When a previous batch
 loses reservations, the next cron turn retries from current demand. If a claim and its refresh retry both fail,
-`launch` reports that workflow and continues with the others.
+`launch` reports that workflow and continues with the others. The launcher releases due retries in pages
+of 32 before selecting work. An index keeps future retries out of the ready queue.
 
 The platform counts running steps and pending machines against the corresponding CPU or agent budget. Pauses,
 retry delays, run limits and the machine cap still apply. A step takes one budget unit regardless of its CPU size.
@@ -216,11 +229,18 @@ the same name blocks new takes immediately. A worker can still heartbeat and fin
 before the launcher drains it. The original token deadline still applies. The worker reads `JIVE_COMPUTE_STEP`
 and `JIVE_COMPUTE_RESOURCE` from its environment.
 
-When replacing grants on a connection that lost its last worker binding, keep the exact `worker/run` grant
-for every starting or running worker with that holder on that connection, including workers awaiting removal.
-Do not retain a pool grant for cleanup. Supply `resources.reconcileGrants(ctx, { workflow, connection })` to
-the launcher. After confirmed removal or absence it marks the row ended and calls this function with the original
-mount-qualified connection in the same transaction. Rebuild grants from current bindings and remaining live IDs.
+Rebuild grants whenever a binding changes, including filesystem changes within a pool. Use
+`computeWorkerGrants({ db, workflow, holder, mount, connection, workerScopedPool, pools, bound })`.
+Here `connection` is the connector-local ID, `pools` contains the currently bound pool names, and `bound`
+contains the other current resource grants. The launcher counts the complete replacement array against the
+8,192-entry limit before reserving each new worker. A full list leaves further tasks queued.
+
+The helper keeps exact worker IDs for cleanup, including failed removals. Within a bound pool it also retains
+output access for ended workers until ten minutes after their original deadlines. Pass an empty pool list when
+the last worker binding moves. That removes the pool and historical grants on the old connection while keeping
+live cleanup IDs. Supply `resources.reconcileGrants(ctx, { workflow, connection })` to the launcher. After
+confirmed removal or absence it marks the row ended and calls this function with the original mount-qualified
+connection in the same transaction.
 
 A later turn checks the scheduled action before looking up the worker. An interrupted create is reconciled by
 worker ID. A terminal result and exit code survive cleanup retries. The connector retains output for

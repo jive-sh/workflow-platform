@@ -3,10 +3,10 @@ import {
   type GenericMutationCtx, type GenericQueryCtx,
 } from "convex/server"
 import { compareValues, v } from "convex/values"
-import { boundMachines, type LauncherComponent, type BoundMachine, type ComputeLauncherInput, type ComputeProvider } from "./bindings"
+import { boundMachines, type LauncherComponent, type BoundMachine, type ComputeLauncherInput, type ComputeProvider, type Grant } from "./bindings"
 import { workerNameOf } from "./command"
 import { CHECK_HOLDER, MACHINE_BATCH } from "./machine"
-import { matchesAssignment, type Launch, type LauncherModel } from "./tables"
+import { computeWorkerGrants, MAX_COMPUTE_GRANTS, RESULT_GRACE_MS, matchesAssignment, type Launch, type LauncherModel } from "./tables"
 
 export type { ComputeLauncherInput } from "./bindings"
 
@@ -53,6 +53,22 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
   const settle = makeFunctionReference<"mutation">(`${input.module}:settle`)
   const launched = makeFunctionReference<"query">(`${input.module}:launched`)
   const workerAction = makeFunctionReference<"action">(`${input.module}:worker`)
+
+  const resolve = async (ctx: Mutation, workflow: string) => {
+    const definition = installed.get(workflow)
+    const component = input.components[workflow] as LauncherComponent | undefined
+    if (!definition || !component) return null
+    const registered = await ctx.runQuery(component.workflows.get, { workflow })
+    if (!registered) return null
+    const machines = await boundMachines({
+      definition, registered, mount, workerScopedPool,
+      // The app verifies that this installation and pool are active on each read.
+      requirements: await input.resources.requirementsFor(ctx, workflow),
+      holdAgents: definition.graph.steps.some((step) => step.kind === "agent") && (await input.readSpendingLimit(ctx)).holds,
+      modelAvailable: async (names, bound) => (await input.resources.firstAvailableModel(ctx, workflow, names, bound)) !== null,
+    })
+    return { component, ...machines }
+  }
 
   return {
     launch: internalActionGeneric({
@@ -105,14 +121,26 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     }),
 
     claim: internalMutationGeneric({
-      args: { ...continuation, check: v.optional(v.object(checkArgs)) },
-      handler: async (ctx: Mutation, { workflow, check, refreshOnly, after, startsAfter }) => {
+      args: { ...continuation, check: v.optional(v.object(checkArgs)), beforeCreate: v.optional(v.string()) },
+      handler: async (ctx: Mutation, { workflow, check, refreshOnly, after, startsAfter, beforeCreate }) => {
         const now = Date.now()
         const holder = workflow === null ? CHECK_HOLDER : input.workflowHolder(workflow)
+        if (beforeCreate !== undefined) {
+          const row = await find(ctx, beforeCreate)
+          if (!row || row.state !== "starting" || row.draining || row.result !== undefined || now >= row.deadline
+            || row.workflow !== workflow || row.holder !== holder || row.assignment?.mount !== mount || !inScope(row.worker)) return false
+          if (workflow === null) {
+            return (await input.inventory.connections(ctx)).some((one) => one.connection === `${mount}:${row.connection}`)
+          }
+          const current = await resolve(ctx, workflow)
+          const step = row.step
+          return !!current && !!step && matchesAssignment(row, mount, current.byStep.get(step))
+            && current.available.some((one) => one.resource === row.resource && one.steps.includes(step))
+        }
         const starting = startsAfter !== undefined || check !== undefined
         // Refresh pages only read their own IDs. The worker key stays stable across starting -> running.
         // Starts need the complete set for admission and the connector's single replacement grant array.
-        const limit = starting ? 8192 : MACHINE_BATCH
+        const limit = starting ? MAX_COMPUTE_GRANTS : MACHINE_BATCH
         const active: Launch[] = []
         for (const state of ["starting", "running"] as const) {
           active.push(...await ctx.db.query("computeLaunches").withIndex("by_workflow_state_worker", (q) => {
@@ -128,7 +156,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         const live = active.filter((row) => inScope(row.worker))
         // Replacing a holder's grants would also revoke cleanup access for its foreign workers.
         const foreign = active.filter((row) => !inScope(row.worker))
-        const startingPools = new Map<string, Set<string>>()
+        const boundPools = new Map<string, Set<string>>()
         const starts: Array<BoundMachine & { step?: string; identity?: string }> = []
         let moreStarts = false
         let drain: string[] = []
@@ -145,22 +173,13 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
               cpus: 1, memoryGib: 1, network: { kind: "none" }, filesystems: [], timeoutSeconds: 600 },
           })
         } else if (workflow !== null && !refreshOnly) {
-          const definition = installed.get(workflow)
-          const component = input.components[workflow] as LauncherComponent | undefined
-          const registered = definition && component ? await ctx.runQuery(component.workflows.get, { workflow }) : null
-          if (registered && definition && component) {
-            const { available, byStep } = await boundMachines({
-              ...(workerScopedPool === undefined ? {} : { workerScopedPool }),
-              definition, registered, mount,
-              requirements: await input.resources.requirementsFor(ctx, workflow),
-              holdAgents: definition.graph.steps.some((step) => step.kind === "agent") && (await input.readSpendingLimit(ctx)).holds,
-            })
-            for (const row of live) {
-              const binding = row.step && byStep.get(row.step)
-              if (!binding || row.state !== "starting" || !matchesAssignment(row, mount, binding)) continue
-              const pools = startingPools.get(row.connection) ?? new Set<string>()
+          const current = await resolve(ctx, workflow)
+          if (current) {
+            const { component, available, byStep } = current
+            for (const binding of byStep.values()) {
+              const pools = boundPools.get(binding.connection) ?? new Set<string>()
               pools.add(binding.pool)
-              startingPools.set(row.connection, pools)
+              boundPools.set(binding.connection, pools)
             }
             const demand = await ctx.runMutation(component.worker.machineDemand, {
               workflow, available: foreign.length || refreshPage ? [] : available, refreshOnly: refreshPage,
@@ -192,8 +211,22 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         }
         if (startsAfter !== undefined && live.length < startsAfter) return { workflow, status: "capacity changed" }
         const started: string[] = []
-        const pools = new Map<string, Set<string>>()
+        const grantsByConnection = new Map<string, Grant[]>()
+        const changed = new Set<string>()
         for (const { resource, step, pool, connection, machine, module, identity } of starts) {
+          // The next component call must also fit its live-reservation array.
+          if (live.length + started.length >= MAX_COMPUTE_GRANTS) break
+          let grants = grantsByConnection.get(connection)
+          if (!grants) {
+            const bound = workflow === null ? [] : await input.resources.grantsOn(ctx, { workflow, connection: `${mount}:${connection}` })
+            grants = await computeWorkerGrants({
+              db: ctx.db, workflow, holder, mount, connection, workerScopedPool, bound,
+              pools: boundPools.get(connection) ?? [pool],
+            })
+            grantsByConnection.set(connection, grants)
+          }
+          const needsPool = !grants.some((grant) => grant.resourceType === "worker" && grant.instance === pool && grant.permission === "run")
+          if (grants.length + (needsPool ? 2 : 1) > MAX_COMPUTE_GRANTS) continue
           const name = workerNameOf({ workflow: workflow ?? "check", unique: crypto.randomUUID() })
           const worker = `${pool}/${name}`
           if (await find(ctx, worker)) throw new Error("machine identifier already claimed")
@@ -205,27 +238,16 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             worker, connection, holder, job, state: "starting", startedAt: now, deadline: now + machine.timeoutSeconds * 1000,
           })
           started.push(worker)
-          const granted = pools.get(connection) ?? startingPools.get(connection) ?? new Set<string>()
-          granted.add(pool)
-          granted.add(worker)
-          pools.set(connection, granted)
+          const run = (instance: string) => ({ resourceType: "worker", instance, permission: "run" })
+          grants.unshift(...(needsPool ? [run(pool), run(worker)] : [run(worker)]))
+          changed.add(connection)
         }
-        if (started.length) {
-          for (const [connection, instances] of pools) {
-            for (const row of live) {
-              if (row.connection === connection && row.holder === holder && inScope(row.worker)) instances.add(row.worker)
-            }
-            const bound = workflow === null ? [] : await input.resources.grantsOn(ctx, { workflow, connection: `${mount}:${connection}` })
-            if (workerScopedPool !== undefined && bound.some((grant) =>
-              (grant.resourceType === "filesystem" || grant.resourceType === "worker") && !inScope(grant.instance))) {
-              throw new Error("grant outside connector pool scope")
-            }
-            await ctx.runMutation(provider.connection.allow, { organization, holder, connection, grants: [
-              ...[...instances].map((instance) => ({ resourceType: "worker", instance, permission: "run" })), ...bound,
-            ] })
-          }
+        for (const connection of changed) {
+          const grants = grantsByConnection.get(connection)!
+          await ctx.runMutation(provider.connection.allow, { organization, holder, connection, grants })
         }
-        if (moreStarts && started.length) {
+        if (check && !started.length) return { status: "refused", reason: "no room for worker grants" }
+        if (moreStarts && (started.length || !starts.length)) {
           await ctx.scheduler.runAfter(0, launch, { resume: { workflow, startsAfter: live.length + started.length } })
         }
         return check ? { status: "inProgress", worker: started[0] } : { workflow, started, drain, refreshed }
@@ -241,6 +263,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         const { connection, holder, workflow, resource, deadline } = row
         const caller = { holder, organization }
         const lookup = { connection, caller, id: worker }
+        if (!operation && row.state === "ended" && Date.now() >= deadline + RESULT_GRACE_MS) return { status: "missing" }
         if (!operation) return ctx.runAction(await createFunctionHandle(provider.workers.get), lookup)
         if (row.state === "ended") return { status: "ended" }
         const start = operation.start
@@ -261,6 +284,12 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             })
           }
           const spec = { ...assignment.machine, pool: start.pool, name: start.name, environment }
+          // This is the last database transaction before the external action. Never retry an ambiguous create.
+          const allowed = await ctx.runMutation(claim, { workflow, beforeCreate: worker }).catch(() => false)
+          if (allowed !== true || Date.now() >= deadline) {
+            await ctx.runMutation(settle, { worker, result: "not started: assignment unavailable", exitCode: null, ended: true })
+            return { status: "refused" }
+          }
           const answer = await ctx.runAction(start.create, { connection, caller, spec })
           if (answer.status !== "ready" && answer.status !== "inProgress") {
             await ctx.runMutation(settle, { worker, result: `not started: ${answer.reason ?? answer.status}`, exitCode: null, ended: true })
