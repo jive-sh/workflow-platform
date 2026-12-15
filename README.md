@@ -339,8 +339,8 @@ if (!allowed) return null
 ```
 
 The check rejects expired, ended, draining and unassigned workers. It compares the original assignment with
-the registered and installed step, its access, package and resolved resources. Rebinding a filesystem under
-the same name blocks new takes immediately. A worker can still heartbeat and finish its own acquired run
+the registered and installed step, its access, package and resolved resources. Changing a filesystem binding or its
+provider's immutable share ID blocks new takes immediately. A worker can still heartbeat and finish its own acquired run
 before the launcher drains it. The original token deadline still applies. The worker reads `JIVE_COMPUTE_STEP`
 and `JIVE_COMPUTE_RESOURCE` from its environment.
 

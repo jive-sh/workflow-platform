@@ -184,7 +184,11 @@ export const resourceDeclarationValidator = v.object({ provider: v.string(), typ
 export type ResourceDeclaration = Infer<typeof resourceDeclarationValidator>
 
 /** A declared resource as the organization bound it. It names the resource and is no credential for it. */
-export const boundResourceValidator = v.object({ connection: v.string(), provider: v.string(), type: v.string(), instance: v.string() })
+export const boundResourceValidator = v.object({
+  connection: v.string(), provider: v.string(), type: v.string(), instance: v.string(),
+  /** The organization can pin a filesystem mount grant to the provider's immutable share ID. */
+  immutableId: v.optional(v.string()),
+})
 export type BoundResource = Infer<typeof boundResourceValidator>
 
 export const graphValidator = v.object({

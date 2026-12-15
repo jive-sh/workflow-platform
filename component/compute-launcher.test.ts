@@ -60,7 +60,7 @@ afterEach(() => {
 
 async function fixture(options: {
   otherConnection?: boolean; workerPool?: string; filesystemPool?: string; most?: number; brokenFirst?: boolean
-  models?: boolean; sibling?: boolean
+  models?: boolean; sibling?: boolean; immutableId?: string
 } = {}) {
   const components: Record<string, object> = componentsGeneric()
   // Keep the library's src-only references assignable from the actual generated component.
@@ -99,7 +99,7 @@ async function fixture(options: {
   const removed: string[] = []
   const signed: Array<{ worker: string; workflow: string; expiresAt: number }> = []
   const result = { state: "running", wrongWorker: false, refuseRead: false, exitCode: null as number | null, refuseRemoval: false, failRemoval: false, refuseCreation: false }
-  const bound = { instance: `${options.filesystemPool ?? workerScopedPool}/data` }
+  const bound = { instance: `${options.filesystemPool ?? workerScopedPool}/data`, immutableId: options.immutableId }
   const requirementsFor = async (): Promise<Requirement[]> => {
     if (!control.active) throw new Error("inactive installation")
     const { connection } = control
@@ -111,7 +111,10 @@ async function fixture(options: {
         binding: { provider: "compute", type: "worker", connection: "computeDigitalOcean:fixture", instance: workerScopedPool },
       }] : []),
       { name: "machines", status: "bound", binding: { provider: "compute", type: "worker", connection, instance: options.workerPool ?? workerScopedPool } },
-      { name: "data", status: "bound", binding: { provider: "compute", type: "filesystem", connection: options.otherConnection ? "computeDigitalOcean:elsewhere" : connection, instance: bound.instance } },
+      { name: "data", status: "bound", binding: {
+        provider: "compute", type: "filesystem", connection: options.otherConnection ? "computeDigitalOcean:elsewhere" : connection,
+        instance: bound.instance, ...(bound.immutableId === undefined ? {} : { immutableId: bound.immutableId }),
+      } },
     ]
   }
   const launcher = computeLauncherFunctions({
@@ -591,16 +594,21 @@ test("scope excludes foreign rows from provider actions without dropping their h
   expect(f.removed).toEqual([])
 })
 
-test("rebinding the same filesystem name blocks another take but preserves an acquired run until completion", async () => {
-  const f = await fixture()
+test.each([
+  { name: "filesystem name", immutableId: undefined, replacement: { instance: `${workerScopedPool}/replacement` } },
+  { name: "share pin", immutableId: "share-a", replacement: { immutableId: "share-b" } },
+  { name: "first share pin on a legacy binding", immutableId: undefined, replacement: { immutableId: "share-b" } },
+])("changing the $name blocks another take but preserves an acquired run until completion", async ({ immutableId, replacement }) => {
+  const f = await fixture(immutableId === undefined ? {} : { immutableId })
   await f.enqueue()
   await f.turn()
   const row = (await f.rows())[0]!
   const device = `compute:${row.worker}`
+  await f.t.mutation(f.component.workflows.register, { graph: f.installed.graph, package: { name: "reports", version: "1.0.0" } })
   const run = await f.take(device, "render")
   expect(run).not.toBeNull()
   await f.enqueue()
-  f.bound.instance = `${workerScopedPool}/replacement`
+  Object.assign(f.bound, replacement)
   expect(await f.take(device, "render")).toBeNull()
   await f.turn()
   expect(f.removed).toEqual([])
