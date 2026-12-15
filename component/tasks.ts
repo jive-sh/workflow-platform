@@ -1,13 +1,14 @@
+import { paginationOptsValidator, paginationResultValidator } from "convex/server"
 import { migrationArgs, migrationOwnerValidator } from "../src/migration"
 import { compareValues, ConvexError, convexToJson, type Value, v } from "convex/values"
 import { Option } from "effect"
 import {
-  createsTasks,
   lineFrom,
   noteWriterValidator,
   inputPlacesOf,
   parentRefValidator,
   placeAtStartOf,
+  placeOfLine,
   placeRefValidator,
   skippedOtherValidator,
   stepSpendValidator,
@@ -16,6 +17,7 @@ import {
   taskNoteValidator,
 } from "../src/graph"
 import { internalMutation, mutation, query } from "./_generated/server"
+import { arrivalEventsOf } from "./admission"
 import * as Engine from "./engine"
 import { runEngine } from "./runEngine"
 import { notesOf } from "./notes"
@@ -50,6 +52,19 @@ export const setFields = mutation({
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.setTaskFields({ task: args.task, fields: args.fields, files: Option.fromNullishOr(args.files) }))
     return null
+  },
+})
+
+/** A workflow can change its graph while retained tasks still occupy places in the old one. */
+export const ids = query({
+  args: { workflow: v.string(), paginationOpts: paginationOptsValidator },
+  returns: paginationResultValidator(v.id("tasks")),
+  handler: async (ctx, { workflow, paginationOpts }) => {
+    const result = await ctx.db.query("tasks")
+      .withIndex("by_workflow", (q) => q.eq("workflow", workflow))
+      .order("asc")
+      .paginate(paginationOpts)
+    return { ...result, page: result.page.map((task) => task._id) }
   },
 })
 
@@ -204,6 +219,16 @@ export const requeue = mutation({
   },
 })
 
+/** The host must authorize the move before calling, including when the reply names a running step. */
+export const moveTo = mutation({
+  args: { workflow: v.string(), task: v.id("tasks"), step: v.string() },
+  returns: v.union(v.null(), v.object({ status: v.literal("active"), step: v.string() })),
+  handler: async (ctx, args) => {
+    const maybeRunningStep = await runEngine(ctx, Engine.moveTo(args))
+    return Option.isSome(maybeRunningStep) ? { status: "active" as const, step: maybeRunningStep.value } : null
+  },
+})
+
 /** Everything said about a task, oldest first: its step runs' notes and the reasons calls sent it back. */
 export const notes = query({
   args: { task: v.id("tasks") },
@@ -234,7 +259,7 @@ export const find = query({
     const workflow = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", args.workflow)).unique()
     if (workflow === null) return []
     const graph = workflow.graph
-    const arrivalEvents = new Set(graph.events.filter(createsTasks).map((event) => event.id))
+    const arrivalEvents = arrivalEventsOf(graph)
     const where: Record<string, Value> = typeof args.where === "object" && args.where !== null ? args.where : {}
     const matches = (fields: Record<string, Value>) => Object.entries(where).every(([field, value]) => compareValues(fields[field], value) === 0)
     const at = args.at
@@ -247,7 +272,7 @@ export const find = query({
             ? [`step:${at.step}`]
             : "end" in at
               ? [`end:${at.end}`]
-              : graph.lines.filter((line) => line.id === at.line).map(placeAtStartOf)
+              : Option.toArray(placeOfLine({ graph, line: at.line }))
     const candidates =
       places === undefined
         ? await ctx.db.query("tasks").withIndex("by_workflow", (q) => q.eq("workflow", args.workflow)).collect()

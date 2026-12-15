@@ -10,7 +10,7 @@ import { annotateBpmnWithGraph } from "./annotate"
 import { type ComparedSide, differenceMark, type Differences, differenceWords, graphDifferences } from "./compare"
 import { type ElementKey, elementKeyOf } from "./element-keys"
 import { bpmnOfGraph } from "./graph-bpmn"
-import { figuresOf, linesInto, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksOnLine, tokensOf, type Waits, waitsOf, type WorkflowCounts } from "./figures"
+import { figuresOf, linesInto, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksInFrontOf, tasksOnLine, tokensOf, type Waits, waitsOf, type WorkflowCounts } from "./figures"
 import { layOutBpmn } from "./layout"
 import { subWorkflowsWithoutDiagram } from "./navigation"
 import { escape, linePanel, type PlaceTasks, type StepRun, type StepRuns, stepPanel } from "./panel"
@@ -439,7 +439,9 @@ const showWorkflow = async (input: {
             .flatMap((page) => page.page)
             .sort((a, b) => a.enteredAt - b.enteredAt)
             .slice(0, PAGE)
-      const total = queues.reduce((sum, line) => sum + tasksOnLine(latest, line.id), 0)
+      const total = wholeQueue
+        ? tasksInFrontOf({ graph, step: target.step, counts: latest })
+        : queues.reduce((sum, line) => sum + tasksOnLine(latest, line.id), 0)
       const extra =
         carried.length > 1
           ? [`This line carries ${carried.length} of the workflow's lines: ${carried.map((line) => `${lineWords(line)} (${tasksOnLine(latest, line.id)} waiting)`).join("; ")}.`]

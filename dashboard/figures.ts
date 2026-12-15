@@ -1,7 +1,7 @@
 // The figures a workflow view shows for its selected metric: the badge on each step, on each step's queue and on each end
 // state, and the pie splitting the metric across steps. Worked out from query results already read, so it is the same
 // for a live view and a test.
-import type { GraphStep, WorkflowGraph } from "../src/graph"
+import { inputQueuesOf, type GraphStep, type WorkflowGraph } from "../src/graph"
 import { pieHtml, type PieSlice, topSlices } from "./pie"
 import { dollars, duration, tokenWords } from "./words"
 
@@ -53,10 +53,13 @@ export const tokensOf = (spend: StepStatsResult["spend"]): number => spend.fresh
 export const spendsTokens = (step: GraphStep, innerGraphs: ReadonlyMap<string, WorkflowGraph>): boolean =>
   step.kind === "agent" || (step.workflow !== undefined && innerGraphs.get(step.workflow.name)?.steps.some((each) => each.kind === "agent") === true)
 
-/** Every line into `step`: its whole queue. */
+/** The lines drawn in the diagram, excluding manual entries. */
 export const linesInto = (graph: WorkflowGraph, step: string) => graph.lines.filter((line) => "step" in line.to && line.to.step === step)
 
 export const tasksOnLine = (counts: WorkflowCounts, line: string): number => counts.lines.find((each) => each.line === line)?.tasks ?? 0
+
+export const tasksInFrontOf = (input: { readonly graph: WorkflowGraph; readonly step: string; readonly counts: WorkflowCounts }): number =>
+  inputQueuesOf(input.graph).filter((queue) => queue.step === input.step).reduce((sum, queue) => sum + tasksOnLine(input.counts, queue.line), 0)
 
 /** The median and longest of how long tasks have waited, given when each entered its queue. */
 export const waitsOf = (entered: ReadonlyArray<number>, now: number): Waits | undefined => {
@@ -97,7 +100,7 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
     for (const step of input.graph.steps) {
       const running = input.counts.steps.find((each) => each.step === step.id)?.tasks ?? 0
       steps[step.id] = `${running} running`
-      queues[step.id] = `${linesInto(input.graph, step.id).reduce((total, line) => total + tasksOnLine(input.counts, line.id), 0)} queued`
+      queues[step.id] = `${tasksInFrontOf({ graph: input.graph, step: step.id, counts: input.counts })} queued`
       slices.push({ step: step.id, label: input.stepName(step.id), value: running, words: `${running} ${running === 1 ? "task" : "tasks"}` })
     }
     for (const end of input.counts.ends) ends[end.end] = `${end.tasks}`
