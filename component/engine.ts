@@ -1033,14 +1033,15 @@ export const fail = function* (input: { readonly run: Id<"stepRuns">; readonly e
   // The failed runs in a row of this flow in this step, this one included.
   const runs = (yield* store.stepRunsOfTask(run.task)).filter((candidate) => candidate.flow === run.flow && candidate.step === run.step)
   const inARow = [...runs].sort((a, b) => b.startedAt - a.startedAt || b._creationTime - a._creationTime).findIndex((candidate) => candidate.status !== "failed")
-  const failures = inARow === -1 ? runs.length : inARow
+  const flow = yield* flowWithId(run.flow)
+  const failures = inARow === -1 ? runs.length + (flow.priorFailures ?? 0) : inARow
   if (retries === undefined) {
     yield* store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt, notBefore: store.now + failureDelayMs(failures) })
     return yield* advance(run.workflow)
   }
   if (failures >= retries.limit) {
     yield* store.insertTaskNote({ task: run.task, note: `${step.id} gave up after ${failures} failed runs in a row; the last: ${input.error.slice(0, 500)}` })
-    yield* leaveStep({ workflow, flow: yield* flowWithId(run.flow), step, endState: retries.giveUp, measurements: Option.none(), note: Option.none() })
+    yield* leaveStep({ workflow, flow, step, endState: retries.giveUp, measurements: Option.none(), note: Option.none() })
     return yield* advance(run.workflow)
   }
   yield* store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt, notBefore: store.now + retries.delayMs })

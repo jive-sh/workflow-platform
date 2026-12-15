@@ -231,7 +231,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *startTimers(input: { readonly workflow: WorkflowRow }) {
     // A new generation: every tick still scheduled under the last one stops when it fires (`Engine.timerFired`).
-    const timerGeneration = this.now
+    const timerGeneration = Math.max(this.now, input.workflow.timerGeneration + 1)
     for (const event of input.workflow.graph.events) {
       if (event.kind !== "timer") continue
       yield* Effect.promise(() =>
@@ -392,15 +392,17 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   }
 
   *moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number; readonly travelled?: Travelled }) {
-    const travelled = input.travelled === undefined ? {} : { travelled: [...input.travelled] }
+    const travelled = input.travelled === undefined ? {} : { travelled: [...input.travelled], priorFailures: undefined }
     yield* Effect.promise(() => this.ctx.db.patch(input.flow, { place: input.place, enteredAt: input.enteredAt, resumeFrom: undefined, notBefore: input.notBefore, ...travelled }))
     return yield* this.reload(input.flow, "flow")
   }
 
   *interruptedAt(input: { readonly workflow: string; readonly step: string }) {
-    const flow = yield* Effect.promise(() =>
-      this.ctx.db.query("flows").withIndex("by_resume", (q) => q.eq("workflow", input.workflow).eq("resumeFrom.step", input.step)).first(),
-    )
+    const flow = yield* Effect.promise(async () => {
+      const queue = this.ctx.db.query("flows").withIndex("by_resume", (q) => q.eq("workflow", input.workflow).eq("resumeFrom.step", input.step))
+      for await (const candidate of queue) if (candidate.notBefore === undefined || candidate.notBefore <= this.now) return candidate
+      return null
+    })
     return Option.fromNullishOr(flow)
   }
 

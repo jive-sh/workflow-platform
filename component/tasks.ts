@@ -420,6 +420,19 @@ export const importTask = mutation({
         place = `step:${at.step}`
       }
     }
+    const { travelled = [], priorFailures = 0, notBefore } = snapshot
+    if (new Set(travelled.map((entry) => entry.line)).size !== travelled.length) throw new ConvexError("Duplicate migration traversal")
+    for (const { line, times } of travelled) {
+      const limit = graph.lines.find((candidate) => candidate.id === line)?.limit
+      if (!limit || !Number.isSafeInteger(times) || times < 0 || times > limit.times) throw new ConvexError("Invalid migration traversal")
+    }
+    if (priorFailures !== 0 || notBefore !== undefined) {
+      const next = graph.steps.find((step) => step.id === resumeFrom?.step || inputPlacesOf(graph, step.id).includes(place))
+      if (!next || next.kind === "workflow" || !Number.isSafeInteger(priorFailures) || priorFailures < 0 ||
+        (next.retries !== undefined && priorFailures >= next.retries.limit) || (notBefore !== undefined && !Number.isFinite(notBefore))) {
+        throw new ConvexError("Invalid migration retry checkpoint")
+      }
+    }
     const ordered = notes.map(({ ordinal, ...note }, index) => ({ ordinal: ordinal ?? index, note }))
     if (ordered.some(({ ordinal }) => !Number.isSafeInteger(ordinal) || ordinal < 0)) throw new ConvexError("Invalid note ordinal")
     ordered.sort((a, b) => a.note.at - b.note.at || a.ordinal - b.ordinal)
@@ -429,7 +442,13 @@ export const importTask = mutation({
       ...(createdAt === undefined ? {} : { createdAt }),
       ...(endedAs === undefined ? {} : { endedAs }),
     })
-    await ctx.db.insert("flows", { workflow, task, startedBy, place, enteredAt, ...(resumeFrom === undefined ? {} : { resumeFrom }) })
+    await ctx.db.insert("flows", {
+      workflow, task, startedBy, place, enteredAt,
+      ...(resumeFrom === undefined ? {} : { resumeFrom }),
+      ...(travelled.length === 0 ? {} : { travelled }),
+      ...(priorFailures === 0 ? {} : { priorFailures }),
+      ...(notBefore === undefined ? {} : { notBefore }),
+    })
     for (const { note } of ordered) await ctx.db.insert("taskNotes", { task, ...note })
     await ctx.db.insert("taskImports", { workflow, key, task, snapshot: canonical })
     for (const id of sources) await ctx.db.insert("importSources", { workflow, sourceId: id, task })

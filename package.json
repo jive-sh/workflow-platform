@@ -81,6 +81,7 @@
     "effect": "4.1.7",
     "elkjs": "0.12.2",
     "jive-abstract-library": "0.16.0",
+    "jive-abstract-organization": "0.25.2",
     "tiny-svg": "4.1.4",
     "typescript": "5.9.3"
   }

@@ -82,6 +82,8 @@ export default defineSchema({
     enteredAt: v.number(),
     /** A flow a failed run sent back waits until then before a worker may take it (the step's `retries.delayMs`). */
     notBefore: v.optional(v.number()),
+    /** Consecutive failures before import, cleared when the flow leaves that step. */
+    priorFailures: v.optional(v.number()),
     /** How often the flow has travelled each limited line (`LineLimit`) since it started or was last resumed. */
     travelled: v.optional(travelledValidator),
   })

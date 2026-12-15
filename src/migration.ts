@@ -1,6 +1,6 @@
 import { internalMutationGeneric, type FunctionReference } from "convex/server"
 import { ConvexError, type Infer, v } from "convex/values"
-import { noteWriterValidator, taskFileValidator } from "./graph"
+import { noteWriterValidator, taskFileValidator, travelledValidator } from "./graph"
 
 export const migrationOwnerValidator = v.object({ workflow: v.string(), id: v.string(), version: v.string(), generation: v.number() })
 export type MigrationOwner = Infer<typeof migrationOwnerValidator>
@@ -14,6 +14,9 @@ export const migrationArgs = {
   startedBy: v.string(),
   at: v.union(v.object({ end: v.string() }), v.object({ line: v.string() }), v.object({ step: v.string(), from: v.string() })),
   enteredAt: v.number(),
+  travelled: v.optional(travelledValidator),
+  priorFailures: v.optional(v.number()),
+  notBefore: v.optional(v.number()),
   createdAt: v.optional(v.number()),
   notes: v.array(v.object({ ordinal: v.optional(v.number()), at: v.number(), note: v.string(), step: v.optional(v.string()), by: v.optional(noteWriterValidator) })),
 }
