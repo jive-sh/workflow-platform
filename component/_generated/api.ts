@@ -8,6 +8,7 @@
  * @module
  */
 
+import type * as admission from "../admission.js";
 import type * as engine from "../engine.js";
 import type * as errors from "../errors.js";
 import type * as events from "../events.js";
@@ -29,6 +30,7 @@ import type {
 import { anyApi, componentsGeneric } from "convex/server";
 
 const fullApi: ApiFromModules<{
+  admission: typeof admission;
   engine: typeof engine;
   errors: typeof errors;
   events: typeof events;

@@ -27,7 +27,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       refuseTimerTurn: FunctionReference<
         "mutation",
         "internal",
-        { event: string; generation?: number; reason: string; workflow: string },
+        {
+          event: string;
+          generation?: number;
+          reason: string;
+          workflow: string;
+        },
         null,
         Name
       >;
@@ -487,8 +492,17 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
-          available: Array<{ most?: number; resource: string; steps: Array<string> }>;
-          live: Array<{ draining?: boolean; resource: string; step?: string; worker: string }>;
+          available: Array<{
+            most?: number;
+            resource: string;
+            steps: Array<string>;
+          }>;
+          live: Array<{
+            draining?: boolean;
+            resource: string;
+            step?: string;
+            worker: string;
+          }>;
           refreshOnly?: boolean;
           workflow: string;
         },
@@ -568,6 +582,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           budgets: { agents: number; cpu: number };
           graph: {
             budgets: { agents: number; cpu: number };
+            description?: string;
             endStates: Array<string>;
             events: Array<
               | { id: string; kind: "task" }
@@ -593,7 +608,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               to: { step: string } | { end: string };
             }>;
             name: string;
-            resources?: Record<string, { provider: string; type: string }>;
+            resources?: Record<
+              string,
+              { permissions?: Array<string>; provider: string; type: string }
+            >;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               access?: {
@@ -608,7 +626,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               machine?: {
                 command: Array<string>;
                 cpus: number;
-                filesystems: Array<{ filesystem: string; path: string; readOnly?: boolean }>;
+                filesystems: Array<{
+                  filesystem: string;
+                  path: string;
+                  readOnly?: boolean;
+                }>;
                 image: string;
                 memoryGib: number;
                 module?: string;
@@ -616,7 +638,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 network:
                   | { kind: "none" }
                   | { kind: "internet" }
-                  | { addresses: Array<string>; kind: "addresses"; ports?: Array<number> };
+                  | {
+                      addresses: Array<string>;
+                      kind: "addresses";
+                      ports?: Array<number>;
+                    };
                 timeoutSeconds: number;
               };
               retention?: { days?: number; keepAtLeastRuns?: number };
@@ -641,6 +667,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           graph: {
             budgets: { agents: number; cpu: number };
+            description?: string;
             endStates: Array<string>;
             events: Array<
               | { id: string; kind: "task" }
@@ -666,7 +693,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               to: { step: string } | { end: string };
             }>;
             name: string;
-            resources?: Record<string, { provider: string; type: string }>;
+            resources?: Record<
+              string,
+              { permissions?: Array<string>; provider: string; type: string }
+            >;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               access?: {
@@ -681,7 +711,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               machine?: {
                 command: Array<string>;
                 cpus: number;
-                filesystems: Array<{ filesystem: string; path: string; readOnly?: boolean }>;
+                filesystems: Array<{
+                  filesystem: string;
+                  path: string;
+                  readOnly?: boolean;
+                }>;
                 image: string;
                 memoryGib: number;
                 module?: string;
@@ -689,7 +723,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 network:
                   | { kind: "none" }
                   | { kind: "internet" }
-                  | { addresses: Array<string>; kind: "addresses"; ports?: Array<number> };
+                  | {
+                      addresses: Array<string>;
+                      kind: "addresses";
+                      ports?: Array<number>;
+                    };
                 timeoutSeconds: number;
               };
               retention?: { days?: number; keepAtLeastRuns?: number };
@@ -728,17 +766,17 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
-      setRunLimit: FunctionReference<
-        "mutation",
-        "internal",
-        { limit: number | null; workflow: string },
-        null,
-        Name
-      >;
       setPaused: FunctionReference<
         "mutation",
         "internal",
         { paused: boolean; workflow: string },
+        null,
+        Name
+      >;
+      setRunLimit: FunctionReference<
+        "mutation",
+        "internal",
+        { limit: number | null; workflow: string },
         null,
         Name
       >;
