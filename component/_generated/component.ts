@@ -205,8 +205,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     tasks: {
-      migrationOwner: FunctionReference<"query", "internal", { workflow: string }, import("../../src/migration").MigrationOwner, Name>;
-      importTask: FunctionReference<"mutation", "internal", import("../../src/migration").TaskSnapshot & { owner: import("../../src/migration").MigrationOwner }, string, Name>;
       create: FunctionReference<
         "mutation",
         "internal",
@@ -309,6 +307,48 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           }>;
           workflow: string;
         },
+        Name
+      >;
+      importTask: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          at:
+            { end: string } | { line: string } | { from: string; step: string };
+          createdAt?: number;
+          enteredAt: number;
+          fields: any;
+          files?: Array<{ name: string; ref: string }>;
+          key?: string;
+          notBefore?: number;
+          notes: Array<{
+            at: number;
+            by?: { step: string; task: string; workflow: string };
+            note: string;
+            ordinal?: number;
+            step?: string;
+          }>;
+          owner: {
+            generation: number;
+            id: string;
+            version: string;
+            workflow: string;
+          };
+          priorFailures?: number;
+          sourceId: string;
+          sourceKeys?: Array<string>;
+          startedBy: string;
+          travelled?: Array<{ line: string; times: number }>;
+          workflow: string;
+        },
+        string,
+        Name
+      >;
+      migrationOwner: FunctionReference<
+        "query",
+        "internal",
+        { workflow: string },
+        { generation: number; id: string; version: string; workflow: string },
         Name
       >;
       moveToFront: FunctionReference<
