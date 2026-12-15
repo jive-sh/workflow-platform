@@ -27,7 +27,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       refuseTimerTurn: FunctionReference<
         "mutation",
         "internal",
-        { event: string; generation?: number; reason: string; workflow: string },
+        {
+          event: string;
+          generation?: number;
+          reason: string;
+          workflow: string;
+        },
         null,
         Name
       >;
@@ -483,6 +488,29 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      machineDemand: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          available: Array<{
+            most?: number;
+            resource: string;
+            steps: Array<string>;
+          }>;
+          confirm?: string;
+          live: Array<{
+            draining?: boolean;
+            proposed?: boolean;
+            resource: string;
+            step?: string;
+            worker: string;
+          }>;
+          refreshOnly?: boolean;
+          workflow: string;
+        },
+        { drain: Array<string>; more: boolean; start: Array<string> },
+        Name
+      >;
       oldestTakeable: FunctionReference<
         "mutation",
         "internal",
@@ -556,6 +584,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           budgets: { agents: number; cpu: number };
           graph: {
             budgets: { agents: number; cpu: number };
+            description?: string;
             endStates: Array<string>;
             events: Array<
               | { id: string; kind: "task" }
@@ -581,7 +610,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               to: { step: string } | { end: string };
             }>;
             name: string;
-            resources?: Record<string, { provider: string; type: string }>;
+            resources?: Record<
+              string,
+              { permissions?: Array<string>; provider: string; type: string }
+            >;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               access?: {
@@ -593,6 +625,28 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               id: string;
               inputsSettledBy?: Array<string>;
               kind: "code" | "agent" | "workflow";
+              machine?: {
+                command: Array<string>;
+                cpus: number;
+                filesystems: Array<{
+                  filesystem: string;
+                  path: string;
+                  readOnly?: boolean;
+                }>;
+                image: string;
+                memoryGib: number;
+                module?: string;
+                most?: number;
+                network:
+                  | { kind: "none" }
+                  | { kind: "internet" }
+                  | {
+                      addresses: Array<string>;
+                      kind: "addresses";
+                      ports?: Array<number>;
+                    };
+                timeoutSeconds: number;
+              };
               retention?: { days?: number; keepAtLeastRuns?: number };
               retries?: { delayMs: number; giveUp: string; limit: number };
               syncs?: string;
@@ -615,6 +669,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           graph: {
             budgets: { agents: number; cpu: number };
+            description?: string;
             endStates: Array<string>;
             events: Array<
               | { id: string; kind: "task" }
@@ -640,7 +695,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               to: { step: string } | { end: string };
             }>;
             name: string;
-            resources?: Record<string, { provider: string; type: string }>;
+            resources?: Record<
+              string,
+              { permissions?: Array<string>; provider: string; type: string }
+            >;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               access?: {
@@ -652,6 +710,28 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               id: string;
               inputsSettledBy?: Array<string>;
               kind: "code" | "agent" | "workflow";
+              machine?: {
+                command: Array<string>;
+                cpus: number;
+                filesystems: Array<{
+                  filesystem: string;
+                  path: string;
+                  readOnly?: boolean;
+                }>;
+                image: string;
+                memoryGib: number;
+                module?: string;
+                most?: number;
+                network:
+                  | { kind: "none" }
+                  | { kind: "internet" }
+                  | {
+                      addresses: Array<string>;
+                      kind: "addresses";
+                      ports?: Array<number>;
+                    };
+                timeoutSeconds: number;
+              };
               retention?: { days?: number; keepAtLeastRuns?: number };
               retries?: { delayMs: number; giveUp: string; limit: number };
               syncs?: string;
@@ -688,17 +768,17 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
-      setRunLimit: FunctionReference<
-        "mutation",
-        "internal",
-        { limit: number | null; workflow: string },
-        null,
-        Name
-      >;
       setPaused: FunctionReference<
         "mutation",
         "internal",
         { paused: boolean; workflow: string },
+        null,
+        Name
+      >;
+      setRunLimit: FunctionReference<
+        "mutation",
+        "internal",
+        { limit: number | null; workflow: string },
         null,
         Name
       >;

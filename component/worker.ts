@@ -1,6 +1,7 @@
 import { v } from "convex/values"
 import { Option } from "effect"
 import { skippedOtherValidator, stepMeasurementsValidator, taskFileValidator, taskNoteValidator } from "../src/graph"
+import { internal } from "./_generated/api"
 import { internalMutation, mutation, query } from "./_generated/server"
 import * as Engine from "./engine"
 import { runEngine } from "./runEngine"
@@ -81,6 +82,20 @@ export const heartbeat = mutation({
   },
 })
 
+/** Managed workers also need retry promotion when no machine launcher is installed. */
+export const releaseRetries = internalMutation({
+  args: { workflow: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { workflow }): Promise<null> => {
+    if (await runEngine(ctx, Engine.releaseRetries(workflow))) {
+      await ctx.scheduler.runAfter(0, internal.worker.releaseRetries, { workflow })
+    } else {
+      await ctx.scheduler.runAfter(0, internal.workflows.advance, { workflow })
+    }
+    return null
+  },
+})
+
 export const expireLease = internalMutation({
   args: { run: v.id("stepRuns") },
   returns: v.null(),
@@ -106,4 +121,17 @@ export const runOf = query({
     const run = id === null ? null : await ctx.db.get(id)
     return run === null ? null : { workflow: run.workflow, step: run.step, task: run.task, status: run.status }
   },
+})
+
+/** Only the host launcher supplies live reservations, as part of its claim mutation. */
+export const machineDemand = mutation({
+  args: {
+    workflow: v.string(),
+    refreshOnly: v.optional(v.boolean()),
+    confirm: v.optional(v.string()),
+    live: v.array(v.object({ worker: v.string(), resource: v.string(), step: v.optional(v.string()), draining: v.optional(v.boolean()), proposed: v.optional(v.boolean()) })),
+    available: v.array(v.object({ resource: v.string(), most: v.optional(v.number()), steps: v.array(v.string()) })),
+  },
+  returns: v.object({ start: v.array(v.string()), drain: v.array(v.string()), more: v.boolean() }),
+  handler: (ctx, args) => runEngine(ctx, Engine.machineDemand(args)),
 })

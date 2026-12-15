@@ -1,3 +1,5 @@
+import { runsBundledWorker } from "./compute/command"
+import { machineValidator } from "./compute/machine"
 import { AgentRunner } from "./definition/agent-runner"
 import { Option } from "effect"
 import { type Infer, v } from "convex/values"
@@ -88,6 +90,7 @@ export const retentionOf = (graph: WorkflowGraph, step: string | null): { readon
 export const stepValidator = v.object({
   id: v.string(),
   kind: stepKindValidator,
+  machine: v.optional(machineValidator),
   endStates: v.array(v.string()),
   /** What this step's records keep, over its workflow's (`retentionOf`). */
   retention: v.optional(retentionValidator),
@@ -164,7 +167,7 @@ export type Budgets = Infer<typeof budgetsValidator>
  * of its connections, and a workforce starts no task of a workflow with one unbound. `permissions` are what its steps
  * do with it through the connector's API (`Resources`), in the provider's own words (`read`, `write`): binding the
  * resource grants the workflow exactly those on the bound instance, and the connector refuses every call they don't
- * cover. A compute worker resource declares none: the organization's launcher grants its machines.
+ * cover. A machine uses the worker permission `run` and each mounted filesystem uses `mount`.
  */
 export const resourceDeclarationValidator = v.object({ provider: v.string(), type: v.string(), permissions: v.optional(v.array(v.string())) })
 export type ResourceDeclaration = Infer<typeof resourceDeclarationValidator>
@@ -264,12 +267,12 @@ export const generativeResourceNames = (graph: WorkflowGraph, step: GraphStep): 
   })
 }
 
-/** The resource a workflow declares for the machines its steps run on: a compute provider's worker. */
+/** Type identity only. Each workflow must opt in to run permission on its named worker. */
 export const computeWorker: ResourceDeclaration = { provider: "compute", type: "worker" }
 
 /**
- * Each resource `graph` declares as a compute worker, with the code and agent steps whose access uses it: those steps
- * run on workers the organization starts for that resource. A workflow that declares none has none.
+ * Each compute worker resource and the steps that name it. Only steps with a machine declaration
+ * and explicit run permission participate in automatic starts.
  */
 export const computeResourcesOf = (graph: WorkflowGraph): ReadonlyArray<{ readonly resource: string; readonly steps: ReadonlyArray<string> }> =>
   Object.entries(graph.resources ?? {})
@@ -355,7 +358,37 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
     if (inputPlacesOf(graph, step.id).length === 0) problems.push(`step ${step.id} has no line into it`)
   }
   // A worker started for one compute resource takes only its steps, so a step can't run on two kinds of machine.
-  const computeSteps = computeResourcesOf(graph).flatMap(({ steps }) => steps)
+  const workers = computeResourcesOf(graph)
+  const computeSteps = workers.flatMap(({ steps }) => steps)
+  for (const step of graph.steps) {
+    const machine = step.machine
+    if (machine === undefined) continue
+    const worker = workers.find(({ steps }) => steps.includes(step.id))
+    if (!worker) problems.push(`step ${step.id} needs a compute worker resource for its machine`)
+    else if (!graph.resources?.[worker.resource]?.permissions?.includes("run")) problems.push(`step ${step.id} needs run permission on compute worker ${worker.resource}`)
+    if (step.access?.services.includes(AgentRunner.key) && runsBundledWorker(machine.command)) {
+      problems.push(`step ${step.id} requires AgentRunner, which the bundled compute worker does not provide. Use a custom worker with AgentRunner`)
+    }
+    if (machine.module !== undefined && !machine.module.trim()) problems.push(`step ${step.id} needs a nonempty workflow module`)
+    if (machine.most !== undefined && (!Number.isSafeInteger(machine.most) || machine.most < 0)) problems.push(`step ${step.id} needs a nonnegative whole machine limit`)
+    if (!machine.image.trim() || !machine.command[0]?.trim()) problems.push(`step ${step.id} needs a machine image and command`)
+    for (const size of [machine.cpus, machine.memoryGib, machine.timeoutSeconds]) {
+      if (!Number.isFinite(size) || size <= 0) problems.push(`step ${step.id} needs positive, finite CPUs, memory and timeout`)
+    }
+    const paths = new Set<string>()
+    for (const { filesystem, path } of machine.filesystems) {
+      const declared = graph.resources?.[filesystem]
+      if (!step.access?.resources?.includes(filesystem) || declared?.provider !== "compute" || declared.type !== "filesystem" || !declared.permissions?.includes("mount")) {
+        problems.push(`step ${step.id} needs mount access to compute filesystem ${filesystem}`)
+      }
+      if (!path.startsWith("/") || paths.has(path)) problems.push(`step ${step.id} needs a distinct absolute mount path for ${filesystem}`)
+      paths.add(path)
+    }
+  }
+  for (const { resource, steps } of workers) {
+    const caps = new Set(graph.steps.filter((step) => steps.includes(step.id) && step.machine).map((step) => step.machine?.most))
+    if (caps.size > 1) problems.push(`steps using compute worker ${resource} must agree on its machine limit`)
+  }
   for (const step of new Set(computeSteps)) {
     if (computeSteps.filter((one) => one === step).length > 1) problems.push(`step ${step} uses more than one compute worker resource`)
   }
@@ -363,8 +396,6 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
     // Convex stores the names as field names, which start with a letter and hold only ASCII.
     if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name)) problems.push(`resource ${name} has a name that is not a letter followed by letters, digits and underscores`)
     if (resource.provider.length === 0 || resource.type.length === 0) problems.push(`resource ${name} names no provider or no type`)
-    const isComputeWorker = resource.provider === computeWorker.provider && resource.type === computeWorker.type
-    if (isComputeWorker && resource.permissions !== undefined) problems.push(`resource ${name} is a compute worker, whose grants the organization's launcher makes, so it declares no permissions`)
     for (const permission of resource.permissions ?? []) {
       if (!/^[A-Za-z][A-Za-z0-9_-]{0,60}$/.test(permission)) problems.push(`resource ${name} declares the permission "${permission}", which is not a word of letters, digits, underscores and hyphens`)
     }

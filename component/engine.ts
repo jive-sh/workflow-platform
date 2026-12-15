@@ -1,8 +1,11 @@
 import { Effect, Option } from "effect"
+import { MACHINE_BATCH } from "../src/compute/machine"
+import type { Reservation, Capacity } from "../src/compute/bindings"
 import {
   budgetOfStepKind,
   type Budgets,
   createsTasks,
+  computeResourcesOf,
   everySubWorkflowTaskEnded,
   endStateOfPlace,
   entryStepOfEvent,
@@ -86,12 +89,15 @@ const lineOutOf = function* (input: { readonly workflow: WorkflowRow; readonly s
 /** How deep a step looks past tasks its workflow's in-progress limit holds back for the first it may start. */
 const ADMISSION_DEPTH = 50
 
+// Only the machine planner reserves admissions, in memory for a single claim. A worker still takes its own lease.
+type AdmitFlow = (flow: FlowRow, reserve?: boolean) => Run<boolean>
+
 /**
  * Which flows waiting in front of a step may go in, by the workflow's in-progress limit (`inProgress` in `graph.ts`): a
  * flow on a line an event started may start its task only while fewer than `limit` tasks (of its `per` value) are past
  * such a line and not ended. Any other flow's task is in progress already. Absent a limit, every flow may.
  */
-const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<(flow: FlowRow) => Run<boolean>>> {
+const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFlow>> {
   const store = yield* WorkflowStore
   const { limit, per } = runLimitsOf(workflow)
   if (limit === null && per === null) return Option.none()
@@ -108,10 +114,17 @@ const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<(flow: 
     const key = yield* keyOf(task, per.field)
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
-  return Option.some(function* (flow: FlowRow) {
+  return Option.some(function* (flow: FlowRow, reserve = false) {
     if (!places.arrivalPlaces.has(flow.place)) return true
     if (limit !== null && active.size >= limit) return false
-    return per === null || (counts.get(yield* keyOf(flow.task, per.field)) ?? 0) < per.limit
+    if (per !== null) {
+      const key = yield* keyOf(flow.task, per.field)
+      const count = counts.get(key) ?? 0
+      if (count >= per.limit) return false
+      if (reserve) counts.set(key, count + 1)
+    }
+    if (reserve) active.add(flow.task)
+    return true
   })
 }
 
@@ -800,6 +813,7 @@ const nextTakeable = function* (
     const running = yield* store.countRunning({ workflow: workflow.name, budget, upTo: workflow.budgets[budget] })
     if (running >= workflow.budgets[budget]) continue
     const maybeHead = yield* headInFrontOf({ workflow, step: step.id })
+    if (store.pendingRetryOrder) return Option.none()
     if (Option.isNone(maybeHead)) continue
     const head = maybeHead.value
     if (
@@ -811,6 +825,130 @@ const nextTakeable = function* (
     }
   }
   return maybeChoice
+}
+
+export const releaseRetries = function* (workflow: string): Run<boolean> {
+  const store = yield* WorkflowStore
+  return yield* store.releaseDueRetries({ workflow, upTo: MACHINE_BATCH })
+}
+
+/**
+ * Reserve capacity for machines in queue order without taking a lease before the worker boots.
+ * The caller writes the corresponding launch rows in this same transaction. A later take still
+ * has to pass the ordinary admission checks, including any budget change since launch.
+ */
+export const machineDemand = function* (input: {
+  workflow: string
+  live: Reservation[]
+  /** Replay admission for this reservation immediately before provider dispatch. */
+  confirm?: string
+  available: Capacity[]
+  refreshOnly?: boolean
+}): Run<{ start: string[]; drain: string[]; more: boolean }> {
+  const store = yield* WorkflowStore
+  const workflow = yield* workflowNamed(input.workflow)
+  const resources = computeResourcesOf(workflow.graph)
+  if (!input.refreshOnly && input.available.length && (yield* store.releaseDueRetries({ workflow: workflow.name, upTo: MACHINE_BATCH }))) {
+    return { start: [], drain: [], more: true }
+  }
+  const room = { ...workflow.budgets }
+  const busy = new Set<string>()
+  let incomplete = !!input.refreshOnly
+  if (!input.refreshOnly) {
+    for (const budget of ["cpu", "agents"] as const) {
+      const upTo = Math.max(1, room[budget])
+      const runs = yield* store.runningInBudget({ workflow: workflow.name, budget, upTo })
+      room[budget] -= runs.length
+      if (runs.length === upTo) incomplete = true
+      for (const run of runs) {
+        if (run.worker !== undefined) busy.add(run.worker)
+      }
+    }
+  }
+  const admission = input.refreshOnly ? Option.none<AdmitFlow>() : (yield* admissionOf(workflow))
+  const candidates: Array<{ step: string; resource: string; flow: FlowRow; budget: keyof Budgets }> = []
+  const slots = new Map(input.available.map(({ resource, most }) => [resource, most ?? Infinity]))
+  // Count every reservation until cleanup, but match idle workers only to
+  // admissible queue entries left after acquired runs.
+  const idleRoom = { ...room }
+  const idleSlots = new Map(slots)
+  for (const { resource, steps } of resources) {
+    const available = input.available.find((one) => one.resource === resource)
+    for (const step of steps) {
+      const budget = budgetOfStepKind((yield* stepNamed({ workflow, step })).kind)
+      if (budget === "none") continue
+      for (const place of inputPlacesOf(workflow.graph, step)) {
+        if (input.refreshOnly || workflow.paused || !available?.steps.includes(step) || room[budget] <= 0) continue
+        const pending = input.live.filter((row) => row.step === step && !row.draining && !busy.has(`compute:${row.worker}`)).length
+        const upTo = Option.isSome(admission) ? pending + ADMISSION_DEPTH : Math.min(room[budget], pending + MACHINE_BATCH + 1)
+        for (const flow of yield* store.headsOf({ workflow: workflow.name, place, upTo, retriesReleased: true })) candidates.push({ step, resource, flow, budget })
+      }
+    }
+  }
+  candidates.sort((a, b) => a.flow.enteredAt - b.flow.enteredAt || a.flow._creationTime - b.flow._creationTime)
+  const drain: string[] = []
+  const pending = new Map<string, string[]>()
+  // Already dispatched machines have first claim on capacity. Replay the remaining
+  // reservations in queue order, oldest reservation first within the same step.
+  const proposals = new Map<string, string[]>()
+  for (const row of input.live) {
+    if (input.confirm !== undefined && row.proposed && row.step !== undefined && !row.draining) {
+      const workers = proposals.get(row.step) ?? []
+      workers.push(row.worker)
+      proposals.set(row.step, workers)
+      continue
+    }
+    slots.set(row.resource, (slots.get(row.resource) ?? 0) - 1)
+    const worker = `compute:${row.worker}`
+    if (busy.has(worker) || (incomplete && (yield* store.workerBusy({ workflow: workflow.name, worker })))) {
+      idleSlots.set(row.resource, (idleSlots.get(row.resource) ?? 0) - 1)
+      continue
+    }
+    const steps = resources.find((one) => one.resource === row.resource)?.steps ?? []
+    const serves = row.step === undefined ? steps : [row.step]
+    if (row.step === undefined || row.draining) drain.push(row.worker)
+    else if (!input.refreshOnly) {
+      const workers = pending.get(row.step) ?? []
+      workers.push(row.worker)
+      pending.set(row.step, workers)
+    }
+    // A legacy machine has no step assignment. Reserve all budgets it could have used until cleanup.
+    const kinds = new Set(workflow.graph.steps.filter((step) => serves.includes(step.id)).map((step) => budgetOfStepKind(step.kind)))
+    for (const kind of kinds) if (kind !== "none") room[kind]--
+  }
+  const start: string[] = []
+  // A partial refresh has no global queue view. The full admission pass after
+  // the last page makes the surplus decision across all workers.
+  const covered = new Set<FlowRow>()
+  for (const existing of [true, false]) {
+    for (const { step, resource, flow, budget } of candidates) {
+      if (covered.has(flow)) continue
+      const slot = slots.get(resource) ?? 0
+      const workers = pending.get(step)
+      const idleSlot = idleSlots.get(resource) ?? 0
+      if (existing ? !workers?.length || idleRoom[budget] <= 0 || idleSlot <= 0 : room[budget] <= 0 || slot <= 0) continue
+      const proposed = proposals.get(step)
+      if (!existing && input.confirm !== undefined && !proposed?.length) continue
+      if (Option.isSome(admission) && !(yield* admission.value(flow, true))) continue
+      covered.add(flow)
+      if (existing) {
+        workers!.pop()
+        idleRoom[budget]--
+        idleSlots.set(resource, idleSlot - 1)
+      } else {
+        if (input.confirm !== undefined) {
+          if (proposed!.shift() === input.confirm) return { start: [step], drain: [], more: false }
+        } else {
+          if (start.length === MACHINE_BATCH) return { start, drain, more: true }
+          start.push(step)
+        }
+        room[budget]--
+        slots.set(resource, slot - 1)
+      }
+    }
+    if (existing) for (const workers of pending.values()) drain.push(...workers)
+  }
+  return { start, drain, more: false }
 }
 
 const runningRun = function* (run: Id<"stepRuns">) {

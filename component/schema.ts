@@ -75,6 +75,8 @@ export default defineSchema({
     travelled: v.optional(travelledValidator),
   })
     .index("by_workflow_place_entered", ["workflow", "place", "enteredAt"])
+    .index("by_workflow_place_retry", ["workflow", "place", "notBefore", "enteredAt"])
+    .index("by_workflow_retry", ["workflow", "notBefore"])
     .index("by_task_started_by", ["task", "startedBy"]),
 
   /** The record of one task in one step: who ran it, when, its outcome, and the budget unit it holds while running. */
@@ -109,6 +111,7 @@ export default defineSchema({
     skippedOthers: v.optional(v.array(skippedOtherValidator)),
   })
     .index("by_workflow_budget_status", ["workflow", "budget", "status"])
+    .index("by_workflow_worker_status", ["workflow", "worker", "status"])
     .index("by_flow_status", ["flow", "status"])
     .index("by_task", ["task"])
     .index("by_workflow_step_started", ["workflow", "step", "startedAt"]),
