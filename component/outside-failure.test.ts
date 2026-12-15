@@ -28,9 +28,12 @@ const graph: WorkflowGraph = {
 
 const START = Date.parse("2026-12-14T09:00:00Z")
 let now = START
-/** Moves the clock `ms` on: the engine reads it as `Date.now()`. */
-const wait = (ms: number) => {
-  now += ms
+/**
+ * Moves the clock to `at`. convex-test runs each transaction at least a millisecond after the last commit when the
+ * clock stands still, so the engine's own times can be ahead of `now`: count waits from the time the engine recorded.
+ */
+const waitUntil = (at: number) => {
+  now = at
   setSystemTime(new Date(now))
 }
 
@@ -52,8 +55,11 @@ async function fixture() {
       const taken = await backend.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "draft" }], leaseMs: 60_000 })
       return taken === null ? null : { run: taken.run, item: (taken.task.fields as { item: string }).item }
     },
-    fail: (run: Id<"stepRuns">, outside?: OutsideFailure) =>
-      backend.mutation(api.worker.fail, { run, error: outside === undefined ? "the draft did not parse" : `${outside.service}: ${outside.reason}`, ...(outside === undefined ? {} : { outside }) }),
+    /** Fails the run and returns when the engine recorded the failure, the time its task's wait counts from. */
+    fail: async (run: Id<"stepRuns">, outside?: OutsideFailure) => {
+      await backend.mutation(api.worker.fail, { run, error: outside === undefined ? "the draft did not parse" : `${outside.service}: ${outside.reason}`, ...(outside === undefined ? {} : { outside }) })
+      return (await backend.run(async (ctx) => (await ctx.db.get(run))!.endedAt))!
+    },
     finish: (run: Id<"stepRuns">) => backend.mutation(api.worker.complete, { workflow, run, endState: "drafted" }),
     task: (id: Id<"tasks">) => backend.query(api.tasks.get, { task: id }),
   }
@@ -62,12 +68,11 @@ async function fixture() {
 test("a task an outside service failed keeps its place ahead of tasks that entered after it", async () => {
   const f = await fixture()
   await f.create("first")
-  wait(1)
+  waitUntil(now + 1)
   await f.create("second")
   const taken = (await f.take())!
   expect(taken.item).toBe("first")
-  await f.fail(taken.run, limited)
-  wait(failureDelayMs(1))
+  waitUntil((await f.fail(taken.run, limited)) + failureDelayMs(1))
   expect((await f.take())?.item).toBe("first")
 })
 
@@ -77,9 +82,9 @@ test("a task an outside service failed is not taken before the retry time the se
   const taken = (await f.take())!
   const retryAt = now + 3 * 60 * 60_000
   await f.fail(taken.run, { ...limited, retryAt })
-  wait(retryAt - now - 1)
+  waitUntil(retryAt - 1)
   expect(await f.take()).toBeNull()
-  wait(1)
+  waitUntil(retryAt)
   expect((await f.take())?.item).toBe("first")
 })
 
@@ -89,10 +94,10 @@ test("outside failures never reach the step's retry limit, and wait longer each 
   for (let failures = 1; failures <= 5; failures++) {
     const taken = (await f.take())!
     expect(taken.item).toBe("first")
-    await f.fail(taken.run, limited)
-    wait(failureDelayMs(failures) - 1)
+    const failedAt = await f.fail(taken.run, limited)
+    waitUntil(failedAt + failureDelayMs(failures) - 1)
     expect(await f.take()).toBeNull()
-    wait(1)
+    waitUntil(failedAt + failureDelayMs(failures))
   }
   await f.finish((await f.take())!.run)
   const task = (await f.task(id))!
@@ -103,10 +108,8 @@ test("outside failures never reach the step's retry limit, and wait longer each 
 test("a failure of the step's own still counts, and an outside failure between two of them neither counts nor resets them", async () => {
   const f = await fixture()
   const id = await f.create("first")
-  await f.fail((await f.take())!.run)
-  wait(60_000)
-  await f.fail((await f.take())!.run, limited)
-  wait(failureDelayMs(1))
+  waitUntil((await f.fail((await f.take())!.run)) + 60_000)
+  waitUntil((await f.fail((await f.take())!.run, limited)) + failureDelayMs(1))
   await f.fail((await f.take())!.run)
   expect((await f.task(id))!.endedAs).toBe("failed")
   expect(await f.take()).toBeNull()
