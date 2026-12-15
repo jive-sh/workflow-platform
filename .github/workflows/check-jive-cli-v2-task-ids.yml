@@ -144,24 +144,44 @@ jobs:
         timeout-minutes: 3
         run: |
           set -euo pipefail
+          # jive-library stamps the local version during build. Only deploy removes the suffix for latest.
+          version=$(jq -er --slurpfile source package.json '
+            if .version == ($source[0].version + "-local") and (.version | test("\\A[0-9]+[.][0-9]+[.][0-9]+-local\\z"))
+            then .version else error("Expected the source version with a -local suffix in dist/base") end
+          ' dist/base/package.json)
+          echo "Checking @jive-sh/workflow-platform@$version from dist/base"
           npm pack ./dist/base --ignore-scripts --pack-destination "$RUNNER_TEMP" --json > "$RUNNER_TEMP/pack.json"
-          archive=$(jq -er --arg version "$(jq -er .version package.json)" '
-            select(length == 1) | .[0] | select(.name == "@jive-sh/workflow-platform" and .version == $version)
-            | select(all(.files[].path;
-                (split("/") | all(startswith(".") == false and . != "node_modules")) and
-                test("^(package[.]json|README[.]md|(src|worker|component|dashboard)/.+[.](ts|css|md)|dist/.+[.]js([.]map)?)$")))
-            | .filename | select(test("^jive-sh-workflow-platform-[0-9A-Za-z.+-]+[.]tgz$"))
+          archive=$(jq -ers --arg version "$version" --arg name "@jive-sh/workflow-platform" '
+            def allowed_path:
+              type == "string" and
+              (split("/") | all(startswith(".") == false and . != "node_modules" and . != "")) and
+              test("\\A(package[.]json|README[.]md|(src|worker|component|dashboard)/.+[.](ts|css|md)|dist/.+[.]js([.]map)?)\\z");
+            if length == 1 then .[0] else error("Expected one JSON document from npm pack") end
+            | if type == "array" and length == 1 then .[0]
+              elif type == "object" and keys == [$name] then .[$name]
+              else error("Expected one package from npm pack") end
+            | if .name != $name then error("Unexpected packed package name")
+              elif .version != $version then error("Packed version differs from dist/base")
+              elif .filename != "jive-sh-workflow-platform-\($version).tgz" then error("Unexpected archive filename")
+              elif (.files | type != "array" or length == 0) then error("Missing packed file list")
+              else . end
+            | (.files | to_entries | map(select(.value.path | allowed_path | not)) | map(.key)) as $rejected
+            | if ($rejected | length) > 0 then error("Disallowed paths at npm pack file indices \($rejected)")
+              else .filename end
           ' "$RUNNER_TEMP/pack.json")
           candidate="$RUNNER_TEMP/$archive"
-          # Resolve peers from the frozen install, and the component exclusively from the tarball.
-          consumer=$(mktemp -d "$GITHUB_WORKSPACE/consumer.XXXXXXXX")
+          # Link the required peers from the frozen install without exposing the checkout to module resolution.
+          consumer=$(mktemp -d "$RUNNER_TEMP/consumer.XXXXXXXX")
           printf '%s\n' '{"private":true,"type":"module"}' > "$consumer/package.json"
-          npm install --prefix "$consumer" --offline --legacy-peer-deps --ignore-scripts --no-audit --no-fund \
-            --no-save --package-lock=false "$candidate"
+          npm install --prefix "$consumer" --offline --no-install-links --ignore-scripts --no-audit --no-fund \
+            --no-save --package-lock=false "$candidate" "$GITHUB_WORKSPACE/node_modules/convex" "$GITHUB_WORKSPACE/node_modules/effect"
           installed="$consumer/node_modules/@jive-sh/workflow-platform"
           cmp component/_generated/component.ts "$installed/component/_generated/component.ts"
           cmp component/tasks.ts "$installed/component/tasks.ts"
-          grep -Eq '^export const ids = query\(' "$installed/component/tasks.ts"
+          grep -Eq '^export const ids = query\(' "$installed/component/tasks.ts" || {
+            echo "::error::The packed component does not export the tasks.ids query"
+            exit 1
+          }
           git show HEAD:component/_generated/component.ts > "$consumer/before.ts"
           cat > "$consumer/check.ts" <<'TYPES'
           import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
