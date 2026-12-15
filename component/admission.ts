@@ -1,5 +1,4 @@
-import { createsTasks, lineFrom, type WorkflowGraph } from "../src/graph"
-import { Option } from "effect"
+import { createsTasks, inputQueuesOf, type WorkflowGraph } from "../src/graph"
 import type { FlowRow, WorkflowRow } from "./store"
 
 /** The adjustable workflow-wide limit and any independent limit per task field in its definition. */
@@ -13,13 +12,13 @@ export function runLimitsOf(workflow: WorkflowRow) {
 }
 
 export function admissionPlaces(graph: WorkflowGraph) {
+  const arrivalPlaces = new Set(graph.lines.filter((line) => "event" in line.from).map((line) => `line:${line.id}`))
   return {
     arrivalEvents: new Set(graph.events.filter(createsTasks).map((event) => event.id)),
-    arrivalPlaces: new Set(graph.lines.filter((line) => "event" in line.from).map((line) => `line:${line.id}`)),
+    arrivalPlaces,
     progressPlaces: new Set([
       ...graph.steps.map((step) => `step:${step.id}`),
-      ...graph.lines.filter((line) => !("event" in line.from) && "step" in line.to).map((line) => `line:${line.id}`),
-      ...graph.endStates.filter((end) => Option.isSome(lineFrom(graph, { end }))).map((end) => `end:${end}`),
+      ...inputQueuesOf(graph).map((queue) => queue.place).filter((place) => !arrivalPlaces.has(place)),
     ]),
   }
 }

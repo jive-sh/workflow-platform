@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test"
 import { convexTest } from "convex-test"
+import { Effect, Option, pipe, Schema } from "effect"
+import { FileStore } from "../src/definition/file-store"
+import * as TaskSchema from "../src/definition/task-schema"
+import * as Workflow from "../src/definition/workflow"
 import { lineIdOf, type GraphLine, type GraphStep, type WorkflowGraph } from "../src/graph"
-import { api } from "./_generated/api"
+import { type IWorkflowPlatformClient, WorkflowPlatformClient } from "../worker/platform-client"
+import { workOnce } from "../worker/worker"
+import { api, internal } from "./_generated/api"
 import type { Id } from "./_generated/dataModel"
 import schema from "./schema"
 
@@ -43,8 +49,9 @@ async function fixture(definition: WorkflowGraph = graph) {
   const notes = (task: Id<"tasks">) => t.query(api.tasks.notes, { task })
   const flows = (task: Id<"tasks">) => t.run((ctx) => ctx.db.query("flows").withIndex("by_task_started_by", (q) => q.eq("task", task)).collect())
   const state = async (task: Id<"tasks">) => ({ task: await get(task), notes: await notes(task), flows: await flows(task) })
+  const counts = () => t.query(api.workflows.counts, { workflow })
   return {
-    t, move, get, notes, flows, state,
+    t, move, get, notes, flows, state, counts,
     create: (group = "a") => t.mutation(api.tasks.create, { workflow, fields: { group } }),
     take: (step: string) => t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step }], leaseMs: 60_000 }),
     finish: (run: Id<"stepRuns">, endState: string) => t.mutation(api.worker.complete, { workflow, run, endState, note: "retained" }),
@@ -52,6 +59,20 @@ async function fixture(definition: WorkflowGraph = graph) {
       const before = await state(input.task)
       await expect(move(input.task, input.step)).rejects.toThrow(input.reason)
       expect(await state(input.task)).toEqual(before)
+    },
+    active: async (input: { task: Id<"tasks">; run: Id<"stepRuns">; current: string; destination: string }) => {
+      const snapshot = async () => ({
+        ...await state(input.task),
+        counts: await counts(),
+        run: await t.run((ctx) => ctx.db.get(input.run)),
+        lease: await t.run((ctx) => ctx.db.query("leases").withIndex("by_run", (q) => q.eq("run", input.run)).unique()),
+        children: await t.query(api.tasks.subWorkflowTasks, { task: input.task }),
+      })
+      const before = await snapshot()
+      expect(before.run).toMatchObject({ status: "running", step: input.current, task: input.task })
+      expect(before.lease?.run).toBe(input.run)
+      expect(await move(input.task, input.destination)).toEqual({ status: "active", step: input.current })
+      expect(await snapshot()).toEqual(before)
     },
   }
 }
@@ -66,6 +87,112 @@ test("creation starts the default task or named request once, and refuses a chan
   expect((await f.get(first))?.places).toEqual([{ startedBy: "arrives", place: "line:event.arrives>step.prepare" }])
   expect((await f.get(second))?.places).toEqual([{ startedBy: "submitted", place: "line:event.submitted>step.prepare" }])
   expect((await f.t.query(api.tasks.ids, { workflow, paginationOpts: { cursor: null, numItems: 10 } })).page).toEqual([first, second])
+})
+
+test("a manual entry is a separate line, paged and taken in order with the normal inputs", async () => {
+  const f = await fixture()
+  const task = await f.t.mutation(api.tasks.create, { workflow, fields: { group: "b" }, files: [{ name: "draft", ref: "file" }] })
+  const original = (await f.flows(task))[0]!
+  const first = await f.create()
+  const second = await f.t.mutation(api.tasks.create, { workflow, fields: {}, event: "submitted" })
+  const registration = await f.t.query(api.workflows.get, { workflow })
+  expect(await f.move(task, "prepare")).toBeNull()
+  const moved = await f.state(task)
+  const manual = { line: "manual>step.prepare" }
+  const queue = { inFrontOf: "prepare" }
+  expect(moved.flows).toMatchObject([{ _id: original._id, startedBy: "arrives", place: "line:manual>step.prepare" }])
+  expect(moved.notes).toHaveLength(1)
+  expect(await f.move(task, "prepare")).toBeNull()
+  expect(await f.state(task)).toEqual(moved)
+  expect(await f.t.query(api.workflows.get, { workflow })).toEqual(registration)
+  expect((await f.counts()).lines.filter((row) => row.tasks > 0)).toEqual([
+    { line: "event.arrives>step.prepare", tasks: 1 },
+    { line: "event.submitted>step.prepare", tasks: 1 },
+    { ...manual, tasks: 1 },
+  ])
+  const found = await f.t.query(api.tasks.find, { workflow, at: queue, where: { group: "b" }, limit: 1 })
+  expect(found).toEqual([{ taskId: task, fields: { group: "b" }, files: [{ name: "draft", ref: "file" }], notes: moved.notes, at: manual }])
+  expect(await f.t.query(api.tasks.find, { workflow, at: manual, limit: 1 })).toEqual(found)
+  const paginationOpts = { cursor: null, numItems: 2 }
+  const direct = await f.t.query(api.places.tasksAt, { workflow, place: manual, paginationOpts })
+  expect(direct.page).toEqual([{ task, fields: { group: "b" }, startedBy: "arrives", enteredAt: moved.flows[0]!.enteredAt, note: moved.notes[0]!.note }])
+  const page = await f.t.query(api.places.tasksAt, { workflow, place: queue, paginationOpts })
+  expect(page.page.map((row) => row.task)).toEqual([first, second])
+  expect(page.isDone).toBe(false)
+  const last = await f.t.query(api.places.tasksAt, { workflow, place: queue, paginationOpts: { numItems: 2, cursor: page.continueCursor } })
+  expect(last.page).toEqual(direct.page)
+  expect(last.isDone).toBe(true)
+
+  const a = (await f.take("prepare"))!
+  const b = (await f.take("prepare"))!
+  expect([a.task.id, b.task.id]).toEqual([first, second])
+  expect(await f.take("prepare")).toBeNull()
+  await f.finish(a.run, "prepared")
+  expect(await f.t.mutation(api.worker.oldestTakeable, { steps: [{ workflow, step: "prepare" }] })).toBe(moved.flows[0]!.enteredAt)
+  const taken = (await f.take("prepare"))!
+  expect(taken.task).toEqual({ id: task, fields: { group: "b" }, files: [{ name: "draft", ref: "file" }], notes: moved.notes })
+  expect((await f.counts()).lines.filter((row) => row.line === manual.line && row.tasks > 0)).toEqual([])
+  await f.active({ task, run: taken.run, current: "prepare", destination: "prepare" })
+  await f.finish(taken.run, "prepared")
+  await f.finish(b.run, "prepared")
+  expect((await f.get(task))?.places).toEqual([{ startedBy: "arrives", place: "line:step.prepare.prepared>step.review" }])
+  expect(await f.take("prepare")).toBeNull()
+})
+
+test("a worker executes the destination's code from the manual queue and commits its result once", async () => {
+  const definition = Workflow.make({
+    name: workflow,
+    task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
+    endStates: ["done"],
+    budgets: { agents: 0, cpu: 1 },
+    events: { arrive: { kind: "task" }, submit: { kind: "request" } },
+    steps: (step) => ({
+      prepare: step.code({ endStates: ["ready"], run: function* () { return { endState: "ready" as const, fields: { n: 100 } } } }),
+      count: step.code({
+        endStates: ["counted"],
+        run: function* ({ fields }) { return { endState: "counted" as const, fields: { n: fields.n + 1 }, note: "counted once" } },
+      }),
+    }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "prepare" } },
+      { from: { event: "submit" }, to: { step: "count" } },
+      { from: { step: "prepare", endState: "ready" }, to: { step: "count" } },
+      { from: { step: "count", endState: "counted" }, to: { end: "done" } },
+    ],
+  })
+  const f = await fixture(definition.graph)
+  const task = await f.t.mutation(api.tasks.create, { workflow, fields: { n: 4 } })
+  await f.move(task, "count")
+  const platform: IWorkflowPlatformClient = {
+    *budgets() { return Option.none() },
+    *take({ worker, steps, leaseMs }) {
+      return yield* Effect.promise(() => f.t.mutation(api.worker.take, { worker, steps: [...steps], leaseMs }))
+    },
+    *complete({ run, workflow, endState, fields, measurements, note }) {
+      const id = yield* Effect.promise(() => f.t.run(async (ctx) => ctx.db.normalizeId("stepRuns", run)))
+      if (id === null) return yield* Effect.die(new Error("missing run"))
+      yield* Effect.promise(() => f.t.mutation(api.worker.complete, {
+        run: id, workflow, endState, measurements, ...(fields === undefined ? {} : { fields }), ...(note === undefined ? {} : { note }),
+      }))
+    },
+    *fail({ error }) { return yield* Effect.die(new Error(error)) },
+    *heartbeat() { return yield* Effect.die(new Error("unexpected heartbeat")) },
+    *findTasks() { return yield* Effect.die(new Error("unexpected task lookup")) },
+  }
+  const work = () => Effect.runPromise(pipe(
+    Effect.gen(() => workOnce({ worker: "test", workflows: [definition], leaseMs: 60_000 })),
+    Effect.provideService(WorkflowPlatformClient, platform),
+    Effect.provideService(FileStore, {
+      *read() { return yield* Effect.die(new Error("unexpected read")) },
+      *write() { return yield* Effect.die(new Error("unexpected write")) },
+    }),
+  ))
+  expect(await work()).toMatchObject({ _tag: "Ran", outcome: "completed", taken: { step: "count", task: { id: task } } })
+  expect(await work()).toEqual({ _tag: "Idle" })
+  expect(await f.get(task)).toMatchObject({ fields: { n: 5 }, endedAs: "done", stepRuns: [{ step: "count", status: "ended", note: "counted once" }] })
+  const runs = await f.t.run((ctx) => ctx.db.query("stepRuns").collect())
+  expect(runs).toHaveLength(1)
+  expect(runs[0]!.takenFrom.place).toBe("line:manual>step.count")
 })
 
 test("moving a waiting task appends its original flow once and leaves agent admission to workers", async () => {
@@ -116,28 +243,28 @@ test("a move cannot displace a worker or a queued or running change flow", async
   await f.t.mutation(api.tasks.setFields, { task, fields: { group: "b" } })
   await f.refuse({ task, step: "review", reason: "pending" })
   const audit = (await f.take("audit"))!
-  await f.refuse({ task, step: "review", reason: "TaskInProgress" })
+  await f.active({ task, run: audit.run, current: "audit", destination: "prepare" })
   await f.finish(audit.run, "audited")
   const prepare = (await f.take("prepare"))!
-  await f.refuse({ task, step: "publish", reason: "TaskInProgress" })
+  await f.active({ task, run: prepare.run, current: "prepare", destination: "publish" })
   await f.finish(prepare.run, "prepared")
   await f.move(task, "publish")
   expect((await f.get(task))?.places).toContainEqual({ startedBy: "changed", place: "end:done" })
   expect(await f.take("review")).toBeNull()
 })
 
-test("a delayed retry, pause, unknown step, ambiguous input and another workflow are refused without writes", async () => {
+test("a delayed retry, pause, unknown step and another workflow are refused without writes", async () => {
   const f = await fixture()
   const task = await f.create()
   await f.refuse({ task, step: "missing", reason: "StepNotFound" })
-  await f.refuse({ task, step: "prepare", reason: "unambiguous" })
   await f.t.mutation(api.workflows.register, { graph: { ...graph, name: "other" } })
   await expect(f.t.mutation(api.tasks.moveTo, { workflow: "other", task, step: "review" })).rejects.toThrow("TaskNotFound")
   await f.t.mutation(api.workflows.setPaused, { workflow, paused: true })
-  await f.refuse({ task, step: "review", reason: "paused" })
+  await f.refuse({ task, step: "prepare", reason: "paused" })
   await f.t.mutation(api.workflows.setPaused, { workflow, paused: false })
   await f.t.mutation(api.worker.fail, { run: (await f.take("prepare"))!.run, error: "wait" })
   await f.refuse({ task, step: "review", reason: "retry delay" })
+  await f.refuse({ task, step: "prepare", reason: "retry delay" })
   expect(await f.take("prepare")).toBeNull()
 })
 

@@ -90,6 +90,13 @@ describe("the figures of each metric", () => {
     }
   })
 
+  test("a manual entry counts once alongside the step's declared inputs, even after an input is removed", () => {
+    const counts = { ...base.counts, lines: [...base.counts.lines, { line: "manual>step.decompile", tasks: 3 }] }
+    expect(figuresOf({ ...base, counts }).badges.queues["decompile"]).toBe("10 queued")
+    const single = { ...graph, lines: graph.lines.filter((line) => line.id !== "learn>decompile") }
+    expect(figuresOf({ ...base, graph: single, counts }).badges.queues["decompile"]).toBe("8 queued")
+  })
+
   test("time: the median per task on each step that finished a run, and how long its queue has waited", () => {
     const { badges, pie } = figuresOf({ ...base, metric: "time" })
     expect(badges.steps["decompile"]).toBe("median 2 min")

@@ -6,7 +6,7 @@ import {
   noteWriterValidator,
   inputPlacesOf,
   parentRefValidator,
-  placeAtStartOf,
+  placeOfLine,
   placeRefValidator,
   skippedOtherValidator,
   stepSpendValidator,
@@ -214,13 +214,13 @@ export const requeue = mutation({
   },
 })
 
-/** Redirect the existing arrival flow. The host must authorize this operation separately from task creation. */
+/** The host must authorize the move before calling, including when the reply names a running step. */
 export const moveTo = mutation({
   args: { workflow: v.string(), task: v.id("tasks"), step: v.string() },
-  returns: v.null(),
+  returns: v.union(v.null(), v.object({ status: v.literal("active"), step: v.string() })),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.moveTo(args))
-    return null
+    const maybeRunningStep = await runEngine(ctx, Engine.moveTo(args))
+    return Option.isSome(maybeRunningStep) ? { status: "active" as const, step: maybeRunningStep.value } : null
   },
 })
 
@@ -267,7 +267,7 @@ export const find = query({
             ? [`step:${at.step}`]
             : "end" in at
               ? [`end:${at.end}`]
-              : graph.lines.filter((line) => line.id === at.line).map(placeAtStartOf)
+              : Option.toArray(placeOfLine({ graph, line: at.line }))
     const candidates =
       places === undefined
         ? await ctx.db.query("tasks").withIndex("by_workflow", (q) => q.eq("workflow", args.workflow)).collect()
