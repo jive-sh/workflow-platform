@@ -184,12 +184,28 @@ worker resource must agree on that cap. Without a cap the workflow budgets apply
 
 The organization supplies installed workflows and components, active bindings, a spending check and a worker
 token signer to `computeLauncherFunctions`. Spread `computeLauncherTables` into the app schema. Export
-`launch`, `worker`, `launched`, `claim` and `settle` as internal functions. Schedule only `launch`.
+`wake`, `launch`, `worker`, `launched`, `claim` and `settle` as internal functions from the same module.
+
+After binding the resources and registering the graphs, call the platform helper in the mutation that
+activates the installation. For an app with `computeLauncher.ts`, the call is
+
+```ts
+import { activateComputeScheduler } from "@jive-sh/workflow-platform"
+
+// Inside the activation mutation
+await activateComputeScheduler(ctx, { module: "computeLauncher" })
+```
+
+The helper records one scheduled wake per module in `computeSchedules`. Repeated activation keeps a
+pending wake and replaces a canceled or failed one. Every minute the internal `computeLauncher:wake`
+mutation schedules both the next wake and the `computeLauncher:launch` action in one transaction.
+A stale generation cannot schedule another turn. Empty queues and failed launch actions leave the next
+wake in place. Remove the app's previous cron for `computeLauncher:launch` when switching to this scheduler.
 
 The launcher resolves `resources.requirementsFor(ctx, workflow)` and asks the organization for
 `resources.workerCapability(ctx, { workflow, step, resource, permission: "run", binding })`. The binding
 comes from the named requirement. The organization checks the active installation, step access, declared
-permission and current binding. It returns `null` to withhold a start, or returns the connector caller and
+permission and current binding. It returns `null` to deny the operation, or returns the connector caller and
 three action references from that installation.
 
 ```ts
@@ -227,12 +243,16 @@ the caller's current grants.
 Each transaction schedules up to 32 starts and 32 refreshes. When there are more active workers, the launcher
 refreshes them in worker ID order before admitting new starts. Each continuation runs from a durable scheduled
 function and reads the current reservations and budgets again before starting machines. When a previous batch
-loses reservations, the next cron turn retries from current demand. If a claim and its refresh retry both fail,
+loses reservations, the next wake retries from current demand. If a claim and its refresh retry both fail,
 `launch` reports that workflow and continues with the others. The launcher releases due retries in pages
 of 32 before selecting work and resumes worker cleanup after the last page. An index keeps future retries
 out of the ready queue. Managed workers can take due tasks in their original arrival order without waiting
 for the launcher. When a long mix of future and due retries obscures the oldest eligible task, the poll
 returns no task and schedules the remaining pages. The next poll can use the updated queue.
+
+The launcher keeps machines with acquired runs and matches idle machines to currently admissible tasks.
+A future retry cannot keep an idle machine in the only slot needed by another step. Surplus machines drain
+in batches and still count against capacity until cleanup or expiry.
 
 The platform counts running steps and pending machines against the corresponding CPU or agent budget. Pauses,
 retry delays, run limits and the machine cap still apply. A step takes one budget unit regardless of its CPU size.
@@ -266,12 +286,18 @@ the launcher checks the original worker ID before any further action. It never r
 The terminal result and exit code survive removal retries. `worker({ worker })` can read the connector's
 output until ten minutes after the original deadline, subject to connector authorization.
 
-The launcher uses only the receipt's bound handles, pool, connection and caller for reads and removal.
-The connector checks permission on each call. A binding change cannot redirect cleanup or restore access.
-While the original pool remains bound, the launcher retries refused cleanup on later turns. After the
-organization removes the binding, the connector owns cleanup on worker report or deadline. If the connector
-still refuses access at expiry, the launcher releases the reservation and preserves any terminal result.
-Without a terminal result, the record states that cleanup is unconfirmed.
+Before each read and again before removal, the launcher resolves the original step's named worker resource
+and asks the organization for its current `run` capability. The connection, pool, organization, holder and
+operation handle must match the receipt. A sibling resource bound to the same pool cannot authorize access.
+Changing a filesystem blocks new takes on the old machine but leaves reads and removal available while the
+worker binding is unchanged.
+
+If that binding no longer matches or the connector refuses access, the launcher stops provider calls for
+that worker and records `cleanupUnconfirmed: true`. The connector owns cleanup on worker report or deadline.
+The reservation still counts until token expiry so an acquired run can finish. At expiry the launcher ends
+the reservation and retains any terminal result and exit code. Without a terminal result it records
+`expired with connector cleanup unconfirmed`. Expiry alone never confirms deletion. A transport failure
+during removal leaves the worker draining for a later retry.
 
 Use `launched({ worker })` to read a historical record. A record without a receipt never authorizes a
 provider call, including a result lookup. An unexpected active record without a receipt blocks new starts
@@ -293,8 +319,8 @@ Drain them in the deployment that owns the pool before switching.
 2. Verify zero unfinished launch actions, zero active old launches and zero remaining workers at the connector,
    including retired resources. Preserve the records, connector mount, signing key, filesystem IDs and worker routes.
 3. Add `permissions: ["run"]` to the named worker declaration. Bind it to the intended pool and verify the three
-   bound actions. Replace the old launcher exports and register the graphs before enabling the single launch
-   trigger. Never run the two launchers together.
+   bound actions. Replace the old launcher exports, remove its cron and register the graphs before activating
+   the platform scheduler. Never run the two launchers together.
 4. Check the first turn against waiting tasks and existing limits. Use `launched({ active: true })` to inspect
    current reservations. A step without a machine declaration remains available to managed workers.
    Before removing a workflow component, require zero active runs and zero starting or running rows for it.

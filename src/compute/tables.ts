@@ -6,6 +6,10 @@ import { providerMachineValidator } from "./machine"
 
 /** The table the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
 export const computeLauncherTables = {
+  /** One recurring wake per installed launcher module. A stale wake cannot start another chain. */
+  computeSchedules: defineTable({
+    module: v.string(), generation: v.string(), job: v.id("_scheduled_functions"),
+  }).index("by_module", ["module"]),
   /**
    * Durable receipts for workflow machines. Null workflow/resource values are
    * accepted solely for rows written by the previous launcher.
@@ -28,6 +32,8 @@ export const computeLauncherTables = {
     /** Cleared in the transaction that authorizes exactly one provider dispatch. */
     awaitingCreate: v.optional(v.boolean()),
     draining: v.optional(v.boolean()),
+    /** The connector owns report/deadline cleanup. Ending the reservation does not confirm deletion. */
+    cleanupUnconfirmed: v.optional(v.boolean()),
     job: v.optional(v.id("_scheduled_functions")),
     state: v.union(v.literal("starting"), v.literal("running"), v.literal("ended")),
     startedAt: v.number(),

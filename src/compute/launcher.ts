@@ -27,8 +27,27 @@ const launches = async (ctx: Query) => [
 const find = (ctx: Query, worker: string) =>
   ctx.db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", worker)).unique()
 
+const WAKE_INTERVAL_MS = 60_000
+const scheduleWake = async (ctx: Mutation, module: string) => {
+  const generation = crypto.randomUUID()
+  const job = await ctx.scheduler.runAfter(WAKE_INTERVAL_MS, makeFunctionReference<"mutation">(`${module}:wake`), { generation })
+  return { module, generation, job }
+}
+
+/** Call in the installation's activation transaction after binding resources and registering the workflows. */
+export async function activateComputeScheduler(ctx: Mutation, { module }: { module: string }) {
+  const schedule = await ctx.db.query("computeSchedules").withIndex("by_module", (q) => q.eq("module", module)).unique()
+  if (schedule) {
+    const job = await ctx.db.system.get(schedule.job)
+    if (job?.state.kind === "pending" || job?.state.kind === "inProgress") return
+    await ctx.db.replace(schedule._id, await scheduleWake(ctx, module))
+  } else {
+    await ctx.db.insert("computeSchedules", await scheduleWake(ctx, module))
+  }
+}
+
 /**
- * The organization exports these five functions from its existing internal launcher module.
+ * The organization exports these six functions from its existing internal launcher module.
  * Reservations and scheduled work commit together. Provider actions run outside the transaction.
  */
 export function computeLauncherFunctions(input: ComputeLauncherInput) {
@@ -45,6 +64,29 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
   const settle = makeFunctionReference<"mutation">(`${input.module}:settle`)
   const launched = makeFunctionReference<"query">(`${input.module}:launched`)
   const workerAction = makeFunctionReference<"action">(`${input.module}:worker`)
+
+  // A sibling declaration may still grant this pool. Only the original name and
+  // step can authorize a receipt. Filesystem and queue admission apply to new work.
+  const workerOperation = async (ctx: Mutation, row: Launch, operation: "getBound" | "removeBound") => {
+    const { workflow, step, resource, receipt } = row
+    if (!workflow || !step || !resource || !receipt || row.assignment?.mount !== mount || row.awaitingCreate
+      || row.cleanupUnconfirmed || !inScope(row.worker) || receipt.organization !== organization) return null
+    if (row.state === "ended" && (operation === "removeBound" || row.result?.startsWith("not started:")
+      || Date.now() >= row.deadline + RESULT_GRACE_MS)) return null
+    const graph = installed.get(workflow)?.graph
+    const declared = graph?.resources?.[resource]
+    if (!declared || declared.provider !== "compute" || declared.type !== "worker" || !declared.permissions?.includes("run")
+      || !graph?.steps.some((entry) => entry.id === step && entry.machine && entry.access?.resources?.includes(resource))) return null
+    const requirement = (await input.resources.requirementsFor(ctx, workflow)).find((entry) => entry.name === resource)
+    if (requirement?.status !== "bound") return null
+    const { binding } = requirement
+    if (binding.provider !== declared.provider || binding.type !== declared.type
+      || binding.connection !== `${mount}:${row.connection}` || binding.instance !== receipt.pool) return null
+    const capability = await input.resources.workerCapability(ctx, { workflow, step, resource, binding, permission: "run" })
+    if (!capability || capability.caller.organization !== organization || capability.caller.holder !== row.holder) return null
+    const handle = await createFunctionHandle(capability.workers[operation])
+    return handle === receipt[operation] ? handle : null
+  }
 
   const resolve = async (ctx: Mutation, workflow: string) => {
     const definition = installed.get(workflow)
@@ -72,6 +114,17 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
   }
 
   return {
+    wake: internalMutationGeneric({
+      args: { generation: v.string() },
+      handler: async (ctx: Mutation, { generation }) => {
+        const schedule = await ctx.db.query("computeSchedules").withIndex("by_module", (q) => q.eq("module", input.module)).unique()
+        if (schedule?.generation !== generation) return
+        // Advance the generation and enqueue the turn atomically. A failed action cannot stop the clock.
+        await ctx.db.replace(schedule._id, await scheduleWake(ctx, input.module))
+        await ctx.scheduler.runAfter(0, launch, {})
+      },
+    }),
+
     launch: internalActionGeneric({
       args: { resume: v.optional(v.object(continuation)) },
       handler: async (ctx, { resume }) => {
@@ -118,8 +171,18 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     }),
 
     claim: internalMutationGeneric({
-      args: { ...continuation, beforeCreate: v.optional(v.string()) },
-      handler: async (ctx: Mutation, { workflow, refreshOnly, after, startsAfter, beforeCreate }) => {
+      args: {
+        ...continuation, beforeCreate: v.optional(v.string()),
+        beforeWorkerAction: v.optional(v.object({
+          launch: v.id("computeLaunches"), operation: v.union(v.literal("getBound"), v.literal("removeBound")),
+        })),
+      },
+      handler: async (ctx: Mutation, { workflow, refreshOnly, after, startsAfter, beforeCreate, beforeWorkerAction }) => {
+        if (beforeWorkerAction) {
+          const row = await ctx.db.get(beforeWorkerAction.launch)
+          if (!row || row.workflow !== workflow) return null
+          return workerOperation(ctx, row, beforeWorkerAction.operation)
+        }
         const now = Date.now()
         const reservation = beforeCreate === undefined ? null : await find(ctx, beforeCreate)
         if (beforeCreate !== undefined) {
@@ -193,10 +256,19 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         }
         if (reservation) return false
         let refreshed = 0
-        for (const row of starting ? [] : live) {
+        const drainingWorkers = new Set(drain)
+        // After the paged refresh, only the full admission pass knows which
+        // idle workers are surplus. Mark one batch and recompute any remainder.
+        const targets = starting ? live.filter((row) => !row.draining && drainingWorkers.has(row.worker)) : live
+        if (targets.length > MACHINE_BATCH) await ctx.scheduler.runAfter(0, launch, { resume: { workflow, startsAfter: 0 } })
+        for (const row of targets.slice(0, MACHINE_BATCH)) {
+          if (row.cleanupUnconfirmed && now < row.deadline) continue
           const job = row.job && await ctx.db.system.get(row.job)
-          if (job?.state.kind === "pending" || job?.state.kind === "inProgress") continue
-          const draining = row.draining || drain.includes(row.worker) || now >= row.deadline
+          const draining = row.draining || drainingWorkers.has(row.worker) || now >= row.deadline
+          if (job?.state.kind === "pending" || job?.state.kind === "inProgress") {
+            if (draining && !row.draining) await ctx.db.patch(row._id, { draining: true })
+            continue
+          }
           const next = await ctx.scheduler.runAfter(0, workerAction, { worker: row.worker, operation: "refresh" })
           await ctx.db.patch(row._id, { job: next, ...(draining ? { draining: true } : {}) })
           refreshed++
@@ -225,7 +297,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           })
           started.push(worker)
         }
-        if (moreStarts && started.length) {
+        if (moreStarts && started.length && targets.length <= MACHINE_BATCH) {
           await ctx.scheduler.runAfter(0, launch, { resume: { workflow, startsAfter: live.length + started.length } })
         }
         return { workflow, started, drain, refreshed }
@@ -290,7 +362,15 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           if (operation) await ctx.runMutation(settle, { worker, result: "not started: dispatch interrupted", ended: true, pendingOnly: true })
           return { status: "missing" }
         }
-        const getBound = receipt.getBound as FunctionHandle<"action", ExistingWorker>
+        const authorize = (operation: "getBound" | "removeBound"): Promise<FunctionHandle<"action", ExistingWorker> | null> =>
+          ctx.runMutation(claim, { workflow, beforeWorkerAction: { launch: row._id, operation } })
+        const delegateCleanup = async () => {
+          if (row.state !== "ended") await ctx.runMutation(settle, { worker, ended: false, cleanupUnconfirmed: true })
+          return { status: "refused", reason: "worker permission unavailable" }
+        }
+        if (row.cleanupUnconfirmed) return delegateCleanup()
+        const getBound = await authorize("getBound")
+        if (!getBound) return delegateCleanup()
         const answer = await ctx.runAction(getBound, lookup).catch((error: unknown) => {
           if (!operation || (!row.draining && Date.now() < deadline)) throw error
           // A broken result read must not prevent deletion after expiry or drain.
@@ -299,18 +379,8 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (answer.status === "found" && (answer.resource.id !== worker || answer.resource.pool !== id)) {
           return { status: "refused", reason: "unexpected provider worker" }
         }
+        if (answer.status === "refused") return delegateCleanup()
         if (!operation) return answer
-        // Refusal never authorizes another route. Only release an expired
-        // reservation when its original pool binding is gone.
-        const expireRefused = async () => {
-          if (Date.now() >= deadline) await ctx.runMutation(settle, {
-            worker, result: "expired with connector cleanup unconfirmed", exitCode: null, ended: true, ifUnbound: true,
-          })
-        }
-        if (answer.status === "refused") {
-          await expireRefused()
-          return answer
-        }
         if (answer.status === "missing") {
           await ctx.runMutation(settle, { worker, result: "missing at the connector", exitCode: null, ended: true })
           return answer
@@ -320,9 +390,11 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (terminal || row.draining || Date.now() >= deadline) {
           const result = terminal ? state : Date.now() >= deadline ? "past its deadline" : "removed"
           if (terminal) await ctx.runMutation(settle, { worker, result, exitCode: answer.resource.exitCode, ended: false })
-          const removeBound = receipt.removeBound as FunctionHandle<"action", ExistingWorker>
+          // Reading a result may span a rebind. Check the named permission again before deletion.
+          const removeBound = await authorize("removeBound")
+          if (!removeBound) return delegateCleanup()
           const removed = await ctx.runAction(removeBound, lookup)
-          if (removed.status === "refused") await expireRefused()
+          if (removed.status === "refused") return delegateCleanup()
           if (removed.status === "removed" || removed.status === "missing") {
             await ctx.runMutation(settle, { worker, result, exitCode: terminal ? answer.resource.exitCode : null, ended: true })
           }
@@ -336,19 +408,24 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     settle: internalMutationGeneric({
       args: {
         worker: v.string(), result: v.optional(v.string()), exitCode: v.optional(v.union(v.number(), v.null())),
-        ended: v.boolean(), pendingOnly: v.optional(v.boolean()), ifUnbound: v.optional(v.boolean()),
+        ended: v.boolean(), pendingOnly: v.optional(v.boolean()), cleanupUnconfirmed: v.optional(v.boolean()),
       },
       handler: async (ctx: Mutation, args) => {
         if (!inScope(args.worker)) return
         const row = await find(ctx, args.worker)
         if (!row?.receipt || row.state === "ended" || (args.pendingOnly && !row.awaitingCreate)) return
-        if (args.ifUnbound) {
-          if (!row.workflow || !row.assignment || Date.now() < row.deadline) return
-          const connection = `${row.assignment.mount}:${row.connection}`
-          const pool = row.receipt.pool
-          const requirements = await input.resources.requirementsFor(ctx, row.workflow)
-          if (requirements.some((entry) => entry.status === "bound" && entry.binding.provider === "compute"
-            && entry.binding.type === "worker" && entry.binding.connection === connection && entry.binding.instance === pool)) return
+        if (args.cleanupUnconfirmed || row.cleanupUnconfirmed) {
+          // Retain the reservation and keep acquired-run authentication valid until
+          // token expiry. Neither refusal nor expiry proves the worker was deleted.
+          const now = Date.now()
+          await ctx.db.patch(row._id, {
+            draining: true, cleanupUnconfirmed: true,
+            ...(now >= row.deadline ? {
+              state: "ended" as const, endedAt: now,
+              result: row.result ?? "expired with connector cleanup unconfirmed", exitCode: row.exitCode ?? null,
+            } : {}),
+          })
+          return
         }
         if (args.result === undefined) {
           if (row.state === "starting") await ctx.db.patch(row._id, { state: "running" })
