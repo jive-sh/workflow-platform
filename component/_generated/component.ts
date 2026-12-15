@@ -335,7 +335,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         { step: string; task: string; workflow: string },
-        null,
+        null | { status: "active"; step: string },
         Name
       >;
       moveToFront: FunctionReference<
