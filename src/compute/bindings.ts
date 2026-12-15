@@ -40,7 +40,7 @@ export interface ComputeLauncherInput {
 }
 
 export type Registration = { graph: WorkflowGraph; package?: WorkflowPackage }
-export type Reservation = { worker: string; resource: string; step?: string; draining?: boolean }
+export type Reservation = { worker: string; resource: string; step?: string; draining?: boolean; proposed?: boolean }
 export type Capacity = { resource: string; most?: number; steps: string[] }
 
 // The published library is rooted at src. Its component fixture checks these references against codegen.
@@ -48,7 +48,7 @@ export interface LauncherComponent {
   workflows: { get: FunctionReference<"query", "internal", { workflow: string }, Registration | null> }
   worker: {
     machineDemand: FunctionReference<"mutation", "internal", {
-      workflow: string; live: Reservation[]; available: Capacity[]; refreshOnly?: boolean
+      workflow: string; live: Reservation[]; available: Capacity[]; refreshOnly?: boolean; confirm?: string
     }, { start: string[]; drain: string[]; more: boolean }>
   }
 }

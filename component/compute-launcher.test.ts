@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
-import { componentsGeneric, defineSchema, makeFunctionReference, actionGeneric, mutationGeneric } from "convex/server"
+import { componentsGeneric, defineSchema, makeFunctionReference, actionGeneric, mutationGeneric, type FunctionReference } from "convex/server"
 import { v } from "convex/values"
 import { convexTest } from "convex-test"
 import { Schema } from "effect"
@@ -12,6 +12,7 @@ import { computeStepsOf } from "../worker/compute-worker"
 import type { ComponentApi } from "./_generated/component"
 import { api } from "./_generated/api"
 import schema from "./schema"
+import { mutation } from "./_generated/server"
 
 const modules = Object.fromEntries(
   [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)].filter((path) => !path.endsWith(".test.ts"))
@@ -133,7 +134,20 @@ async function fixture(options: {
     "./_generated/api.ts": async () => ({}),
     "./launcher.ts": async () => launcher,
   })
-  t.registerComponent(workflow, schema, modules)
+  const seed = components[workflow] as { fixture: { due: FunctionReference<"mutation", "internal", {}, number> } }
+  t.registerComponent(workflow, schema, {
+    ...modules,
+    "./fixture.ts": async () => ({
+      due: mutation({
+        args: {},
+        handler: async (ctx) => {
+          const rows = await ctx.db.query("flows").collect()
+          for (const row of rows) await ctx.db.patch(row._id, { notBefore: 1 })
+          return rows.length
+        },
+      }),
+    }),
+  })
   const lookup = { caller: v.any(), connection: v.string(), id: v.string() }
   t.registerComponent("computeDigitalOcean", defineSchema({}), {
     "./_generated/api.ts": async () => ({}),
@@ -169,7 +183,7 @@ async function fixture(options: {
   const finish = () => t.finishAllScheduledFunctions(() => {})
   return {
     t, created, signed, grants, removed, inspected, result, component, launch, finish, installed, bound, reconciled,
-    control, unavailable, failedAttempts: () => attempts,
+    control, unavailable, failedAttempts: () => attempts, due: () => t.mutation(seed.fixture.due, {}),
     // The organization supplies the authenticated device. The step list comes from the request.
     take: (device: string, step: string) => t.run(async (ctx) => {
       const steps = [{ workflow, step }]
@@ -502,6 +516,81 @@ test.each(["rebind", "deactivate", "model occupied"])("a scheduled create rechec
   expect(f.created[0]!.spec.filesystems[0]!.filesystem).toBe(f.bound.instance)
 })
 
+const claim = makeFunctionReference<"mutation">("launcher:claim")
+
+test.each(["pause", "cpu", "agents", "managed take"])("a scheduled reservation loses admission after %s", async (change) => {
+  const f = await fixture({ models: change === "agents" })
+  const task = await f.enqueue()
+  // Commit the competing change with the claim so dispatch cannot win a timing race.
+  await f.t.run(async (ctx) => {
+    const reserved = await ctx.runMutation(claim, { workflow, startsAfter: 0 })
+    expect(reserved.started).toHaveLength(1)
+    if (change === "pause") await ctx.runMutation(f.component.workflows.setPaused, { workflow, paused: true })
+    else if (change === "managed take") {
+      const taken = await ctx.runMutation(f.component.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 })
+      expect(taken!.task.id).toBe(task)
+    } else {
+      await ctx.runMutation(f.component.workflows.setBudgets, {
+        workflow, budgets: { cpu: change === "cpu" ? 0 : 3, agents: change === "agents" ? 0 : 1 },
+      })
+    }
+  })
+  await f.finish()
+  expect(f.signed).toHaveLength(1)
+  expect(f.created).toEqual([])
+  expect((await f.rows())[0]).toMatchObject({ state: "ended", resultPool: null, result: "not started: assignment unavailable" })
+  expect(f.reconciled).toHaveLength(1)
+})
+
+test.each(["run limit", "cpu budget", "managed take"])("two claims compete for one remaining slot after %s", async (change) => {
+  const f = await fixture({ most: 2 })
+  await f.enqueue()
+  await f.enqueue("send")
+  await f.t.run(async (ctx) => {
+    const reserved = await ctx.runMutation(claim, { workflow, startsAfter: 0 })
+    expect(reserved.started).toHaveLength(2)
+    if (change === "run limit") await ctx.runMutation(f.component.workflows.setRunLimit, { workflow, limit: 1 })
+    else if (change === "cpu budget") await ctx.runMutation(f.component.workflows.setBudgets, { workflow, budgets: { cpu: 1, agents: 1 } })
+    else await ctx.runMutation(f.component.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 })
+  })
+  await f.finish()
+  expect(f.created).toHaveLength(1)
+  expect(f.created[0]!.spec.environment["JIVE_COMPUTE_STEP"]).toBe(change === "managed take" ? "publish" : "render")
+  expect((await f.rows()).filter((row) => row.state === "ended")).toHaveLength(1)
+})
+
+test("a repeated preflight cannot dispatch twice or retire the winner", async () => {
+  const f = await fixture()
+  await f.enqueue()
+  await f.t.run(async (ctx) => {
+    const reserved = await ctx.runMutation(claim, { workflow, startsAfter: 0 })
+    const worker = reserved.started[0]
+    expect(await ctx.runMutation(claim, { workflow, beforeCreate: worker })).toBe(true)
+    expect(await ctx.runMutation(claim, { workflow, beforeCreate: worker })).toBeNull()
+    await ctx.runMutation(makeFunctionReference<"mutation">("launcher:settle"), {
+      worker, result: "not started: assignment unavailable", ended: true, pendingOnly: true,
+    })
+  })
+  await f.finish()
+  expect(f.created).toEqual([])
+  expect((await f.rows())[0]).toMatchObject({ state: "starting" })
+  expect(f.reconciled).toEqual([])
+})
+
+test("a later same-step reservation cannot spend the earlier reservation's last slot", async () => {
+  const t = convexTest(schema, modules)
+  await t.mutation(api.workflows.register, { graph: definition.graph })
+  await t.mutation(api.tasks.create, { workflow, fields: { group: "a" } })
+  const live = ["first", "second"].map((worker) => ({ worker, step: "render", resource: "machines", proposed: true }))
+  const confirm = (worker: string) => t.mutation(api.worker.machineDemand, {
+    workflow, confirm: worker, live, available: [{ resource: "machines", most: 2, steps: ["render"] }],
+  })
+  expect((await confirm("second")).start).toEqual([])
+  expect((await confirm("first")).start).toEqual(["render"])
+  live[0]!.proposed = false
+  expect((await confirm("second")).start).toEqual([])
+})
+
 test("an occupied first model cannot consume the only agent slot ahead of runnable work", async () => {
   const f = await fixture({ models: true })
   f.unavailable.add("renderModel")
@@ -617,3 +706,75 @@ test("the next launch preserves authorized connector output for a finished machi
   expect(await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker }))
     .toMatchObject({ status: "found", resource: { output: "fixture output" } })
 })
+
+for (const continuation of [false, true]) test(`retry pages return to idle-worker cleanup from ${continuation ? "a start continuation" : "a normal turn"}`, async () => {
+  const f = await fixture()
+  await f.enqueue()
+  await f.turn()
+  const worker = f.signed[0]!.worker
+  const taken = await f.take(`compute:${worker}`, "render")
+  await f.t.mutation(f.component.worker.complete, { workflow, run: taken!.run, endState: "done" })
+  const count = MACHINE_BATCH * 2 + 1
+  for (let i = 0; i < count; i++) await f.enqueue("send")
+  expect(await f.due()).toBeGreaterThanOrEqual(count)
+  if (continuation) await f.t.mutation(claim, { workflow, startsAfter: 1 })
+  else await f.launch()
+  await f.finish()
+  expect(f.inspected).toEqual([worker])
+  expect(f.removed).toEqual([worker])
+  expect((await f.rows()).find((row) => row.worker === worker)).toMatchObject({ state: "ended", resultPool: workerScopedPool })
+  await f.turn()
+  expect(f.created.map((row) => row.spec.environment["JIVE_COMPUTE_STEP"])).toEqual(["render", "publish"])
+}, 30_000)
+
+for (const future of [0, MACHINE_BATCH + 2]) test(`managed take keeps arrival order with reversed due dates and ${future} future retries`, async () => {
+  const t = convexTest(schema, modules)
+  await t.mutation(api.workflows.register, { graph: definition.graph })
+  const count = future + 2 * MACHINE_BATCH + 1
+  for (let i = 0; i < count; i++) await t.mutation(api.tasks.create, { workflow, fields: { group: "a" } })
+  const oldest = await t.run(async (ctx) => {
+    const flows = await ctx.db.query("flows").collect()
+    for (const [i, row] of flows.entries()) {
+      await ctx.db.patch(row._id, { enteredAt: i, notBefore: i < future ? Date.now() + 600_000 : count - i })
+    }
+    return flows[future]!.task
+  })
+  const take = () => t.mutation(api.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 })
+  if (future) {
+    expect(await take()).toBeNull()
+    await t.finishAllScheduledFunctions(() => {})
+    const promoted = await t.run((ctx) => ctx.db.query("flows").withIndex("by_workflow_retry", (q) =>
+      q.eq("workflow", workflow).eq("notBefore", undefined)).collect())
+    expect(promoted).toHaveLength(count - future)
+  }
+  expect((await take())!.task.id).toBe(oldest)
+}, 30_000)
+
+test("more than a grant list of refusals and retired results cannot block a small replacement", async () => {
+  const f = await fixture()
+  const old = {
+    workflow, holder: "workflow:reports", resource: "machines", connection: "fixture",
+    startedAt: 1, state: "ended" as const, deadline: Date.now() + 600_000,
+  }
+  for (let base = 0; base <= MAX_COMPUTE_GRANTS; base += 500) {
+    await f.t.run(async (ctx) => {
+      for (let i = base; i < Math.min(base + 500, MAX_COMPUTE_GRANTS + 1); i++) {
+        const rejected = i % 2 === 0
+        await ctx.db.insert("computeLaunches", {
+          ...old, worker: `${rejected ? workerScopedPool : "retired"}/old-${i}`,
+          result: rejected ? "not started: refused" : "succeeded", resultPool: rejected ? null : "retired",
+        })
+      }
+    })
+  }
+  const kept = `${workerScopedPool}/kept`
+  await f.t.run(async (ctx) => {
+    await ctx.db.insert("computeLaunches", { ...old, worker: kept, result: "succeeded", resultPool: workerScopedPool })
+    await ctx.db.insert("computeLaunches", { ...old, worker: `${workerScopedPool}/legacy-refusal`, result: "not started: refused" })
+    await ctx.db.insert("computeLaunches", { ...old, worker: "retired/legacy", result: "succeeded" })
+  })
+  await f.enqueue()
+  await f.turn()
+  expect(f.created).toHaveLength(1)
+  expect(f.grants.map((g) => g.instance).sort()).toEqual([f.bound.instance, workerScopedPool, kept, f.signed[0]!.worker].sort())
+}, 60_000)

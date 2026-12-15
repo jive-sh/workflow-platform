@@ -17,6 +17,7 @@ import {
   type WorkforceHooks,
   type WorkflowPackage,
 } from "../src/graph"
+import { MACHINE_BATCH } from "../src/compute/machine"
 import { internal } from "./_generated/api"
 import { notesOf } from "./notes"
 
@@ -38,6 +39,7 @@ export type SubWorkflowTaskRow = Doc<"subWorkflowTasks">
  */
 export interface IWorkflowStore {
   readonly now: number
+  readonly pendingRetryOrder: boolean
   getWorkflow(name: string): Effect.fn.Return<Option.Option<WorkflowRow>>
   insertWorkflow(input: {
     readonly graph: WorkflowGraph
@@ -165,6 +167,7 @@ export class WorkflowStore extends Context.Service<WorkflowStore, IWorkflowStore
 export class ConvexWorkflowStore implements IWorkflowStore {
   /** Convex fixes the clock for the whole mutation, so every place a task enters in it shares this time. */
   readonly now = Date.now()
+  pendingRetryOrder = false
 
   constructor(private readonly ctx: MutationCtx) {}
 
@@ -419,17 +422,23 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       const ready = await this.ctx.db.query("flows").withIndex("by_workflow_place_retry", (q) => q.eq("workflow", input.workflow)
         .eq("place", input.place).eq("notBefore", undefined)).take(input.upTo)
       if (input.retriesReleased) return ready
-      // Managed workers may poll before the launcher. Preserve the original queue order for due retries.
-      const due = this.ctx.db.query("flows").withIndex("by_workflow_place_retry", (q) => q.eq("workflow", input.workflow)
-        .eq("place", input.place).gt("notBefore", undefined).lte("notBefore", this.now))
-      const oldest = (a: FlowRow, b: FlowRow) => a.enteredAt - b.enteredAt || a._creationTime - b._creationTime
-      for await (const flow of due) {
-        if (ready.length === input.upTo && oldest(flow, ready[ready.length - 1]!) >= 0) continue
-        ready.push(flow)
-        ready.sort(oldest)
-        if (ready.length > input.upTo) ready.pop()
+      // Retry time and queue order are independent. Merge a small backlog directly.
+      const due = await this.ctx.db.query("flows").withIndex("by_workflow_place_retry", (q) => q.eq("workflow", input.workflow)
+        .eq("place", input.place).gt("notBefore", undefined).lte("notBefore", this.now)).take(MACHINE_BATCH + 1)
+      if (!due.length) return ready
+      if (due.length <= MACHINE_BATCH) {
+        return ready.concat(due).sort((a, b) => a.enteredAt - b.enteredAt || a._creationTime - b._creationTime).slice(0, input.upTo)
       }
-      return ready
+      // A large due queue normally has a complete, immediately usable prefix.
+      const prefix = await this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) =>
+        q.eq("workflow", input.workflow).eq("place", input.place)).take(input.upTo + MACHINE_BATCH)
+      const eligible = prefix.filter((flow) => flow.notBefore === undefined || flow.notBefore <= this.now)
+      if (eligible.length >= input.upTo || prefix.length < input.upTo + MACHINE_BATCH) return eligible.slice(0, input.upTo)
+      // A long mix of future and due rows can hide the true oldest task. Reindex
+      // in durable pages before choosing across steps, even on managed-only hosts.
+      if (!this.pendingRetryOrder) await this.ctx.scheduler.runAfter(0, internal.worker.releaseRetries, { workflow: input.workflow })
+      this.pendingRetryOrder = true
+      return []
     })
   }
 

@@ -125,19 +125,19 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
       handler: async (ctx: Mutation, { workflow, check, refreshOnly, after, startsAfter, beforeCreate }) => {
         const now = Date.now()
         const holder = workflow === null ? CHECK_HOLDER : input.workflowHolder(workflow)
+        const reservation = beforeCreate === undefined ? null : await find(ctx, beforeCreate)
         if (beforeCreate !== undefined) {
-          const row = await find(ctx, beforeCreate)
-          if (!row || row.state !== "starting" || row.draining || row.result !== undefined || now >= row.deadline
+          const row = reservation
+          if (!row?.awaitingCreate) return null
+          if (row.state !== "starting" || row.draining || row.result !== undefined || now >= row.deadline
             || row.workflow !== workflow || row.holder !== holder || row.assignment?.mount !== mount || !inScope(row.worker)) return false
           if (workflow === null) {
-            return (await input.inventory.connections(ctx)).some((one) => one.connection === `${mount}:${row.connection}`)
+            if (!(await input.inventory.connections(ctx)).some((one) => one.connection === `${mount}:${row.connection}`)) return false
+            await ctx.db.patch(row._id, { awaitingCreate: undefined })
+            return true
           }
-          const current = await resolve(ctx, workflow)
-          const step = row.step
-          return !!current && !!step && matchesAssignment(row, mount, current.byStep.get(step))
-            && current.available.some((one) => one.resource === row.resource && one.steps.includes(step))
         }
-        const starting = startsAfter !== undefined || check !== undefined
+        const starting = startsAfter !== undefined || check !== undefined || reservation !== null
         // Refresh pages only read their own IDs. The worker key stays stable across starting -> running.
         // Starts need the complete set for admission and the connector's single replacement grant array.
         const limit = starting ? MAX_COMPUTE_GRANTS : MACHINE_BATCH
@@ -181,18 +181,36 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
               pools.add(binding.pool)
               boundPools.set(binding.connection, pools)
             }
+            if (reservation) {
+              if (!reservation.step || !matchesAssignment(reservation, mount, byStep.get(reservation.step))) return false
+              live.sort((a, b) => a._creationTime - b._creationTime || compareValues(a.worker, b.worker))
+            }
             const demand = await ctx.runMutation(component.worker.machineDemand, {
+              ...(reservation ? { confirm: reservation.worker } : {}),
               workflow, available: foreign.length || refreshPage ? [] : available, refreshOnly: refreshPage,
               live: live.map((row) => ({
                 worker: row.worker, resource: row.resource ?? "", ...(row.step === undefined ? {} : { step: row.step }),
+                ...(reservation && row.awaitingCreate ? { proposed: true } : {}),
                 draining: !!row.draining || !matchesAssignment(row, mount, row.step ? byStep.get(row.step) : undefined),
               })),
             })
+            if (reservation) {
+              if (demand.start[0] !== reservation.step) return false
+              await ctx.db.patch(reservation._id, { awaitingCreate: undefined })
+              return true
+            }
+            // A retry page has no starts or drain decisions. Resume with a bounded
+            // refresh, even when this page was reached from a start continuation.
+            if (demand.more && !demand.start.length) {
+              await ctx.scheduler.runAfter(0, launch, { resume: { workflow } })
+              return { workflow, started: [], drain: [], refreshed: 0 }
+            }
             for (const step of demand.start) starts.push({ ...byStep.get(step)!, step })
             moreStarts = demand.more
             drain = demand.drain
           }
         }
+        if (reservation) return false
         const get = await createFunctionHandle(provider.workers.get)
         const remove = await createFunctionHandle(provider.workers.remove)
         let refreshed = 0
@@ -235,7 +253,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           await ctx.db.insert("computeLaunches", {
             workflow, resource: workflow === null ? null : resource, ...(step === undefined ? {} : { step }),
             assignment: { mount, module, machine, ...(identity === undefined ? {} : { identity }) },
-            worker, connection, holder, job, state: "starting", startedAt: now, deadline: now + machine.timeoutSeconds * 1000,
+            worker, connection, holder, job, awaitingCreate: true, state: "starting", startedAt: now, deadline: now + machine.timeoutSeconds * 1000,
           })
           started.push(worker)
           const run = (instance: string) => ({ resourceType: "worker", instance, permission: "run" })
@@ -247,7 +265,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           await ctx.runMutation(provider.connection.allow, { organization, holder, connection, grants })
         }
         if (check && !started.length) return { status: "refused", reason: "no room for worker grants" }
-        if (moreStarts && (started.length || !starts.length)) {
+        if (moreStarts && started.length) {
           await ctx.scheduler.runAfter(0, launch, { resume: { workflow, startsAfter: live.length + started.length } })
         }
         return check ? { status: "inProgress", worker: started[0] } : { workflow, started, drain, refreshed }
@@ -267,6 +285,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (!operation) return ctx.runAction(await createFunctionHandle(provider.workers.get), lookup)
         if (row.state === "ended") return { status: "ended" }
         const start = operation.start
+        if (start && !row.awaitingCreate) return { status: "already dispatched" }
         if (start && !row.draining && Date.now() < deadline) {
           const assignment = row.assignment
           if (!assignment || assignment.mount !== mount || worker !== `${start.pool}/${start.name}`
@@ -286,8 +305,12 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           const spec = { ...assignment.machine, pool: start.pool, name: start.name, environment }
           // This is the last database transaction before the external action. Never retry an ambiguous create.
           const allowed = await ctx.runMutation(claim, { workflow, beforeCreate: worker }).catch(() => false)
+          // A concurrent dispatch consumed the reservation. It alone owns settlement.
+          if (allowed === null) return { status: "already dispatched" }
           if (allowed !== true || Date.now() >= deadline) {
-            await ctx.runMutation(settle, { worker, result: "not started: assignment unavailable", exitCode: null, ended: true })
+            await ctx.runMutation(settle, {
+              worker, result: "not started: assignment unavailable", exitCode: null, ended: true, pendingOnly: allowed !== true,
+            })
             return { status: "refused" }
           }
           const answer = await ctx.runAction(start.create, { connection, caller, spec })
@@ -322,17 +345,21 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     }),
 
     settle: internalMutationGeneric({
-      args: { worker: v.string(), result: v.optional(v.string()), exitCode: v.optional(v.union(v.number(), v.null())), ended: v.boolean() },
+      args: { worker: v.string(), result: v.optional(v.string()), exitCode: v.optional(v.union(v.number(), v.null())), ended: v.boolean(), pendingOnly: v.optional(v.boolean()) },
       handler: async (ctx: Mutation, args) => {
         if (!inScope(args.worker)) return
         const row = await find(ctx, args.worker)
-        if (!row || row.state === "ended") return
+        if (!row || row.state === "ended" || (args.pendingOnly && !row.awaitingCreate)) return
         if (args.result === undefined) {
           if (row.state === "starting") await ctx.db.patch(row._id, { state: "running" })
           return
         }
         await ctx.db.patch(row._id, {
-          ...(args.ended ? { state: "ended", endedAt: Date.now() } : { draining: true }),
+          ...(args.ended ? {
+            state: "ended", endedAt: Date.now(), awaitingCreate: undefined,
+            resultPool: row.awaitingCreate || (row.result ?? args.result).startsWith("not started:")
+              ? null : row.worker.slice(0, row.worker.indexOf("/")),
+          } : { draining: true }),
           ...(row.result === undefined ? { result: args.result, exitCode: args.exitCode ?? null } : {}),
         })
         if (args.ended && row.workflow !== null) {

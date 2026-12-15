@@ -191,8 +191,10 @@ the module and resolved provider spec, including filesystem IDs. It never contai
 
 For steps that use model accounts, supply the organization's existing
 `resources.firstAvailableModel(ctx, workflow, names, bound)`. The launcher skips steps without capacity.
-Immediately before provider creation it reads the active installation, assignment, spending hold and model
-availability again. A changed or unavailable assignment ends the reservation without issuing a create.
+Immediately before provider creation the launcher rechecks the installation, assignment, spending hold and
+model availability. The engine checks the current queue, pause state, budgets and run limits in that same
+transaction. It counts dispatched machines first, then matches reservations to waiting work in queue order.
+If a managed worker has taken the last task, the launcher ends the unused reservation without calling the provider.
 Model selection at launch reserves no account. The authenticated take must still select and claim the account
 transactionally. A provider action runs outside the database transaction, so the connector must also enforce
 the caller's current grants.
@@ -202,7 +204,10 @@ refreshes them in worker ID order before admitting new starts. Each continuation
 function and reads the current reservations and budgets again before starting machines. When a previous batch
 loses reservations, the next cron turn retries from current demand. If a claim and its refresh retry both fail,
 `launch` reports that workflow and continues with the others. The launcher releases due retries in pages
-of 32 before selecting work. An index keeps future retries out of the ready queue.
+of 32 before selecting work and resumes worker cleanup after the last page. An index keeps future retries
+out of the ready queue. Managed workers can take due tasks in their original arrival order without waiting
+for the launcher. When a long mix of future and due retries obscures the oldest eligible task, the poll
+returns no task and schedules the remaining pages. The next poll can use the updated queue.
 
 The platform counts running steps and pending machines against the corresponding CPU or agent budget. Pauses,
 retry delays, run limits and the machine cap still apply. A step takes one budget unit regardless of its CPU size.
@@ -236,7 +241,9 @@ contains the other current resource grants. The launcher counts the complete rep
 8,192-entry limit before reserving each new worker. A full list leaves further tasks queued.
 
 The helper keeps exact worker IDs for cleanup, including failed removals. Within a bound pool it also retains
-output access for ended workers until ten minutes after their original deadlines. Pass an empty pool list when
+output access for ended workers until ten minutes after their original deadlines. The result index skips
+refused starts and pools that are no longer bound. Older records without this index field remain readable
+during the same window. Pass an empty pool list when
 the last worker binding moves. That removes the pool and historical grants on the old connection while keeping
 live cleanup IDs. Supply `resources.reconcileGrants(ctx, { workflow, connection })` to the launcher. After
 confirmed removal or absence it marks the row ended and calls this function with the original mount-qualified

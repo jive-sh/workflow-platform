@@ -23,6 +23,8 @@ export const computeLauncherTables = {
     assignment: v.optional(v.object({
       mount: v.string(), module: v.string(), machine: providerMachineValidator, identity: v.optional(v.string()),
     })),
+    /** Cleared in the transaction that authorizes exactly one provider dispatch. */
+    awaitingCreate: v.optional(v.boolean()),
     draining: v.optional(v.boolean()),
     job: v.optional(v.id("_scheduled_functions")),
     state: v.union(v.literal("starting"), v.literal("running"), v.literal("ended")),
@@ -32,6 +34,8 @@ export const computeLauncherTables = {
     endedAt: v.optional(v.number()),
     /** How it ended: the connector's state (`succeeded`, `failed`, `timedOut`), `removed` by the launcher, or why it never started. */
     result: v.optional(v.string()),
+    /** A retained result belongs to this pool. Null marks a refusal, absence a pre-cutover row. */
+    resultPool: v.optional(v.union(v.string(), v.null())),
     exitCode: v.optional(v.union(v.number(), v.null())),
   })
     .index("by_worker", ["worker"])
@@ -41,6 +45,7 @@ export const computeLauncherTables = {
     .index("by_state_workflow", ["state", "workflow"])
     .index("by_holder", ["holder"])
     .index("by_holder_connection_state_deadline", ["holder", "connection", "state", "deadline"])
+    .index("by_holder_connection_state_resultPool_deadline", ["holder", "connection", "state", "resultPool", "deadline"])
     .index("by_holder_deadline", ["holder", "deadline"]),
 }
 
@@ -74,27 +79,34 @@ export async function computeWorkerGrants(input: {
     grants.set(JSON.stringify([grant.resourceType, grant.instance, grant.permission]), grant)
   }
   if (grants.size > MAX_COMPUTE_GRANTS) throw new Error("Too many bound grants")
-  for (const state of ["starting", "running", "ended"] as const) {
-    // An unbound connection keeps only live IDs for cleanup. Never restore a pool after it moves.
-    if (state === "ended" && !pools.size) continue
-    const rows = await db.query("computeLaunches").withIndex("by_holder_connection_state_deadline", (q) => {
-      const prefix = q.eq("holder", holder).eq("connection", connection).eq("state", state)
-      return state === "ended" ? prefix.gt("deadline", Date.now() - RESULT_GRACE_MS) : prefix
-    }).take(MAX_COMPUTE_GRANTS + 1)
-    if (rows.length > MAX_COMPUTE_GRANTS) throw new Error("Too many worker grants to replace safely")
-    for (const row of rows) {
-      if (row.workflow !== input.workflow || (row.assignment && row.assignment.mount !== mount)) continue
-      const pool = row.worker.slice(0, row.worker.indexOf("/"))
-      if (!/^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(row.worker) || (workerScopedPool !== undefined && pool !== workerScopedPool)) {
-        if (state === "ended") continue
-        throw new Error("Cannot replace grants outside the installed scope")
-      }
-      if (state === "ended" && (!pools.has(pool) || row.result?.startsWith("not started:"))) continue
-      if (state === "starting" && row.assignment && !row.draining && pools.has(pool)) instances.add(pool)
-      instances.add(row.worker)
+  const include = (row: Launch) => {
+    if (row.workflow !== input.workflow || (row.assignment && row.assignment.mount !== mount)) return
+    const pool = row.worker.slice(0, row.worker.indexOf("/"))
+    if (!/^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(row.worker) || (workerScopedPool !== undefined && pool !== workerScopedPool)) {
+      if (row.state === "ended") return
+      throw new Error("Cannot replace grants outside the installed scope")
+    }
+    if (row.state === "ended" && (!pools.has(pool) || row.result?.startsWith("not started:"))) return
+    if (row.state === "starting" && row.assignment && !row.draining && pools.has(pool)) instances.add(pool)
+    instances.add(row.worker)
+    if (instances.size + grants.size > MAX_COMPUTE_GRANTS) throw new Error("Too many compute grants to replace safely")
+  }
+  for (const state of ["starting", "running"] as const) {
+    const rows = db.query("computeLaunches").withIndex("by_holder_connection_state_deadline", (q) =>
+      q.eq("holder", holder).eq("connection", connection).eq("state", state))
+    for await (const row of rows) include(row)
+  }
+  if (pools.size) {
+    // Null (never started) and retired pools are outside the index ranges. Only
+    // pre-cutover rows lack resultPool. Filter those before counting entitlements.
+    const cutoff = Date.now() - RESULT_GRACE_MS
+    for (const pool of [...pools, undefined]) {
+      if (pool !== undefined && workerScopedPool !== undefined && pool !== workerScopedPool) continue
+      const rows = db.query("computeLaunches").withIndex("by_holder_connection_state_resultPool_deadline", (q) =>
+        q.eq("holder", holder).eq("connection", connection).eq("state", "ended").eq("resultPool", pool).gt("deadline", cutoff))
+      for await (const row of rows) include(row)
     }
   }
-  if (instances.size + grants.size > MAX_COMPUTE_GRANTS) throw new Error("Too many compute grants to replace safely")
   return [...[...instances].map((instance) => ({ resourceType: "worker", permission: "run", instance })), ...grants.values()]
 }
 
@@ -122,7 +134,7 @@ export async function computeTakeAllowed(input: {
   const worker = input.device.slice("compute:".length)
   if (input.workerScopedPool !== undefined && !worker.startsWith(input.workerScopedPool + "/")) return false
   const row = await input.db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", worker)).unique()
-  if (!row?.assignment || !row.step || row.state === "ended" || row.draining || row.result !== undefined
+  if (!row?.assignment || row.awaitingCreate || !row.step || row.state === "ended" || row.draining || row.result !== undefined
     || row.deadline <= Date.now() || row.workflow !== input.definition.name
     || !input.steps.every(({ workflow, step }) => row.workflow === workflow && row.step === step)) return false
   const { byStep } = await boundMachines({

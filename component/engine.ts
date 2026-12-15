@@ -813,6 +813,7 @@ const nextTakeable = function* (
     const running = yield* store.countRunning({ workflow: workflow.name, budget, upTo: workflow.budgets[budget] })
     if (running >= workflow.budgets[budget]) continue
     const maybeHead = yield* headInFrontOf({ workflow, step: step.id })
+    if (store.pendingRetryOrder) return Option.none()
     if (Option.isNone(maybeHead)) continue
     const head = maybeHead.value
     if (
@@ -826,6 +827,11 @@ const nextTakeable = function* (
   return maybeChoice
 }
 
+export const releaseRetries = function* (workflow: string): Run<boolean> {
+  const store = yield* WorkflowStore
+  return yield* store.releaseDueRetries({ workflow, upTo: MACHINE_BATCH })
+}
+
 /**
  * Reserve capacity for machines in queue order without taking a lease before the worker boots.
  * The caller writes the corresponding launch rows in this same transaction. A later take still
@@ -834,6 +840,8 @@ const nextTakeable = function* (
 export const machineDemand = function* (input: {
   workflow: string
   live: Reservation[]
+  /** Replay admission for this reservation immediately before provider dispatch. */
+  confirm?: string
   available: Capacity[]
   refreshOnly?: boolean
 }): Run<{ start: string[]; drain: string[]; more: boolean }> {
@@ -880,7 +888,16 @@ export const machineDemand = function* (input: {
   candidates.sort((a, b) => a.flow.enteredAt - b.flow.enteredAt || a.flow._creationTime - b.flow._creationTime)
   const drain: string[] = []
   const pending = new Map<string, number>()
+  // Already dispatched machines have first claim on capacity. Replay the remaining
+  // reservations in queue order, oldest reservation first within the same step.
+  const proposals = new Map<string, string[]>()
   for (const row of input.live) {
+    if (input.confirm !== undefined && row.proposed && row.step !== undefined && !row.draining) {
+      const workers = proposals.get(row.step) ?? []
+      workers.push(row.worker)
+      proposals.set(row.step, workers)
+      continue
+    }
     slots.set(row.resource, (slots.get(row.resource) ?? 0) - 1)
     const worker = `compute:${row.worker}`
     if (busy.has(worker) || (incomplete && (yield* store.workerBusy({ workflow: workflow.name, worker })))) continue
@@ -902,12 +919,18 @@ export const machineDemand = function* (input: {
       const slot = slots.get(resource) ?? 0
       const count = pending.get(step) ?? 0
       if (existing ? count === 0 : room[budget] <= 0 || slot <= 0) continue
+      const proposed = proposals.get(step)
+      if (!existing && input.confirm !== undefined && !proposed?.length) continue
       if (Option.isSome(admission) && !(yield* admission.value(flow, true))) continue
       covered.add(flow)
       if (existing) pending.set(step, count - 1)
       else {
-        if (start.length === MACHINE_BATCH) return { start, drain, more: true }
-        start.push(step)
+        if (input.confirm !== undefined) {
+          if (proposed!.shift() === input.confirm) return { start: [step], drain: [], more: false }
+        } else {
+          if (start.length === MACHINE_BATCH) return { start, drain, more: true }
+          start.push(step)
+        }
         room[budget]--
         slots.set(resource, slot - 1)
       }
