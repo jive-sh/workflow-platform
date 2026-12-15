@@ -38,6 +38,31 @@ test("registering it again from a new version of its package records the new ver
   expect((await t.query(api.workflows.get, { workflow: "answer" }))?.package).toEqual({ ...answering, version: "0.2.0" })
 })
 
+test("retained IDs page across graph replacements without exposing fields or another workflow's tasks", async () => {
+  const t = convexTest(schema, modules)
+  const workflow = graph.name
+  const page = (cursor: string | null) => t.query(api.tasks.ids, { workflow, paginationOpts: { numItems: 2, cursor } })
+  await t.mutation(api.workflows.register, { graph })
+  expect(await page(null)).toMatchObject({ page: [], isDone: true })
+  const retained = await t.mutation(api.tasks.create, { workflow, fields: { private: "old" } })
+  await t.mutation(api.workflows.register, { graph: { ...graph, name: "other" } })
+  await t.mutation(api.tasks.create, { workflow: "other", fields: {} })
+
+  // The first task stays queued on the original event's line, which counts can no longer see.
+  const entry = { from: { event: "submitted" }, to: { step: "reply" } }
+  await t.mutation(api.workflows.register, { graph: {
+    ...graph,
+    events: [{ id: "submitted", kind: "task" }],
+    lines: [{ ...entry, id: lineIdOf(entry) }, graph.lines[1]!],
+  } })
+  expect((await t.query(api.workflows.counts, { workflow })).lines.map((line) => line.tasks)).toEqual([0, 0])
+  const second = await t.mutation(api.tasks.create, { workflow, fields: {} })
+  const third = await t.mutation(api.tasks.create, { workflow, fields: {} })
+  const first = await page(null)
+  expect(first).toMatchObject({ page: [retained, second], isDone: false })
+  expect(await page(first.continueCursor)).toMatchObject({ page: [third], isDone: true })
+})
+
 test("a package whose build found no repository is recorded without one", async () => {
   const t = convexTest(schema, modules)
   await t.mutation(api.workflows.register, { graph, package: { name: answering.name, version: answering.version } })

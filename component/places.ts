@@ -1,6 +1,7 @@
 import { paginationOptsValidator } from "convex/server"
 import { v } from "convex/values"
-import { inputPlacesOf, placeAtStartOf, placeRefValidator } from "../src/graph"
+import { Option } from "effect"
+import { inputPlacesOf, placeOfLine, placeRefValidator } from "../src/graph"
 import type { Doc } from "./_generated/dataModel"
 import { type QueryCtx, query } from "./_generated/server"
 import { notesOf } from "./notes"
@@ -88,9 +89,9 @@ export const tasksAt = query({
     const asked = args.place
     let place = ""
     if ("line" in asked) {
-      const line = workflow.graph.lines.find((candidate) => candidate.id === asked.line)
-      if (line === undefined) throw new Error(`workflow ${args.workflow} has no line ${asked.line}`)
-      place = placeAtStartOf(line)
+      const maybePlace = placeOfLine({ graph: workflow.graph, line: asked.line })
+      if (Option.isNone(maybePlace)) throw new Error(`workflow ${args.workflow} has no line ${asked.line}`)
+      place = maybePlace.value
     } else if ("step" in asked) {
       place = `step:${asked.step}`
     } else if ("end" in asked) {

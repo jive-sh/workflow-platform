@@ -1,4 +1,4 @@
-import { compareValues, type Value } from "convex/values"
+import { compareValues, convexToJson, type Value } from "convex/values"
 import { Effect, Option } from "effect"
 import { MACHINE_BATCH } from "../src/compute/machine"
 import type { Reservation, Capacity } from "../src/compute/bindings"
@@ -13,12 +13,15 @@ import {
   type GraphLine,
   type GraphStep,
   inputPlacesOf,
+  inputQueuesOf,
   lineFrom,
   lineOutOfStep,
   type LineStart,
+  manualEntryQueue,
   type NoteWriter,
   type OutsideFailure,
   placeAtEndOf,
+  placeAtStartOf,
   problemsOf,
   stepOfPlace,
   type SkippedOther,
@@ -35,6 +38,7 @@ import {
   StepNotFound,
   StepRunNotRunning,
   TaskInProgress,
+  TaskMoveRefused,
   TaskNotFound,
   UnknownEndState,
   UnknownEvent,
@@ -42,7 +46,7 @@ import {
 } from "./errors"
 import { type FlowRow, type TaskRow, type WorkflowRow, WorkflowStore } from "./store"
 import type { ParentRef, WorkforceHooks, WorkflowPackage } from "../src/graph"
-import { admissionPlaces, inProgressTasks, runLimitsOf } from "./admission"
+import { admissionPlaces, arrivalEventsOf, inProgressTasks, runLimitsOf } from "./admission"
 
 /**
  * The workflow engine: every decision about where a task goes next. Code and agent steps are run by workers, which
@@ -91,15 +95,18 @@ const lineOutOf = function* (input: { readonly workflow: WorkflowRow; readonly s
 /** How deep a step looks past tasks its workflow's in-progress limit holds back for the first it may start. */
 const ADMISSION_DEPTH = 50
 
-// Only the machine planner reserves admissions, in memory for a single claim. A worker still takes its own lease.
-type AdmitFlow = (flow: FlowRow, reserve?: boolean) => Run<boolean>
+interface Admission {
+  readonly places: ReturnType<typeof admissionPlaces>
+  /** Only the machine planner reserves room, in memory for one claim. A worker still takes its own lease. */
+  hasRoomFor(input: { readonly task: Id<"tasks">; readonly reserve?: boolean }): Run<boolean>
+}
 
 /**
  * Which flows waiting in front of a step may go in, by the workflow's in-progress limit (`inProgress` in `graph.ts`): a
  * flow on a line an event started may start its task only while fewer than `limit` tasks (of its `per` value) are past
  * such a line and not ended. Any other flow's task is in progress already. Absent a limit, every flow may.
  */
-const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFlow>> {
+const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<Admission>> {
   const store = yield* WorkflowStore
   const { limit, per } = runLimitsOf(workflow)
   if (limit === null && per === null) return Option.none()
@@ -109,24 +116,28 @@ const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFl
   const active = inProgressTasks(places, flows)
   const keyOf = function* (task: Id<"tasks">, field: string): Run<string> {
     const row = yield* taskWithId(task)
-    return JSON.stringify((row.fields as Record<string, unknown>)[field])
+    // No serialized Convex value is empty, including null and the empty string.
+    if (row.fields === null || !Object.hasOwn(row.fields, field)) return ""
+    return JSON.stringify(convexToJson(row.fields[field]))
   }
   const counts = new Map<string, number>()
   if (per !== null) for (const task of active) {
     const key = yield* keyOf(task, per.field)
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
-  return Option.some(function* (flow: FlowRow, reserve = false) {
-    if (!places.arrivalPlaces.has(flow.place)) return true
-    if (limit !== null && active.size >= limit) return false
-    if (per !== null) {
-      const key = yield* keyOf(flow.task, per.field)
-      const count = counts.get(key) ?? 0
-      if (count >= per.limit) return false
-      if (reserve) counts.set(key, count + 1)
-    }
-    if (reserve) active.add(flow.task)
-    return true
+  return Option.some<Admission>({
+    places,
+    *hasRoomFor({ task, reserve }): Run<boolean> {
+      if (limit !== null && active.size >= limit) return false
+      if (per !== null) {
+        const key = yield* keyOf(task, per.field)
+        const count = counts.get(key) ?? 0
+        if (count >= per.limit) return false
+        if (reserve) counts.set(key, count + 1)
+      }
+      if (reserve) active.add(task)
+      return true
+    },
   })
 }
 
@@ -137,13 +148,19 @@ const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFl
 const headInFrontOf = function* (input: { readonly workflow: WorkflowRow; readonly step: string }): Run<Option.Option<FlowRow>> {
   const store = yield* WorkflowStore
   const maybeAdmits = yield* admissionOf(input.workflow)
-  let maybeOldest = yield* store.interruptedAt({ workflow: input.workflow.name, step: input.step })
+  const manual = manualEntryQueue(input.step)
+  // Only current arrivals can finish their tasks in afterArriving. Declared lines can also carry change flows.
+  const startedBy = Option.isSome(maybeAdmits) ? maybeAdmits.value.places.arrivalEvents : arrivalEventsOf(input.workflow.graph)
+  const interrupted = yield* store.interruptedAt({ workflow: input.workflow.name, step: input.step, upTo: 1, startedBy })
+  let maybeOldest = Option.fromNullishOr(interrupted[0])
   for (const place of inputPlacesOf(input.workflow.graph, input.step)) {
     let maybeHead: Option.Option<FlowRow> = Option.none()
-    if (Option.isNone(maybeAdmits)) maybeHead = yield* store.headOf({ workflow: input.workflow.name, place })
+    if (place === manual.place) {
+      maybeHead = yield* store.headOf({ workflow: input.workflow.name, place, startedBy })
+    } else if (Option.isNone(maybeAdmits) || !maybeAdmits.value.places.arrivalPlaces.has(place)) maybeHead = yield* store.headOf({ workflow: input.workflow.name, place })
     else {
       for (const candidate of yield* store.headsOf({ workflow: input.workflow.name, place, upTo: ADMISSION_DEPTH })) {
-        if (!(yield* maybeAdmits.value(candidate))) continue
+        if (!(yield* maybeAdmits.value.hasRoomFor({ task: candidate.task }))) continue
         maybeHead = Option.some(candidate)
         break
       }
@@ -604,9 +621,10 @@ const whyTimerTurnCannotProgress = function* (input: { readonly workflow: Workfl
   if (step === undefined) return Option.none()
   const line = Option.getOrUndefined(lineFrom(input.workflow.graph, { event: input.event }))
   if (line !== undefined) {
-    const place = placeAtEndOf(line)
-    if (yield* store.isWaitingStartedBy({ workflow: input.workflow.name, place, startedBy: input.event })) {
-      return Option.some(`an earlier turn still waits to be taken by ${step.id}`)
+    for (const place of [placeAtEndOf(line), manualEntryQueue(step.id).place]) {
+      if (yield* store.isWaitingStartedBy({ workflow: input.workflow.name, place, startedBy: input.event })) {
+        return Option.some(`an earlier turn still waits to be taken by ${step.id}`)
+      }
     }
   }
   const budget = budgetOfStepKind(step.kind)
@@ -722,6 +740,88 @@ const sendBack = function* (input: { readonly workflow: WorkflowRow; readonly ta
 }
 
 /**
+ * Redirect only the flow that brought the task in. A field change can start independent work on the same task.
+ * An active run returns its step before any write, including on an independent change flow.
+ */
+export const moveTo = function* (input: { readonly workflow: string; readonly task: Id<"tasks">; readonly step: string }): Run<Option.Option<string>> {
+  const store = yield* WorkflowStore
+  const workflow = yield* workflowNamed(input.workflow)
+  const task = yield* taskWithId(input.task)
+  if (task.workflow !== workflow.name) return yield* Effect.fail(new TaskNotFound({ task: input.task }))
+  const refuse = (reason: string) => Effect.fail(new TaskMoveRefused({ reason }))
+  const flows = yield* store.flowsOfTask(task._id)
+  if (flows.some((flow) => flow.workflow !== workflow.name)) return yield* refuse("The task has a flow outside this workflow.")
+  for (const flow of flows) {
+    const maybeRun = yield* store.runningStepRunOf(flow._id)
+    if (Option.isNone(maybeRun)) continue
+    const run = maybeRun.value
+    if (run.workflow !== workflow.name || run.task !== task._id || !run.step || run.step.trim() !== run.step || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(run.step)) {
+      return yield* refuse("The running step cannot be identified safely.")
+    }
+    return Option.some(run.step)
+  }
+  const step = yield* stepNamed({ workflow, step: input.step })
+  const graph = workflow.graph
+  const inputs = graph.lines.filter((line) => "step" in line.to && line.to.step === step.id)
+  if (inputs.length === 0) return yield* refuse("The step has no input queue.")
+  const line = inputs.length === 1 ? inputs[0] : undefined
+  const place = line === undefined ? manualEntryQueue(step.id).place : placeAtStartOf(line)
+  if (graph.lines.some((other) => other !== line && placeAtStartOf(other) === place)) {
+    return yield* refuse("The destination queue is not unique in the current workflow.")
+  }
+  for (const flow of flows) {
+    if (Option.isSome(stepOfPlace(flow.place))) return yield* refuse("The task is in a step without a running record.")
+    if ((yield* store.subWorkflowTasksOf(flow._id)).length > 0) return yield* refuse("The task is waiting for sub-workflow tasks.")
+  }
+  const arrivalEvents = arrivalEventsOf(graph)
+  const arrivals = flows.filter((flow) => arrivalEvents.has(flow.startedBy))
+  const arrival = arrivals[0]
+  if (arrival === undefined || arrivals.length !== 1) return yield* refuse("The current workflow cannot identify one arrival flow for this task.")
+  const terminal = (flow: FlowRow) => Option.exists(endStateOfPlace(flow.place), (end) =>
+    graph.endStates.includes(end) && Option.isNone(lineFrom(graph, { end })))
+  if (flows.some((flow) => flow !== arrival && !terminal(flow))) return yield* refuse("Another flow of this task still has work pending.")
+  if (arrival.place === place || arrival.place === manualEntryQueue(step.id).place) return Option.none()
+  if (workflow.paused === true) return yield* refuse("The workflow is paused.")
+  if (arrival.notBefore !== undefined && arrival.notBefore > store.now) return yield* refuse("The task is waiting for its retry delay.")
+  if (task.endedAs !== undefined && arrival.place !== `end:${task.endedAs}`) return yield* refuse("The recorded task end and arrival flow disagree.")
+  if (terminal(arrival) || task.endedAs !== undefined) {
+    if (task.parent !== undefined || task.listedAs !== undefined || graph.events.some((event) => event.id === arrival.startedBy && event.kind === "timer")) {
+      return yield* refuse("Reopening this task could duplicate a parent, list or timer operation.")
+    }
+  }
+  if (!terminal(arrival) && !inputQueuesOf(graph).some((queue) => queue.place === arrival.place)) {
+    return yield* refuse("The task's queue is no longer in the workflow.")
+  }
+
+  // An interior queue already counts as in progress. An event queue is admitted later, by take or advance.
+  const admission = yield* admissionOf(workflow)
+  if (Option.isSome(admission)) {
+    const { places, hasRoomFor } = admission.value
+    if (places.progressPlaces.has(place) && !places.progressPlaces.has(arrival.place) && !(yield* hasRoomFor({ task: task._id }))) {
+      return yield* refuse("The workflow's in-progress limit holds this task.")
+    }
+  }
+  let travelled = arrival.travelled
+  if (line?.limit !== undefined && "step" in line.from) {
+    const route = lineOutOfStep({ graph, ...line.from, travelled: travelled ?? [] })
+    if (Option.isNone(route) || Option.isSome(route.value.limitReached)) return yield* refuse("The task has reached the input line's traversal limit.")
+    travelled = route.value.travelled
+  }
+  // A worker compares all the inputs by time, with the original flow's creation time breaking ties.
+  let enteredAt = store.now
+  const destinations = inputPlacesOf(graph, step.id)
+  for (const inputPlace of destinations) {
+    enteredAt = Math.max(enteredAt, yield* store.queueTailTime({ workflow: workflow.name, place: inputPlace }))
+  }
+  if (task.endedAs !== undefined) yield* store.markTaskResumed(task._id)
+  // Imported failures belong to the step being left, even if the flow has never crossed a limited line.
+  yield* store.moveFlow({ flow: arrival._id, place, enteredAt, ...(destinations.includes(arrival.place) ? {} : { travelled: travelled ?? [] }) })
+  yield* store.insertTaskNote({ task: task._id, note: `Moved from ${arrival.place} to the queue for step ${step.id}.` })
+  yield* advance(workflow.name)
+  return Option.none()
+}
+
+/**
  * THE ESCAPE HATCH: moves tasks waiting in a queue to its front, in the order given, ahead of every task moved before,
  * with `note` kept on each as why. A task's flow waiting on a line, or at an end state a step consumes, moves; a retry
  * delay it was waiting out is dropped, since a person asked for it now. A task in a step or ended is named as not waiting,
@@ -734,10 +834,8 @@ export const moveToFront = function* (input: {
 }): Run<{ readonly moved: ReadonlyArray<string>; readonly notWaiting: ReadonlyArray<string> }> {
   const store = yield* WorkflowStore
   const workflow = yield* workflowNamed(input.workflow)
-  const queues = new Set([
-    ...workflow.graph.lines.filter((line) => "step" in line.to && !("end" in line.from)).map((line) => `line:${line.id}`),
-    ...workflow.graph.endStates.filter((end) => Option.isSome(lineFrom(workflow.graph, { end }))).map((end) => `end:${end}`),
-  ])
+  const inputs = inputQueuesOf(workflow.graph)
+  const queues = new Set(inputs.map((queue) => queue.place))
   const waiting: Array<{ readonly id: string; readonly flows: ReadonlyArray<FlowRow> }> = []
   const notWaiting: Array<string> = []
   for (const entry of input.tasks) {
@@ -746,9 +844,16 @@ export const moveToFront = function* (input: {
     if (flows.length === 0) notWaiting.push(entry.id)
     else waiting.push({ id: entry.id, flows })
   }
-  // Ahead of the oldest flow now waiting at any of these places, the first named first.
+  // Manual entries share the front with every declared input. Keep the ordering between unselected branches intact.
+  const selected = new Set(waiting.flatMap((entry) => entry.flows.map((flow) => flow.place)))
+  const places = new Set(selected)
+  for (const queue of inputs) {
+    const manual = manualEntryQueue(queue.step).place
+    if (selected.has(manual)) places.add(queue.place)
+    if (selected.has(queue.place)) places.add(manual)
+  }
   let front = Number.POSITIVE_INFINITY
-  for (const place of new Set(waiting.flatMap((entry) => entry.flows.map((flow) => flow.place)))) {
+  for (const place of places) {
     const maybeFirst = yield* store.firstAt({ workflow: workflow.name, place })
     if (Option.isSome(maybeFirst)) front = Math.min(front, maybeFirst.value.enteredAt)
   }
@@ -875,7 +980,8 @@ export const machineDemand = function* (input: {
       }
     }
   }
-  const admission = input.refreshOnly ? Option.none<AdmitFlow>() : (yield* admissionOf(workflow))
+  const admission = input.refreshOnly ? Option.none<Admission>() : (yield* admissionOf(workflow))
+  const arrivalEvents = Option.isSome(admission) ? admission.value.places.arrivalEvents : arrivalEventsOf(workflow.graph)
   const candidates: Array<{ step: string; resource: string; flow: FlowRow; budget: keyof Budgets }> = []
   const slots = new Map(input.available.map(({ resource, most }) => [resource, most ?? Infinity]))
   // Count every reservation until cleanup, but match idle workers only to
@@ -886,12 +992,14 @@ export const machineDemand = function* (input: {
     const available = input.available.find((one) => one.resource === resource)
     for (const step of steps) {
       const budget = budgetOfStepKind((yield* stepNamed({ workflow, step })).kind)
-      if (budget === "none") continue
+      if (budget === "none" || input.refreshOnly || workflow.paused || !available?.steps.includes(step) || room[budget] <= 0) continue
+      const pending = input.live.filter((row) => row.step === step && !row.draining && !busy.has(`compute:${row.worker}`)).length
+      const upTo = Option.isSome(admission) ? pending + ADMISSION_DEPTH : Math.min(room[budget], pending + MACHINE_BATCH + 1)
+      for (const flow of yield* store.interruptedAt({ workflow: workflow.name, step, upTo, startedBy: arrivalEvents })) candidates.push({ step, resource, flow, budget })
+      const manual = manualEntryQueue(step)
       for (const place of inputPlacesOf(workflow.graph, step)) {
-        if (input.refreshOnly || workflow.paused || !available?.steps.includes(step) || room[budget] <= 0) continue
-        const pending = input.live.filter((row) => row.step === step && !row.draining && !busy.has(`compute:${row.worker}`)).length
-        const upTo = Option.isSome(admission) ? pending + ADMISSION_DEPTH : Math.min(room[budget], pending + MACHINE_BATCH + 1)
-        for (const flow of yield* store.headsOf({ workflow: workflow.name, place, upTo, retriesReleased: true })) candidates.push({ step, resource, flow, budget })
+        const queue = { workflow: workflow.name, place, upTo, retriesReleased: true, ...(place === manual.place ? { startedBy: arrivalEvents } : {}) }
+        for (const flow of yield* store.headsOf(queue)) candidates.push({ step, resource, flow, budget })
       }
     }
   }
@@ -929,18 +1037,18 @@ export const machineDemand = function* (input: {
   const start: string[] = []
   // A partial refresh has no global queue view. The full admission pass after
   // the last page makes the surplus decision across all workers.
-  const covered = new Set<FlowRow>()
+  const covered = new Set<Id<"flows">>()
   for (const existing of [true, false]) {
     for (const { step, resource, flow, budget } of candidates) {
-      if (covered.has(flow)) continue
+      if (covered.has(flow._id)) continue
       const slot = slots.get(resource) ?? 0
       const workers = pending.get(step)
       const idleSlot = idleSlots.get(resource) ?? 0
       if (existing ? !workers?.length || idleRoom[budget] <= 0 || idleSlot <= 0 : room[budget] <= 0 || slot <= 0) continue
       const proposed = proposals.get(step)
       if (!existing && input.confirm !== undefined && !proposed?.length) continue
-      if (Option.isSome(admission) && !(yield* admission.value(flow, true))) continue
-      covered.add(flow)
+      if (Option.isSome(admission) && admission.value.places.arrivalPlaces.has(flow.place) && !(yield* admission.value.hasRoomFor({ task: flow.task, reserve: true }))) continue
+      covered.add(flow._id)
       if (existing) {
         workers!.pop()
         idleRoom[budget]--
