@@ -1,0 +1,192 @@
+name: Jive CLI v2 retained task IDs
+
+on:
+  push:
+    branches: [check/jive-cli-v2-task-ids-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+          no-cache: true
+          token: ""
+      - name: Install locked dependencies
+        timeout-minutes: 4
+        run: bun install --frozen-lockfile
+
+      - name: Generate the component API with anonymous Convex
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/convex.XXXXXXXX")
+          cache="$scratch/.cache/convex/binaries"
+          stop_backend() {
+            local pid
+            [[ -s "$scratch/backend.pid" ]] || return 0
+            read -r pid < "$scratch/backend.pid" || return 1
+            [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+            echo "Convex backend PID $pid, command $scratch/backend --interface 127.0.0.1 --disable-beacon (private arguments omitted)"
+            [[ /proc/$pid/exe -ef "$scratch/backend" ]] || return 0
+            kill -TERM "$pid" 2>/dev/null || true
+            for attempt in {1..50}; do
+              [[ /proc/$pid/exe -ef "$scratch/backend" ]] || return 0
+              sleep 0.1
+            done
+            if [[ /proc/$pid/exe -ef "$scratch/backend" ]]; then
+              kill -KILL "$pid" 2>/dev/null || true
+              echo "::error::Convex did not shut down gracefully"
+              return 1
+            fi
+          }
+          cleanup() {
+            local status=$? failed=0
+            trap - EXIT INT TERM
+            stop_backend || failed=1
+            if [[ -d "$cache" ]]; then chmod u+w "$cache" || failed=1; fi
+            cd "$GITHUB_WORKSPACE" || failed=1
+            rm -rf -- "$scratch" || failed=1
+            if (( status != 0 )); then exit "$status"; fi
+            exit "$failed"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          # Keep the CLI's project state, logs and home outside the package. Start without any generated types.
+          mkdir "$scratch/project"
+          git archive HEAD -- package.json src component |
+            tar -x -C "$scratch/project" --exclude=component/_generated
+          ln -s "$GITHUB_WORKSPACE/node_modules" "$scratch/project/node_modules"
+          cd "$scratch/project"
+          cli=$(jq -er '.version | select(. == "1.51.0")' node_modules/convex/package.json)
+
+          # Convex 1.51.0 starts the backend without --interface. Constrain both listeners in its private cache.
+          download() { curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 60 --retry 2 "$@"; }
+          version=$(download -H "Convex-Client: npm-cli-$cli" https://version.convex.dev/v1/local_backend_version |
+            jq -er '.version | select(test("^precompiled-[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-f0-9]+$"))')
+          asset=convex-local-backend-x86_64-unknown-linux-gnu.zip
+          digest=$(download "https://api.github.com/repos/convex/convex-backend/releases/tags/$version" |
+            jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest | capture("^sha256:(?<hex>[a-f0-9]{64})$").hex')
+          download "https://github.com/convex/convex-backend/releases/download/$version/$asset" -o "$scratch/backend.zip"
+          printf '%s  %s\n' "$digest" "$scratch/backend.zip" | sha256sum --check
+          unzip -p "$scratch/backend.zip" convex-local-backend > "$scratch/backend"
+          chmod 700 "$scratch/backend"
+          mkdir -p "$cache/$version"
+          cat > "$cache/$version/convex-local-backend" <<'BACKEND'
+          #!/bin/bash
+          set -eu
+          unset SENTRY_DSN
+          if [[ $1 == keygen ]]; then exec "$HOME/backend" "$@"; fi
+          printf '%s\n' "$BASHPID" > "$HOME/backend.pid"
+          exec "$HOME/backend" --interface 127.0.0.1 --disable-beacon "$@"
+          BACKEND
+          chmod 700 "$cache/$version/convex-local-backend"
+          # Fail closed if the version service changes its answer between download and init.
+          chmod 500 "$cache"
+          run_convex() {
+            echo "Convex $cli $1 with $version"
+            timeout --kill-after=5s 120s env -i HOME="$scratch" PATH="$PATH" TMPDIR="$scratch" \
+              CONVEX_AGENT_MODE=anonymous node_modules/.bin/convex "$@" </dev/null > "$scratch/$1.log" 2>&1 || {
+              local status=$?
+              echo "::error::Convex $1 exited with status $status. Private CLI output withheld."
+              return "$status"
+            }
+            stop_backend
+            : > "$scratch/backend.pid"
+          }
+          run_convex init
+          grep -Fxq 'CONVEX_DEPLOYMENT=anonymous:anonymous-agent' .env.local
+          jq -e --arg version "$version" '.deploymentName == "anonymous-agent" and .backendVersion == $version
+            and .cloudProjectId == null and (.ports.cloud | type == "number")' .convex/local/default/config.json >/dev/null
+          port=$(jq -er .ports.cloud .convex/local/default/config.json)
+          grep -Fxq "CONVEX_URL=http://127.0.0.1:$port" .env.local
+          run_convex codegen --component-dir component --typecheck disable
+
+          for file in api.ts component.ts dataModel.ts server.ts; do
+            cp "component/_generated/$file" "$GITHUB_WORKSPACE/component/_generated/$file"
+          done
+          cd "$GITHUB_WORKSPACE"
+          git diff --no-ext-diff --no-color HEAD -- component/_generated > "$RUNNER_TEMP/component-api.patch"
+          test -s "$RUNNER_TEMP/component-api.patch"
+
+      - name: Save the generated diff before the build
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: component-api-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/component-api.patch
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Build
+        timeout-minutes: 4
+        run: bun run jive:cicd:build
+      - name: Audit
+        timeout-minutes: 6
+        run: bun run jive:cicd:audit
+
+      - name: Check the packed component from a consumer
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          npm pack ./dist/base --ignore-scripts --pack-destination "$RUNNER_TEMP" --json > "$RUNNER_TEMP/pack.json"
+          archive=$(jq -er --arg version "$(jq -er .version package.json)" '
+            select(length == 1) | .[0] | select(.name == "@jive-sh/workflow-platform" and .version == $version)
+            | select(all(.files[].path;
+                (split("/") | all(startswith(".") == false and . != "node_modules")) and
+                test("^(package[.]json|README[.]md|(src|worker|component|dashboard)/.+[.](ts|css|md)|dist/.+[.]js([.]map)?)$")))
+            | .filename | select(test("^jive-sh-workflow-platform-[0-9A-Za-z.+-]+[.]tgz$"))
+          ' "$RUNNER_TEMP/pack.json")
+          candidate="$RUNNER_TEMP/$archive"
+          # Resolve peers from the frozen install, and the component exclusively from the tarball.
+          consumer=$(mktemp -d "$GITHUB_WORKSPACE/consumer.XXXXXXXX")
+          printf '%s\n' '{"private":true,"type":"module"}' > "$consumer/package.json"
+          npm install --prefix "$consumer" --offline --legacy-peer-deps --ignore-scripts --no-audit --no-fund \
+            --no-save --package-lock=false "$candidate"
+          installed="$consumer/node_modules/@jive-sh/workflow-platform"
+          cmp component/_generated/component.ts "$installed/component/_generated/component.ts"
+          cmp component/tasks.ts "$installed/component/tasks.ts"
+          grep -Eq '^export const ids = query\(' "$installed/component/tasks.ts"
+          git show HEAD:component/_generated/component.ts > "$consumer/before.ts"
+          cat > "$consumer/check.ts" <<'TYPES'
+          import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
+          import type { FunctionArgs, FunctionReference, PaginationOptions, PaginationResult } from "convex/server"
+          import type { ComponentApi as PreviousApi } from "./before"
+
+          declare const component: ComponentApi
+          const previous: PreviousApi = component
+          const ids: FunctionReference<"query", "internal", {
+            workflow: string
+            paginationOpts: PaginationOptions
+          }, PaginationResult<string>> = component.tasks.ids
+          const args: FunctionArgs<ComponentApi["tasks"]["ids"]> = {
+            workflow: "answer", paginationOpts: { numItems: 2, cursor: null },
+          }
+          TYPES
+          node_modules/.bin/tsc --noEmit --strict --skipLibCheck --module ESNext --moduleResolution bundler \
+            --target ESNext "$consumer/check.ts"
+          mv "$candidate" "$RUNNER_TEMP/workflow-platform.tgz"
+
+      - name: Save the checked npm package
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workflow-platform-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workflow-platform.tgz
+          if-no-files-found: error
+          retention-days: 3

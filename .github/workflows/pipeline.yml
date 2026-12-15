@@ -7,6 +7,9 @@ concurrency:
 on:
   pull_request:
   push:
+    # Keep this branch out of the credentialed pipeline. Explicit branch filtering also requires opting tags back in.
+    branches-ignore: [check/jive-cli-v2-task-ids-20261215]
+    tags: ['**']
   workflow_dispatch:
 
 # A reusable workflow can only reduce the caller's permissions, never raise them. The deploy job needs
