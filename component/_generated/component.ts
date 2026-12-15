@@ -205,6 +205,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     tasks: {
+      migrationOwner: FunctionReference<"query", "internal", { workflow: string }, import("../../src/migration").MigrationOwner, Name>;
+      importTask: FunctionReference<"mutation", "internal", import("../../src/migration").TaskSnapshot & { owner: import("../../src/migration").MigrationOwner }, string, Name>;
       create: FunctionReference<
         "mutation",
         "internal",

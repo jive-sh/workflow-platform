@@ -135,7 +135,7 @@ const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFl
 const headInFrontOf = function* (input: { readonly workflow: WorkflowRow; readonly step: string }): Run<Option.Option<FlowRow>> {
   const store = yield* WorkflowStore
   const maybeAdmits = yield* admissionOf(input.workflow)
-  let maybeOldest: Option.Option<FlowRow> = Option.none()
+  let maybeOldest = yield* store.interruptedAt({ workflow: input.workflow.name, place: stepPlace(input.step) })
   for (const place of inputPlacesOf(input.workflow.graph, input.step)) {
     let maybeHead: Option.Option<FlowRow> = Option.none()
     if (Option.isNone(maybeAdmits)) maybeHead = yield* store.headOf({ workflow: input.workflow.name, place })
