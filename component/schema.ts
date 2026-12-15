@@ -41,6 +41,8 @@ export default defineSchema({
 
   /** A task's data: its attribute fields (encoded by the workflow's task schema) and references to its files. */
   tasks: defineTable({
+    sourceId: v.optional(v.string()),
+    createdAt: v.optional(v.number()),
     workflow: v.string(),
     fields: v.any(),
     files: v.array(taskFileValidator),
@@ -54,6 +56,7 @@ export default defineSchema({
      */
     listedAs: v.optional(v.object({ event: v.string(), key: v.string(), leftWhileEnded: v.optional(v.boolean()) })),
   })
+    .index("by_source", ["workflow", "sourceId"])
     .index("by_workflow", ["workflow"])
     .index("by_listed", ["workflow", "listedAs.event", "listedAs.key"])
     .index("by_parent_step", ["parent.workflow", "parent.step"]),
@@ -64,6 +67,8 @@ export default defineSchema({
    * `place` is `line:<line id>`, `step:<step id>` or `end:<end state>`; `enteredAt` orders each place's queue.
    */
   flows: defineTable({
+    /** An interrupted step has no run yet. Its first real run retries from this queue. */
+    resumeFrom: v.optional(v.string()),
     workflow: v.string(),
     task: v.id("tasks"),
     startedBy: v.string(),
@@ -74,6 +79,7 @@ export default defineSchema({
     /** How often the flow has travelled each limited line (`LineLimit`) since it started or was last resumed. */
     travelled: v.optional(travelledValidator),
   })
+    .index("by_resume", ["workflow", "place", "resumeFrom", "enteredAt"])
     .index("by_workflow_place_entered", ["workflow", "place", "enteredAt"])
     .index("by_task_started_by", ["task", "startedBy"]),
 

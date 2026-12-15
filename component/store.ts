@@ -105,6 +105,7 @@ export interface IWorkflowStore {
    * when given, replaces its counts of limited lines travelled; otherwise they stay.
    */
   moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number; readonly travelled?: Travelled }): Effect.fn.Return<FlowRow>
+  interruptedAt(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
   headOf(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
   /** The first `upTo` flows waiting at a place that a worker may take now, oldest first. */
   headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<FlowRow>>
@@ -392,8 +393,15 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number; readonly travelled?: Travelled }) {
     const travelled = input.travelled === undefined ? {} : { travelled: [...input.travelled] }
-    yield* Effect.promise(() => this.ctx.db.patch(input.flow, { place: input.place, enteredAt: input.enteredAt, notBefore: input.notBefore, ...travelled }))
+    yield* Effect.promise(() => this.ctx.db.patch(input.flow, { place: input.place, enteredAt: input.enteredAt, resumeFrom: undefined, notBefore: input.notBefore, ...travelled }))
     return yield* this.reload(input.flow, "flow")
+  }
+
+  *interruptedAt(input: { readonly workflow: string; readonly place: string }) {
+    const flow = yield* Effect.promise(() =>
+      this.ctx.db.query("flows").withIndex("by_resume", (q) => q.eq("workflow", input.workflow).eq("place", input.place).gt("resumeFrom", undefined)).first(),
+    )
+    return Option.fromNullishOr(flow)
   }
 
   /** The flow that has waited longest at a place and may be taken now: a flow a failed run delayed is passed over until its time. */
@@ -493,7 +501,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         budget: input.budget,
         status: "running",
         startedAt: this.now,
-        takenFrom: { place: input.flow.place, enteredAt: input.flow.enteredAt },
+        takenFrom: { place: input.flow.resumeFrom ?? input.flow.place, enteredAt: input.flow.enteredAt },
         version: input.version,
         call: earlier.filter((run) => run.step === input.step).length + 1,
         spend: noSpend,

@@ -1,7 +1,9 @@
-import { v } from "convex/values"
+import { migrationArgs, migrationOwnerValidator } from "../src/migration"
+import { ConvexError, v } from "convex/values"
 import { Option } from "effect"
 import {
   createsTasks,
+  lineFrom,
   noteWriterValidator,
   inputPlacesOf,
   parentRefValidator,
@@ -336,5 +338,59 @@ export const continueListSync = internalMutation({
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.continueListSync(args))
     return null
+  },
+})
+
+/** Only the installing deployment can call component functions. Pin this binding in its internal migration. */
+export const migrationOwner = query({
+  args: { workflow: v.string() },
+  returns: migrationOwnerValidator,
+  handler: async (ctx, { workflow }) => {
+    const row = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", workflow)).unique()
+    if (row === null) throw new ConvexError("Missing migration owner")
+    return { workflow, id: row._id, version: row.version }
+  },
+})
+
+/** Insert a snapshot atomically, without replaying events or starting any work. */
+export const importTask = mutation({
+  args: { ...migrationArgs, owner: migrationOwnerValidator },
+  returns: v.id("tasks"),
+  handler: async (ctx, args) => {
+    const { workflow, owner, sourceId, startedBy, at, enteredAt, createdAt, notes } = args
+    const row = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", workflow)).unique()
+    if (row === null || !workflow.trim() || workflow !== owner.workflow || row._id !== owner.id || row.version !== owner.version) {
+      throw new ConvexError("Invalid or stale migration owner")
+    }
+    if (!sourceId.trim()) throw new ConvexError("Missing migration source identity")
+    const existing = await ctx.db.query("tasks").withIndex("by_source", (q) => q.eq("workflow", workflow).eq("sourceId", sourceId)).unique()
+    if (existing !== null) return existing._id
+
+    const graph = row.graph
+    const event = graph.events.find((candidate) => candidate.id === startedBy)
+    if (event?.kind !== "task" && event?.kind !== "request") throw new ConvexError("Invalid migration arrival event")
+    if (![enteredAt, createdAt ?? enteredAt, ...notes.map((note) => note.at)].every(Number.isFinite)) throw new ConvexError("Invalid migration timestamp")
+    let place: string
+    let resumeFrom: string | undefined
+    let endedAs: string | undefined
+    if ("end" in at) {
+      if (!graph.endStates.includes(at.end)) throw new ConvexError("Invalid migration end place")
+      place = `end:${at.end}`
+      if (Option.isNone(lineFrom(graph, { end: at.end }))) endedAs = at.end
+    } else {
+      const line = graph.lines.find((candidate) => candidate.id === ("step" in at ? at.from : at.line))
+      if (line === undefined || !("step" in line.to)) throw new ConvexError("Invalid migration input place")
+      place = placeAtStartOf(line)
+      if ("step" in at) {
+        const step = graph.steps.find((candidate) => candidate.id === at.step)
+        if (line.to.step !== at.step || step === undefined || step.kind === "workflow") throw new ConvexError("Invalid migration step place")
+        resumeFrom = place
+        place = `step:${at.step}`
+      }
+    }
+    const task = await ctx.db.insert("tasks", { workflow, sourceId, createdAt, fields: args.fields, files: args.files ?? [], endedAs })
+    await ctx.db.insert("flows", { workflow, task, startedBy, place, enteredAt, resumeFrom })
+    for (const note of notes) await ctx.db.insert("taskNotes", { task, ...note })
+    return task
   },
 })
