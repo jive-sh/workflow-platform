@@ -254,6 +254,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         { task: string },
         null | {
+          createdAt?: number;
           endedAs?: string;
           fields: any;
           files: Array<{ name: string; ref: string }>;

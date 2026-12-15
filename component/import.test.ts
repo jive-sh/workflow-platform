@@ -67,7 +67,7 @@ test("exact source identity survives replay and later edits, with normal reads a
   const notes = [1, 0, 2].map((i) => ({ ...snapshot.notes[i]!, workflow }))
   expect(await t.query(component.tasks.notes, { task })).toEqual(notes)
   expect(await t.query(component.tasks.get, { task })).toMatchObject({
-    fields: snapshot.fields, endedAs: "done", places: [{ startedBy: "arrive", place: "end:done" }], stepRuns: [],
+    createdAt: 5, fields: snapshot.fields, endedAs: "done", places: [{ startedBy: "arrive", place: "end:done" }], stepRuns: [],
   })
   expect(await t.query(component.tasks.find, { workflow, limit: 5 })).toEqual([{ taskId: task, fields: snapshot.fields, files: [], notes, at: snapshot.at }])
   const page = await t.query(component.places.tasksAt, { workflow, place: snapshot.at, paginationOpts: { cursor: null, numItems: 5 } })
