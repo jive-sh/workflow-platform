@@ -1,10 +1,10 @@
 // The organization ships TypeScript sources with its own compiler settings. Exercise the published route at runtime.
 import { expect, test } from "bun:test"
-import { defineSchema, defineTable } from "convex/server"
-import { v } from "convex/values"
+import { defineSchema } from "convex/server"
 import { defineTestApp } from "convex-test"
 import { workerFunctions } from "jive-abstract-organization/app/worker-access/functions.js"
 import { taskMigration } from "../src/migration"
+import { computeLauncherTables } from "../src/compute/tables"
 import schema from "../component/schema"
 
 const modules = Object.fromEntries(
@@ -13,9 +13,7 @@ const modules = Object.fromEntries(
     .map((path) => [`./${path}`, () => import(`../component/${path}`)]),
 )
 const app = defineTestApp({
-  schema: defineSchema({
-    computeLaunches: defineTable({ worker: v.string(), state: v.string(), deadline: v.number() }).index("by_worker", ["worker"]),
-  }),
+  schema: defineSchema(computeLauncherTables),
   components: { review: { register: (t, name) => t.registerComponent(name, schema, modules) } },
 })
 const component = app.components.review
@@ -50,7 +48,11 @@ test("a live compute identity can call workers.take for its workflow but cannot 
     })
     const attempt = (name) => worker.mutation(deployment.api.workers.take, { steps: [{ workflow: name, step: "check" }], leaseMs: 60000 })
     await expect(attempt(workflow)).rejects.toThrow("token")
-    await t.run((ctx) => ctx.db.insert("computeLaunches", { worker: "one", state: "running", deadline: Date.now() + 60000 }))
+    // Model an unexpired legacy launch scoped to one workflow. The paused workflow offers no work.
+    await t.run((ctx) => ctx.db.insert("computeLaunches", {
+      worker: "one", workflow, holder: `workflow:${workflow}`, resource: "machines", connection: "owned",
+      state: "running", startedAt: Date.now(), deadline: Date.now() + 60000,
+    }))
     expect(await attempt(workflow)).toBeNull()
     await expect(attempt("other")).rejects.toThrow("token")
     const input = { workflow, sourceId: "1", fields: {}, startedBy: "arrive", at: { end: "done" }, enteredAt: 10, notes: [] }
