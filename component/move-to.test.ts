@@ -147,6 +147,23 @@ test("a manual entry is a separate line, paged and taken in order with the norma
   expect(await f.take("prepare")).toBeNull()
 })
 
+test("moving to the front orders manual entries against the step's other inputs without changing lines", async () => {
+  const f = await fixture()
+  const normal = await f.create()
+  const manual = await f.create()
+  await f.move(manual, "prepare")
+  const first = (task: Id<"tasks">) => f.t.mutation(api.tasks.moveToFront, { workflow, tasks: [task], note: "next" })
+  const queue = async () => (await f.t.query(api.places.tasksAt, {
+    workflow, place: { inFrontOf: "prepare" }, paginationOpts: { cursor: null, numItems: 2 },
+  })).page.map((row) => row.task)
+  expect(await first(manual)).toEqual({ moved: [manual], notWaiting: [] })
+  expect(await queue()).toEqual([manual, normal])
+  expect(await first(normal)).toEqual({ moved: [normal], notWaiting: [] })
+  expect(await queue()).toEqual([normal, manual])
+  expect((await f.get(normal))?.places).toEqual([{ startedBy: "arrives", place: "line:event.arrives>step.prepare" }])
+  expect((await f.get(manual))?.places).toEqual([{ startedBy: "arrives", place: "line:manual>step.prepare" }])
+})
+
 test("a worker executes the destination's code from the manual queue and commits its result once", async () => {
   const definition = Workflow.make({
     name: workflow,
@@ -348,6 +365,28 @@ test("a move cannot displace a worker or a queued or running change flow", async
   expect(await f.take("review")).toBeNull()
 })
 
+test.each([
+  { name: "preserves a printable name exactly", current: "Révision Δ", safe: true },
+  { name: "refuses terminal control characters", current: "review\u001b[31m", safe: false },
+  { name: "refuses bidirectional overrides", current: "review\u202etask", safe: false },
+])("the active reply $name even if the step is no longer registered", async ({ current, safe }) => {
+  const f = await fixture({
+    ...graph,
+    events: [...graph.events, { id: "extra", kind: "request" }],
+    steps: [...graph.steps, { id: current, kind: "code", endStates: ["ok"] }],
+    lines: [
+      ...graph.lines,
+      line({ from: { event: "extra" }, to: { step: current } }),
+      line({ from: { step: current, endState: "ok" }, to: { end: "done" } }),
+    ],
+  })
+  const task = await f.t.mutation(api.tasks.create, { workflow, event: "extra", fields: {} })
+  const { run } = (await f.take(current))!
+  await f.t.mutation(api.workflows.register, { graph })
+  if (safe) await f.active({ task, run, current, destination: "review" })
+  else await f.refuse({ task, step: "review", reason: "running step cannot be identified safely" })
+})
+
 test("a delayed retry, pause, unknown step and another workflow are refused without writes", async () => {
   const f = await fixture()
   const task = await f.create()
@@ -466,4 +505,28 @@ test("a removed arrival event leaves the retained task readable and untouched", 
   } })
   await f.refuse({ task, step: "review", reason: "arrival flow" })
   expect((await f.t.query(api.tasks.ids, { workflow, paginationOpts: { numItems: 1, cursor: null } })).page).toEqual([task])
+})
+
+test("a retired arrival cannot run from a manual queue or hold up other arrivals in it", async () => {
+  const f = await fixture(multiplePublishInputs)
+  const retired = await f.t.mutation(api.tasks.create, { workflow, event: "submitted", fields: {} })
+  await f.move(retired, "publish")
+  const waiting = await f.state(retired)
+  await f.t.mutation(api.workflows.register, { graph: {
+    ...multiplePublishInputs,
+    events: multiplePublishInputs.events.filter((event) => event.id !== "submitted"),
+    lines: multiplePublishInputs.lines.filter(({ from }) => !("event" in from && from.event === "submitted")),
+  } })
+  await f.refuse({ task: retired, step: "review", reason: "arrival flow" })
+  expect(await f.t.mutation(api.worker.oldestTakeable, { steps: [{ workflow, step: "publish" }] })).toBeNull()
+  await f.t.mutation(api.workflows.setRunLimit, { workflow, limit: 1 })
+  const current = await f.create()
+  await f.move(current, "publish")
+  const taken = (await f.take("publish"))!
+  expect(taken.task.id).toBe(current)
+  await f.finish(taken.run, "published")
+  expect(await f.take("publish")).toBeNull()
+  expect(await f.state(retired)).toEqual(waiting)
+  await f.t.mutation(api.workflows.register, { graph: multiplePublishInputs })
+  expect((await f.take("publish"))?.task.id).toBe(retired)
 })

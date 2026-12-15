@@ -41,7 +41,7 @@ import {
 } from "./errors"
 import { type FlowRow, type TaskRow, type WorkflowRow, WorkflowStore } from "./store"
 import type { ParentRef, WorkforceHooks, WorkflowPackage } from "../src/graph"
-import { admissionPlaces, inProgressTasks, runLimitsOf } from "./admission"
+import { admissionPlaces, arrivalEventsOf, inProgressTasks, runLimitsOf } from "./admission"
 
 /**
  * The workflow engine: every decision about where a task goes next. Code and agent steps are run by workers, which
@@ -133,10 +133,15 @@ const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<Admissi
 const headInFrontOf = function* (input: { readonly workflow: WorkflowRow; readonly step: string }): Run<Option.Option<FlowRow>> {
   const store = yield* WorkflowStore
   const maybeAdmits = yield* admissionOf(input.workflow)
+  const manual = manualEntryQueue(input.step)
   let maybeOldest: Option.Option<FlowRow> = Option.none()
   for (const place of inputPlacesOf(input.workflow.graph, input.step)) {
     let maybeHead: Option.Option<FlowRow> = Option.none()
-    if (Option.isNone(maybeAdmits)) maybeHead = yield* store.headOf({ workflow: input.workflow.name, place })
+    if (place === manual.place) {
+      // Manual entries were admitted on move. A removed arrival event can no longer end its task in afterArriving.
+      const startedBy = Option.isSome(maybeAdmits) ? maybeAdmits.value.places.arrivalEvents : arrivalEventsOf(input.workflow.graph)
+      maybeHead = yield* store.headOf({ workflow: input.workflow.name, place, startedBy })
+    } else if (Option.isNone(maybeAdmits)) maybeHead = yield* store.headOf({ workflow: input.workflow.name, place })
     else {
       for (const candidate of yield* store.headsOf({ workflow: input.workflow.name, place, upTo: ADMISSION_DEPTH })) {
         if (maybeAdmits.value.places.arrivalPlaces.has(candidate.place) && !(yield* maybeAdmits.value.hasRoomFor(candidate.task))) continue
@@ -744,7 +749,8 @@ export const moveTo = function* (input: { readonly workflow: string; readonly ta
     if (Option.isSome(stepOfPlace(flow.place))) return yield* refuse("The task is in a step without a running record.")
     if ((yield* store.subWorkflowTasksOf(flow._id)).length > 0) return yield* refuse("The task is waiting for sub-workflow tasks.")
   }
-  const arrivals = flows.filter((flow) => graph.events.some((event) => event.id === flow.startedBy && createsTasks(event)))
+  const arrivalEvents = arrivalEventsOf(graph)
+  const arrivals = flows.filter((flow) => arrivalEvents.has(flow.startedBy))
   const arrival = arrivals[0]
   if (arrival === undefined || arrivals.length !== 1) return yield* refuse("The current workflow cannot identify one arrival flow for this task.")
   const terminal = (flow: FlowRow) => Option.exists(endStateOfPlace(flow.place), (end) =>
@@ -802,7 +808,8 @@ export const moveToFront = function* (input: {
 }): Run<{ readonly moved: ReadonlyArray<string>; readonly notWaiting: ReadonlyArray<string> }> {
   const store = yield* WorkflowStore
   const workflow = yield* workflowNamed(input.workflow)
-  const queues = new Set(inputQueuesOf(workflow.graph).map((queue) => queue.place))
+  const inputs = inputQueuesOf(workflow.graph)
+  const queues = new Set(inputs.map((queue) => queue.place))
   const waiting: Array<{ readonly id: string; readonly flows: ReadonlyArray<FlowRow> }> = []
   const notWaiting: Array<string> = []
   for (const entry of input.tasks) {
@@ -811,9 +818,16 @@ export const moveToFront = function* (input: {
     if (flows.length === 0) notWaiting.push(entry.id)
     else waiting.push({ id: entry.id, flows })
   }
-  // Ahead of the oldest flow now waiting at any of these places, the first named first.
+  // Manual entries share the front with every declared input. Keep the ordering between unselected branches intact.
+  const selected = new Set(waiting.flatMap((entry) => entry.flows.map((flow) => flow.place)))
+  const places = new Set(selected)
+  for (const queue of inputs) {
+    const manual = manualEntryQueue(queue.step).place
+    if (selected.has(manual)) places.add(queue.place)
+    if (selected.has(queue.place)) places.add(manual)
+  }
   let front = Number.POSITIVE_INFINITY
-  for (const place of new Set(waiting.flatMap((entry) => entry.flows.map((flow) => flow.place)))) {
+  for (const place of places) {
     const maybeFirst = yield* store.firstAt({ workflow: workflow.name, place })
     if (Option.isSome(maybeFirst)) front = Math.min(front, maybeFirst.value.enteredAt)
   }

@@ -2,7 +2,6 @@ import { paginationOptsValidator, paginationResultValidator } from "convex/serve
 import { v } from "convex/values"
 import { Option } from "effect"
 import {
-  createsTasks,
   noteWriterValidator,
   inputPlacesOf,
   parentRefValidator,
@@ -15,6 +14,7 @@ import {
   taskNoteValidator,
 } from "../src/graph"
 import { internalMutation, mutation, query } from "./_generated/server"
+import { arrivalEventsOf } from "./admission"
 import * as Engine from "./engine"
 import { runEngine } from "./runEngine"
 import { notesOf } from "./notes"
@@ -254,7 +254,7 @@ export const find = query({
     const workflow = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", args.workflow)).unique()
     if (workflow === null) return []
     const graph = workflow.graph
-    const arrivalEvents = new Set(graph.events.filter(createsTasks).map((event) => event.id))
+    const arrivalEvents = arrivalEventsOf(graph)
     const where: Record<string, unknown> = typeof args.where === "object" && args.where !== null ? args.where : {}
     const matches = (fields: Record<string, unknown>) => Object.entries(where).every(([field, value]) => JSON.stringify(fields[field]) === JSON.stringify(value))
     const at = args.at

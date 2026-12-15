@@ -105,7 +105,8 @@ export interface IWorkflowStore {
    * when given, replaces its counts of limited lines travelled; otherwise they stay.
    */
   moveFlow(input: { readonly flow: Id<"flows">; readonly place: string; readonly enteredAt: number; readonly notBefore?: number; readonly travelled?: Travelled }): Effect.fn.Return<FlowRow>
-  headOf(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
+  /** If restricted to current arrivals, skip retained flows whose start event no longer brings in tasks. */
+  headOf(input: { readonly workflow: string; readonly place: string; readonly startedBy?: ReadonlySet<string> }): Effect.fn.Return<Option.Option<FlowRow>>
   /** The first `upTo` flows waiting at a place that a worker may take now, oldest first. */
   headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<FlowRow>>
   /** The flow that has waited longest at a place, whatever its retry delay. */
@@ -399,14 +400,17 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   }
 
   /** The flow that has waited longest at a place and may be taken now: a flow a failed run delayed is passed over until its time. */
-  *headOf(input: { readonly workflow: string; readonly place: string }) {
+  *headOf(input: { readonly workflow: string; readonly place: string; readonly startedBy?: ReadonlySet<string> }) {
     const now = this.now
     const head = yield* Effect.promise(async () => {
       const queue = this.ctx.db
         .query("flows")
         .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
         .order("asc")
-      for await (const flow of queue) if (flow.notBefore === undefined || flow.notBefore <= now) return flow
+      for await (const flow of queue) {
+        if (input.startedBy !== undefined && !input.startedBy.has(flow.startedBy)) continue
+        if (flow.notBefore === undefined || flow.notBefore <= now) return flow
+      }
       return null
     })
     return Option.fromNullishOr(head)
