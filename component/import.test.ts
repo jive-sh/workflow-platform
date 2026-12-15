@@ -1,10 +1,11 @@
-import { expect, test } from "bun:test"
+import { expect, setSystemTime, test } from "bun:test"
 import { defineSchema } from "convex/server"
-import { defineTestApp, type ComponentRegistration } from "convex-test"
+import { convexTest, defineTestApp, type ComponentRegistration } from "convex-test"
 import { lineIdOf, type WorkflowGraph } from "../src/graph"
 import { taskMigration } from "../src/migration"
 import type { ComponentApi } from "./_generated/component"
 import schema from "./schema"
+import { api } from "./_generated/api"
 
 const modules = Object.fromEntries(
   [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)]
@@ -160,18 +161,20 @@ test("interrupted work resumes by time across different input lines and fails ba
 })
 
 test("same-clock registration invalidates even an exact replay", async () => {
-  const { t, load, binding } = await fixture()
-  const task = await t.mutation(load, snapshot)
-  await t.run(async (ctx) => {
-    await ctx.runMutation(component.workflows.register, { graph, paused: true })
-    const first = await ctx.runQuery(component.tasks.migrationOwner, { workflow })
-    await ctx.runMutation(component.workflows.register, { graph, paused: true })
-    const second = await ctx.runQuery(component.tasks.migrationOwner, { workflow })
-    expect(first.id).toBe(binding.id)
-    expect(second.generation).toBeGreaterThan(first.generation)
-  })
-  await expect(t.mutation(load, snapshot)).rejects.toThrow("owner")
-  expect((await t.query(component.tasks.get, { task }))?.endedAs).toBe("done")
+  setSystemTime(new Date(1764547200123))
+  try {
+    const { t, load, binding } = await fixture()
+    const task = await t.mutation(load, snapshot)
+    await t.mutation(component.workflows.register, { graph, paused: true, package: { name: "replacement", version: "2" } })
+    const current = await t.query(component.tasks.migrationOwner, { workflow })
+    expect(current.id).toBe(binding.id)
+    expect(current.version).toBe(binding.version)
+    expect(current.generation).toBe(binding.generation + 1)
+    await expect(t.mutation(load, snapshot)).rejects.toThrow("owner")
+    expect((await t.query(component.tasks.get, { task }))?.endedAs).toBe("done")
+  } finally {
+    setSystemTime()
+  }
 })
 
 test("resuming preserves consumed traversals, prior failures and pending retry delays", async () => {
@@ -202,4 +205,26 @@ test("resuming preserves consumed traversals, prior failures and pending retry d
   }
   expect(await take()).toBeNull()
   expect((await t.query(component.tasks.get, { task: delayed }))?.stepRuns).toEqual([])
+})
+
+test("a paused import schedules nothing and leaves no lease, child or run, even on rejected input", async () => {
+  const t = convexTest(schema, modules)
+  await t.mutation(api.workflows.register, { graph, paused: true })
+  const owner = await t.query(api.tasks.migrationOwner, { workflow })
+  const input = { ...snapshot, owner, at: { step: "check", from: graph.lines[0]!.id } }
+  const state = () => t.run(async (ctx) => ({
+    scheduled: await ctx.db.system.query("_scheduled_functions").collect(),
+    runs: await ctx.db.query("stepRuns").collect(),
+    leases: await ctx.db.query("leases").collect(),
+    children: await ctx.db.query("subWorkflowTasks").collect(),
+  }))
+  const before = await state()
+  expect(before).toMatchObject({ runs: [], leases: [], children: [] })
+  await t.mutation(api.tasks.importTask, input)
+  expect(await state()).toEqual(before)
+  for (const invalid of [{ lease: "active" }, { worker: "legacy" }, { run: "running" }]) {
+    await expect(t.mutation(api.tasks.importTask, { ...input, ...invalid, sourceId: "bad" })).rejects.toThrow()
+  }
+  expect(await state()).toEqual(before)
+  expect(await t.query(api.tasks.find, { workflow, limit: 5 })).toHaveLength(1)
 })
