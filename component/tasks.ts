@@ -1,3 +1,4 @@
+import { paginationOptsValidator, paginationResultValidator } from "convex/server"
 import { v } from "convex/values"
 import { Option } from "effect"
 import {
@@ -48,6 +49,19 @@ export const setFields = mutation({
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.setTaskFields({ task: args.task, fields: args.fields, files: Option.fromNullishOr(args.files) }))
     return null
+  },
+})
+
+/** A workflow can change its graph while retained tasks still occupy places in the old one. */
+export const ids = query({
+  args: { workflow: v.string(), paginationOpts: paginationOptsValidator },
+  returns: paginationResultValidator(v.id("tasks")),
+  handler: async (ctx, { workflow, paginationOpts }) => {
+    const result = await ctx.db.query("tasks")
+      .withIndex("by_workflow", (q) => q.eq("workflow", workflow))
+      .order("asc")
+      .paginate(paginationOpts)
+    return { ...result, page: result.page.map((task) => task._id) }
   },
 })
 
