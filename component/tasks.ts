@@ -1,5 +1,5 @@
 import { migrationArgs, migrationOwnerValidator } from "../src/migration"
-import { ConvexError, convexToJson, v } from "convex/values"
+import { compareValues, ConvexError, convexToJson, type Value, v } from "convex/values"
 import { Option } from "effect"
 import {
   createsTasks,
@@ -235,8 +235,8 @@ export const find = query({
     if (workflow === null) return []
     const graph = workflow.graph
     const arrivalEvents = new Set(graph.events.filter(createsTasks).map((event) => event.id))
-    const where: Record<string, unknown> = typeof args.where === "object" && args.where !== null ? args.where : {}
-    const matches = (fields: Record<string, unknown>) => Object.entries(where).every(([field, value]) => JSON.stringify(fields[field]) === JSON.stringify(value))
+    const where: Record<string, Value> = typeof args.where === "object" && args.where !== null ? args.where : {}
+    const matches = (fields: Record<string, Value>) => Object.entries(where).every(([field, value]) => compareValues(fields[field], value) === 0)
     const at = args.at
     const places =
       at === undefined
