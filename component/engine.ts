@@ -1,3 +1,4 @@
+import { compareValues, type Value } from "convex/values"
 import { Effect, Option } from "effect"
 import {
   budgetOfStepKind,
@@ -297,7 +298,7 @@ const changeTask = function* (input: { readonly workflow: WorkflowRow; readonly 
   const store = yield* WorkflowStore
   const changed = new Set(
     [...new Set([...Object.keys(input.task.fields), ...Object.keys(input.fields)])].filter(
-      (field) => JSON.stringify(input.task.fields[field]) !== JSON.stringify(input.fields[field]),
+      (field) => compareValues(input.task.fields[field], input.fields[field] as Value | undefined) !== 0,
     ),
   )
   yield* store.setTaskData({ task: input.task._id, fields: input.fields, files: input.files })
