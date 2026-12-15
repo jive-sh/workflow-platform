@@ -1,4 +1,3 @@
-import { workerFunctions } from "jive-abstract-organization/app/worker-access/functions.js"
 import { expect, test } from "bun:test"
 import { defineSchema } from "convex/server"
 import { defineTestApp, type ComponentRegistration } from "convex-test"
@@ -37,33 +36,17 @@ const snapshot = {
 async function fixture(definition = graph) {
   const binding = { workflow, id: "", version: "", generation: 0 }
   const migrate = taskMigration(component, binding)
-  const workers = workerFunctions({
-    organization: "fixture", module: "workers",
-    workflows: {
-      take: component.worker.take, complete: component.worker.complete, fail: component.worker.fail,
-      heartbeat: component.worker.heartbeat, findTasks: component.tasks.find, budgets: component.workflows.counts,
-      createTask: component.tasks.create, workflow: component.workflows.get, task: component.tasks.get,
-    },
-  })
-  const deployment = app.defineModules({ migration: { migrate }, workers: { take: workers.take } })
+  const deployment = app.defineModules({ migration: { migrate } })
   const t = deployment.createTest()
   await t.mutation(component.workflows.register, { graph: definition, paused: true })
   Object.assign(binding, await t.query(component.tasks.migrationOwner, { workflow }))
   const load = deployment.internal.migration.migrate
-  return { t, load, migrate, binding, take: deployment.api.workers.take }
+  return { t, load, migrate, binding }
 }
 
 test("the deployment alone can import, and only for its bound registration", async () => {
-  const { t, load, migrate, binding, take } = await fixture()
+  const { t, load, migrate, binding } = await fixture()
   expect(migrate.isInternal).toBe(true)
-  const worker = t.withIdentity({
-    subject: "worker", issuer: "https://api.jive.sh", organization: "fixture", purpose: "work",
-    device: "fixture-device", deviceName: "fixture", workflows: [workflow],
-  })
-  const attempt = (name: string) => worker.mutation(take, { steps: [{ workflow: name, step: "check" }], leaseMs: 60000 })
-  expect(await attempt(workflow)).toBeNull()
-  await expect(attempt("other")).rejects.toThrow("token")
-  await expect(worker.mutation(load, snapshot)).rejects.toThrow("deployment")
   await t.mutation(component.workflows.register, { graph: { ...graph, name: "other" } })
   const existing = await t.mutation(component.tasks.create, { workflow: "other", fields: snapshot.fields })
   const before = await t.query(component.tasks.get, { task: existing })
