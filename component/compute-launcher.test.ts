@@ -93,7 +93,7 @@ async function fixture(options: {
   const inspected: string[] = []
   const removed: string[] = []
   const signed: Array<{ worker: string; workflow: string; expiresAt: number }> = []
-  const result = { state: "running", wrongWorker: false, exitCode: null as number | null, refuseRemoval: false, refuseCreation: false }
+  const result = { state: "running", wrongWorker: false, refuseRead: false, exitCode: null as number | null, refuseRemoval: false, refuseCreation: false }
   const bound = { instance: `${options.filesystemPool ?? workerScopedPool}/data` }
   const requirementsFor = async (): Promise<Requirement[]> => {
     if (!control.active) throw new Error("inactive installation")
@@ -181,6 +181,7 @@ async function fixture(options: {
       getBound: actionGeneric({ args: lookup, handler: (_, args) => {
         lookups.push(args)
         inspected.push(args.worker)
+        if (result.refuseRead) return { status: "refused", reason: "binding removed" }
         return { status: "found", resource: {
           id: result.wrongWorker ? `${args.id}/sibling` : args.worker, pool: args.id,
           state: result.state, exitCode: result.exitCode, output: "fixture output",
@@ -286,11 +287,11 @@ test("a mismatched provider result cannot reveal or remove a sibling worker", as
   expect(f.removed).toEqual([worker])
 })
 
-test("a legacy launch counts across cutover, preserves its result through removal retries, then releases capacity", async () => {
+test("a receiptless workflow row fences starts and authorizes no provider action while its acquired run finishes", async () => {
   const f = await fixture()
   await f.enqueue("other")
   const legacy = { worker: `${workerScopedPool}/old`, connection: "fixture", holder: "workflow:reports", workflow, resource: "machines", state: "running" as const, startedAt: Date.now(), deadline: Date.now() + 60_000 }
-  await f.t.run((ctx) => ctx.db.insert("computeLaunches", legacy))
+  const id = await f.t.run((ctx) => ctx.db.insert("computeLaunches", legacy))
   const device = `compute:${legacy.worker}`
   const run = await f.t.mutation(f.component.worker.take, { worker: device, steps: [{ workflow, step: "legacy" }], leaseMs: 60_000 })
   await f.enqueue()
@@ -301,13 +302,23 @@ test("a legacy launch counts across cutover, preserves its result through remova
   expect((await f.rows())[0]!.draining).toBeUndefined()
   await f.t.mutation(f.component.worker.heartbeat, { run: run!.run, leaseMs: 60_000 })
   await f.t.mutation(f.component.worker.complete, { workflow, run: run!.run, endState: "done" })
-  Object.assign(f.result, { state: "failed", exitCode: 7, refuseRemoval: true })
   await f.turn()
-  expect((await f.rows())[0]).toMatchObject({ draining: true, result: "failed", exitCode: 7 })
-  Object.assign(f.result, { state: "running", exitCode: null, refuseRemoval: false })
+  const refresh = await f.t.mutation(claim, { workflow, refreshOnly: true })
+  expect(refresh.refreshed).toBe(0)
+  for (const args of [{}, { operation: "start" }, { operation: "refresh" }]) {
+    expect(await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker: legacy.worker, ...args }))
+      .toMatchObject({ status: "refused" })
+  }
+  expect(f.signed).toEqual([])
+  expect(f.lookups).toEqual([])
+  expect(f.requests).toEqual([])
+  expect(f.created).toEqual([])
+  expect((await f.rows())[0]!.job).toBeUndefined()
+  // The fenced installation records its own confirmed end before the switch.
+  await f.t.run((ctx) => ctx.db.patch(id, { state: "ended", endedAt: Date.now(), result: "failed", exitCode: 7 }))
   await f.turn()
-  await f.turn()
-  expect((await f.rows())[0]).toMatchObject({ state: "ended", result: "failed", exitCode: 7 })
+  expect(await f.t.query(makeFunctionReference<"query">("launcher:launched"), { worker: legacy.worker }))
+    .toMatchObject({ state: "ended", result: "failed", exitCode: 7 })
   expect(f.created).toHaveLength(1)
   expect(f.created[0]!.spec.environment["JIVE_COMPUTE_STEP"]).toBe("render")
 })
@@ -435,7 +446,10 @@ test("ended and expired rows cannot authorize a new take, and historical records
   expect(await f.take(`compute:${workerScopedPool}/old`, "render")).toBeNull()
   expect(await f.take(`compute:${workerScopedPool}/expired`, "render")).toBeNull()
   await f.turn()
-  expect(f.removed).toEqual([`${workerScopedPool}/expired`])
+  expect(f.lookups).toEqual([])
+  expect((await f.rows())[1]!.job).toBeUndefined()
+  expect(await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker: old.worker })).toMatchObject({ status: "refused" })
+  expect(f.lookups).toEqual([])
   expect((await f.rows())[0]).toMatchObject(old)
   expect(f.created).toEqual([])
 })
@@ -723,20 +737,58 @@ test("only a bundled worker requesting AgentRunner is refused", () => {
   expect(problems(["bun", "custom-worker.ts", COMPUTE_WORKER_ENTRY], true)).toEqual([])
 })
 
-test("historical access ends ten minutes after the original deadline", async () => {
+test("receipted output is readable only until ten minutes after the original deadline", async () => {
   const f = await fixture()
-  const old = { workflow, holder: "legacy-owner", resource: "machines", connection: "fixture", startedAt: 1, state: "ended" as const, result: "succeeded" }
-  const recent = `${workerScopedPool}/recent`
-  const expired = `${workerScopedPool}/expired`
-  await f.t.run(async (ctx) => {
-    await ctx.db.insert("computeLaunches", { ...old, worker: recent, deadline: Date.now() - 1000 })
-    await ctx.db.insert("computeLaunches", { ...old, worker: expired, deadline: Date.now() - RESULT_GRACE_MS - 1 })
-  })
+  await f.enqueue()
+  await f.turn()
+  const row = (await f.rows())[0]!
   const read = makeFunctionReference<"action">("launcher:worker")
-  expect(await f.t.action(read, { worker: recent })).toMatchObject({ status: "found" })
-  expect(await f.t.action(read, { worker: expired })).toEqual({ status: "missing" })
-  expect(f.inspected).toEqual([recent])
+  await f.t.run((ctx) => ctx.db.patch(row._id, { state: "ended", result: "succeeded", deadline: Date.now() - 1000 }))
+  expect(await f.t.action(read, { worker: row.worker })).toMatchObject({ status: "found" })
+  await f.t.run((ctx) => ctx.db.patch(row._id, { deadline: Date.now() - RESULT_GRACE_MS - 1 }))
+  expect(await f.t.action(read, { worker: row.worker })).toEqual({ status: "missing" })
+  expect(f.inspected).toEqual([row.worker])
 })
+
+test("a refused removal on a still-bound pool retries after expiry and preserves the worker result", async () => {
+  const f = await fixture()
+  await f.enqueue()
+  await f.turn()
+  const row = (await f.rows())[0]!
+  await f.t.run((ctx) => ctx.db.patch(row._id, { deadline: Date.now() - 1 }))
+  Object.assign(f.result, { state: "failed", exitCode: 7, refuseRemoval: true })
+  await f.turn()
+  expect((await f.rows())[0]).toMatchObject({ state: "starting", draining: true, result: "failed", exitCode: 7 })
+  Object.assign(f.result, { state: "running", exitCode: null, refuseRemoval: false })
+  await f.turn()
+  expect(f.removed).toEqual([row.worker, row.worker])
+  expect((await f.rows())[0]).toMatchObject({ state: "ended", result: "failed", exitCode: 7 })
+})
+
+test.each([{ operation: "read" }, { operation: "remove" }])(
+  "a refused bound $operation never switches caller and leaves expiry cleanup to the connector", async ({ operation }) => {
+    const f = await fixture()
+    await f.enqueue()
+    await f.turn()
+    const row = (await f.rows())[0]!
+    f.control.permitted = false
+    f.control.holder = "replacement"
+    f.control.connection = "computeDigitalOcean:second"
+    f.result.refuseRead = operation === "read"
+    f.result.refuseRemoval = true
+    await f.turn()
+    expect((await f.rows())[0]).toMatchObject({ state: "starting", draining: true })
+    await f.t.run((ctx) => ctx.db.patch(row._id, { deadline: Date.now() - 1 }))
+    await f.turn()
+    expect((await f.rows())[0]).toMatchObject({ state: "ended", result: "expired with connector cleanup unconfirmed" })
+    expect(f.inspected).toEqual([row.worker, row.worker])
+    expect(f.removed).toEqual(operation === "read" ? [] : [row.worker, row.worker])
+    for (const lookup of f.lookups) expect(lookup).toEqual({
+      id: workerScopedPool, worker: row.worker, connection: "fixture", caller: { organization: "org", holder: "installed-reports" },
+    })
+    expect(f.created).toHaveLength(1)
+  },
+)
 
 test("delayed queue prefixes cannot hide ready work and due retries return in bounded pages", async () => {
   const t = convexTest(schema, modules)

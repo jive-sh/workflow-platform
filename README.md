@@ -266,10 +266,16 @@ the launcher checks the original worker ID before any further action. It never r
 The terminal result and exit code survive removal retries. `worker({ worker })` can read the connector's
 output until ten minutes after the original deadline, subject to connector authorization.
 
-Keep the original binding available while its machines drain. The launcher always uses the caller and
-connection on the receipt for reads and removal. A refused removal leaves the row draining until the
-connector confirms removal or absence. Changing a binding cannot redirect cleanup to another account.
-A new claim or completed cleanup never changes the organization's permissions.
+The launcher uses only the receipt's bound handles, pool, connection and caller for reads and removal.
+The connector checks permission on each call. A binding change cannot redirect cleanup or restore access.
+While the original pool remains bound, the launcher retries refused cleanup on later turns. After the
+organization removes the binding, the connector owns cleanup on worker report or deadline. If the connector
+still refuses access at expiry, the launcher releases the reservation and preserves any terminal result.
+Without a terminal result, the record states that cleanup is unconfirmed.
+
+Use `launched({ worker })` to read a historical record. A record without a receipt never authorizes a
+provider call, including a result lookup. An unexpected active record without a receipt blocks new starts
+for that workflow until the old installation records its end.
 
 ### Limit a test deployment to one pool
 
@@ -282,24 +288,17 @@ Drain them in the deployment that owns the pool before switching.
 
 ### Upgrade an existing launcher
 
-1. Stop the old launcher trigger and check the deployment's function logs for zero unfinished old launch actions.
-   Use the old launcher’s `plans({})` and `liveFor` to record active IDs, connections, holders and deadlines.
-   Check the connector for workers of retired resources too. Leave worker requests enabled. Finish any old
-   standalone diagnostics before switching. Their records remain readable, but have no workflow resource
-   that could authorize another provider action.
-2. Keep the same connector mount, app table, signing key, filesystem IDs and worker routes. Verify the connector
-   supports all three bound actions and recognizes the creator of each active worker. If it cannot authorize an
-   old worker, finish and remove that worker under the old installation first. Preserve the historical row.
-3. Add `permissions: ["run"]` to the named worker declaration. Bind it to the intended pool. Replace the old
-   launcher exports and register the updated graphs before enabling the single launch trigger. Never run
-   the two launchers together.
-4. Use `launched({ active: true })` and `launched({ worker })` to verify that each prior ID still has its
-   original ownership and deadline or a recorded end. Older workers without a step can finish a run they own.
-   They count against the resource until cleanup and cannot take
-   another task. A step without a machine declaration remains available to managed workers. Keep historical rows.
-5. Check the first turn against the waiting tasks and existing limits. Confirm that all old IDs eventually end
-   and that the connector reports no remaining machines for drained queues. Before removing a workflow component,
-   require zero active runs and zero starting or running rows for it. A missing component cannot prove quiescence.
+1. Fence the old launcher against new starts. Leave heartbeat and completion enabled for runs that workers
+   already own. Drain the old workers and standalone diagnostics under the old installation.
+2. Verify zero unfinished launch actions, zero active old launches and zero remaining workers at the connector,
+   including retired resources. Preserve the records, connector mount, signing key, filesystem IDs and worker routes.
+3. Add `permissions: ["run"]` to the named worker declaration. Bind it to the intended pool and verify the three
+   bound actions. Replace the old launcher exports and register the graphs before enabling the single launch
+   trigger. Never run the two launchers together.
+4. Check the first turn against waiting tasks and existing limits. Use `launched({ active: true })` to inspect
+   current reservations. A step without a machine declaration remains available to managed workers.
+   Before removing a workflow component, require zero active runs and zero starting or running rows for it.
+   A missing component cannot prove quiescence.
 
 ## A step's resources (1.12.0)
 

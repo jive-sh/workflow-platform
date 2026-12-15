@@ -35,9 +35,6 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
   const { organization, mount, workerScopedPool } = input
   if (workerScopedPool !== undefined && (!workerScopedPool.trim() || /[/*]/.test(workerScopedPool))) throw new Error("invalid worker pool scope")
   const inScope = (id: string) => workerScopedPool === undefined || (id.startsWith(workerScopedPool + "/") && /^[^/*]+\/[^/*]+$/.test(id))
-  // Only pre-cutover rows lack a receipt. They may use the original mount for
-  // bound reads and removal under their original identity, never for a new start.
-  const legacy = input.components[mount] as { workers: Pick<WorkerCapability["workers"], "getBound" | "removeBound"> } | undefined
   const installed = new Map(input.workflows.map((definition) => [definition.name, definition]))
   const declared = input.workflows.filter((definition) => definition.graph.steps.some((step) => step.machine !== undefined))
   for (const definition of declared) {
@@ -109,7 +106,8 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           let last: string | null | undefined
           for (;;) {
             const row: Launch | null = await ctx.db.query("computeLaunches").withIndex("by_state_workflow", (q) =>
-              last === undefined ? q.eq("state", state) : q.eq("state", state).gt("workflow", last)).first()
+              last === undefined ? q.eq("state", state) : q.eq("state", state).gt("workflow", last))
+              .filter((q) => q.neq(q.field("receipt"), undefined)).first()
             if (!row) break
             if (row.workflow !== null) names.add(row.workflow)
             last = row.workflow
@@ -147,13 +145,14 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (starting && moreRows) throw new Error("Too many reservations for one component call")
         active.length = Math.min(active.length, limit)
         const refreshPage = !starting && (moreRows || after !== undefined)
-        const live = active.filter((row) => inScope(row.worker))
-        // A scoped deployment cannot establish that foreign workers have finished.
-        const foreign = active.filter((row) => !inScope(row.worker))
+        // An unexpected live row without a receipt fences this workflow until
+        // cutover completes. It never enters demand, dispatch or refresh.
+        const live = active.filter((row) => row.receipt && inScope(row.worker))
+        const fenced = live.length !== active.length
         const starts: Array<BoundMachine & { step: string; identity: string; capability: WorkerCapability }> = []
         let moreStarts = false
         let drain: string[] = []
-        if (!refreshOnly) {
+        if (!refreshOnly && (!fenced || live.length > 0)) {
           const current = await resolve(ctx, workflow)
           if (current) {
             const { component, available, byStep, capabilities } = current
@@ -165,7 +164,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             }
             const demand = await ctx.runMutation(component.worker.machineDemand, {
               ...(reservation ? { confirm: reservation.worker } : {}),
-              workflow, available: foreign.length || refreshPage ? [] : available, refreshOnly: refreshPage,
+              workflow, available: fenced || refreshPage ? [] : available, refreshOnly: refreshPage,
               live: live.map((row) => ({
                 worker: row.worker, resource: row.resource ?? "", ...(row.step === undefined ? {} : { step: row.step }),
                 ...(reservation && row.awaitingCreate ? { proposed: true } : {}),
@@ -239,22 +238,22 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (!inScope(worker)) return { status: "refused", reason: "worker outside connector scope" }
         const row: Launch | null = await ctx.runQuery(launched, { worker })
         if (!row) return { status: "missing" }
-        const { connection, holder, workflow, resource, deadline } = row
-        if (!workflow || !resource) return { status: "refused", reason: "no workflow resource on this historical row" }
-        if ((row.receipt && row.receipt.organization !== organization) || (row.assignment && row.assignment.mount !== mount)) {
+        const { connection, holder, workflow, resource, deadline, receipt } = row
+        if (!receipt || !workflow || !resource) return { status: "refused", reason: "missing workflow worker receipt" }
+        if (receipt.organization !== organization || (row.assignment && row.assignment.mount !== mount)) {
           return { status: "refused", reason: "receipt belongs to another installation" }
         }
-        const caller = { holder, organization }
-        const [prefix, name] = worker.split("/")
-        const id = row.receipt?.pool ?? prefix
-        if (!id || !name || worker !== `${id}/${name}` || /[/*]/.test(id) || name.includes("*")) return { status: "refused", reason: "invalid worker receipt" }
+        const caller = { holder, organization: receipt.organization }
+        const id = receipt.pool
+        const name = worker.slice(id.length + 1)
+        if (!id || !name || worker !== `${id}/${name}` || /[/*]/.test(id) || /[/*]/.test(name)) return { status: "refused", reason: "invalid worker receipt" }
         const lookup = { connection, caller, id, worker }
         if (!operation && row.state === "ended" && (row.result?.startsWith("not started:") || Date.now() >= deadline + RESULT_GRACE_MS)) return { status: "missing" }
         if (operation && row.state === "ended") return { status: "ended" }
         if (operation === "start" && !row.awaitingCreate) return { status: "already dispatched" }
         if (operation === "start" && !row.draining && Date.now() < deadline) {
           const { assignment, step } = row
-          if (!assignment || !row.receipt || !step
+          if (!assignment || !step
             || assignment.machine.filesystems.some((entry) => !inScope(entry.filesystem))) throw new Error("worker does not match claim")
           const issuer = input.organizationIssuer()
           const url = process.env["CONVEX_CLOUD_URL"]
@@ -291,8 +290,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           if (operation) await ctx.runMutation(settle, { worker, result: "not started: dispatch interrupted", ended: true, pendingOnly: true })
           return { status: "missing" }
         }
-        if (!row.receipt && (!legacy || row.assignment)) return { status: "refused", reason: "missing worker receipt" }
-        const getBound = row.receipt ? row.receipt.getBound as FunctionHandle<"action", ExistingWorker> : await createFunctionHandle(legacy!.workers.getBound)
+        const getBound = receipt.getBound as FunctionHandle<"action", ExistingWorker>
         const answer = await ctx.runAction(getBound, lookup).catch((error: unknown) => {
           if (!operation || (!row.draining && Date.now() < deadline)) throw error
           // A broken result read must not prevent deletion after expiry or drain.
@@ -301,7 +299,18 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (answer.status === "found" && (answer.resource.id !== worker || answer.resource.pool !== id)) {
           return { status: "refused", reason: "unexpected provider worker" }
         }
-        if (!operation || answer.status === "refused") return answer
+        if (!operation) return answer
+        // Refusal never authorizes another route. Only release an expired
+        // reservation when its original pool binding is gone.
+        const expireRefused = async () => {
+          if (Date.now() >= deadline) await ctx.runMutation(settle, {
+            worker, result: "expired with connector cleanup unconfirmed", exitCode: null, ended: true, ifUnbound: true,
+          })
+        }
+        if (answer.status === "refused") {
+          await expireRefused()
+          return answer
+        }
         if (answer.status === "missing") {
           await ctx.runMutation(settle, { worker, result: "missing at the connector", exitCode: null, ended: true })
           return answer
@@ -311,8 +320,9 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (terminal || row.draining || Date.now() >= deadline) {
           const result = terminal ? state : Date.now() >= deadline ? "past its deadline" : "removed"
           if (terminal) await ctx.runMutation(settle, { worker, result, exitCode: answer.resource.exitCode, ended: false })
-          const removeBound = row.receipt ? row.receipt.removeBound as FunctionHandle<"action", ExistingWorker> : await createFunctionHandle(legacy!.workers.removeBound)
+          const removeBound = receipt.removeBound as FunctionHandle<"action", ExistingWorker>
           const removed = await ctx.runAction(removeBound, lookup)
+          if (removed.status === "refused") await expireRefused()
           if (removed.status === "removed" || removed.status === "missing") {
             await ctx.runMutation(settle, { worker, result, exitCode: terminal ? answer.resource.exitCode : null, ended: true })
           }
@@ -324,11 +334,22 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     }),
 
     settle: internalMutationGeneric({
-      args: { worker: v.string(), result: v.optional(v.string()), exitCode: v.optional(v.union(v.number(), v.null())), ended: v.boolean(), pendingOnly: v.optional(v.boolean()) },
+      args: {
+        worker: v.string(), result: v.optional(v.string()), exitCode: v.optional(v.union(v.number(), v.null())),
+        ended: v.boolean(), pendingOnly: v.optional(v.boolean()), ifUnbound: v.optional(v.boolean()),
+      },
       handler: async (ctx: Mutation, args) => {
         if (!inScope(args.worker)) return
         const row = await find(ctx, args.worker)
-        if (!row || row.state === "ended" || (args.pendingOnly && !row.awaitingCreate)) return
+        if (!row?.receipt || row.state === "ended" || (args.pendingOnly && !row.awaitingCreate)) return
+        if (args.ifUnbound) {
+          if (!row.workflow || !row.assignment || Date.now() < row.deadline) return
+          const connection = `${row.assignment.mount}:${row.connection}`
+          const pool = row.receipt.pool
+          const requirements = await input.resources.requirementsFor(ctx, row.workflow)
+          if (requirements.some((entry) => entry.status === "bound" && entry.binding.provider === "compute"
+            && entry.binding.type === "worker" && entry.binding.connection === connection && entry.binding.instance === pool)) return
+        }
         if (args.result === undefined) {
           if (row.state === "starting") await ctx.db.patch(row._id, { state: "running" })
           return
