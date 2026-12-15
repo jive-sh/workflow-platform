@@ -118,8 +118,9 @@ export interface IWorkflowStore {
   flowsOfTask(task: Id<"tasks">): Effect.fn.Return<ReadonlyArray<FlowRow>>
   flowsOfWorkflow(workflow: string): Effect.fn.Return<ReadonlyArray<FlowRow>>
 
+  workerBusy(input: { readonly workflow: string; readonly worker: string }): Effect.fn.Return<boolean>
+  runningInBudget(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<StepRunRow>>
   /** Counts running step runs up to `upTo`, so a full budget is known without reading every run. */
-  runningInBudget(input: { readonly workflow: string; readonly budget: BudgetName }): Effect.fn.Return<ReadonlyArray<StepRunRow>>
   countRunning(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }): Effect.fn.Return<number>
   insertStepRun(input: {
     readonly flow: FlowRow
@@ -466,10 +467,17 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     )
   }
 
-  *runningInBudget(input: { readonly workflow: string; readonly budget: BudgetName }) {
+  *workerBusy(input: { readonly workflow: string; readonly worker: string }) {
+    const row = yield* Effect.promise(() => this.ctx.db.query("stepRuns")
+      .withIndex("by_workflow_worker_status", (q) => q.eq("workflow", input.workflow).eq("worker", input.worker).eq("status", "running"))
+      .first())
+    return row !== null
+  }
+
+  *runningInBudget(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }) {
     return yield* Effect.promise(() => this.ctx.db.query("stepRuns")
       .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", input.workflow).eq("budget", input.budget).eq("status", "running"))
-      .collect())
+      .take(input.upTo))
   }
 
   *countRunning(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }) {

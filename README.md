@@ -182,16 +182,45 @@ spending check, worker token signer and mounted components. Spread `computeLaunc
 Export `launch`, `check`, `worker`, `launched`, `claim` and `settle` as internal functions in the configured launcher
 module. Schedule only `launch`. The platform creates Convex function handles for the mounted provider's
 `workers.create`, `workers.get` and `workers.remove`. A claim reserves capacity, writes the machine record, updates
-the holder's grants on that connection and schedules the action in one transaction.
+the holder's grants on that connection and schedules the action in one transaction. The record includes
+the module and resolved provider spec, including filesystem IDs. It never contains a signed token.
+
+Each transaction schedules up to 32 starts and 32 refreshes. When there are more active workers, the launcher
+refreshes them in worker ID order before admitting new starts. Each continuation runs from a durable scheduled
+function and reads the current reservations and budgets again before starting machines. When a previous batch
+loses reservations, the next cron turn retries from current demand. If a claim and its refresh retry both fail,
+`launch` reports that workflow and continues with the others.
 
 The platform counts running steps and pending machines against the corresponding CPU or agent budget. Pauses,
 retry delays, run limits and the machine cap still apply. A step takes one budget unit regardless of its CPU size.
 The worker calls the organization's usual authenticated `take`, file and result functions. Its token names the
-worker and workflow and expires at the recorded deadline. The app must reject ended, draining or expired rows
-and call `computeTakeAllowed({ db: ctx.db, device: who.device, steps: args.steps })` inside the authenticated
-compute worker's take transaction. Return `null` if it refuses. Heartbeats and completion continue to check
-ownership of the original run. The worker reads `JIVE_COMPUTE_STEP` and `JIVE_COMPUTE_RESOURCE`
-from its environment. Only services available to that step can run on the machine.
+worker and workflow and expires at the recorded deadline. Authenticate the worker first. Only organization-issued
+tokens can use a `compute:` device. Pass the authenticated device to the internal take mutation.
+
+Before taking any task for that device, read the installed definition, registration and current bindings in the
+same mutation. Use the pool scope from the trusted installation.
+
+```ts
+const allowed = await computeTakeAllowed({
+  db: ctx.db, device: args.worker, steps: args.steps, workerScopedPool,
+  definition: workflow.definition,
+  registered: await ctx.runQuery(workflow.component.workflows.get, { workflow: name }),
+  requirements: await resources.requirementsFor(ctx, name),
+})
+if (!allowed) return null
+```
+
+The check rejects expired, ended, draining and unassigned workers. It compares the original assignment with
+the registered and installed step, its access, package and resolved resources. Rebinding a filesystem under
+the same name blocks new takes immediately. A worker can still heartbeat and finish its own acquired run
+before the launcher drains it. The original token deadline still applies. The worker reads `JIVE_COMPUTE_STEP`
+and `JIVE_COMPUTE_RESOURCE` from its environment.
+
+When replacing grants on a connection that lost its last worker binding, keep the exact `worker/run` grant
+for every starting or running worker with that holder on that connection, including workers awaiting removal.
+Do not retain a pool grant for cleanup. Supply `resources.reconcileGrants(ctx, { workflow, connection })` to
+the launcher. After confirmed removal or absence it marks the row ended and calls this function with the original
+mount-qualified connection in the same transaction. Rebuild grants from current bindings and remaining live IDs.
 
 A later turn checks the scheduled action before looking up the worker. An interrupted create is reconciled by
 worker ID. A terminal result and exit code survive cleanup retries. The connector retains output for

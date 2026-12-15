@@ -25,4 +25,7 @@ type Immutable<T> = { readonly [K in keyof T]: Immutable<T[K]> }
 export type MachineSpec = Immutable<Infer<typeof machineValidator>>
 export type MachineNetwork = MachineSpec["network"]
 
+/** Maximum starts and maximum refreshes in one launcher mutation, independent of workflow limits. */
+export const MACHINE_BATCH = 32
+
 export const CHECK_HOLDER = "organization:compute-check"

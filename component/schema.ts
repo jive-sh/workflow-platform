@@ -109,6 +109,7 @@ export default defineSchema({
     skippedOthers: v.optional(v.array(skippedOtherValidator)),
   })
     .index("by_workflow_budget_status", ["workflow", "budget", "status"])
+    .index("by_workflow_worker_status", ["workflow", "worker", "status"])
     .index("by_flow_status", ["flow", "status"])
     .index("by_task", ["task"])
     .index("by_workflow_step_started", ["workflow", "step", "startedAt"]),

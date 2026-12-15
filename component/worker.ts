@@ -112,9 +112,10 @@ export const runOf = query({
 export const machineDemand = mutation({
   args: {
     workflow: v.string(),
+    refreshOnly: v.optional(v.boolean()),
     live: v.array(v.object({ worker: v.string(), resource: v.string(), step: v.optional(v.string()), draining: v.optional(v.boolean()) })),
     available: v.array(v.object({ resource: v.string(), most: v.optional(v.number()), steps: v.array(v.string()) })),
   },
-  returns: v.object({ start: v.array(v.string()), drain: v.array(v.string()) }),
+  returns: v.object({ start: v.array(v.string()), drain: v.array(v.string()), more: v.boolean() }),
   handler: (ctx, args) => runEngine(ctx, Engine.machineDemand(args)),
 })

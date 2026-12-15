@@ -489,9 +489,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           available: Array<{ most?: number; resource: string; steps: Array<string> }>;
           live: Array<{ draining?: boolean; resource: string; step?: string; worker: string }>;
+          refreshOnly?: boolean;
           workflow: string;
         },
-        { drain: Array<string>; start: Array<string> },
+        { drain: Array<string>; more: boolean; start: Array<string> },
         Name
       >;
       oldestTakeable: FunctionReference<

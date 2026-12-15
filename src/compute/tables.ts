@@ -1,5 +1,9 @@
 import { defineTable, defineSchema, type DataModelFromSchemaDefinition, type GenericDatabaseReader } from "convex/server"
-import { v } from "convex/values"
+import { compareValues, v } from "convex/values"
+import type { WorkflowDefinition } from "../definition/workflow"
+import { boundMachines, type BoundMachine, type Registration, type Requirement } from "./bindings"
+import { providerMachineValidator } from "./machine"
+
 /** The table the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
 export const computeLauncherTables = {
   /**
@@ -15,6 +19,10 @@ export const computeLauncherTables = {
     workflow: v.union(v.string(), v.null()),
     resource: v.union(v.string(), v.null()),
     step: v.optional(v.string()),
+    /** Immutable create arguments, excluding credentials. Absent on pre-cutover rows. */
+    assignment: v.optional(v.object({
+      mount: v.string(), module: v.string(), machine: providerMachineValidator, identity: v.optional(v.string()),
+    })),
     draining: v.optional(v.boolean()),
     job: v.optional(v.id("_scheduled_functions")),
     state: v.union(v.literal("starting"), v.literal("running"), v.literal("ended")),
@@ -29,6 +37,8 @@ export const computeLauncherTables = {
     .index("by_worker", ["worker"])
     .index("by_state", ["state"])
     .index("by_workflow_state", ["workflow", "state"])
+    .index("by_workflow_state_worker", ["workflow", "state", "worker"])
+    .index("by_state_workflow", ["state", "workflow"])
     .index("by_holder", ["holder"])
     .index("by_holder_deadline", ["holder", "deadline"]),
 }
@@ -36,6 +46,12 @@ export const computeLauncherTables = {
 const schema = defineSchema(computeLauncherTables)
 export type LauncherModel = DataModelFromSchemaDefinition<typeof schema>
 export type Launch = LauncherModel["computeLaunches"]["document"]
+
+export function matchesAssignment(row: Launch, mount: string, current: (BoundMachine & { identity: string }) | undefined) {
+  return current !== undefined && row.assignment?.mount === mount && row.assignment.identity === current.identity
+    && row.connection === current.connection && row.resource === current.resource && row.worker.startsWith(current.pool + "/")
+    && row.assignment.module === current.module && compareValues(row.assignment.machine, current.machine) === 0
+}
 
 /**
  * Run inside the organization's take mutation after authenticating the compute device.
@@ -45,14 +61,22 @@ export type Launch = LauncherModel["computeLaunches"]["document"]
 export async function computeTakeAllowed(input: {
   db: GenericDatabaseReader<LauncherModel>
   device: string
-  workerScopedPool?: string
+  workerScopedPool?: string | undefined
+  definition: WorkflowDefinition<any, any>
+  registered: Registration | null
+  requirements: ReadonlyArray<Requirement>
   steps: ReadonlyArray<{ workflow: string; step: string }>
 }): Promise<boolean> {
   if (!input.device.startsWith("compute:") || !input.steps.length) return false
   const worker = input.device.slice("compute:".length)
   if (input.workerScopedPool !== undefined && !worker.startsWith(input.workerScopedPool + "/")) return false
   const row = await input.db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", worker)).unique()
-  return row !== null && row.state !== "ended" && !row.draining && row.deadline > Date.now()
-    && row.resource !== null && row.step !== undefined
-    && input.steps.every(({ workflow, step }) => row.workflow === workflow && row.step === step)
+  if (!row?.assignment || !row.step || row.state === "ended" || row.draining || row.result !== undefined
+    || row.deadline <= Date.now() || row.workflow !== input.definition.name
+    || !input.steps.every(({ workflow, step }) => row.workflow === workflow && row.step === step)) return false
+  const { byStep } = await boundMachines({
+    definition: input.definition, registered: input.registered, requirements: input.requirements,
+    mount: row.assignment.mount, workerScopedPool: input.workerScopedPool, holdAgents: false,
+  })
+  return matchesAssignment(row, row.assignment.mount, byStep.get(row.step))
 }

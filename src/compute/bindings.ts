@@ -1,7 +1,7 @@
 import type { FunctionReference, GenericMutationCtx } from "convex/server"
-import { type Infer } from "convex/values"
+import { compareValues, convexToJson, type Infer } from "convex/values"
 import type { WorkflowDefinition } from "../definition/workflow"
-import { computeResourcesOf, type BoundResource } from "../graph"
+import { computeResourcesOf, type BoundResource, type WorkflowGraph, type WorkflowPackage } from "../graph"
 import type { providerMachineValidator } from "./machine"
 
 export interface Grant {
@@ -10,7 +10,7 @@ export interface Grant {
   permission: string
 }
 
-type Requirement = { name: string } & ({ status: "bound"; binding: BoundResource } | { status: "unbound"; reason: string })
+export type Requirement = { name: string } & ({ status: "bound"; binding: BoundResource } | { status: "unbound"; reason: string })
 
 /** The app owns its resource inventory and signing key. Nothing from a task supplies a binding or a function. */
 export interface ComputeLauncherInput {
@@ -24,6 +24,7 @@ export interface ComputeLauncherInput {
   readonly components: Readonly<Record<string, object>>
   readonly resources: {
     requirementsFor(ctx: GenericMutationCtx<any>, workflow: string): Promise<ReadonlyArray<Requirement>>
+    reconcileGrants(ctx: GenericMutationCtx<any>, input: { workflow: string; connection: string }): Promise<void>
     grantsOn(ctx: GenericMutationCtx<any>, input: { workflow: string; connection: string }): Promise<ReadonlyArray<Grant>>
   }
   readonly inventory: { connections(ctx: GenericMutationCtx<any>): Promise<ReadonlyArray<{ connection: string }>> }
@@ -34,6 +35,20 @@ export interface ComputeLauncherInput {
   readonly signWorkerToken: (claims: {
     organization: string; worker: string; workflow: string; expiresAt: number; now: number; issuer: string; signingKey: string | undefined
   }) => Promise<string>
+}
+
+export type Registration = { graph: WorkflowGraph; package?: WorkflowPackage }
+export type Reservation = { worker: string; resource: string; step?: string; draining?: boolean }
+export type Capacity = { resource: string; most?: number; steps: string[] }
+
+// The published library is rooted at src. Its component fixture checks these references against codegen.
+export interface LauncherComponent {
+  workflows: { get: FunctionReference<"query", "internal", { workflow: string }, Registration | null> }
+  worker: {
+    machineDemand: FunctionReference<"mutation", "internal", {
+      workflow: string; live: Reservation[]; available: Capacity[]; refreshOnly?: boolean
+    }, { start: string[]; drain: string[]; more: boolean }>
+  }
 }
 
 export interface ComputeProvider {
@@ -49,16 +64,19 @@ export type BoundMachine = {
   machine: Infer<typeof providerMachineValidator>
 }
 
-export function boundMachines(input: {
+export async function boundMachines(input: {
   definition: WorkflowDefinition<any, any>
-  packageName: string | undefined
+  registered: Registration | null
   requirements: ReadonlyArray<Requirement>
   mount: string
   holdAgents: boolean
-  workerScopedPool?: string
+  workerScopedPool?: string | undefined
 }) {
-  const available: Array<{ resource: string; most?: number; steps: string[] }> = []
-  const byStep = new Map<string, BoundMachine>()
+  const available: Capacity[] = []
+  const byStep = new Map<string, BoundMachine & { identity: string }>()
+  const { registered, definition } = input
+  if (!registered || compareValues(registered.graph, definition.graph) !== 0) return { available, byStep }
+  const packageName = registered.package?.name
   const bindings = new Map<string, BoundResource>()
   for (const requirement of input.requirements) {
     if (requirement.status === "unbound") return { available, byStep }
@@ -80,9 +98,9 @@ export function boundMachines(input: {
     for (const id of steps) {
       const step = graph.steps.find((one) => one.id === id)
       if (!step?.machine) continue
-      const { module = input.packageName && `${input.packageName}/workflows`, most: cap, ...spec } = step.machine
+      const { module = packageName && `${packageName}/workflows`, most: cap, ...spec } = step.machine
       if (cap !== undefined) most = cap
-      if (!module || (input.holdAgents && step.kind === "agent")) continue
+      if (!module) continue
       const filesystems = spec.filesystems.flatMap((mount) => {
         const binding = bindings.get(mount.filesystem)
         if (binding?.connection !== worker.connection || binding.provider !== "compute" || binding.type !== "filesystem"
@@ -91,8 +109,18 @@ export function boundMachines(input: {
         return [{ ...mount, filesystem: binding.instance }]
       })
       if (filesystems.length !== spec.filesystems.length) continue
-      byStep.set(id, { resource, connection, pool: worker.instance, module, machine: { ...spec, filesystems } })
-      ready.push(id)
+      const resolved = { resource, connection, pool: worker.instance, module, machine: { ...spec, filesystems } }
+      // Canonical Convex field order makes the fingerprint independent of object insertion order.
+      const access = (step.access?.resources ?? []).map((name) => ({
+        name, declaration: graph.resources?.[name] ?? null, binding: bindings.get(name) ?? null,
+      }))
+      const bytes = new TextEncoder().encode(JSON.stringify(convexToJson({
+        mount: input.mount, step, access, resolved, package: registered.package ?? null,
+      })))
+      const digest = await crypto.subtle.digest("SHA-256", bytes)
+      const identity = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")
+      byStep.set(id, { ...resolved, identity })
+      if (!input.holdAgents || step.kind !== "agent") ready.push(id)
     }
     available.push({ resource, ...(most === undefined ? {} : { most }), steps: ready })
   }
