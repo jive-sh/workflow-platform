@@ -4,10 +4,33 @@ import type { WorkflowDefinition } from "../definition/workflow"
 import { computeResourcesOf, generativeResourceNames, type BoundResource, type WorkflowGraph, type WorkflowPackage } from "../graph"
 import type { providerMachineValidator } from "./machine"
 
-export interface Grant {
-  resourceType: string
-  instance: string
-  permission: string
+type BoundRequest = {
+  connection: string
+  caller: { organization: string; holder: string }
+  /** The installed pool ID. */
+  id: string
+}
+export type CreateWorker = BoundRequest & {
+  spec: Infer<typeof providerMachineValidator> & { pool: string; name: string; environment: Record<string, string> }
+}
+export type ExistingWorker = BoundRequest & { worker: string }
+
+/** The organization supplies the connector caller and the operations for this exact binding. */
+export interface WorkerCapability {
+  readonly caller: BoundRequest["caller"]
+  readonly workers: {
+    readonly createBound: FunctionReference<"action", "internal", CreateWorker>
+    readonly getBound: FunctionReference<"action", "internal", ExistingWorker>
+    readonly removeBound: FunctionReference<"action", "internal", ExistingWorker>
+  }
+}
+
+export interface WorkerRequest {
+  readonly workflow: string
+  readonly step: string
+  readonly resource: string
+  readonly permission: "run"
+  readonly binding: BoundResource
 }
 
 export type Requirement = { name: string } & ({ status: "bound"; binding: BoundResource } | { status: "unbound"; reason: string })
@@ -26,11 +49,8 @@ export interface ComputeLauncherInput {
     requirementsFor(ctx: GenericMutationCtx<any>, workflow: string): Promise<ReadonlyArray<Requirement>>
     firstAvailableModel(ctx: GenericMutationCtx<any>, workflow: string, names: ReadonlyArray<string>,
       bound: Readonly<Record<string, BoundResource>>): Promise<{ binding: BoundResource } | null>
-    reconcileGrants(ctx: GenericMutationCtx<any>, input: { workflow: string; connection: string }): Promise<void>
-    grantsOn(ctx: GenericMutationCtx<any>, input: { workflow: string; connection: string }): Promise<ReadonlyArray<Grant>>
+    workerCapability(ctx: GenericMutationCtx<any>, request: WorkerRequest): Promise<WorkerCapability | null>
   }
-  readonly inventory: { connections(ctx: GenericMutationCtx<any>): Promise<ReadonlyArray<{ connection: string }>> }
-  readonly workflowHolder: (workflow: string) => string
   readonly readSpendingLimit: (ctx: GenericMutationCtx<any>) => Promise<{ holds: boolean }>
   readonly organizationIssuer: () => string | undefined
   readonly signingKey: () => string | undefined
@@ -53,13 +73,9 @@ export interface LauncherComponent {
   }
 }
 
-export interface ComputeProvider {
-  connection: { allow: FunctionReference<"mutation", "internal", { holder: string; organization: string; connection: string; grants: Grant[] }, null> }
-  workers: { create: FunctionReference<"action", "internal">; get: FunctionReference<"action", "internal">; remove: FunctionReference<"action", "internal"> }
-}
-
 export type BoundMachine = {
   resource: string
+  binding: BoundResource
   connection: string
   pool: string
   module: string
@@ -94,6 +110,7 @@ export async function boundMachines(input: {
   for (const { resource, steps } of computeResourcesOf(graph)) {
     let most: number | undefined
     const worker = bindings.get(resource)
+    if (!graph.resources?.[resource]?.permissions?.includes("run")) continue
     if (!worker || worker.provider !== "compute" || worker.type !== "worker" || !worker.connection.startsWith(input.mount + ":")) continue
     const connection = worker.connection.slice(input.mount.length + 1)
     if (!connection || !worker.instance || /[/*]/.test(worker.instance)) continue
@@ -112,7 +129,7 @@ export async function boundMachines(input: {
         return [{ ...mount, filesystem: binding.instance }]
       })
       if (filesystems.length !== spec.filesystems.length) continue
-      const resolved = { resource, connection, pool: worker.instance, module, machine: { ...spec, filesystems } }
+      const resolved = { resource, binding: worker, connection, pool: worker.instance, module, machine: { ...spec, filesystems } }
       // Canonical Convex field order makes the fingerprint independent of object insertion order.
       const access = (step.access?.resources ?? []).map((name) => ({
         name, declaration: graph.resources?.[name] ?? null, binding: bindings.get(name) ?? null,

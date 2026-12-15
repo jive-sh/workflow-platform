@@ -50,8 +50,8 @@ const fixture = Workflow.make({
   endStates: ["compiled", "opened"],
   budgets: { agents: 0, cpu: 2 },
   resources: {
-    compileMachines: { provider: "compute", type: "worker" },
-    browserMachines: { provider: "compute", type: "worker" },
+    compileMachines: { provider: "compute", type: "worker", permissions: ["run"] },
+    browserMachines: { provider: "compute", type: "worker", permissions: ["run"] },
     // The licensed compiler, one of the project's inputs in an object store: a resource, read through its connector.
     inputs: { provider: "object-store", type: "object", permissions: ["read"] },
   },
@@ -131,6 +131,7 @@ const environment = (resource: string): ComputeWorkerEnvironment => ({
   JIVE_WORKFLOW: "computeServicesFixture",
   JIVE_WORKFLOW_MODULE: "fixture-package/workflows",
   JIVE_COMPUTE_RESOURCE: resource,
+  JIVE_COMPUTE_STEP: "compile",
 })
 
 const taken = (input: { readonly run: string; readonly source: string }): TakenStep => ({

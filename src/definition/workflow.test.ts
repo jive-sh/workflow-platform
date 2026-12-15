@@ -94,11 +94,9 @@ describe("a workflow's resources", () => {
     expect(made({ resources: { source: { provider: "git-host", type: "repository" } }, uses: ["source"] }).graph.resources).toEqual({ source: { provider: "git-host", type: "repository" } })
   })
 
-  test("refuse permissions on a compute worker, and a permission that is not one word or is named twice", () => {
+  test("accept declared worker permissions and refuse malformed or duplicate permissions", () => {
     const problems = (resources: Readonly<Record<string, unknown>>) => problemsOf(made({ resources: resources as never }).graph)
-    expect(problems({ machines: { provider: "compute", type: "worker", permissions: ["run"] } })).toEqual([
-      "resource machines is a compute worker, whose grants the platform makes, so it declares no permissions",
-    ])
+    expect(problems({ machines: { provider: "compute", type: "worker", permissions: ["run"] } })).toEqual([])
     expect(problems({ source: { provider: "git-host", type: "repository", permissions: ["read all"] } })).toEqual([
       'resource source declares the permission "read all", which is not a word of letters, digits, underscores and hyphens',
     ])

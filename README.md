@@ -118,9 +118,10 @@ returns it, and a registration naming none leaves the workflow with none rather 
 
 ## Steps on compute workers (2.3.0)
 
-A workflow can specify a machine for each code or agent step. The organization binds the names in the workflow to
-a worker pool and filesystems on one compute connection. The platform starts machines for waiting tasks and removes
-them when the step has no queued or running work.
+A workflow names the resources it needs and declares each resource's provider, type and permissions.
+The organization running it binds those names to instances from its connectors. A step can describe the
+machine it needs using those names. The platform starts machines for waiting tasks within the workflow's
+budgets and removes idle machines after their acquired runs finish.
 
 For example, this workflow runs its report step on a Bun image with a read-only source directory and a writable
 output directory. The image must contain the workflow module and the platform worker at the paths the command uses.
@@ -136,7 +137,7 @@ export const reports = Workflow.make({
   budgets: { agents: 0, cpu: 2 },
   events: { arrive: { kind: "task" } },
   resources: {
-    machines: { provider: "compute", type: "worker" },
+    machines: { provider: "compute", type: "worker", permissions: ["run"] },
     source: { provider: "compute", type: "filesystem", permissions: ["mount"] },
     output: { provider: "compute", type: "filesystem", permissions: ["mount"] },
   },
@@ -163,8 +164,8 @@ export const reports = Workflow.make({
 })
 ```
 
-List exactly one worker resource in the step's access. List each mounted filesystem there too. A mount needs
-`mount` permission. Use `filesystems: []` for no mounts. Omitting `readOnly` or setting it to `false` permits writes.
+List one worker resource with `run` permission in the step's access and include each mounted filesystem
+with `mount` permission. Use `filesystems: []` for no mounts. Omitting `readOnly` or setting it to `false` permits writes.
 The network can be `none`, `internet`, or `addresses` with an address list and optional ports. The worker needs
 access to the organization's Convex and HTTP endpoints. A command that installs packages also needs registry access.
 `machineCommand(packages)` builds a Bun install command for versioned packages including the platform.
@@ -181,13 +182,37 @@ The optional `machine.module` defaults to `<registered package name>/workflows`.
 an unpackaged workflow. Set `machine.most` to preserve a lower resource cap. All machine declarations on one
 worker resource must agree on that cap. Without a cap the workflow budgets apply. The provider receives neither field.
 
-The organization adapter supplies `computeLauncherFunctions` with its installed workflows, bindings, inventory,
-spending check, worker token signer and mounted components. Spread `computeLauncherTables` into the app schema.
-Export `launch`, `check`, `worker`, `launched`, `claim` and `settle` as internal functions in the configured launcher
-module. Schedule only `launch`. The platform creates Convex function handles for the mounted provider's
-`workers.create`, `workers.get` and `workers.remove`. A claim reserves capacity, writes the machine record, updates
-the holder's grants on that connection and schedules the action in one transaction. The record includes
-the module and resolved provider spec, including filesystem IDs. It never contains a signed token.
+The organization supplies installed workflows and components, active bindings, a spending check and a worker
+token signer to `computeLauncherFunctions`. Spread `computeLauncherTables` into the app schema. Export
+`launch`, `worker`, `launched`, `claim` and `settle` as internal functions. Schedule only `launch`.
+
+The launcher resolves `resources.requirementsFor(ctx, workflow)` and asks the organization for
+`resources.workerCapability(ctx, { workflow, step, resource, permission: "run", binding })`. The binding
+comes from the named requirement. The organization checks the active installation, step access, declared
+permission and current binding. It returns `null` to withhold a start, or returns the connector caller and
+three action references from that installation.
+
+```ts
+return {
+  caller: { organization, holder },
+  workers: { createBound: workers.createBound, getBound: workers.getBound, removeBound: workers.removeBound },
+}
+```
+
+The organization supplies the caller and the connection. Only the binding grants `run` on the exact pool.
+Install a connector that exposes all three bound actions before enabling the launcher. The platform calls
+them using Convex function handles.
+
+| Operation | Arguments |
+| --- | --- |
+| `workers.createBound` | `{ connection, caller, id, spec }` where `id` and `spec.pool` equal the bound pool |
+| `workers.getBound` | `{ connection, caller, id, worker }` where `worker` is the full `<pool>/<name>` ID |
+| `workers.removeBound` | The same arguments as `getBound` for the same worker |
+
+A claim writes the reservation and schedules dispatch in one transaction. Its receipt records the original
+organization, caller, connection, pool, worker ID and bound read and removal handles. The assignment records
+the workflow module and resolved machine, including filesystem IDs. Worker tokens are signed at dispatch
+and never stored on the receipt. The connector checks creator ownership on each lifecycle operation.
 
 For steps that use model accounts, supply the organization's existing
 `resources.firstAvailableModel(ctx, workflow, names, bound)`. The launcher skips steps without capacity.
@@ -234,50 +259,45 @@ the same name blocks new takes immediately. A worker can still heartbeat and fin
 before the launcher drains it. The original token deadline still applies. The worker reads `JIVE_COMPUTE_STEP`
 and `JIVE_COMPUTE_RESOURCE` from its environment.
 
-Rebuild grants whenever a binding changes, including filesystem changes within a pool. Use
-`computeWorkerGrants({ db, workflow, holder, mount, connection, workerScopedPool, pools, bound })`.
-Here `connection` is the connector-local ID, `pools` contains the currently bound pool names, and `bound`
-contains the other current resource grants. The launcher counts the complete replacement array against the
-8,192-entry limit before reserving each new worker. A full list leaves further tasks queued.
+### Read results and drain machines
 
-The helper keeps exact worker IDs for cleanup, including failed removals. Within a bound pool it also retains
-output access for ended workers until ten minutes after their original deadlines. The result index skips
-refused starts and pools that are no longer bound. Older records without this index field remain readable
-during the same window. Pass an empty pool list when
-the last worker binding moves. That removes the pool and historical grants on the old connection while keeping
-live cleanup IDs. Supply `resources.reconcileGrants(ctx, { workflow, connection })` to the launcher. After
-confirmed removal or absence it marks the row ended and calls this function with the original mount-qualified
-connection in the same transaction.
+A later turn checks the scheduled action before looking up the worker. If dispatch was interrupted,
+the launcher checks the original worker ID before any further action. It never retries an ambiguous create.
+The terminal result and exit code survive removal retries. `worker({ worker })` can read the connector's
+output until ten minutes after the original deadline, subject to connector authorization.
 
-A later turn checks the scheduled action before looking up the worker. An interrupted create is reconciled by
-worker ID. A terminal result and exit code survive cleanup retries. The connector retains output for
-`worker({ worker })`. A refused removal keeps the row draining until the connector confirms removal or absence.
-`check({ pool })` schedules a separate diagnostic under the check holder and returns the worker ID.
+Keep the original binding available while its machines drain. The launcher always uses the caller and
+connection on the receipt for reads and removal. A refused removal leaves the row draining until the
+connector confirms removal or absence. Changing a binding cannot redirect cleanup to another account.
+A new claim or completed cleanup never changes the organization's permissions.
 
 ### Limit a test deployment to one pool
 
 Use the connector's trusted component setting `WORKER_SCOPED_POOL` for a pool-scoped deployment. Forward the
 same value as `workerScopedPool` to both `computeLauncherFunctions` and `computeTakeAllowed` from the app.
 Never read it from a task or worker request. For `jive-compute-test`, bind only that exact pool and filesystem IDs
-such as `jive-compute-test/source`. Use only grants for those IDs.
-
-The launcher leaves other pools' rows untouched. It skips new starts for a workflow with live foreign rows
-because replacing the holder's grants could revoke access needed for cleanup. A foreign row still appears in
-`launched({ active: true })`. Reconcile it in the deployment that owns its pool before switching. Existing
-workers need no connector record migration. The connector owns cleanup and excludes legacy untagged orphans
-from its scoped sweep. Verify the signed connector release and foreign-pool CI controls before deployment.
+such as `jive-compute-test/source`. The launcher leaves foreign rows untouched and defers new starts for a workflow
+with active rows outside its scope. Those rows remain visible through `launched({ active: true })`.
+Drain them in the deployment that owns the pool before switching.
 
 ### Upgrade an existing launcher
 
 1. Stop the old launcher trigger and check the deployment's function logs for zero unfinished old launch actions.
    Use the old launcher’s `plans({})` and `liveFor` to record active IDs, connections, holders and deadlines.
-   Check the connector for workers of retired resources too. Leave worker requests enabled.
-2. Keep the same connector mount, app table, signing key and worker routes. Replace the old launcher exports and
-   register the updated graphs before enabling the single launch trigger. Never run the two launchers together.
-3. Use `launched({ active: true })` and `launched({ worker })` to verify that each prior ID still has its original ownership and deadline or a recorded end. Older rows
-   without a step can finish a run they own. They count against the resource until cleanup and cannot take
+   Check the connector for workers of retired resources too. Leave worker requests enabled. Finish any old
+   standalone diagnostics before switching. Their records remain readable, but have no workflow resource
+   that could authorize another provider action.
+2. Keep the same connector mount, app table, signing key, filesystem IDs and worker routes. Verify the connector
+   supports all three bound actions and recognizes the creator of each active worker. If it cannot authorize an
+   old worker, finish and remove that worker under the old installation first. Preserve the historical row.
+3. Add `permissions: ["run"]` to the named worker declaration. Bind it to the intended pool. Replace the old
+   launcher exports and register the updated graphs before enabling the single launch trigger. Never run
+   the two launchers together.
+4. Use `launched({ active: true })` and `launched({ worker })` to verify that each prior ID still has its
+   original ownership and deadline or a recorded end. Older workers without a step can finish a run they own.
+   They count against the resource until cleanup and cannot take
    another task. A step without a machine declaration remains available to managed workers. Keep historical rows.
-4. Check the first turn against the waiting tasks and existing limits. Confirm that all old IDs eventually end
+5. Check the first turn against the waiting tasks and existing limits. Confirm that all old IDs eventually end
    and that the connector reports no remaining machines for drained queues. Before removing a workflow component,
    require zero active runs and zero starting or running rows for it. A missing component cannot prove quiescence.
 
@@ -297,13 +317,12 @@ run: function* () {
 },
 ```
 
-1. Binding the resource (`jive-abstract-organization`) grants the workflow, as the holder `workflow:<name>`, exactly
-   the declared permissions on the bound instance at the connector.
+1. The organization grants the declared permissions on the exact instance it binds at the connector.
 2. `call` sends the resource's name, the provider's resource function (`module` and `function`) and its own
    arguments to the organization's `resourceCall` as the run's (`IWorkflowPlatformClient.resourceCalls`). A resource
    the step's access doesn't list is refused before anything is sent.
 3. The organization's server checks that the run is the worker's, that the step lists the resource and that it is
-   bound, then runs the connector's function on the bound connection as `workflow:<name>`.
+   bound, then calls the connector with the caller and connection from the installation.
 4. The connector checks the grant, opens its sealed credential, does the work, and answers. The answer, a
    `{ status: "refused", reason }` included, is the step's to read, typically through its provider's typed client.
 
@@ -323,8 +342,9 @@ The worker needs an `AgentRunner.forResource` adapter for the installed generati
 run's scoped resource client for inference and returns the usual transcript and spend. Classifier resources serve
 classification steps through their own connector.
 
-A worker whose organization has no `resourceCall` refuses to start for a step that lists `Resources`. A compute worker
-resource declares no permissions: the platform grants its machines through the organization.
+A worker whose organization has no `resourceCall` refuses to start for a step that lists `Resources`.
+A step can use the same resource client on a managed worker or on a machine the platform starts.
+The worker keeps task files through the organization's authenticated file routes for that run.
 
 [`jive-agentic-workflow-compute-check`](https://github.com/jive-sh/jive-agentic-workflow-compute-check) provides a workflow
 an organization installs to prove that path. Each request's one step
@@ -333,9 +353,6 @@ runs on a machine the launcher starts, writes a file through the organization an
 
 The worker loop's options take the same narrowing: `steps` limits a worker to some steps, and `fileStoreOf` gives each
 run its own file store.
-
-`2.0.0` removes the bundled `worker/compute-check` module. Install `jive-agentic-workflow-compute-check` in the
-organization and on its compute machines, and import its `/workflows` export before upgrading the platform.
 
 ## The organization's spending limit (1.13.0)
 

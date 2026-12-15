@@ -27,5 +27,3 @@ export type MachineNetwork = MachineSpec["network"]
 
 /** Maximum starts and maximum refreshes in one launcher mutation, independent of workflow limits. */
 export const MACHINE_BATCH = 32
-
-export const CHECK_HOLDER = "organization:compute-check"

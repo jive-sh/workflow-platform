@@ -12,7 +12,7 @@ const checked = Workflow.make({
   task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
   endStates: ["done"],
   budgets: { agents: 0, cpu: 2 },
-  resources: { machines: { provider: "compute", type: "worker" } },
+  resources: { machines: { provider: "compute", type: "worker", permissions: ["run"] } },
   events: { arrive: { kind: "task" } },
   steps: (step) => ({
     onMachine: step.code({
@@ -69,6 +69,7 @@ const environment = (site: string): ComputeWorkerEnvironment => ({
   JIVE_WORKFLOW: "checked",
   JIVE_WORKFLOW_MODULE: "checked-package/workflows",
   JIVE_COMPUTE_RESOURCE: "machines",
+  JIVE_COMPUTE_STEP: "onMachine",
 })
 
 /** The organization's file routes on 127.0.0.1: they keep what a run posts, under the run, for the right token only. */
