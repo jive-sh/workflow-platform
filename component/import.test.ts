@@ -228,3 +228,23 @@ test("a paused import schedules nothing and leaves no lease, child or run, even 
   expect(await state()).toEqual(before)
   expect(await t.query(api.tasks.find, { workflow, limit: 5 })).toHaveLength(1)
 })
+
+test("a resumed task keeps int64 fields through files-only completion and exact field queries", async () => {
+  const { t, load } = await fixture()
+  const address = 9007199254740993n
+  const fields = { address, inputs: [{ address }], ready: false }
+  const task = await t.mutation(load, { ...snapshot, fields, at: { step: "check", from: graph.lines[0]!.id } })
+  await t.mutation(component.workflows.setPaused, { workflow, paused: false })
+  const taken = await t.mutation(component.worker.take, { worker: "fixture", steps: [{ workflow, step: "check" }], leaseMs: 60000 })
+  expect(taken?.task.id).toBe(task)
+  const files = [{ name: "result", ref: "fixture/result" }]
+  await t.mutation(component.worker.complete, { workflow, run: taken!.run, endState: "ok", files })
+  expect(await t.query(component.tasks.get, { task })).toMatchObject({
+    fields, files, endedAs: "done", places: [{ startedBy: "arrive", place: "end:done" }],
+  })
+  const find = (where: Partial<typeof fields>) => t.query(component.tasks.find, { workflow, where, limit: 2 })
+  expect(await find(fields)).toMatchObject([{ taskId: task, fields, files, at: { end: "done" } }])
+  expect(await find({ address: address - 1n })).toEqual([])
+  expect(await find({ inputs: [{ address: address - 1n }] })).toEqual([])
+  expect(await find({ ready: true })).toEqual([])
+})
