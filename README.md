@@ -116,6 +116,62 @@ returns it, and a registration naming none leaves the workflow with none rather 
   CPU and memory, files and agent transcripts, read through the workforce's `stepStats`, `stepRuns`, `tasksAt`,
   `counts` and `task` queries.
 
+## Importing tasks into a paused workflow
+
+Use `taskMigration` in deployment code for a one-time transfer. Register the destination paused, stop producers,
+drain workers and pending writes, and check that the component belongs to this workflow alone. The mutation checks
+the current registration, pause flag, running runs under every budget and outstanding component leases on each call,
+including retries. Keep the workflow paused until you have checked the imported tasks and notes.
+
+Read `components.review.tasks.migrationOwner` with `{ workflow: "review" }` from trusted deployment code after
+registration. Pin its result in the deployment alongside the component reference. For example, in a temporary
+Convex module with that result saved as `reviewOwner`:
+
+```ts
+import { taskMigration } from "@jive-sh/workflow-platform"
+import { components } from "./_generated/api"
+import { reviewOwner } from "./reviewOwner"
+
+export const importReview = taskMigration(components.review, reviewOwner)
+```
+
+Call the internal mutation once per target task. Validate fields with the destination task codec and resolve required
+references before starting. For example, this task is waiting on the line from the arrival event to the check step.
+
+```ts
+const task = await ctx.runMutation(internal.migration.importReview, {
+  workflow: "review",
+  key: "item-42",
+  sourceId: "items:9007199254740993",
+  sourceKeys: ["repairs:51"],
+  fields: { title: "Check this item" },
+  startedBy: "arrive",
+  at: { line: "event.arrive>step.check" },
+  createdAt: 1764547200000,
+  enteredAt: 1764547200125.5,
+  notes: [{ at: 1764547200125.5, ordinal: 0, note: "Ready for review" }],
+})
+```
+
+- Keep source IDs as exact strings. Associate the returned native task ID with `sourceId` and each additional
+  `sourceKeys` entry in your migration map. The target `key` defaults to `sourceId`. A single transaction records the
+  original Convex snapshot, source bindings, task, arrival flow and notes. An identical retry returns the same ID
+  even after live edits. Reusing a source ID or key with different input fails. Each snapshot must fit a Convex document.
+- Use a task, request or list event for `startedBy`. For a list, `key` must match the string field named by the event.
+  Existing list entries cannot be replaced. For a workflow end use `at: { end: "done" }`. An end with an outgoing
+  line remains a queue. Only an end without an outgoing line sets `endedAs`.
+- For an interrupted code or agent step use `at: { step: "check", from: "event.arrive>step.check" }`. This reserves
+  one in-progress task without creating a run, worker, child or lease. After a separate resume, a worker can take the
+  step once and retry from the specified line on failure. Carry over limited lines as `travelled: [{ line, times }]`,
+  consecutive failures as `priorFailures` and a pending retry deadline as `notBefore` in Unix milliseconds. For child work supply the queue before the sub-workflow.
+- Supply Unix milliseconds including fractions. Notes with equal timestamps use `ordinal`, defaulting to input order.
+  Supply `by` only for a resolved writer with workflow, step and task. Keep other provenance in the source archive.
+  Check `tasks.get`, `tasks.find`, `tasks.notes` and `places.tasksAt` before removing the temporary module.
+
+Keep the migration and component references out of public functions, worker routes and workflow hooks. The internal
+mutation rejects authenticated user and worker identities. A deployment admin credential grants migration authority, including direct access to installed components.
+Never distribute it to workers. Use scoped worker tokens.
+
 ## Steps on compute workers (2.3.0)
 
 A workflow names the resources it needs and declares each resource's provider, type and permissions.

@@ -1,3 +1,4 @@
+import { workerFunctions } from "jive-abstract-organization/app/worker-access/functions.js"
 import { expect, test } from "bun:test"
 import { defineSchema } from "convex/server"
 import { defineTestApp, type ComponentRegistration } from "convex-test"
@@ -36,18 +37,32 @@ const snapshot = {
 async function fixture(definition = graph) {
   const binding = { workflow, id: "", version: "", generation: 0 }
   const migrate = taskMigration(component, binding)
-  const deployment = app.defineModules({ migration: { migrate } })
+  const workers = workerFunctions({
+    organization: "fixture", module: "workers",
+    workflows: {
+      take: component.worker.take, complete: component.worker.complete, fail: component.worker.fail,
+      heartbeat: component.worker.heartbeat, findTasks: component.tasks.find, budgets: component.workflows.counts,
+      createTask: component.tasks.create, workflow: component.workflows.get, task: component.tasks.get,
+    },
+  })
+  const deployment = app.defineModules({ migration: { migrate }, workers: { take: workers.take } })
   const t = deployment.createTest()
   await t.mutation(component.workflows.register, { graph: definition, paused: true })
   Object.assign(binding, await t.query(component.tasks.migrationOwner, { workflow }))
   const load = deployment.internal.migration.migrate
-  return { t, load, migrate, binding }
+  return { t, load, migrate, binding, take: deployment.api.workers.take }
 }
 
 test("the deployment alone can import, and only for its bound registration", async () => {
-  const { t, load, migrate, binding } = await fixture()
+  const { t, load, migrate, binding, take } = await fixture()
   expect(migrate.isInternal).toBe(true)
-  const worker = t.withIdentity({ subject: "worker", issuer: "https://workers.example", workflow })
+  const worker = t.withIdentity({
+    subject: "worker", issuer: "https://api.jive.sh", organization: "fixture", purpose: "work",
+    device: "fixture-device", deviceName: "fixture", workflows: [workflow],
+  })
+  const attempt = (name: string) => worker.mutation(take, { steps: [{ workflow: name, step: "check" }], leaseMs: 60000 })
+  expect(await attempt(workflow)).toBeNull()
+  await expect(attempt("other")).rejects.toThrow("token")
   await expect(worker.mutation(load, snapshot)).rejects.toThrow("deployment")
   await t.mutation(component.workflows.register, { graph: { ...graph, name: "other" } })
   const existing = await t.mutation(component.tasks.create, { workflow: "other", fields: snapshot.fields })
@@ -159,4 +174,49 @@ test("interrupted work resumes by time across different input lines and fails ba
   await t.mutation(component.worker.fail, { run: taken!.run, error: "retry" })
   expect((await t.query(component.tasks.get, { task: earlier }))?.places).toEqual([{ startedBy: "z", place: `line:${lineIdOf(request)}` }])
   expect((await take())?.task.id).toBe(later)
+})
+
+test("same-clock registration invalidates even an exact replay", async () => {
+  const { t, load, binding } = await fixture()
+  const task = await t.mutation(load, snapshot)
+  await t.run(async (ctx) => {
+    await ctx.runMutation(component.workflows.register, { graph, paused: true })
+    const first = await ctx.runQuery(component.tasks.migrationOwner, { workflow })
+    await ctx.runMutation(component.workflows.register, { graph, paused: true })
+    const second = await ctx.runQuery(component.tasks.migrationOwner, { workflow })
+    expect(first.id).toBe(binding.id)
+    expect(second.generation).toBeGreaterThan(first.generation)
+  })
+  await expect(t.mutation(load, snapshot)).rejects.toThrow("owner")
+  expect((await t.query(component.tasks.get, { task }))?.endedAs).toBe("done")
+})
+
+test("resuming preserves consumed traversals, prior failures and pending retry delays", async () => {
+  const loop = { from: { step: "check", endState: "again" }, to: { step: "check" } }
+  const line = lineIdOf(loop)
+  const { t, load } = await fixture({
+    ...graph,
+    steps: [{ id: "check", kind: "code", endStates: ["again", "ok"], retries: { limit: 2, delayMs: 1, giveUp: "ok" } }],
+    lines: [...graph.lines, { ...loop, id: line, limit: { times: 2, giveUp: "ok" } }],
+  })
+  const at = { step: "check", from: line }
+  const checkpoint = { ...snapshot, at, travelled: [{ line, times: 1 }] }
+  const delayed = await t.mutation(load, { ...checkpoint, sourceId: "delayed", enteredAt: 1, notBefore: Date.now() + 86400000 })
+  const retry = await t.mutation(load, { ...checkpoint, sourceId: "retry", enteredAt: 2, priorFailures: 1 })
+  const looping = await t.mutation(load, { ...checkpoint, sourceId: "looping", enteredAt: 3 })
+  await expect(t.mutation(load, { ...checkpoint, priorFailures: 2 })).rejects.toThrow("retry checkpoint")
+  await t.mutation(component.workflows.setPaused, { workflow, paused: false })
+  const take = () => t.mutation(component.worker.take, { worker: "fixture", steps: [{ workflow, step: "check" }], leaseMs: 60000 })
+  const first = await take()
+  expect(first?.task.id).toBe(retry)
+  await t.mutation(component.worker.fail, { run: first!.run, error: "second failure" })
+  expect((await t.query(component.tasks.get, { task: retry }))?.endedAs).toBe("done")
+  for (const endedAs of [undefined, "done"]) {
+    const taken = await take()
+    expect(taken?.task.id).toBe(looping)
+    await t.mutation(component.worker.complete, { workflow, run: taken!.run, endState: "again" })
+    expect((await t.query(component.tasks.get, { task: looping }))?.endedAs).toBe(endedAs)
+  }
+  expect(await take()).toBeNull()
+  expect((await t.query(component.tasks.get, { task: delayed }))?.stepRuns).toEqual([])
 })
