@@ -214,6 +214,16 @@ export const requeue = mutation({
   },
 })
 
+/** Redirect the existing arrival flow. The host must authorize this operation separately from task creation. */
+export const moveTo = mutation({
+  args: { workflow: v.string(), task: v.id("tasks"), step: v.string() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await runEngine(ctx, Engine.moveTo(args))
+    return null
+  },
+})
+
 /** Everything said about a task, oldest first: its step runs' notes and the reasons calls sent it back. */
 export const notes = query({
   args: { task: v.id("tasks") },

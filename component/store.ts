@@ -110,6 +110,8 @@ export interface IWorkflowStore {
   headsOf(input: { readonly workflow: string; readonly place: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<FlowRow>>
   /** The flow that has waited longest at a place, whatever its retry delay. */
   firstAt(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>
+  /** A redirected flow keeps its creation time, which would put an older task ahead of peers on a clock tie. */
+  queueTailTime(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<number>
   /** Whether a flow one event started waits at a place, whatever its retry delay. */
   isWaitingStartedBy(input: { readonly workflow: string; readonly place: string; readonly startedBy: string }): Effect.fn.Return<boolean>
   /** Every flow at a place. */
@@ -433,6 +435,13 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place)).first(),
       ),
     )
+  }
+
+  *queueTailTime(input: { readonly workflow: string; readonly place: string }) {
+    const last = yield* Effect.promise(() =>
+      this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place)).order("desc").first(),
+    )
+    return last === null ? this.now : Math.max(this.now, last.enteredAt + 1)
   }
 
   *isWaitingStartedBy(input: { readonly workflow: string; readonly place: string; readonly startedBy: string }) {
