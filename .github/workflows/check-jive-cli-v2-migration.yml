@@ -1,0 +1,262 @@
+name: Check CLI and migration declarations and package
+
+on:
+  push:
+    branches: [check/jive-cli-v2-outside-failure-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+          no-cache: true
+          token: ""
+      - name: Install locked dependencies
+        timeout-minutes: 4
+        run: bun install --frozen-lockfile
+
+      - name: Generate the component API with anonymous Convex
+        id: codegen
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/convex.XXXXXXXX")
+          cache="$scratch/.cache/convex/binaries"
+          stop_backend() {
+            local pid
+            [[ -s "$scratch/backend.pid" ]] || return 0
+            read -r pid < "$scratch/backend.pid" || return 1
+            [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+            echo "Convex backend PID $pid, command $scratch/backend --interface 127.0.0.1 --disable-beacon (private arguments omitted)"
+            [[ /proc/$pid/exe -ef "$scratch/backend" ]] || return 0
+            kill -TERM "$pid" 2>/dev/null || true
+            for attempt in {1..50}; do
+              [[ /proc/$pid/exe -ef "$scratch/backend" ]] || return 0
+              sleep 0.1
+            done
+            if [[ /proc/$pid/exe -ef "$scratch/backend" ]]; then
+              kill -KILL "$pid" 2>/dev/null || true
+              echo "::error::Convex did not shut down gracefully"
+              return 1
+            fi
+          }
+          cleanup() {
+            local status=$? failed=0
+            trap - EXIT INT TERM
+            stop_backend || failed=1
+            if [[ -d "$cache" ]]; then chmod u+w "$cache" || failed=1; fi
+            cd "$GITHUB_WORKSPACE" || failed=1
+            rm -rf -- "$scratch" || failed=1
+            if (( status != 0 )); then exit "$status"; fi
+            exit "$failed"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+
+          # Keep the CLI's project state, logs and home outside the package. Start without any generated types.
+          mkdir "$scratch/project"
+          git archive HEAD -- package.json src component |
+            tar -x -C "$scratch/project" --exclude=component/_generated
+          ln -s "$GITHUB_WORKSPACE/node_modules" "$scratch/project/node_modules"
+          cd "$scratch/project"
+          cli=$(jq -er '.version | select(. == "1.51.0")' node_modules/convex/package.json)
+
+          # Convex 1.51.0 starts the backend without --interface. Constrain both listeners in its private cache.
+          download() { curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 60 --retry 2 "$@"; }
+          version=precompiled-2026-11-30-e48d3c8
+          asset=convex-local-backend-x86_64-unknown-linux-gnu.zip
+          digest=ebae14bd0ab6a8086f12df77c47a9e66c2e4ab04470c77bc08aa97254a80d24c
+          download "https://github.com/convex/convex-backend/releases/download/$version/$asset" -o "$scratch/backend.zip"
+          printf '%s  %s\n' "$digest" "$scratch/backend.zip" | sha256sum --check
+          unzip -p "$scratch/backend.zip" convex-local-backend > "$scratch/backend"
+          chmod 700 "$scratch/backend"
+          mkdir -p "$cache/$version"
+          cat > "$cache/$version/convex-local-backend" <<'BACKEND'
+          #!/bin/bash
+          set -eu
+          unset SENTRY_DSN
+          if [[ $1 == keygen ]]; then exec "$HOME/backend" "$@"; fi
+          printf '%s\n' "$BASHPID" > "$HOME/backend.pid"
+          exec "$HOME/backend" --interface 127.0.0.1 --disable-beacon "$@"
+          BACKEND
+          chmod 700 "$cache/$version/convex-local-backend"
+          # Fail closed if the version service changes its answer between download and init.
+          chmod 500 "$cache"
+          run_convex() {
+            echo "Convex $cli $1 with $version"
+            timeout --kill-after=5s 120s env -i HOME="$scratch" PATH="$PATH" TMPDIR="$scratch" \
+              CONVEX_AGENT_MODE=anonymous node_modules/.bin/convex "$@" </dev/null > "$scratch/$1.log" 2>&1 || {
+              local status=$?
+              echo "::error::Convex $1 exited with status $status. Private CLI output withheld."
+              return "$status"
+            }
+            stop_backend
+            : > "$scratch/backend.pid"
+          }
+          run_convex init
+          grep -Fxq 'CONVEX_DEPLOYMENT=anonymous:anonymous-agent' .env.local
+          jq -e --arg version "$version" '.deploymentName == "anonymous-agent" and .backendVersion == $version
+            and .cloudProjectId == null and (.ports.cloud | type == "number")' .convex/local/default/config.json >/dev/null
+          port=$(jq -er .ports.cloud .convex/local/default/config.json)
+          grep -Fxq "CONVEX_URL=http://127.0.0.1:$port" .env.local
+          run_convex codegen --component-dir component --typecheck disable
+
+          # Compare both whole trees without replacing the declarations the build will ship.
+          cd "$GITHUB_WORKSPACE"
+          mkdir "$scratch/before"
+          git archive HEAD -- component/_generated | tar -x -C "$scratch/before"
+          cd "$scratch"
+          status=0
+          git diff --no-index --no-ext-diff --no-color --binary --no-prefix -- \
+            before/component/_generated project/component/_generated > "$RUNNER_TEMP/component-api.patch" || status=$?
+          case "$status" in
+            0) echo "drift=false" >> "$GITHUB_OUTPUT" ;;
+            1) test -s "$RUNNER_TEMP/component-api.patch"; echo "drift=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+
+      - name: Save the exact generated diff
+        if: steps.codegen.outputs.drift == 'true'
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: component-api-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/component-api.patch
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Reject changes to the generated API
+        if: steps.codegen.outputs.drift == 'true'
+        run: |
+          echo "::error::The committed component API differs from codegen. See the component-api patch."
+          exit 1
+
+      - name: Build
+        timeout-minutes: 4
+        run: bun run jive:cicd:build
+      - name: Audit
+        timeout-minutes: 6
+        run: bun run jive:cicd:audit
+
+      # Fetch the published API independently of the branch's shallow history.
+      - name: Read the workflow-platform 2.5.0 API
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 9ed78282b714788996d46643586977ad3d2e300c
+          persist-credentials: false
+          fetch-depth: 1
+          path: .baseline
+          sparse-checkout: component/_generated/component.ts
+          sparse-checkout-cone-mode: false
+
+      - name: Check the packed component from a consumer
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          # jive-library stamps the local version during build. Only deploy removes the suffix for latest.
+          version=$(jq -er --slurpfile source package.json '
+            if .version == ($source[0].version + "-local") and (.version | test("\\A[0-9]+[.][0-9]+[.][0-9]+-local\\z"))
+            then .version else error("Expected the source version with a -local suffix in dist/base") end
+          ' dist/base/package.json)
+          echo "Checking @jive-sh/workflow-platform@$version from dist/base"
+          npm pack ./dist/base --ignore-scripts --pack-destination "$RUNNER_TEMP" --json > "$RUNNER_TEMP/pack.json"
+          archive=$(jq -ers --arg version "$version" --arg name "@jive-sh/workflow-platform" '
+            def allowed_path:
+              type == "string" and
+              (split("/") | all(startswith(".") == false and . != "node_modules" and . != "")) and
+              test("\\A(package[.]json|README[.]md|(src|worker|component|dashboard)/.+[.](ts|js|css|md)|dist/.+[.]js([.]map)?)\\z");
+            if length == 1 then .[0] else error("Expected one JSON document from npm pack") end
+            | if type == "array" and length == 1 then .[0]
+              elif type == "object" and keys == [$name] then .[$name]
+              else error("Expected one package from npm pack") end
+            | if .name != $name then error("Unexpected packed package name")
+              elif .version != $version then error("Packed version differs from dist/base")
+              elif .filename != "jive-sh-workflow-platform-\($version).tgz" then error("Unexpected archive filename")
+              elif (.files | type != "array" or length == 0) then error("Missing packed file list")
+              else . end
+            | (.files | to_entries | map(select(.value.path | allowed_path | not)) | map(.key)) as $rejected
+            | if ($rejected | length) > 0 then error("Disallowed paths at npm pack file indices \($rejected)")
+              else .filename end
+          ' "$RUNNER_TEMP/pack.json")
+          candidate="$RUNNER_TEMP/$archive"
+          # Link the required peers from the frozen install without exposing the checkout to module resolution.
+          consumer=$(mktemp -d "$RUNNER_TEMP/consumer.XXXXXXXX")
+          printf '%s\n' '{"private":true,"type":"module"}' > "$consumer/package.json"
+          npm install --prefix "$consumer" --offline --no-install-links --ignore-scripts --no-audit --no-fund \
+            --no-save --package-lock=false "$candidate" "$GITHUB_WORKSPACE/node_modules/convex" "$GITHUB_WORKSPACE/node_modules/effect"
+          installed="$consumer/node_modules/@jive-sh/workflow-platform"
+          for file in component/_generated/*.ts component/{tasks,admission,engine,errors,places,store,worker,workflows}.ts src/{graph,migration}.ts; do
+            cmp "$file" "$installed/$file"
+          done
+          cp .baseline/component/_generated/component.ts "$consumer/before.ts"
+          cat > "$consumer/exports.ts" <<'EXPORTS'
+          import { ids, moveTo, migrationOwner, importTask } from "./node_modules/@jive-sh/workflow-platform/component/tasks.ts"
+          import { taskMigration } from "@jive-sh/workflow-platform"
+          if (!ids.isQuery || !moveTo.isMutation || !migrationOwner.isQuery || !importTask.isMutation || typeof taskMigration !== "function") {
+            throw new Error("The installed package is missing a task or migration implementation")
+          }
+          EXPORTS
+          (cd "$consumer" && bun exports.ts)
+          cat > "$consumer/check.ts" <<'TYPES'
+          import type { ComponentApi } from "@jive-sh/workflow-platform/component/_generated/component.js"
+          import { taskMigration, type TaskSnapshot, type MigrationOwner } from "@jive-sh/workflow-platform"
+          import type { FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server"
+          import type { ComponentApi as PreviousApi } from "./before"
+          declare const component: ComponentApi
+          declare const owner: MigrationOwner
+          const previous: PreviousApi = component
+          type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false
+          type Assert<T extends true> = T
+          type Tasks = ComponentApi["tasks"]
+          type PreviousTasks = PreviousApi["tasks"]
+          type MigrationUnchanged = Assert<Equal<Tasks["migrationOwner"], PreviousTasks["migrationOwner"]>>
+          type ImportUnchanged = Assert<Equal<Tasks["importTask"], PreviousTasks["importTask"]>>
+          type LookupUnchanged = Assert<Equal<Tasks["get"], PreviousTasks["get"]>>
+          type FailureUnchanged = Assert<Equal<ComponentApi["worker"]["fail"], PreviousApi["worker"]["fail"]>>
+          type TaskIds = FunctionReference<"query", "internal", {
+            paginationOpts: FunctionArgs<PreviousApi["places"]["tasksAt"]>["paginationOpts"]
+            workflow: string
+          }, {
+            continueCursor: string
+            isDone: boolean
+            page: string[]
+            pageStatus?: "SplitRecommended" | "SplitRequired" | null
+            splitCursor?: string | null
+          }, string | undefined>
+          type MoveTo = FunctionReference<"mutation", "internal",
+            { step: string; task: string; workflow: string }, null | { status: "active"; step: string }, string | undefined>
+          type IdsExact = Assert<Equal<Tasks["ids"], TaskIds>>
+          type MoveExact = Assert<Equal<Tasks["moveTo"], MoveTo>>
+          const lookup: FunctionReference<"query", "internal", { workflow: string }, MigrationOwner> = component.tasks.migrationOwner
+          const insert: FunctionReference<"mutation", "internal", TaskSnapshot & { owner: MigrationOwner }, string> = component.tasks.importTask
+          const createdAt: NonNullable<FunctionReturnType<ComponentApi["tasks"]["get"]>>["createdAt"] = 1
+          export const migrate = taskMigration(component, owner)
+          TYPES
+          node_modules/.bin/tsc --noEmit --strict --skipLibCheck --module ESNext --moduleResolution bundler \
+            --target ESNext "$consumer/check.ts"
+          mv "$candidate" "$RUNNER_TEMP/workflow-platform.tgz"
+
+      - name: Save the checked npm package
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workflow-platform-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workflow-platform.tgz
+          if-no-files-found: error
+          retention-days: 3
