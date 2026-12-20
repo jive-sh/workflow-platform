@@ -514,10 +514,21 @@ export const sweepSubWorkflowSteps = function* (input: { readonly workflow: stri
 const checkReplacement = function* (previous: WorkflowGraph, graph: WorkflowGraph): Run<void> {
   const store = yield* WorkflowStore
   const workflow = graph.name
+  for (const event of previous.events) {
+    if (graph.events.some(next => next.id === event.id && createsTasks(next) === createsTasks(event))) continue
+    for (const step of previous.steps) {
+      for (const place of [stepPlace(step.id), ...inputPlacesOf(previous, step.id)]) {
+        if (yield* store.isWaitingStartedBy({ workflow, place, startedBy: event.id })) {
+          return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`event ${event.id} still owns work at ${place}`] }))
+        }
+      }
+    }
+  }
   for (const step of previous.steps) {
     const next = graph.steps.find(candidate => candidate.id === step.id)
     const inputs = new Set(inputPlacesOf(graph, step.id))
-    const removed = inputPlacesOf(previous, step.id).filter(place => !inputs.has(place))
+    const oldInputs = inputPlacesOf(previous, step.id)
+    const removed = oldInputs.filter(place => !inputs.has(place))
     for (const place of removed) {
       if (Option.isSome(yield* store.firstAt({ workflow, place }))) {
         return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`step ${step.id} still has queued work at ${place}`] }))
@@ -530,11 +541,12 @@ const checkReplacement = function* (previous: WorkflowGraph, graph: WorkflowGrap
     if (incompatible && Option.isSome(yield* store.firstAt({ workflow, place }))) {
       return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`step ${step.id} still has running work`] }))
     }
-    if (removed.length > 0) {
+    // A retained run can retry into the same step's sole new queue. Never guess between multiple queues.
+    if (inputs.size !== 1 && (removed.length > 0 || inputs.size !== oldInputs.length)) {
       for (const flow of yield* store.flowsAt({ workflow, place })) {
         const run = yield* store.runningStepRunOf(flow._id)
         const retry = Option.isSome(run) ? run.value.takenFrom.place : flow.resumeFrom?.place
-        if (retry !== undefined && removed.includes(retry)) {
+        if (retry !== undefined && !inputs.has(retry)) {
           return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`step ${step.id} can still retry at ${retry}`] }))
         }
       }
@@ -1252,8 +1264,10 @@ export const fail = function* (input: {
   const runs = (yield* store.stepRunsOfTask(run.task))
     .filter((candidate) => candidate.flow === run.flow && candidate.step === run.step)
     .sort((a, b) => b.startedAt - a.startedAt || b._creationTime - a._creationTime)
+  const inputs = inputPlacesOf(workflow.graph, step.id)
+  const retryPlace = inputs.length === 1 ? inputs[0]! : run.takenFrom.place
   const backAtItsPlace = (notBefore: number) =>
-    store.moveFlow({ flow: run.flow, place: run.takenFrom.place, enteredAt: run.takenFrom.enteredAt, notBefore })
+    store.moveFlow({ flow: run.flow, place: retryPlace, enteredAt: run.takenFrom.enteredAt, notBefore })
   if (Option.isSome(input.outside)) {
     const retryAt = input.outside.value.retryAt
     const outsideFailures = inARow(runs, (candidate) => candidate.status === "failed" && candidate.outside !== undefined)

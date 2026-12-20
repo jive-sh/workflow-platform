@@ -112,3 +112,24 @@ test("review settings must match the graph and decisions expire with the corresp
   await t.mutation(internal.retention.deleteRuns, { runs: [run], before: Number.MAX_SAFE_INTEGER })
   expect(await decisions()).toEqual([])
 })
+
+test("a retained worker can retry after inserting a predecessor, without repeating that predecessor", async () => {
+  const t = convexTest(schema, modules)
+  const workflow = graph.name
+  await t.mutation(api.workflows.register, { graph })
+  const task = await t.mutation(api.tasks.create, { workflow, fields: {} })
+  const taken = await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "reply" }], leaseMs: 60_000 })
+  const replacement: WorkflowGraph = {
+    ...graph,
+    steps: [...graph.steps, { id: "prepare", kind: "code", endStates: ["ready"] }],
+    lines: ([
+      { from: { event: "arrives" }, to: { step: "prepare" } },
+      { from: { step: "prepare", endState: "ready" }, to: { step: "reply" } },
+      { from: { step: "reply", endState: "replied" }, to: { end: "answered" } },
+    ] as const).map(line => ({ ...line, id: lineIdOf(line) })),
+  }
+  await t.mutation(api.workflows.register, { graph: replacement })
+  await t.mutation(api.worker.fail, { run: taken!.run, error: "retry" })
+  expect((await t.query(api.tasks.get, { task }))?.places).toEqual([{ startedBy: "arrives", place: `line:${replacement.lines[1]!.id}` }])
+  await expect(t.mutation(api.workflows.register, { graph })).rejects.toThrow("queued work")
+})

@@ -74,7 +74,8 @@ returns it, and a registration naming none leaves the workflow with none rather 
 
 Before replacing the graph, `workflows.register` checks the old queues and running steps in the same transaction.
 Drain a queue before removing its input line or renaming its step. Let running workers finish before removing an
-outcome, changing the step kind or removing a queue they may return to after failure. An `InvalidGraph` error
+outcome or changing the step kind. If a running step loses its original input, retries can use its sole new
+queue. Registration refuses an ambiguous retry destination or the loss of an active arrival event. An `InvalidGraph` error
 leaves the existing registration and worker leases intact. The owner can still change budgets independently.
 
 To route one step's decisions through `@convex-dev/state-machines`, pass `review` alongside `graph` at registration.
