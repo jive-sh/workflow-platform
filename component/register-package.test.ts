@@ -52,3 +52,33 @@ test("a registration naming no package leaves the workflow with none, never the 
   expect(registered).not.toBeNull()
   expect(registered?.package).toBeUndefined()
 })
+
+const renamed: WorkflowGraph = {
+  ...graph,
+  steps: [{ ...graph.steps[0]!, id: "respond" }],
+  lines: ([
+    { from: { event: "arrives" }, to: { step: "respond" } },
+    { from: { step: "respond", endState: "replied" }, to: { end: "answered" } },
+  ] as const).map(line => ({ ...line, id: lineIdOf(line) })),
+}
+
+for (const phase of ["queued", "running"] as const) {
+  test(`a step rename refuses ${phase} work and the worker can finish and reuse its slot`, async () => {
+    const t = convexTest(schema, modules)
+    const workflow = graph.name
+    const take = (step: string) => t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step }], leaseMs: 60_000 })
+    const create = () => t.mutation(api.tasks.create, { workflow, fields: {} })
+    await t.mutation(api.workflows.register, { graph, package: answering })
+    await create()
+    const running = phase === "running" ? await take("reply") : null
+    if (phase === "running") expect(running).not.toBeNull()
+    await expect(t.mutation(api.workflows.register, { graph: renamed })).rejects.toThrow("reply")
+    expect((await t.query(api.workflows.get, { workflow }))?.package).toEqual(answering)
+    const first = running ?? await take("reply")
+    await t.mutation(api.worker.complete, { workflow, run: first!.run, endState: "replied" })
+    await t.mutation(api.workflows.register, { graph: renamed })
+    await create()
+    const next = await take("respond")
+    await t.mutation(api.worker.complete, { workflow, run: next!.run, endState: "replied" })
+  })
+}
