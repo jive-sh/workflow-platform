@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { convexTest } from "convex-test"
 import { lineIdOf, type WorkflowGraph } from "../src/graph"
-import { api } from "./_generated/api"
+import { api, internal } from "./_generated/api"
 import schema from "./schema"
 
 /** The component's own modules, the way Convex loads them, so the test runs the real `register` and `get`. */
@@ -76,9 +76,39 @@ for (const phase of ["queued", "running"] as const) {
     expect((await t.query(api.workflows.get, { workflow }))?.package).toEqual(answering)
     const first = running ?? await take("reply")
     await t.mutation(api.worker.complete, { workflow, run: first!.run, endState: "replied" })
+    expect((await t.query(api.workflows.counts, { workflow })).budgets.agents).toEqual({ inUse: 0, limit: 1 })
     await t.mutation(api.workflows.register, { graph: renamed })
     await create()
     const next = await take("respond")
     await t.mutation(api.worker.complete, { workflow, run: next!.run, endState: "replied" })
   })
 }
+
+test("review settings must match the graph and decisions expire with the corresponding run", async () => {
+  const t = convexTest(schema, modules)
+  const workflow = graph.name
+  const review = { step: "reply", approval: "replied", rejection: "declined", revision: "again", failure: "failed" }
+  const outcomes = ["replied", "declined", "again", "failed"]
+  const definition: WorkflowGraph = {
+    ...graph,
+    steps: [{ id: "reply", kind: "agent", endStates: outcomes }],
+    lines: [graph.lines[0]!, ...outcomes.map(endState => {
+      const line = { from: { step: "reply", endState }, to: { end: "answered" } }
+      return { ...line, id: lineIdOf(line) }
+    })],
+  }
+  await expect(t.mutation(api.workflows.register, { graph: definition, review: { ...review, revision: "replied" } }))
+    .rejects.toThrow("four configured outcomes")
+  await t.mutation(api.workflows.register, { graph: definition, review })
+  await t.mutation(api.tasks.create, { workflow, fields: {} })
+  const taken = await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "reply" }], leaseMs: 60_000 })
+  const run = taken!.run
+  await expect(t.mutation(api.workflows.register, { graph })).rejects.toThrow("running work")
+  await t.mutation(api.worker.complete, { workflow, run, endState: "declined" })
+  const decisions = () => t.run(ctx => ctx.db.query("reviews").collect())
+  expect(await decisions()).toMatchObject([{ run, state: { kind: "rejection" } }])
+  await t.mutation(api.workflows.register, { graph: definition })
+  expect(await decisions()).toHaveLength(1)
+  await t.mutation(internal.retention.deleteRuns, { runs: [run], before: Number.MAX_SAFE_INTEGER })
+  expect(await decisions()).toEqual([])
+})

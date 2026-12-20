@@ -70,6 +70,21 @@ It stays out of the graph, so a release of the package that leaves the diagram a
 `version`. The component's `workflows.register` takes it as `package` and keeps it on the workflow, `workflows.get`
 returns it, and a registration naming none leaves the workflow with none rather than the package an earlier one named.
 
+## Changing a registered workflow
+
+Before replacing the graph, `workflows.register` checks the old queues and running steps in the same transaction.
+Drain a queue before removing its input line or renaming its step. Let running workers finish before removing an
+outcome, changing the step kind or removing a queue they may return to after failure. An `InvalidGraph` error
+leaves the existing registration and worker leases intact. The owner can still change budgets independently.
+
+To route one step's decisions through `@convex-dev/state-machines`, pass `review` alongside `graph` at registration.
+Set `step` to the step ID and `revision`, `approval`, `rejection` and `failure` to its four distinct BPMN outcomes.
+The machine records one decision per completed review run. The graph still determines the next queue or end state,
+and Jive still schedules workers and enforces limits. Decisions expire with their step runs.
+
+To roll back, register the same graph without `review`. This also works while a worker holds a review.
+The workflow keeps its graph version, budgets, tasks and prior decisions. Keep the component schema installed.
+
 ## What a workflow can do
 
 - **Events:** a task, a request, a change to a field (which can resume a task waiting at an end state), a timer, and a
