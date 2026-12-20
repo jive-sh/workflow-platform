@@ -9,6 +9,7 @@ import {
   resumableEndsOf,
   type ResourceDeclaration,
   type Retention,
+  type ReviewSettings,
   type StepAccessGraph,
   type WorkflowGraph,
   type WorkflowPackage,
@@ -36,6 +37,7 @@ import type { FieldsSchema, TaskSchema } from "./task-schema"
  */
 export interface WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, EndState extends string = string, Services = any> {
   readonly name: string
+  readonly review?: ReviewSettings
   readonly package: Option.Option<WorkflowPackage>
   readonly task: TaskSchema<Fields>
   readonly endStates: ReadonlyArray<EndState>

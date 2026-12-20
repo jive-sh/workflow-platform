@@ -793,6 +793,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             timerTurnDue?: string;
           };
           package?: { name: string; repository?: string; version: string };
+          review?: { step: string; revision: string; approval: string; rejection: string; failure: string };
           paused?: boolean;
         },
         null,

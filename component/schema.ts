@@ -3,6 +3,7 @@ import { v } from "convex/values"
 import {
   budgetsValidator,
   graphValidator,
+  reviewValidator,
   parentRefValidator,
   stepSpendValidator,
   stepUsedValidator,
@@ -19,7 +20,16 @@ export const stepRunStatusValidator = v.union(v.literal("running"), v.literal("e
 export const budgetNameValidator = v.union(v.literal("agents"), v.literal("cpu"), v.literal("none"))
 
 export default defineSchema({
+  reviews: defineTable({
+    run: v.id("stepRuns"),
+    state: v.union(
+      v.object({ kind: v.literal("reviewing") }), v.object({ kind: v.literal("revision") }),
+      v.object({ kind: v.literal("approval") }), v.object({ kind: v.literal("rejection") }),
+      v.object({ kind: v.literal("failure") }),
+    ),
+  }).index("by_run", ["run"]),
   workflows: defineTable({
+    review: v.optional(reviewValidator),
     name: v.string(),
     graph: graphValidator,
     budgets: budgetsValidator,

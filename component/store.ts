@@ -20,6 +20,7 @@ import {
 } from "../src/graph"
 import { MACHINE_BATCH } from "../src/compute/machine"
 import { internal } from "./_generated/api"
+import { decide, deleteReview, type Review } from "./review"
 import { notesOf } from "./notes"
 
 /** How often a registered workflow's retention pass runs (`retention.ts`). */
@@ -41,9 +42,11 @@ export type SubWorkflowTaskRow = Doc<"subWorkflowTasks">
 export interface IWorkflowStore {
   readonly now: number
   readonly pendingRetryOrder: boolean
+  decideReview(run: Id<"stepRuns">, rules: Review, outcome: string): Effect.fn.Return<string>
   getWorkflow(name: string): Effect.fn.Return<Option.Option<WorkflowRow>>
   insertWorkflow(input: {
     readonly graph: WorkflowGraph
+    readonly review: Review | undefined
     readonly hooks: Option.Option<WorkforceHooks>
     readonly package: Option.Option<WorkflowPackage>
   }): Effect.fn.Return<WorkflowRow>
@@ -51,6 +54,7 @@ export interface IWorkflowStore {
   replaceGraph(input: {
     readonly workflow: WorkflowRow
     readonly graph: WorkflowGraph
+    readonly review: Review | undefined
     readonly hooks: Option.Option<WorkforceHooks>
     readonly package: Option.Option<WorkflowPackage>
   }): Effect.fn.Return<WorkflowRow>
@@ -183,15 +187,20 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     )
   }
 
+  *decideReview(run: Id<"stepRuns">, rules: Review, outcome: string) {
+    return yield* Effect.promise(() => decide(this.ctx, run, rules, outcome))
+  }
+
   *getWorkflow(name: string) {
     const row = yield* Effect.promise(() => this.ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", name)).unique())
     return Option.fromNullishOr(row)
   }
 
-  *insertWorkflow(input: { readonly graph: WorkflowGraph; readonly hooks: Option.Option<WorkforceHooks>; readonly package: Option.Option<WorkflowPackage> }) {
+  *insertWorkflow(input: { readonly graph: WorkflowGraph; readonly review: Review | undefined; readonly hooks: Option.Option<WorkforceHooks>; readonly package: Option.Option<WorkflowPackage> }) {
     const id = yield* Effect.promise(() =>
       this.ctx.db.insert("workflows", {
         name: input.graph.name,
+        ...(input.review === undefined ? {} : { review: input.review }),
         graph: input.graph,
         budgets: input.graph.budgets,
         timerGeneration: 0,
@@ -206,6 +215,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   *replaceGraph(input: {
     readonly workflow: WorkflowRow
     readonly graph: WorkflowGraph
+    readonly review: Review | undefined
     readonly hooks: Option.Option<WorkforceHooks>
     readonly package: Option.Option<WorkflowPackage>
   }) {
@@ -214,10 +224,11 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     const version = versionOf(input.graph)
     // Patching a field to undefined removes it: a workflow registered outside a workforce keeps no hooks, and one whose
     // registration names no package keeps none, never the one an earlier registration named.
-    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { graph: input.graph, hooks, version, package: workflowPackage }))
-    const { hooks: _replacedHooks, package: _replacedPackage, ...rest } = input.workflow
+    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { graph: input.graph, review: input.review, hooks, version, package: workflowPackage }))
+    const { review: _oldReview, hooks: _replacedHooks, package: _replacedPackage, ...rest } = input.workflow
     const replaced: WorkflowRow = {
       ...rest,
+      ...(input.review === undefined ? {} : { review: input.review }),
       graph: input.graph,
       version,
       ...(hooks !== undefined ? { hooks } : {}),
@@ -654,6 +665,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     const flows = yield* Effect.promise(() => this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", name)).collect())
     const tasks = yield* Effect.promise(() => this.ctx.db.query("tasks").withIndex("by_workflow", (q) => q.eq("workflow", name)).collect())
     for (const run of runs) {
+      yield* Effect.promise(() => deleteReview(this.ctx, run._id))
       const lease = yield* this.leaseOf(run._id)
       if (lease !== null) yield* Effect.promise(() => this.ctx.db.delete(lease._id))
     }

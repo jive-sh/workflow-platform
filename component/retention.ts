@@ -1,3 +1,4 @@
+import { deleteReview } from "./review"
 import { paginationOptsValidator } from "convex/server"
 import { v } from "convex/values"
 import { retentionOf } from "../src/graph"
@@ -50,6 +51,7 @@ export const graphOf = internalQuery({
 const deleteRunRow = async (ctx: MutationCtx, run: Id<"stepRuns">) => {
   const lease = await ctx.db.query("leases").withIndex("by_run", (q) => q.eq("run", run)).unique()
   if (lease !== null) await ctx.db.delete(lease._id)
+  await deleteReview(ctx, run)
   await ctx.db.delete(run)
 }
 

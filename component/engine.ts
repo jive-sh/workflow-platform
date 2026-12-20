@@ -25,6 +25,7 @@ import {
   type StepMeasurements,
   type TaskFile,
   type TaskNote,
+  type ReviewSettings,
   type WorkflowGraph,
 } from "../src/graph"
 import type { Id } from "./_generated/dataModel"
@@ -282,8 +283,12 @@ const leaveStep = function* (input: {
     return yield* Effect.fail(new UnknownEndState({ workflow: input.workflow.name, step: input.step.id, endState: input.endState }))
   }
   const maybeRun = yield* store.runningStepRunOf(input.flow._id)
+  const review = input.workflow.review
+  const endState = review?.step === input.step.id && Option.isSome(maybeRun)
+    ? yield* store.decideReview(maybeRun.value._id, review, input.endState)
+    : input.endState
   // A limited line the flow has travelled as often as it may sends it out through the limit's giveUp instead.
-  const maybeRoute = lineOutOfStep({ graph: input.workflow.graph, step: input.step.id, endState: input.endState, travelled: input.flow.travelled ?? [] })
+  const maybeRoute = lineOutOfStep({ graph: input.workflow.graph, step: input.step.id, endState, travelled: input.flow.travelled ?? [] })
   if (Option.isNone(maybeRoute)) {
     return yield* Effect.fail(new InvalidGraph({ workflow: input.workflow.name, problems: [`no line leaves end state ${input.endState} of step ${input.step.id}, or its limit's giveUp`] }))
   }
@@ -504,7 +509,41 @@ export const sweepSubWorkflowSteps = function* (input: { readonly workflow: stri
   return { restarted, continued }
 }
 
+// Check only places whose contract would change. An indexed firstAt also sees delayed retries.
+// A worker may fail back to its input queue, or finish through any previously declared outcome.
+const checkReplacement = function* (previous: WorkflowGraph, graph: WorkflowGraph): Run<void> {
+  const store = yield* WorkflowStore
+  const workflow = graph.name
+  for (const step of previous.steps) {
+    const next = graph.steps.find(candidate => candidate.id === step.id)
+    const inputs = new Set(inputPlacesOf(graph, step.id))
+    const removed = inputPlacesOf(previous, step.id).filter(place => !inputs.has(place))
+    for (const place of removed) {
+      if (Option.isSome(yield* store.firstAt({ workflow, place }))) {
+        return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`step ${step.id} still has queued work at ${place}`] }))
+      }
+    }
+    const incompatible = next === undefined || next.kind !== step.kind ||
+      step.endStates.some(outcome => !next.endStates.includes(outcome)) ||
+      JSON.stringify(next.workflow) !== JSON.stringify(step.workflow)
+    const place = stepPlace(step.id)
+    if (incompatible && Option.isSome(yield* store.firstAt({ workflow, place }))) {
+      return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`step ${step.id} still has running work`] }))
+    }
+    if (removed.length > 0) {
+      for (const flow of yield* store.flowsAt({ workflow, place })) {
+        const run = yield* store.runningStepRunOf(flow._id)
+        const retry = Option.isSome(run) ? run.value.takenFrom.place : flow.resumeFrom?.place
+        if (retry !== undefined && removed.includes(retry)) {
+          return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`step ${step.id} can still retry at ${retry}`] }))
+        }
+      }
+    }
+  }
+}
+
 export const register = function* (input: {
+  readonly review: ReviewSettings | undefined
   readonly graph: WorkflowGraph
   readonly paused?: boolean
   readonly hooks: Option.Option<WorkforceHooks>
@@ -512,12 +551,22 @@ export const register = function* (input: {
 }): Run<void> {
   const store = yield* WorkflowStore
   const graph = input.graph
-  const problems = problemsOf(graph)
+  const problems = [...problemsOf(graph)]
+  if (input.review !== undefined) {
+    const { step, ...roles } = input.review
+    const target = graph.steps.find(candidate => candidate.id === step)
+    const outcomes = new Set(Object.values(roles))
+    if (!target || target.kind === "workflow" || outcomes.size !== 4 || target.endStates.length !== 4 ||
+      target.endStates.some(outcome => !outcomes.has(outcome))) {
+      problems.push(`review step ${step} must have exactly the four configured outcomes`)
+    }
+  }
   if (problems.length > 0) return yield* Effect.fail(new InvalidGraph({ workflow: graph.name, problems }))
   const maybeExisting = yield* store.getWorkflow(graph.name)
+  if (Option.isSome(maybeExisting)) yield* checkReplacement(maybeExisting.value.graph, graph)
   const workflow = Option.isSome(maybeExisting)
-    ? yield* store.replaceGraph({ workflow: maybeExisting.value, graph, hooks: input.hooks, package: input.package })
-    : yield* store.insertWorkflow({ graph, hooks: input.hooks, package: input.package })
+    ? yield* store.replaceGraph({ workflow: maybeExisting.value, graph, review: input.review, hooks: input.hooks, package: input.package })
+    : yield* store.insertWorkflow({ graph, review: input.review, hooks: input.hooks, package: input.package })
   if (input.paused !== undefined) yield* store.setPaused({ workflow, paused: input.paused })
   yield* store.startTimers({ workflow })
   yield* advance(graph.name)

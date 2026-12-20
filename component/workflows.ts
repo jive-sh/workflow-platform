@@ -1,6 +1,6 @@
 import { ConvexError, v } from "convex/values"
 import { Option } from "effect"
-import { budgetsValidator, graphValidator, workforceHooksValidator, workflowPackageValidator } from "../src/graph"
+import { budgetsValidator, graphValidator, reviewValidator, workforceHooksValidator, workflowPackageValidator } from "../src/graph"
 import { internal } from "./_generated/api"
 import { internalMutation, mutation, query } from "./_generated/server"
 import * as Engine from "./engine"
@@ -12,10 +12,10 @@ import { admissionPlaces, inProgressTasks, runLimitsOf } from "./admission"
  * budgets stay as they were.
  */
 export const register = mutation({
-  args: { graph: graphValidator, hooks: v.optional(workforceHooksValidator), package: v.optional(workflowPackageValidator), paused: v.optional(v.boolean()) },
+  args: { graph: graphValidator, review: v.optional(reviewValidator), hooks: v.optional(workforceHooksValidator), package: v.optional(workflowPackageValidator), paused: v.optional(v.boolean()) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.register({ graph: args.graph, hooks: Option.fromNullishOr(args.hooks), package: Option.fromNullishOr(args.package), ...(args.paused === undefined ? {} : { paused: args.paused }) }))
+    await runEngine(ctx, Engine.register({ graph: args.graph, review: args.review, hooks: Option.fromNullishOr(args.hooks), package: Option.fromNullishOr(args.package), ...(args.paused === undefined ? {} : { paused: args.paused }) }))
     return null
   },
 })

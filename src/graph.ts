@@ -191,6 +191,11 @@ export const boundResourceValidator = v.object({
 })
 export type BoundResource = Infer<typeof boundResourceValidator>
 
+export const reviewValidator = v.object({
+  step: v.string(), revision: v.string(), approval: v.string(), rejection: v.string(), failure: v.string(),
+})
+export type ReviewSettings = Infer<typeof reviewValidator>
+
 export const graphValidator = v.object({
   name: v.string(),
   endStates: v.array(v.string()),
