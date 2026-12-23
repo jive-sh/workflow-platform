@@ -33,55 +33,90 @@ export const activityRuntime = query({
     let ranges = 0, rows = 0, bytes = 0
     const fits = (doc: Record<string, Value>) =>
       ++rows <= 16_000 && (bytes += getDocumentSize(doc)) <= 8 * 1024 * 1024
-    const unavailable = () => summarize({ workflow: definition, asOf, attempts: null, completions: null, running: null, queued: null })
-    const runs: Doc<"stepRuns">[] = []
-    for await (const run of ctx.db.query("stepRuns").withIndex("by_workflow_ended", (q) =>
-      q.eq("workflow", workflow).gte("endedAt", from).lte("endedAt", asOf))) {
-      if (!fits(run)) return unavailable()
-      runs.push(run)
-    }
+    const history = { workflow: definition, asOf, running, queued }
+    const flowsInWindow: Doc<"flows">[] = []
     const completedFlows = new Set<string>()
+    // Read the live queues before historical data. Never present a partial scan as a count.
+    let liveComplete = false
+    const incompleteFlows = () => summarize({
+      ...history, attempts: null, completions: null,
+      ...(!liveComplete ? { running: null, queued: null } : {}),
+    })
     for (const place of [...places.keys(), ...active.keys(), ...terminals.keys()]) {
-      if (++ranges > 2048) return unavailable()
+      if (++ranges > 2048) return incompleteFlows()
       const end = terminals.get(place)
+      if (end !== undefined) liveComplete = true
       const flows = ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => {
         const at = q.eq("workflow", workflow).eq("place", place)
-        return end === undefined ? at : at.gte("enteredAt", from)
+        return end === undefined ? at : at.gte("enteredAt", from).lte("enteredAt", asOf)
       })
       for await (const flow of flows) {
-        if (!fits(flow)) return unavailable()
-        if (flow.admittedAt === undefined && ++ranges > 2048) return unavailable()
-        const original = flow.admittedAt === undefined ? await ctx.db.get(flow.task) : null
-        if (original && !fits(original)) return unavailable()
-        const queuedAt = flow.admittedAt ?? original?.createdAt
-        if (queuedAt === undefined) completeArrivals = false
-        else arrivals.push(queuedAt)
-        if (queuedAt === undefined || queuedAt < from) {
-          // Include prior attempts of runs that crossed the oldest window boundary.
-          if (++ranges > 2048) return unavailable()
-          for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_status", (q) => q.eq("flow", flow._id))) {
-            if (!fits(run)) return unavailable()
-            if (run.endedAt !== undefined && run.endedAt < from) runs.push(run)
-          }
-        }
+        if (!fits(flow)) return incompleteFlows()
+        flowsInWindow.push(flow)
         if (end !== undefined) {
-          completions.push({ taskId: flow.task, runId: flow._id, ...(queuedAt === undefined ? {} : { queuedAt }), endedAt: flow.enteredAt, end })
           completedFlows.add(flow._id)
           continue
         }
         const task = { id: flow.task, runId: flow._id, title: flow.task, since: flow.enteredAt, details: flow.startedBy }
         const step = active.get(place)
         if (step !== undefined && !flow.resumeFrom) {
-          if (++ranges > 2048) return unavailable()
+          if (++ranges > 2048) return incompleteFlows()
           const run = await ctx.db.query("stepRuns").withIndex("by_flow_status", (q) =>
             q.eq("flow", flow._id).eq("status", "running")).unique()
-          if (run && !fits(run)) return unavailable()
+          if (run && !fits(run)) return incompleteFlows()
           const edge = run && places.get(run.takenFrom.place)
           running.push({ ...task, step, ...(run ? { queuedAt: run.takenFrom.enteredAt } : {}), ...(edge ? { edge } : {}) })
         } else {
           const edge = places.get(flow.resumeFrom?.place ?? place)
           if (edge !== undefined) queued.push({ ...task, edge })
         }
+      }
+    }
+    // Native flows predating admittedAt were inserted at admission. Imports instead
+    // preserve the source time on the task, or deliberately have no known admission.
+    const imported = new Set<string>()
+    let importsComplete = true
+    if (flowsInWindow.some((flow) => flow.admittedAt === undefined)) {
+      for await (const source of ctx.db.query("importSources").withIndex("by_source", (q) => q.eq("workflow", workflow))) {
+        if (!fits(source)) { importsComplete = false; break }
+        imported.add(source.task)
+      }
+    }
+    const older: Doc<"flows">[] = []
+    for (const flow of flowsInWindow) {
+      let queuedAt = flow.admittedAt
+      if (queuedAt === undefined && importsComplete) {
+        if (!imported.has(flow.task)) queuedAt = Math.min(Math.floor(flow._creationTime), flow.enteredAt)
+        else if (++ranges <= 2048) {
+          const original = await ctx.db.get(flow.task)
+          if (original && fits(original)) queuedAt = original.createdAt
+          else importsComplete = false
+        }
+      }
+      if (queuedAt === undefined) completeArrivals = false
+      else arrivals.push(queuedAt)
+      if (flow._creationTime < from) older.push(flow)
+      const end = terminals.get(flow.place)
+      if (end !== undefined) completions.push({
+        taskId: flow.task, runId: flow._id, ...(queuedAt === undefined ? {} : { queuedAt }), endedAt: flow.enteredAt, end,
+      })
+    }
+    const snapshot = { ...history, completions, ...(completeArrivals ? { arrivals } : {}) }
+    const incompleteAttempts = () => summarize({ ...snapshot, attempts: null })
+    if (!importsComplete || ranges > 2048) return incompleteAttempts()
+    const runs: Doc<"stepRuns">[] = []
+    for await (const run of ctx.db.query("stepRuns").withIndex("by_workflow_ended", (q) =>
+      q.eq("workflow", workflow).gte("endedAt", from).lte("endedAt", asOf))) {
+      if (!fits(run)) return incompleteAttempts()
+      runs.push(run)
+    }
+    // Only flows already stored before this window can have prior platform attempts.
+    for (const flow of older) {
+      if (++ranges > 2048) return incompleteAttempts()
+      for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_ended", (q) =>
+        q.eq("flow", flow._id).gt("endedAt", undefined).lt("endedAt", from))) {
+        if (!fits(run)) return incompleteAttempts()
+        runs.push(run)
       }
     }
     const attempts: ActivityAttempt[] = runs.flatMap((run) => {
@@ -98,7 +133,7 @@ export const activityRuntime = query({
         ...(run.usageIncomplete ? { usageIncomplete: true } : {}),
       }]
     })
-    return summarize({ workflow: definition, asOf, attempts, completions, ...(completeArrivals ? { arrivals } : {}), running, queued })
+    return summarize({ ...snapshot, attempts })
   },
 })
 

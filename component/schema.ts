@@ -145,6 +145,7 @@ export default defineSchema({
     .index("by_workflow_budget_status", ["workflow", "budget", "status"])
     .index("by_workflow_worker_status", ["workflow", "worker", "status"])
     .index("by_flow_status", ["flow", "status"])
+    .index("by_flow_ended", ["flow", "endedAt"])
     .index("by_workflow_ended", ["workflow", "endedAt"])
     .index("by_task", ["task"])
     .index("by_workflow_step_started", ["workflow", "step", "startedAt"]),

@@ -1,7 +1,7 @@
 import { expect, setSystemTime, test } from "bun:test"
 import { defineSchema } from "convex/server"
 import { convexTest, defineTestApp, type ComponentRegistration } from "convex-test"
-import { lineIdOf, type WorkflowGraph } from "../src/graph"
+import { lineIdOf, noSpend, nothingUsed, type WorkflowGraph } from "../src/graph"
 import { taskMigration } from "../src/migration"
 import type { ComponentApi } from "./_generated/component"
 import schema from "./schema"
@@ -44,6 +44,80 @@ async function fixture(definition = graph) {
   const load = deployment.internal.migration.migrate
   return { t, load, migrate, binding }
 }
+
+test("legacy activity counts 3,162 attempts by task without rescanning every admission", async () => {
+  const t = convexTest(schema, modules)
+  const tick = { from: { event: "tick" }, to: { step: "requeueDue" } }
+  const checked = { from: { step: "check", endState: "ok" }, to: { end: "checked" } }
+  const done = { from: { step: "requeueDue", endState: "ok" }, to: { end: "done" } }
+  const timer = lineIdOf(tick)
+  await t.mutation(api.workflows.register, { graph: {
+    ...graph,
+    events: [...graph.events, { id: "tick", kind: "timer", everyMs: 900_000, fields: {} }],
+    steps: [...graph.steps, { id: "requeueDue", kind: "code", endStates: ["ok"] }],
+    endStates: ["done", "checked"],
+    lines: [graph.lines[0]!, { ...tick, id: timer }, { ...checked, id: lineIdOf(checked) }, { ...done, id: lineIdOf(done) }],
+  }, paused: true })
+  const edge = graph.lines[0]!.id
+  const now = Date.now()
+  const endedAt = now + 30_000
+  // 1,045 timer calls across 950 tasks, 2,117 other calls across 1,230 tasks.
+  const total = 950 + 1230
+  for (let batch = 0; batch < total; batch += 250) {
+    await t.run(async (ctx) => {
+      for (let i = batch; i < Math.min(batch + 250, total); i++) {
+        const timerTask = i < 950
+        const task = await ctx.db.insert("tasks", { workflow, fields: {}, files: [] })
+        const flow = await ctx.db.insert("flows", {
+          workflow, task, startedBy: timerTask ? "tick" : "arrive",
+          place: timerTask ? "end:done" : "end:checked", enteredAt: endedAt,
+        })
+        const calls = (timerTask ? i < 95 : i - 950 < 887) ? 2 : 1
+        for (let call = 1; call <= calls; call++) {
+          await ctx.db.insert("stepRuns", {
+            workflow, task, flow, step: timerTask ? "requeueDue" : "check", budget: "cpu",
+            status: call === calls ? "ended" : "failed", call, version: "legacy",
+            startedAt: now + call * 1000, endedAt: call === calls ? endedAt : now + 1500,
+            takenFrom: { place: "line:" + (timerTask ? timer : edge), enteredAt: now },
+            spend: noSpend, used: nothingUsed, files: [], transcripts: [],
+          })
+        }
+      }
+    })
+  }
+  for (let i = 0; i < 3; i++) await t.mutation(api.tasks.create, { workflow, fields: {} })
+  await t.run(async (ctx) => {
+    const task = await ctx.db.insert("tasks", { workflow, fields: {}, files: [] })
+    await ctx.db.insert("flows", { workflow, task, startedBy: "tick", place: "line:" + timer, enteredAt: now })
+  })
+  const result = await t.query(api.steps.activityRuntime, { workflow, asOf: endedAt })
+  expect(result.edges[edge]!.queued).toHaveLength(3)
+  expect(result.edges[timer]!.queued).toHaveLength(1)
+  expect(result.steps["check"]!.running).toEqual([])
+  for (const hours of [1, 24, 168] as const) {
+    expect(result.workflow.windows[hours]).toMatchObject({ count: total + 4, completed: total })
+    expect(result.ends!["checked"]!.windows[hours].completed).toBe(1230)
+    expect(result.ends!["done"]!.windows[hours].completed).toBe(950)
+    expect(result.ends!["done"]!.windows[hours].time?.total).toBeGreaterThan(0)
+    expect(result.steps["check"]!.windows[hours].completed).toBe(1230)
+    expect(result.steps["requeueDue"]!.windows[hours].completed).toBe(950)
+    expect(result.edges[edge]!.windows[hours].count).toBe(1233)
+    expect(result.edges[timer]!.windows[hours].count).toBe(951)
+  }
+  // The attempt payload budget cannot invalidate complete flow measurements.
+  await t.run(async (ctx) => {
+    for (const run of await ctx.db.query("stepRuns").take(10)) {
+      await ctx.db.patch(run._id, { note: "x".repeat(850_000) })
+    }
+  })
+  const limited = await t.query(api.steps.activityRuntime, { workflow, asOf: endedAt })
+  expect(limited.edges[edge]!.queued).toHaveLength(3)
+  expect(limited.edges[timer]!.queued).toHaveLength(1)
+  expect(limited.ends!["checked"]!.windows[168].completed).toBe(1230)
+  expect(limited.workflow.windows[168].completed).toBe(total)
+  expect(limited.steps["check"]!.windows[168].completed).toBeNull()
+  expect(limited.workflow.windows[168].wait).toBeNull()
+})
 
 test("imported elapsed time comes from the original admission and is unavailable if its time is missing", async () => {
   const { t, load } = await fixture()
