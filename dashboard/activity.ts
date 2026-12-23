@@ -2,6 +2,7 @@ import type { ActivityRuntime, ActivityWorkflow } from "../src/activity"
 import { renderActivity } from "./activity-view"
 import type { ComparedSide, Differences } from "./compare"
 import type { ElementKey } from "./element-keys"
+import type { DiagramPanGroup } from "./linked-panning"
 export { mountActivityLegend } from "./activity-legend"
 
 export interface ActivitySelection {
@@ -25,6 +26,8 @@ export interface ActivityData {
 
 export interface ActivityOptions extends ActivityData {
   readonly element: HTMLElement
+  /** Share manual pans between comparisons. Zoom and layout stay local. */
+  readonly panGroup?: DiagramPanGroup
 }
 
 export interface ActivityView {
@@ -36,8 +39,8 @@ export interface ActivityView {
 }
 
 /** Mount one independent activity diagram in a dedicated container. */
-export const mountActivity = ({ element, ...data }: ActivityOptions): ActivityView => {
+export const mountActivity = ({ element, panGroup, ...data }: ActivityOptions): ActivityView => {
   const host = document.createElement("div")
   element.replaceChildren(host)
-  return renderActivity({ host, data })
+  return renderActivity({ host, data }, panGroup)
 }

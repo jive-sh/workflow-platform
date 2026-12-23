@@ -32,7 +32,27 @@ test("pans either diagram by the same screen distance at its own scale", () => {
   expect(proposed.viewport()).toEqual({ x: 4, y: -3, scale: 1.25 })
 })
 
-test("keeps zoom and Fit local and disconnects a diagram on close", () => {
+test("a delayed native scroll event after reset or a linked pan never echoes", () => {
+  const group: DiagramPanGroup = new Set()
+  const peer = diagram({ group, scale: 1 })
+  let x = 0
+  let notify = () => {}
+  const link = linkDiagramPanning({
+    group,
+    viewport: () => ({ x, y: 0, scale: 1 }),
+    scroll: delta => { x += delta.dx },
+    onViewportChange(listener) { notify = listener; return () => {} },
+  })
+  link.locally(() => { x = 70 })
+  notify()
+  expect(peer.viewport().x).toBe(0)
+  peer.scroll({ dx: 15, dy: 0 })
+  notify()
+  expect(x).toBe(85)
+  expect(peer.viewport().x).toBe(15)
+})
+
+test("keeps zoom and reset local and disconnects a diagram on close", () => {
   const group: DiagramPanGroup = new Set()
   const current = diagram({ group, scale: 1 })
   const proposed = diagram({ group, scale: 1 })

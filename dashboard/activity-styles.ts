@@ -128,12 +128,28 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 [hidden] { display:none !important }
 .editor { --radius-x:72px; --radius-y:33px; overflow-wrap:anywhere }
 .toolbar strong { font-size:14px }
-.canvas { overflow:auto; overscroll-behavior-x:contain; min-height:100px; position:relative }
-.flow { position:relative; display:block; max-width:none }
+.canvas { overflow:auto; overscroll-behavior:contain; overflow-anchor:none; min-height:100px; max-height:75svh; position:relative; touch-action:none; cursor:grab; user-select:none; -webkit-user-select:none }
+.canvas.dragging, .canvas.dragging * { cursor:grabbing }
+.stage { overflow:clip; margin-inline:auto }
+.flow { position:relative; display:block; max-width:none; margin:0; transform-origin:top left }
+.zoom { margin-left:auto; flex:none }
+.zoom button { min-width:32px; height:32px; font-size:18px }
+.zoom button:nth-child(2) { min-width:46px; font-size:12px; font-variant-numeric:tabular-nums }
+.zoom button:disabled { opacity:.45; cursor:default }
+.toolbar { flex-wrap:wrap }
+.toolbar strong { flex:1; min-width:90px }
 .flow.measuring { position:absolute; visibility:hidden; pointer-events:none; top:0; left:0 }
 .flow > * { position:absolute }
 .flow > .placed, .flow > .final { width:max-content }
 .flow > .wires { inset:0; width:100%; height:100%; color:var(--edge); pointer-events:none }
+.wires polyline { stroke:currentColor; fill:none; stroke-width:1.5; stroke-linejoin:round }
+.tracing .wires { color:var(--accent) }
+.tracing polyline:not(.traced) { color:var(--edge); opacity:.45 }
+.wires .traced { stroke-width:3.5; filter:drop-shadow(0 0 2px var(--panel)) }
+.flow .traced :is(.activity,.count,.start,.end), .traced:is(.count,.end) { box-shadow:0 0 0 3px var(--accent) }
+.traced .diamond, .traced.merge { background:var(--accent) }
+.traced .diamond::before, .traced.merge::before { inset:4px 6px }
+.traced .line-handle, .traced.line-handle { background:linear-gradient(var(--accent),var(--accent)) center/3.5px 100% no-repeat }
 .start-area { position:relative; display:flex; align-items:flex-end; justify-content:center; height:42px; min-width:94px }
 .start-area .triggers { bottom:13px }
 .activity { display:flex; position:relative; width:var(--card); min-width:0 }
@@ -154,7 +170,6 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .terminal { display:grid; place-items:center; gap:6px; max-width:var(--lane); text-align:center; font-size:12px }
 .diamond { height:auto; min-height:66px; width:min(180px,var(--card)); padding:var(--question-room,17px) 0 }
 .question { width:48%; max-width:none }
-.merge { width:22px; height:22px }
 .merge::before { inset:2px }
 .workflow-summary { display:flex; align-items:center; justify-content:space-between; gap:6px 14px; flex-wrap:wrap; padding:12px 18px; border-bottom:1px solid var(--border); background:var(--panel); font-size:12px }
 .workflow-summary .totals { display:flex; flex-wrap:wrap; gap:5px 12px; color:var(--muted) }

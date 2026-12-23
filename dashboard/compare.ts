@@ -1,6 +1,4 @@
-// How a proposed version of a workflow differs from the current one, element by element, by the keys `elementKeyOf`
-// gives them: what a proposal adds, removes and changes, each change in words. The view marks each by shape and label
-// as well as colour (`differenceMarks`), so nothing rests on colour alone.
+// Match the same graph elements across versions using the keys reported by activity selections.
 import type { GraphStep, WorkflowGraph } from "../src/graph"
 import type { ElementKey } from "./element-keys"
 import { workflowWords } from "./words"

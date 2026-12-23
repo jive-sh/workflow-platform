@@ -38,7 +38,7 @@ export interface Waits {
 }
 
 /**
- * The words on the diagram's badges, keyed by the step's id (its BPMN jive:export) and the end state's name (jive:end):
+ * The words on the diagram's badges, keyed by the graph step ID and the end state's name:
  * on each step, on the line into each step (its queue), and on each end state. An element with no words gets no badge.
  */
 export interface Badges {

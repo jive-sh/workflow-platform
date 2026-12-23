@@ -1,0 +1,77 @@
+import { describe, expect, test } from "bun:test"
+import { lineIdOf, type GraphLine, type WorkflowGraph } from "../src/graph"
+import { differenceMark, graphDifferences } from "./compare"
+
+const line = (from: GraphLine["from"], to: GraphLine["to"], limit?: GraphLine["limit"]): GraphLine => ({ id: lineIdOf({ from, to }), from, to, ...(limit === undefined ? {} : { limit }) })
+
+/**
+ * Review drafts an item, then a judge decides: a winner is installed, a loser is drafted again at most twice, and an
+ * item that gave up waits until its inputs change. Two change events on one field resume different end states.
+ */
+const reviewGraph: WorkflowGraph = {
+  name: "reviewItems",
+  endStates: ["installed", "gave up", "failed"],
+  budgets: { agents: 1, cpu: 1 },
+  events: [
+    { id: "arrives", kind: "task" },
+    { id: "inputsChangeAfterGaveUp", kind: "change", field: "inputs", resumes: "gave up" },
+    { id: "inputsChangeAfterFailed", kind: "change", field: "inputs", resumes: "failed" },
+  ],
+  steps: [
+    { id: "draftChange", kind: "agent", endStates: ["drafted", "failed"], access: { services: [] } },
+    { id: "judge", kind: "agent", endStates: ["wins", "loses", "gave up"], access: { services: [] } },
+    { id: "install", kind: "code", endStates: ["installed"], access: { services: [] } },
+  ],
+  lines: [
+    line({ event: "arrives" }, { step: "draftChange" }),
+    line({ event: "inputsChangeAfterGaveUp" }, { step: "draftChange" }),
+    line({ event: "inputsChangeAfterFailed" }, { step: "draftChange" }),
+    line({ step: "draftChange", endState: "drafted" }, { step: "judge" }),
+    line({ step: "draftChange", endState: "failed" }, { end: "failed" }),
+    line({ step: "judge", endState: "wins" }, { step: "install" }),
+    line({ step: "judge", endState: "loses" }, { step: "draftChange" }, { times: 2, giveUp: "gave up" }),
+    line({ step: "judge", endState: "gave up" }, { end: "gave up" }),
+    line({ step: "install", endState: "installed" }, { end: "installed" }),
+  ],
+}
+
+describe("graphDifferences", () => {
+  /** The proposal: Verify case checks each draft before the judge, and Install's failure gets its own end state. */
+  const proposed: WorkflowGraph = {
+    ...reviewGraph,
+    endStates: [...reviewGraph.endStates, "case invalid"],
+    steps: [
+      reviewGraph.steps[0]!,
+      { id: "verifyCase", kind: "code", endStates: ["valid", "invalid"], access: { services: [] } },
+      reviewGraph.steps[1]!,
+      { ...reviewGraph.steps[2]!, endStates: ["installed", "failed"] },
+    ],
+    lines: [
+      ...reviewGraph.lines.filter((each) => each.id !== "step.draftChange.drafted>step.judge"),
+      line({ step: "draftChange", endState: "drafted" }, { step: "verifyCase" }),
+      line({ step: "verifyCase", endState: "valid" }, { step: "judge" }),
+      line({ step: "verifyCase", endState: "invalid" }, { end: "case invalid" }),
+      line({ step: "install", endState: "failed" }, { end: "failed" }),
+    ],
+  }
+
+  test("finds what a proposal adds, removes and changes, each change in words", () => {
+    const differences = graphDifferences({ current: reviewGraph, proposed })
+    expect(differences.get("step:verifyCase")).toEqual({ status: "added" })
+    expect(differences.get("decision:verifyCase")).toEqual({ status: "added" })
+    expect(differences.get("end:case invalid")).toEqual({ status: "added" })
+    expect(differences.get("line:step.draftChange.drafted>step.judge")).toEqual({ status: "removed" })
+    expect(differences.get("step:install")).toEqual({ status: "changed", changes: ['New end states: "failed".'] })
+    // Install now has two end states, so it gets a decision.
+    expect(differences.get("decision:install")).toEqual({ status: "added" })
+    expect(differences.has("step:judge")).toBe(false)
+  })
+
+  test("marks additions only on the proposed side, removals only on the current side, changes on both", () => {
+    expect(differenceMark({ difference: { status: "added" }, side: "proposed" })?.tag).toBe("NEW")
+    expect(differenceMark({ difference: { status: "added" }, side: "current" })).toBeUndefined()
+    expect(differenceMark({ difference: { status: "removed" }, side: "current" })?.tag).toBe("REMOVED")
+    expect(differenceMark({ difference: { status: "removed" }, side: "proposed" })).toBeUndefined()
+    expect(differenceMark({ difference: { status: "changed", changes: [] }, side: "current" })?.tag).toBe("CHANGED")
+  })
+})

@@ -1,34 +1,14 @@
 import type { ActivityData, ActivitySelection, ActivityView } from "./activity"
 import { activityCard, reading } from "./activity-card"
 import { activityDetails } from "./activity-details"
-import { activityGraph, followEntry, layoutActivity } from "./activity-graph"
+import { activityGraph, layoutActivity } from "./activity-graph"
 import { activityLegend, diagramFrame, element } from "./activity-legend"
+import { drawLines } from "./activity-lines"
 import { periods, statisticLabel, type Filters } from "./activity-readings"
+import { activityViewport } from "./activity-viewport"
+import type { DiagramPanGroup } from "./linked-panning"
 
-function drawLines(layout: Awaited<ReturnType<typeof layoutActivity>>, connections: ReturnType<typeof activityGraph>["connections"]) {
-  const svg = (tag: string) => document.createElementNS("http://www.w3.org/2000/svg", tag)
-  const wires = svg("svg")
-  wires.setAttribute("class", "wires")
-  wires.setAttribute("aria-hidden", "true")
-  wires.innerHTML = '<defs><marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M3 1 8 5 3 9" fill="none" stroke="currentColor" stroke-width="1.5"/></marker></defs>'
-  for (const edge of layout.edges ?? []) {
-    const arrow = connections[Number(edge.id.slice("path:".length))]?.arrow
-    for (const section of edge.sections ?? []) {
-      const path = svg("polyline")
-      const points = [section.startPoint, ...section.bendPoints ?? [], section.endPoint]
-      path.setAttribute("points", points.map(point => point.x + "," + point.y).join(" "))
-      path.setAttribute("fill", "none")
-      path.setAttribute("stroke", "currentColor")
-      path.setAttribute("stroke-width", "1.5")
-      path.setAttribute("stroke-linejoin", "round")
-      if (arrow) path.setAttribute("marker-end", "url(#arrow)")
-      wires.append(path)
-    }
-  }
-  return wires
-}
-
-export function renderActivity({ host, data: initial }: { host: HTMLElement; data: ActivityData }): ActivityView {
+export function renderActivity({ host, data: initial }: { host: HTMLElement; data: ActivityData }, panGroup?: DiagramPanGroup): ActivityView {
   let data = initial
   const filters: Filters = { metric: "time", stat: "p90", hours: 24, mode: "now" }
   const lifecycle = new AbortController()
@@ -50,12 +30,11 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
   definition.append(element("summary", "", "View definition"), source)
   editor.append(legend.toolbar, legend.key, settings, context, summary, canvas, definition)
   const details = activityDetails({ editor, signal })
-  canvas.addEventListener("scroll", details.dismiss, { signal })
+  const viewport = activityViewport(canvas, signal, details.dismiss, panGroup)
+  legend.toolbar.insertBefore(viewport.controls, legend.toggle)
   let selected = ""
   let sequence = 0
   let width = 0
-  let entryOffset: number | undefined
-  let panned = false
 
   function select(selection: ActivitySelection) {
     selected = selected === selection.key ? "" : selection.key
@@ -95,7 +74,8 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     const flow = element("div", "flow measuring")
     flow.style.setProperty("--card", Math.min(308, Math.max(138, width - 42)) + "px")
     flow.style.setProperty("--lane", Math.min(272, Math.max(132, Math.floor((width - 48) / 2))) + "px")
-    const { nodes, connections } = activityGraph(workflow)
+    const graph = activityGraph(workflow)
+    const { nodes, connections } = graph
     const boxes = new Map<string, HTMLElement>()
     for (const [id, shape] of nodes) {
       const box = activityCard(shape, { data, filters, details, selected, select })
@@ -122,18 +102,8 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
         box.style.left = positioned.x + "px"
         box.style.top = positioned.y + "px"
       }
-      flow.prepend(drawLines(layout, connections))
-      const previousLeft = canvas.scrollLeft
-      panned ||= !followEntry({ previous: entryOffset, current: previousLeft })
-      flow.classList.remove("measuring")
-      canvas.replaceChildren(flow)
-      if (panned) {
-        canvas.scrollLeft = previousLeft
-      } else {
-        const start = flow.querySelector<HTMLElement>(".start")
-        if (start) canvas.scrollLeft = start.getBoundingClientRect().left - canvas.getBoundingClientRect().left + canvas.scrollLeft - (width - start.offsetWidth) / 2
-        entryOffset = canvas.scrollLeft
-      }
+      drawLines(flow, boxes, layout, graph)
+      viewport.show(flow)
     }).catch(() => {
       if (!signal.aborted && generation === sequence) canvas.replaceChildren(element("p", "empty", "Diagram unavailable"))
     })
@@ -172,9 +142,7 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
       const current = canvas.querySelector<HTMLElement>(".flow")
       if (current) current.inert = true
       if (next.workflow.id !== data.workflow.id) {
-        canvas.replaceChildren()
-        entryOffset = undefined
-        panned = false
+        viewport.clear()
         selected = ""
       }
       const { runtime: _previous, ...options } = data

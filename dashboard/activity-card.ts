@@ -165,6 +165,7 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
     }
     case "merge": {
       const merge = element("div", "merge")
+      merge.style.width = merge.style.height = shape.inputs * 12 + "px"
       merge.setAttribute("role", "img")
       merge.setAttribute("aria-label", "Merge")
       return merge
@@ -172,6 +173,8 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
     case "line": {
       const { edge, destination } = shape
       const node = element("div", "count")
+      node.tabIndex = 0
+      node.setAttribute("aria-label", (edge.guard ? edge.guard + " · " : "") + "To " + destination.title)
       node.dataset["edge"] = edge.id
       if (edge.guard) node.append(element("span", "guard", edge.guard))
       if (!runtime) {

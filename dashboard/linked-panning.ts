@@ -14,7 +14,7 @@ interface Viewport {
   readonly scale: number
 }
 
-/** Connects one canvas to a group and keeps zoom, Fit and layout changes local. */
+/** Connects one canvas to a group and keeps zoom, reset and layout changes local. */
 export function linkDiagramPanning(input: {
   readonly group: DiagramPanGroup
   readonly viewport: () => Viewport
@@ -29,6 +29,8 @@ export function linkDiagramPanning(input: {
     try {
       change()
     } finally {
+      // A native scroller delivers its scroll event after this call returns.
+      previous = input.viewport()
       local = wasLocal
     }
   }

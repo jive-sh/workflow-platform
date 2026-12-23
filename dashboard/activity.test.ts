@@ -3,6 +3,7 @@ import type { ActivityWorkflow } from "../src/activity"
 import { jev } from "../src/activity"
 import { effectDetail, modelDetail } from "./activity-card"
 import { activityGraph, followEntry, layoutActivity } from "./activity-graph"
+import { wireAt } from "./activity-lines"
 import { durationText, taskCount, timing, usageLine } from "./activity-readings"
 
 const workflow: ActivityWorkflow = {
@@ -26,16 +27,23 @@ const workflow: ActivityWorkflow = {
 }
 
 test("every route including loops gets an inline label between the decision and its destination", async () => {
-  const { nodes, connections } = activityGraph(workflow)
+  const { nodes, connections, routes } = activityGraph(workflow)
   expect(nodes.get("line:again")).toMatchObject({ kind: "line", edge: { guard: "Revise" } })
   expect(nodes.get("decision:review")).toMatchObject({ kind: "decision", step: { question: "Accept?" } })
   expect(nodes.get("node:draft")).toMatchObject({ step: { effects: [{ op: "action", name: "counterSign", resource: "ledger" }] } })
   expect(connections).toContainEqual({ from: "decision:review", to: "line:again", arrow: false })
   expect(connections).toContainEqual({ from: "line:again", to: "merge:draft", arrow: true })
   expect(connections).toContainEqual({ from: "merge:draft", to: "node:draft", arrow: true })
+  const retry = routes.find(route => route.some(link => link.to === "line:again"))!
+  expect(retry.map(link => link.from)).toEqual(["node:review", "decision:review", "line:again", "merge:draft"])
+  expect(retry.at(-1)?.to).toBe("node:draft")
   const boxes = Array.from(nodes.keys(), id => ({ id, width: 132, height: 50 }))
   const layout = await layoutActivity({ boxes, connections })
   expect(layout.edges).toHaveLength(connections.length)
+  const top = (id: string) => layout.children!.find(box => box.id === id)!.y!
+  expect(top("node:in")).toBeLessThan(top("merge:draft"))
+  expect(top("node:draft")).toBeLessThan(top("node:review"))
+  expect(top("node:review")).toBeLessThan(top("decision:review"))
   for (const edge of layout.edges ?? []) expect(edge.sections).toHaveLength(1)
   for (const edge of workflow.edges) {
     const box = layout.children!.find(child => child.id === "line:" + edge.id)!
@@ -45,6 +53,38 @@ test("every route including loops gets an inline label between the decision and 
     expect(after.startPoint).toEqual({ x: box.x! + 66, y: box.y! + 50 })
   }
 })
+
+test("the pointer follows the selected route through a crossing and can leave it at any zoom", () => {
+  const { routes } = activityGraph(workflow)
+  const retry = routes.find(route => route.some(link => link.from === "line:again"))!
+  const across = routes.find(route => route.some(link => link.from === "line:accept"))!
+  const vertical = { link: retry[2]!, points: [{ x: 20, y: 0 }, { x: 20, y: 80 }, { x: 70, y: 80 }] }
+  const horizontal = { link: across[1]!, points: [{ x: 0, y: 40 }, { x: 80, y: 40 }] }
+  for (const scale of [0.2, 1, 4]) {
+    const lines = [horizontal, vertical]
+    expect(wireAt(lines, { x: 20, y: 40 }, scale, [retry])).toBe(vertical.link)
+    expect(wireAt(lines, { x: 20 + 0.5 / scale, y: 40 }, scale, [retry])).toBe(vertical.link)
+    expect(wireAt(lines, { x: 45, y: 40 }, scale, [retry])).toBe(horizontal.link)
+    expect(wireAt(lines, { x: 50, y: 80 }, scale, [])).toBe(vertical.link)
+    expect(wireAt(lines, { x: 50, y: 80 + 8 / scale }, scale, [retry])).toBeUndefined()
+  }
+})
+
+for (const count of [2, 3, 4, 5]) {
+  test(`each of ${count} incoming arrows ends on a separate point of the merge diamond`, async () => {
+    const inputs = Array.from({ length: count }, (_, i) => "line:" + i)
+    const size = count * 12
+    const boxes = [...inputs, "merge:last"].map(id => ({ id, width: size, height: size }))
+    const connections = inputs.map(from => ({ from, to: "merge:last", arrow: true }))
+    const layout = await layoutActivity({ boxes, connections })
+    const merge = layout.children!.find(box => box.id === "merge:last")!
+    const ends = layout.edges!.map(edge => edge.sections![0]!.endPoint)
+    expect(new Set(ends.map(point => point.x)).size).toBe(count)
+    for (const point of ends) {
+      expect(point.y - merge.y!).toBeCloseTo(Math.abs(point.x - merge.x! - size / 2))
+    }
+  })
+}
 
 test("a diagram without a named end uses the whole workflow completion count exactly once", () => {
   const { nodes } = activityGraph({ ...workflow, ends: [], edges: workflow.edges.slice(0, 4) })

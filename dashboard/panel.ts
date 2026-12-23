@@ -135,7 +135,7 @@ export const stepPanel = (input: {
    ${input.stats === undefined ? '<p class="jive-empty">No stats recorded for this step yet.</p>' : statsBlock(input.stats)}
    ${input.runs === undefined ? "" : runsBlock(input.runs, input.now)}`
 
-/** `extra`: more lines in words under the heading, such as which queues of the platform the drawn line carries. */
+/** `extra` describes the line's guard and any limit on how often a task can take it. */
 export const linePanel = (input: { readonly into: string; readonly from: string; readonly place: PlaceTasks; readonly now: number; readonly extra?: ReadonlyArray<string> }): string =>
   `<h2>Queue into ${escape(input.into)}</h2>
    <p class="jive-sub">The line from ${escape(input.from)}</p>

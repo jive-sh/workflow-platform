@@ -22,7 +22,7 @@ It ships its source, and three entry points:
 | `@jive-sh/workflow-platform` | Defining workflows (`Workflow.make`, `TaskSchema.make`), the step services (`AgentRunner`, `FileStore`, `ProgramBuild`, `Tasks`, `WorkflowComments`) and the graph types |
 | `@jive-sh/workflow-platform/component/convex.config.js` | The Convex component a workforce installs once per workflow (`app.use(workflowPlatform, { name })`) |
 | `@jive-sh/workflow-platform/worker/index.js` | The worker loop (`workOnce`, `workUntilIdle`, `workForever`) and its Convex client |
-| `@jive-sh/workflow-platform/dashboard/index.js` | The workflow views: a workflow's diagram with tasks, time, tokens or cost on every step and queue, a pie of it by step, and a panel of each step's tasks, access, stats and runs with their transcripts ([dashboard/README.md](dashboard/README.md); 1.2.0; 1.4.1 fits each diagram to its width at a readable scale; 1.10.0 draws any workflow from its graph, pinches and pans on a phone, compares a proposed version with the current one, and reports each tapped element's key for comments) |
+| `@jive-sh/workflow-platform/dashboard/index.js` | [Activity diagrams and inspection](dashboard/README.md) with live counts, comparisons, step and line details, all-time metrics and run transcripts |
 
 Write `.js` in the import: TypeScript and Convex's bundler both resolve it to the shipped `.ts`. Convex's codegen
 writes `@jive-sh/workflow-platform/component/_generated/component.js` into an app installing the component, for the
@@ -97,9 +97,8 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   progress: not while the workflow is paused, its first step's budget is full, or an earlier turn of the same timer
   still waits to be taken (2.1.0; before, a timer no worker took from added a waiting turn every period, 659 of them on
   one 5-minute timer). A turn that starts none is kept as skipped with why (`events.skippedTimerTurns`).
-- **Description (2.1.0):** `description` in `Workflow.make`, the words its diagram's process documentation holds, goes
-  into the graph as `description`; the workflow views show it at the top, above the diagram, unless the host passes
-  `showDescription: false` because its own page shows it (2.2.0).
+- **Description (2.1.0)** comes from the workflow’s process documentation. `Workflow.make` stores it as
+  `graph.description`. The host can display it above the diagram with [`showDescription`](dashboard/description.ts).
 - **Steps:** code, an agent, a sub-workflow (`step.workflow`, or `step.each` with `collect`), an inputs gate
   (`step.inputsChanged`), retries with a delay and a give-up end state, notes on a task that later steps read, and
   writes to other tasks (`StepOutcome.others`) in the same transaction as the step's own result. A note written that

@@ -4,7 +4,7 @@
 // colour alone. At most six steps get their own slice; the rest are added up as "other steps".
 
 export interface PieSlice {
-  /** The step's jive:export; clicking its slice opens its panel. Absent for "other steps". */
+  /** The graph step ID that opens its panel. Absent for "other steps". */
   readonly step?: string;
   readonly label: string;
   readonly value: number;

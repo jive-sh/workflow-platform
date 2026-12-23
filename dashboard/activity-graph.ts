@@ -5,24 +5,31 @@ export type ActivityShape =
   | { kind: "start"; input: ActivityInput }
   | { kind: "step"; step: ActivityStep; branch: boolean }
   | { kind: "decision"; step: ActivityStep }
-  | { kind: "merge" }
+  | { kind: "merge"; inputs: number }
   | { kind: "line"; edge: ActivityEdge; destination: ActivityNode; terminal: boolean; unique: boolean }
   | { kind: "end"; end: ActivityNode }
   | { kind: "finished" }
   | { kind: "stop" }
 
-interface Connection { from: string; to: string; arrow: boolean }
+export interface Connection { from: string; to: string; arrow: boolean }
 
 /** Labels occupy their own measured box in the path. ELK routes both halves and keeps other lines off the label. */
 export const activityGraph = (workflow: ActivityWorkflow) => {
   const nodes = new Map<string, ActivityShape>()
   const connections: Connection[] = []
+  const routes: Connection[][] = []
+  const splits = new Map<string, Connection>()
+  const joins = new Map<string, Connection>()
   const incoming = Map.groupBy(workflow.edges, edge => edge.to)
   const outgoing = Map.groupBy(workflow.edges, edge => edge.from)
   const destinations = new Map([...workflow.steps, ...workflow.ends ?? []].map(node => [node.id, node]))
   const ends = new Set(workflow.ends?.map(end => end.id))
   const source = (id: string) => nodes.has("decision:" + id) ? "decision:" + id : "node:" + id
-  const link = (from: string, to: string, arrow = true) => connections.push({ from, to, arrow })
+  const link = (from: string, to: string, arrow = true) => {
+    const connection = { from, to, arrow }
+    connections.push(connection)
+    return connection
+  }
 
   for (const input of workflow.inputs) nodes.set("node:" + input.id, { kind: "start", input })
   for (const step of workflow.steps) {
@@ -30,13 +37,13 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
     const branch = arrivals.some(edge => (outgoing.get(edge.from)?.length ?? 0) > 1)
     const id = "node:" + step.id
     if (arrivals.length > 1) {
-      nodes.set("merge:" + step.id, { kind: "merge" })
-      link("merge:" + step.id, id)
+      nodes.set("merge:" + step.id, { kind: "merge", inputs: arrivals.length })
+      joins.set(step.id, link("merge:" + step.id, id))
     }
     nodes.set(id, { kind: "step", step, branch })
     if ((outgoing.get(step.id)?.length ?? 0) > 1) {
       nodes.set("decision:" + step.id, { kind: "decision", step })
-      link(id, "decision:" + step.id)
+      splits.set(step.id, link(id, "decision:" + step.id))
     }
   }
   for (const end of workflow.ends ?? []) nodes.set("node:" + end.id, { kind: "end", end })
@@ -45,17 +52,23 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
     if (!destination || !nodes.has(source(edge.from))) throw new Error("Unknown endpoint for " + edge.id)
     const label = "line:" + edge.id
     nodes.set(label, { kind: "line", edge, destination, terminal: ends.has(edge.to), unique: incoming.get(edge.to)?.length === 1 })
-    link(source(edge.from), label, false)
-    link(label, nodes.has("merge:" + edge.to) ? "merge:" + edge.to : "node:" + edge.to)
+    const split = splits.get(edge.from)
+    const join = joins.get(edge.to)
+    routes.push([
+      ...(split ? [split] : []),
+      link(source(edge.from), label, false),
+      link(label, join?.from ?? "node:" + edge.to),
+      ...(join ? [join] : []),
+    ])
   }
   const leaves = workflow.steps.filter(step => !outgoing.has(step.id))
   if (leaves.length) {
     nodes.set("finished", { kind: "finished" })
     nodes.set("stop", { kind: "stop" })
-    for (const step of leaves) link(source(step.id), "finished", false)
-    link("finished", "stop")
+    const stop = link("finished", "stop")
+    for (const step of leaves) routes.push([link(source(step.id), "finished", false), stop])
   }
-  return { nodes, connections }
+  return { nodes, connections, routes }
 }
 
 export interface ActivityBox { id: string; width: number; height: number }
@@ -65,11 +78,24 @@ export const followEntry = ({ previous, current }: { previous: number | undefine
   previous === undefined || Math.abs(current - previous) < 1
 
 export const layoutActivity = ({ boxes, connections }: { boxes: ActivityBox[]; connections: Connection[] }) => {
+  const incoming = Map.groupBy(connections, link => link.to)
+  const target = (link: Connection) => link.to.startsWith("merge:") ? "merge-in:" + link.from : "in:" + link.to
+  // Each arrow meets the sloping upper edge, leaving half a port spacing at either corner.
+  const inputs = (box: ActivityBox) => {
+    const links = incoming.get(box.id) ?? []
+    const north = { width: 0, height: 0, layoutOptions: { "elk.port.side": "NORTH" } }
+    if (!box.id.startsWith("merge:")) return [{ ...north, id: "in:" + box.id, x: box.width / 2, y: 0 }]
+    return links.map((link, index) => {
+      const x = box.width * (index + 0.5) / links.length
+      return { ...north, id: target(link), x, y: 0, layoutOptions: { ...north.layoutOptions, "elk.port.borderOffset": String(-Math.abs(x - box.width / 2)) } }
+    })
+  }
   const graph: ElkNode = {
     id: "diagram",
     layoutOptions: {
       "elk.algorithm": "layered", "elk.direction": "DOWN", "elk.edgeRouting": "ORTHOGONAL",
       "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
+      "elk.layered.cycleBreaking.strategy": "DEPTH_FIRST",
       "elk.layered.spacing.nodeNodeBetweenLayers": "24", "elk.spacing.nodeNode": "22",
       "elk.spacing.edgeNode": "12", "elk.padding": "[top=8,left=12,bottom=12,right=12]",
       "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
@@ -79,11 +105,11 @@ export const layoutActivity = ({ boxes, connections }: { boxes: ActivityBox[]; c
       ...box,
       layoutOptions: { "elk.portConstraints": "FIXED_POS" },
       ports: [
-        { id: "in:" + box.id, x: box.width / 2, y: 0, width: 0, height: 0, layoutOptions: { "elk.port.side": "NORTH" } },
+        ...inputs(box),
         { id: "out:" + box.id, x: box.width / 2, y: box.height, width: 0, height: 0, layoutOptions: { "elk.port.side": "SOUTH" } },
       ],
     })),
-    edges: connections.map(({ from, to }, index) => ({ id: "path:" + index, sources: ["out:" + from], targets: ["in:" + to] })),
+    edges: connections.map((link, index) => ({ id: "path:" + index, sources: ["out:" + link.from], targets: [target(link)] })),
   }
   return new ELK().layout(graph)
 }

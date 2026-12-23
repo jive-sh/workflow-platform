@@ -49,8 +49,8 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
   things for now").
 - **Decided: the diagrams look like classic activity diagrams**: vertical layout, clean lines, plain decision diamonds
   rather than BPMN's X gateways. ("i do like the look and feel of the classic activity diagrams better (vertical layout,
-  the lines look cleaner, the gates are less confusing. the bpmn gates are weird)") bpmn-js's renderers are replaced to
-  draw that look.
+  the lines look cleaner, the gates are less confusing. the bpmn gates are weird)") The [activity diagram](dashboard/README.md)
+  uses the compiled workflow graph for layout and selection.
 - **Default in effect: the editor offers only the platform's types**: its palette, its change-type menu and its rules
   are replaced so only our step kinds, event types, decisions and end states can be placed, each with its icon, and the
   compiler's checks are enforced live as rules while drawing.
@@ -165,7 +165,7 @@ package's `src/index.ts`, never by its display text, through attributes in the `
 |---|---|---|
 | The workflow | `bpmn:process` | `jive:export`, `jive:module` (its task schema, file store, budgets' defaults) |
 | A task arrives | message start event | `jive:kind="task"`, `jive:schema` |
-| A field of the task changes | conditional start event | `jive:kind="change"`, `jive:field`, and `jive:resumes` (the end state it resumes) when it resumes one; the dashboard draws a dashed arrow from that end state to it |
+| A field of the task changes | conditional start event | `jive:kind="change"`, `jive:field`, and `jive:resumes` (the end state it resumes) when it resumes one |
 | A timer | timer start event | `jive:kind="timer"` |
 | A request | signal start event | `jive:kind="request"` |
 | A code step | service task | `jive:kind="code"`, `jive:export` |
@@ -179,8 +179,7 @@ when a step's end state has nowhere to go, and on an unknown event or field; the
 Counts are live data, never in the file.
 
 The contract has no attribute yet for a line's `limit` (1.9.0, `LineLimit` in `src/graph.ts`), so a limit is set only
-in `Workflow.make`'s lines today. The dashboard reads it from the registered graph and draws it under the name of the
-decision's line it limits.
+in `Workflow.make`'s lines today. The inspection panel shows the limit when the reader selects the line.
 
 ## Work under way (2026-11-28)
 
@@ -188,5 +187,4 @@ Three threads build beside the old platform, nothing of which is imported by any
 - the Convex core (the standard building blocks): `@jive-sh/workflow-platform`'s next major version, plus the
   workforce and organization abstracts;
 - the parser, validator and compiler of the BPMN contract: the new package `jive-abstract-agentic-workflow`;
-- the diagram view and editor: bpmn-js, restyled to the activity-diagram look, limited to the platform's types, with
-  count badges and the click panel.
+- the [activity diagram and inspection panel](dashboard/README.md) for compiled workflow graphs.
