@@ -45,6 +45,43 @@ async function fixture(definition = graph) {
   return { t, load, migrate, binding }
 }
 
+test("imported elapsed time comes from the original admission and is unavailable if its time is missing", async () => {
+  const { t, load } = await fixture()
+  await t.mutation(load, snapshot)
+  const read = () => t.query(component.steps.activityRuntime, { workflow, asOf: 100 })
+  expect((await read()).workflow.windows[1].time?.total).toBe(25)
+  const { createdAt: _, ...unknown } = snapshot
+  await t.mutation(load, { ...unknown, sourceId: "unknown" })
+  expect((await read()).workflow.windows[1].time).toBeNull()
+})
+
+test("taking a queued task preserves its edge and arrival window until it finishes", async () => {
+  try {
+    setSystemTime(new Date(100))
+    const { t, load } = await fixture()
+    const edge = graph.lines[0]!.id
+    const read = (asOf: number) => t.query(component.steps.activityRuntime, { workflow, asOf })
+    const task = await t.mutation(load, { ...snapshot, at: { line: edge } })
+    expect((await read(100)).edges[edge]!.windows[1].count).toBe(1)
+    await t.mutation(component.workflows.setPaused, { workflow, paused: false })
+    const run = (await t.mutation(component.worker.take, { worker: "runner", steps: [{ workflow, step: "check" }], leaseMs: 60_000 }))!
+    const active = await read(100)
+    expect(active.edges[edge]!.windows[1].count).toBe(1)
+    expect(active.edges[edge]!.queued).toEqual([])
+    expect(active.steps["check"]!.running).toHaveLength(1)
+    expect((await read(3_600_080)).steps["check"]!.windows[1].count).toBe(0)
+    setSystemTime(new Date(125))
+    await t.mutation(component.worker.complete, { workflow, run: run.run, endState: "ok" })
+    const done = await read(Date.now())
+    const actual = (await t.query(component.tasks.get, { task }))!.stepRuns[0]!
+    expect(done.edges[edge]!.windows[1].count).toBe(1)
+    expect(done.edges[edge]!.windows[1].wait?.total).toBe(actual.startedAt - snapshot.enteredAt)
+    expect(done.workflow.windows[1].time?.total).toBe(actual.endedAt! - snapshot.createdAt)
+  } finally {
+    setSystemTime()
+  }
+})
+
 test("the deployment alone can import, and only for its bound registration", async () => {
   const { t, load, migrate, binding } = await fixture()
   expect(migrate.isInternal).toBe(true)

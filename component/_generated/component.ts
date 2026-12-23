@@ -101,6 +101,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     steps: {
+      activityRuntime: FunctionReference<
+        "query",
+        "internal",
+        { workflow: string; asOf: number },
+        import("../../src/activity").ActivityRuntime,
+        Name
+      >;
       stepRuns: FunctionReference<
         "query",
         "internal",
@@ -461,6 +468,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           files?: Array<{ name: string; ref: string }>;
           listed?: Array<any>;
           measurements?: {
+            usageIncomplete?: boolean;
+            usage?: Array<import("../../src/activity").ActivityUsage>;
             agent?: string;
             files: Array<string>;
             fingerprint?: string;
@@ -499,6 +508,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           error: string;
           measurements?: {
+            usageIncomplete?: boolean;
+            usage?: Array<import("../../src/activity").ActivityUsage>;
             agent?: string;
             files: Array<string>;
             fingerprint?: string;
@@ -628,10 +639,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           budgets: { agents: number; cpu: number };
           graph: {
             budgets: { agents: number; cpu: number };
+            title?: string;
             description?: string;
             endStates: Array<string>;
             events: Array<
-              | { id: string; kind: "task" }
+              | { id: string; kind: "task"; source?: { resource: string; eventTypes: Array<string> } }
               | { field: string; id: string; kind: "change"; resumes?: string }
               | {
                   everyMs: number;
@@ -640,11 +652,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                   id: string;
                   kind: "timer";
                 }
-              | { id: string; kind: "request" }
+              | { id: string; kind: "request"; source?: { resource: string; eventTypes: Array<string> } }
               | { id: string; key: string; kind: "list"; leftAs: string }
             >;
             inProgress?: { limit: number; per?: string };
             lines: Array<{
+              guard?: string;
               from:
                 | { event: string }
                 | { endState: string; step: string }
@@ -660,6 +673,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             >;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
+              activity?: NonNullable<import("../../src/graph").GraphStep["activity"]>;
               access?: {
                 resources?: Array<string>;
                 services: Array<string>;
@@ -713,10 +727,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           graph: {
             budgets: { agents: number; cpu: number };
+            title?: string;
             description?: string;
             endStates: Array<string>;
             events: Array<
-              | { id: string; kind: "task" }
+              | { id: string; kind: "task"; source?: { resource: string; eventTypes: Array<string> } }
               | { field: string; id: string; kind: "change"; resumes?: string }
               | {
                   everyMs: number;
@@ -725,11 +740,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                   id: string;
                   kind: "timer";
                 }
-              | { id: string; kind: "request" }
+              | { id: string; kind: "request"; source?: { resource: string; eventTypes: Array<string> } }
               | { id: string; key: string; kind: "list"; leftAs: string }
             >;
             inProgress?: { limit: number; per?: string };
             lines: Array<{
+              guard?: string;
               from:
                 | { event: string }
                 | { endState: string; step: string }
@@ -745,6 +761,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             >;
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
+              activity?: NonNullable<import("../../src/graph").GraphStep["activity"]>;
               access?: {
                 resources?: Array<string>;
                 services: Array<string>;

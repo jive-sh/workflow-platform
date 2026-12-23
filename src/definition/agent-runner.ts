@@ -1,4 +1,5 @@
 import { Context, Data, type Effect } from "effect"
+import type { ActivityUsage } from "../activity"
 import type { IResources } from "./resources"
 import type { BoundResource, TaskFile } from "../graph"
 
@@ -14,6 +15,8 @@ export class AgentRunFailed extends Data.TaggedError("AgentRunFailed")<{ readonl
  * cost in US dollars at the prices of the agent that ran them: the runner knows the model, so it prices the run.
  */
 export interface AgentRunResult {
+  /** Attributable charges reported by this provider. Omit when billing or quota attribution is unavailable. */
+  readonly usage?: readonly ActivityUsage[]
   readonly output: string
   readonly agent: string
   /** The run's whole transcript, kept through the organization's `FileStore`; the step's record lists it. */

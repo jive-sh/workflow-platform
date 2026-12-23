@@ -1,5 +1,43 @@
 # The workflow views
 
+## Activity diagram
+
+Use [`mountActivity`](./activity.ts) to show a workflow, its current queues and the time or model usage of completed tasks.
+Install the `elkjs` peer dependency. The diagram includes its own styles and follows the device colour scheme unless
+you pass `dark: true` or `dark: false`.
+
+```ts
+import { mountActivity } from "@jive-sh/workflow-platform/dashboard/activity.ts"
+import type { ActivityRuntime, ActivityWorkflow } from "@jive-sh/workflow-platform"
+
+function showWorkflow(element: HTMLElement, workflow: ActivityWorkflow) {
+  const view = mountActivity({ element, workflow })
+  return {
+    refresh(runtime: ActivityRuntime) {
+      view.update({ workflow, runtime })
+    },
+    destroy: view.destroy,
+  }
+}
+```
+
+The host supplies the [definition and measurements](../src/activity.ts). Use [`activityOfGraph`](../src/activity-graph.ts)
+to convert a registered graph and [`activityRuntime`](../src/activity-runtime.ts) to summarize task history.
+Each update replaces the snapshot and keeps the reader’s filters. Omitting the snapshot clears the measurements.
+Select a running or queued count to open the task list. A partial list shows how many tasks it covers.
+
+The whole workflow figure uses completed tasks. Each card uses completions at its step. Arrows show queue waits.
+The Usage tab separates dollar charges by provider and model, and percentages by subscription and quota window.
+Configured models without measurements are labelled separately.
+
+Use `onSelect` for inspection or child workflow navigation and `onComment` for comment buttons.
+Both receive the workflow ID, a stable [element key](./element-keys.ts) and the displayed label.
+Call `view.setCommentCounts(counts)` to refresh counts. For a key that stays visible while data loads,
+mount `mountActivityLegend({ element })` in a separate container and pass `showLegend: false` to the diagram.
+Call `destroy()` on each view when removing it.
+
+## Live inspection
+
 A browser view of one workflow, read live from the workforce's queries:
 
 - **Its description** at the top, above the trail and the diagram: the drawn workflow's `graph.description` (its

@@ -1,8 +1,106 @@
 import { paginationOptsValidator } from "convex/server"
-import { v } from "convex/values"
+import { getDocumentSize, v, type Value } from "convex/values"
 import { query } from "./_generated/server"
 import type { Doc } from "./_generated/dataModel"
 import { noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph"
+import { placeAtStartOf } from "../src/graph"
+import { activityOfGraph } from "../src/activity-graph"
+import { activityRuntime as summarize } from "../src/activity-runtime"
+import type { ActivityAttempt, ActivityCompletion, ActivityTask } from "../src/activity"
+
+/** A single consistent snapshot. Never return task payloads, worker identifiers, notes or transcripts. */
+export const activityRuntime = query({
+  args: { workflow: v.string(), asOf: v.number() },
+  handler: async (ctx, { workflow, asOf }) => {
+    const row = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", workflow)).unique()
+    if (!row) throw new Error(`workflow ${workflow} is not registered`)
+    const graph = row.graph
+    const definition = activityOfGraph(graph)
+    const from = asOf - 7 * 86_400_000
+    const places = new Map(graph.lines.filter((line) => "step" in line.to).map((line) => [placeAtStartOf(line), line.id]))
+    const terminals = new Map((definition.ends ?? []).flatMap(({ id, originalId }) => {
+      const place = `end:${originalId ?? id}`
+      return places.has(place) ? [] : [[place, id] as const]
+    }))
+    const active = new Map(graph.steps.map(({ id }) => [`step:${id}`, id]))
+    const running: (ActivityTask & { step: string; edge?: string; queuedAt?: number })[] = []
+    const queued: (ActivityTask & { edge: string })[] = []
+    const completions: ActivityCompletion[] = []
+    const arrivals: number[] = []
+    let completeArrivals = true
+    // Leave half of the Convex transaction limits for the caller and the next document.
+    // https://docs.convex.dev/production/state/limits
+    let ranges = 0, rows = 0, bytes = 0
+    const fits = (doc: Record<string, Value>) =>
+      ++rows <= 16_000 && (bytes += getDocumentSize(doc)) <= 8 * 1024 * 1024
+    const unavailable = () => summarize({ workflow: definition, asOf, attempts: null, completions: null, running: null, queued: null })
+    const runs: Doc<"stepRuns">[] = []
+    for await (const run of ctx.db.query("stepRuns").withIndex("by_workflow_ended", (q) =>
+      q.eq("workflow", workflow).gte("endedAt", from).lte("endedAt", asOf))) {
+      if (!fits(run)) return unavailable()
+      runs.push(run)
+    }
+    const completedFlows = new Set<string>()
+    for (const place of [...places.keys(), ...active.keys(), ...terminals.keys()]) {
+      if (++ranges > 2048) return unavailable()
+      const end = terminals.get(place)
+      const flows = ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => {
+        const at = q.eq("workflow", workflow).eq("place", place)
+        return end === undefined ? at : at.gte("enteredAt", from)
+      })
+      for await (const flow of flows) {
+        if (!fits(flow)) return unavailable()
+        if (flow.admittedAt === undefined && ++ranges > 2048) return unavailable()
+        const original = flow.admittedAt === undefined ? await ctx.db.get(flow.task) : null
+        if (original && !fits(original)) return unavailable()
+        const queuedAt = flow.admittedAt ?? original?.createdAt
+        if (queuedAt === undefined) completeArrivals = false
+        else arrivals.push(queuedAt)
+        if (queuedAt === undefined || queuedAt < from) {
+          // Include prior attempts of runs that crossed the oldest window boundary.
+          if (++ranges > 2048) return unavailable()
+          for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_status", (q) => q.eq("flow", flow._id))) {
+            if (!fits(run)) return unavailable()
+            if (run.endedAt !== undefined && run.endedAt < from) runs.push(run)
+          }
+        }
+        if (end !== undefined) {
+          completions.push({ taskId: flow.task, runId: flow._id, ...(queuedAt === undefined ? {} : { queuedAt }), endedAt: flow.enteredAt, end })
+          completedFlows.add(flow._id)
+          continue
+        }
+        const task = { id: flow.task, runId: flow._id, title: flow.task, since: flow.enteredAt, details: flow.startedBy }
+        const step = active.get(place)
+        if (step !== undefined && !flow.resumeFrom) {
+          if (++ranges > 2048) return unavailable()
+          const run = await ctx.db.query("stepRuns").withIndex("by_flow_status", (q) =>
+            q.eq("flow", flow._id).eq("status", "running")).unique()
+          if (run && !fits(run)) return unavailable()
+          const edge = run && places.get(run.takenFrom.place)
+          running.push({ ...task, step, ...(run ? { queuedAt: run.takenFrom.enteredAt } : {}), ...(edge ? { edge } : {}) })
+        } else {
+          const edge = places.get(flow.resumeFrom?.place ?? place)
+          if (edge !== undefined) queued.push({ ...task, edge })
+        }
+      }
+    }
+    const attempts: ActivityAttempt[] = runs.flatMap((run) => {
+      if (run.endedAt === undefined) return []
+      const edge = places.get(run.takenFrom.place)
+      const cpu = run.used.ownCpuSeconds + run.used.childCpuSeconds
+      return [{
+        taskId: run.task, runId: run.flow, step: run.step,
+        queuedAt: run.takenFrom.enteredAt, startedAt: run.startedAt, endedAt: run.endedAt,
+        settled: run.status === "ended" || completedFlows.has(run.flow),
+        ...(edge === undefined ? {} : { edge }),
+        ...(run.metered || cpu > 0 ? { cpuMs: cpu * 1000 } : {}),
+        ...(run.usage === undefined ? {} : { usage: run.usage }),
+        ...(run.usageIncomplete ? { usageIncomplete: true } : {}),
+      }]
+    })
+    return summarize({ workflow: definition, asOf, attempts, completions, ...(completeArrivals ? { arrivals } : {}), running, queued })
+  },
+})
 
 const spreadValidator = v.object({ median: v.number(), p90: v.number() })
 

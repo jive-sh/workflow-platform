@@ -1,0 +1,87 @@
+import { expect, test } from "bun:test"
+import type { ActivityWorkflow } from "../src/activity"
+import { jev } from "../src/activity"
+import { effectDetail, modelDetail } from "./activity-card"
+import { activityGraph, layoutActivity } from "./activity-graph"
+import { durationText, taskCount, timing, usageLine } from "./activity-readings"
+
+const workflow: ActivityWorkflow = {
+  id: "reply", title: "Reply",
+  inputs: [{ id: "in", name: "event", resource: "room", eventTypes: ["mention"] }],
+  steps: [
+    { id: "draft", title: "Draft", description: "Write", kind: "agent",
+      effects: [{ op: "action", name: "counterSign", resource: "ledger" }] },
+    { id: "review", title: "Review", description: "Review", kind: "human", question: "Accept?" },
+    { id: "finish", title: "Post", description: "Submit", kind: "code" },
+  ],
+  ends: [{ id: "done", title: "Done" }],
+  edges: [
+    { id: "begin", from: "in", to: "draft" },
+    { id: "check", from: "draft", to: "review" },
+    { id: "again", from: "review", to: "draft", guard: "Revise" },
+    { id: "accept", from: "review", to: "finish", guard: "Yes" },
+    { id: "cancel", from: "review", to: "done", guard: "Cancel" },
+    { id: "exit", from: "finish", to: "done" },
+  ],
+}
+
+test("every route including loops gets an inline label between the decision and its destination", async () => {
+  const { nodes, connections } = activityGraph(workflow)
+  expect(nodes.get("line:again")).toMatchObject({ kind: "line", edge: { guard: "Revise" } })
+  expect(nodes.get("decision:review")).toMatchObject({ kind: "decision", step: { question: "Accept?" } })
+  expect(nodes.get("node:draft")).toMatchObject({ step: { effects: [{ op: "action", name: "counterSign", resource: "ledger" }] } })
+  expect(connections).toContainEqual({ from: "decision:review", to: "line:again", arrow: false })
+  expect(connections).toContainEqual({ from: "line:again", to: "merge:draft", arrow: true })
+  expect(connections).toContainEqual({ from: "merge:draft", to: "node:draft", arrow: true })
+  const boxes = Array.from(nodes.keys(), id => ({ id, width: 132, height: 50 }))
+  const layout = await layoutActivity({ boxes, connections })
+  expect(layout.edges).toHaveLength(connections.length)
+  for (const edge of layout.edges ?? []) expect(edge.sections).toHaveLength(1)
+  for (const edge of workflow.edges) {
+    const box = layout.children!.find(child => child.id === "line:" + edge.id)!
+    const before = layout.edges!.find(line => line.targets.includes("in:" + box.id))!.sections![0]!
+    const after = layout.edges!.find(line => line.sources.includes("out:" + box.id))!.sections![0]!
+    expect(before.endPoint).toEqual({ x: box.x! + 66, y: box.y! })
+    expect(after.startPoint).toEqual({ x: box.x! + 66, y: box.y! + 50 })
+  }
+})
+
+test("a diagram without a named end uses the whole workflow completion count exactly once", () => {
+  const { nodes } = activityGraph({ ...workflow, ends: [], edges: workflow.edges.slice(0, 4) })
+  expect([...nodes.values()].filter(node => node.kind === "finished")).toHaveLength(1)
+})
+
+const stats = { total: 60000, p50: 0, p90: 0.1, p99: 1000 }
+
+test("the package supplies each verb, destination and event name, with dedicated symbols for calls and events", () => {
+  const action = { op: "action", name: "counterSign", resource: "ledger" } as const
+  expect(effectDetail(action)).toMatchObject({ symbol: "action", label: "counterSign", target: "ledger" })
+  expect(effectDetail({ ...action, name: "archiveBatch" })).toMatchObject({ symbol: "action", label: "archiveBatch" })
+  expect(effectDetail({ ...action, op: "event" })).toMatchObject({ symbol: "event", label: "counterSign", target: "ledger" })
+  expect(effectDetail({ op: "enqueue", target: "Compute" })).toMatchObject({ symbol: "send", target: "Compute" })
+})
+
+test("classifier roles are distinct from generative provider preference", () => {
+  expect(modelDetail(jev, 0).detail.description).toBe("TypeSafe · Decision model")
+  expect(modelDetail({ icon: "openai", name: "GPT" }, 0).detail.description).toBe("OpenAI · First choice")
+  expect(modelDetail({ icon: "anthropic", name: "Claude" }, 1).detail.description).toBe("Anthropic · Fallback 1")
+  expect(modelDetail({ icon: "custom", name: "Model" }, 2).provider).toBe("custom")
+})
+
+test("the selected statistic travels with every figure, keeping zero distinct from missing", () => {
+  expect(timing({ stats, stat: "p99" })).toBe("p99: 1s")
+  expect(timing({ stats, stat: "total" })).toBe("Total: 1m")
+  expect(timing({ stats, stat: "p50" })).toBe("p50: 0ms")
+  expect(timing({ stats: null, stat: "p50" })).toBe("p50: Not measured")
+  expect(durationText(59999)).toBe("1m")
+  expect(durationText(3599999)).toBe("1h")
+  expect(taskCount({ data: undefined, status: "queued" })).toBeUndefined()
+})
+
+test("usage identifies a specific subscription and window, preserving measured dollar precision", () => {
+  const base = { model: "Jev", provider: "TypeSafe", stats }
+  const row = { ...base, unit: "percent", subscription: "Team A", window: "5h" } as const
+  expect(usageLine({ row, stat: "p90" })).toEqual({ model: "TypeSafe · Jev", account: "Team A · 5h", amount: "p90: 0.1%" })
+  expect(usageLine({ row: { ...row, window: "7d" }, stat: "p90" }).account).toBe("Team A · 7d")
+  expect(usageLine({ row: { ...base, unit: "usd" }, stat: "p90" }).amount).toBe("p90: $0.10")
+})

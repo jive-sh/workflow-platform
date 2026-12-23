@@ -12,8 +12,9 @@ import { type Infer, v } from "convex/values"
 export const stepKindValidator = v.union(v.literal("code"), v.literal("agent"), v.literal("workflow"))
 export type StepKind = Infer<typeof stepKindValidator>
 
+const source = v.optional(v.object({ resource: v.string(), eventTypes: v.array(v.string()) }))
 export const eventValidator = v.union(
-  v.object({ id: v.string(), kind: v.literal("task") }),
+  v.object({ id: v.string(), kind: v.literal("task"), source }),
   /**
    * A change of `field` starts a flow for the task. With `resumes`, it instead moves the task's flow waiting at that end
    * state onto this event's line: an end state that names why a task stopped (it waits for a name) is left when what it
@@ -25,7 +26,7 @@ export const eventValidator = v.union(
    * why the schema cannot, and a graph with one is refused.
    */
   v.object({ id: v.string(), kind: v.literal("timer"), everyMs: v.number(), fields: v.optional(v.any()), fieldsProblem: v.optional(v.string()) }),
-  v.object({ id: v.string(), kind: v.literal("request") }),
+  v.object({ id: v.string(), kind: v.literal("request"), source }),
   /**
    * A declared item list: a sync step (`syncs` naming this event) reads the list, and each item it has no task for
    * becomes a task arriving here, keyed by the string field `key`. A task whose item left the list before it ended ends in
@@ -98,8 +99,21 @@ export const retentionOf = (graph: WorkflowGraph, step: string | null): { readon
   }
 }
 
+const activityValidator = v.object({
+  title: v.string(),
+  description: v.string(),
+  question: v.optional(v.string()),
+  kind: v.optional(v.union(v.literal("decision"), v.literal("human"))),
+  classifiers: v.optional(v.array(v.object({ icon: v.string(), name: v.string(), kind: v.literal("classification") }))),
+  effects: v.optional(v.array(v.union(
+    v.object({ op: v.union(v.literal("action"), v.literal("event")), resource: v.string(), name: v.string() }),
+    v.object({ op: v.literal("enqueue"), target: v.string() }),
+  ))),
+})
+
 export const stepValidator = v.object({
   id: v.string(),
+  activity: v.optional(activityValidator),
   kind: stepKindValidator,
   machine: v.optional(machineValidator),
   endStates: v.array(v.string()),
@@ -140,7 +154,7 @@ export type LineEnd = Infer<typeof lineEndValidator>
 export const lineLimitValidator = v.object({ times: v.number(), giveUp: v.string() })
 export type LineLimit = Infer<typeof lineLimitValidator>
 
-export const lineValidator = v.object({ id: v.string(), from: lineStartValidator, to: lineEndValidator, limit: v.optional(lineLimitValidator) })
+export const lineValidator = v.object({ id: v.string(), from: lineStartValidator, to: lineEndValidator, limit: v.optional(lineLimitValidator), guard: v.optional(v.string()) })
 export type GraphLine = Infer<typeof lineValidator>
 
 /** How often a flow has travelled each limited line since it started or was last resumed, by line id. */
@@ -198,6 +212,7 @@ export type ReviewSettings = Infer<typeof reviewValidator>
 
 export const graphValidator = v.object({
   name: v.string(),
+  title: v.optional(v.string()),
   endStates: v.array(v.string()),
   events: v.array(eventValidator),
   steps: v.array(stepValidator),
@@ -349,6 +364,10 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
     if (event.kind === "list" && !graph.steps.some((step) => step.syncs === event.id)) problems.push(`list event ${event.id} has no step that syncs it`)
   }
   for (const step of graph.steps) {
+    if (step.activity?.kind === "decision" && (step.access?.services.includes(AgentRunner.key)
+      || step.access?.resources?.some((name) => graph.resources?.[name]?.type === "generative-inference"))) {
+      problems.push(`decision step ${step.id} cannot use generative inference`)
+    }
     if ((step.kind === "workflow") !== (step.workflow !== undefined)) problems.push(`step ${step.id} must name a sub-workflow exactly when its kind is workflow`)
     if (step.workflow?.returns !== undefined && step.workflow.each !== undefined) problems.push(`step ${step.id} runs a task per entry of ${step.workflow.each}, so it collects their fields rather than returning one's`)
     if (step.kind === "workflow" && step.access !== undefined) problems.push(`step ${step.id} is a sub-workflow step, whose code runs in its own workflow, so it declares no access`)
@@ -497,8 +516,15 @@ export const stepUsedValidator = v.object({
 export type StepUsed = Infer<typeof stepUsedValidator>
 export const nothingUsed: StepUsed = { ownCpuSeconds: 0, childCpuSeconds: 0, peakMemoryMb: 0, filesWritten: 0 }
 
+export const activityUsageValidator = v.union(
+  v.object({ provider: v.string(), model: v.string(), unit: v.literal("usd"), value: v.number() }),
+  v.object({ provider: v.string(), model: v.string(), unit: v.literal("percent"), subscription: v.string(), window: v.string(), value: v.number() }),
+)
+
 /** A worker's measurements of one step run, sent with its end state or its failure. */
 export const stepMeasurementsValidator = v.object({
+  usageIncomplete: v.optional(v.boolean()),
+  usage: v.optional(v.array(activityUsageValidator)),
   spend: stepSpendValidator,
   used: stepUsedValidator,
   /** The agent (provider and model) that ran an agent step; absent for a step that ran no agent. */

@@ -1,4 +1,5 @@
 import type { MachineSpec } from "../compute/machine"
+import type { ActivityDescription, RunnableActivity } from "../activity"
 import { Cause, Effect, Exit, Option, Schema } from "effect"
 import {
   type Budgets,
@@ -46,7 +47,7 @@ export interface WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, 
 }
 
 export type EventDefinition<Fields, Encoded = Record<string, unknown>> =
-  | { readonly kind: "task" }
+  | { readonly kind: "task" | "request"; readonly source?: { readonly resource: string; readonly eventTypes: readonly string[] } }
   | { readonly kind: "change"; readonly field: keyof Fields & string; readonly resumes?: string }
   /**
    * A turn every `everyMs`: a new task whose fields are what the task schema decodes from `fields`, as stored (encoded),
@@ -55,7 +56,6 @@ export type EventDefinition<Fields, Encoded = Record<string, unknown>> =
    * timer whose turn cannot be decoded, or names a field the schema doesn't have, is refused when the workflow is registered.
    */
   | { readonly kind: "timer"; readonly everyMs: number; readonly fields?: Partial<Encoded> }
-  | { readonly kind: "request" }
   /**
    * A declared item list, kept as tasks by the step that syncs it (`syncList`): each item's task arrives here, keyed by its
    * string field `key`, and one whose item leaves the list before it ends ends in `leftAs`, one of the workflow's end states.
@@ -73,6 +73,7 @@ type SharedFieldOf<Fields, Child> = { [K in keyof Fields & keyof Child]: Child[K
 
 /** A step's code: what it may use (`access`), and its `run`, which may require only that. */
 interface RunnableStepInput<Fields, EndState extends string, Services extends ReadonlyArray<ServiceKey>, Grant extends TasksGrant | undefined> {
+  readonly activity?: RunnableActivity
   readonly endStates: ReadonlyArray<EndState>
   readonly machine?: MachineSpec
   readonly access?: StepAccess<Services, Grant>
@@ -94,6 +95,7 @@ export interface StepBuilder<Fields> {
    * child's change events resume is no end of this step: the step waits on while the child is parked there.
    */
   workflow<ChildFields extends FieldsSchema, ChildEnd extends string>(input: {
+    readonly activity?: ActivityDescription
     readonly workflow: WorkflowDefinition<ChildFields, ChildEnd>
     /** Fields of the child copied onto this task when the child's end ends this step, such as what blocked it. */
     readonly returns?: ReadonlyArray<SharedFieldOf<Fields, ChildFields["Type"]>>
@@ -128,6 +130,7 @@ export interface StepBuilder<Fields> {
    * With `collect`, each one that ends in `collect.endState` has its fields appended to the list field `collect.into`.
    */
   each<ChildFields extends FieldsSchema, ChildEnd extends string>(input: {
+    readonly activity?: ActivityDescription
     readonly workflow: WorkflowDefinition<ChildFields, ChildEnd>
     readonly each: ListFieldOf<Fields, ChildFields["Type"]>
     readonly collect?: { readonly endState: NoInfer<ChildEnd>; readonly into: ListFieldOf<Fields, ChildFields["Type"]> }
@@ -142,6 +145,7 @@ type LineStartOf<Steps extends Record<string, AnyStep<any>>, Events, EndState ex
 type LineEndOf<Steps, EndState extends string> = { readonly step: keyof Steps & string } | { readonly end: EndState }
 
 export interface LineDefinition<Steps extends Record<string, AnyStep<any>>, Events, EndState extends string> {
+  readonly guard?: string
   readonly from: LineStartOf<Steps, Events, EndState>
   readonly to: LineEndOf<Steps, EndState>
   /**
@@ -182,6 +186,7 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     },
   }),
   code: (input) => ({
+    ...(input.activity === undefined ? {} : { activity: input.activity }),
     kind: "code",
     endStates: input.endStates,
     access: accessOf(input.access),
@@ -191,6 +196,7 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     ...(input.retention !== undefined ? { retention: input.retention } : {}),
   }),
   agent: (input) => ({
+    ...(input.activity === undefined ? {} : { activity: input.activity }),
     kind: "agent",
     endStates: input.endStates,
     access: accessOf(input.access),
@@ -204,11 +210,13 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     const parked = resumableEndsOf(input.workflow.graph)
     return {
       kind: "workflow",
+      ...(input.activity === undefined ? {} : { activity: input.activity }),
       endStates: input.workflow.endStates.filter((end) => !parked.has(end)),
       workflow: { name: input.workflow.name, ...(input.returns !== undefined && input.returns.length > 0 ? { returns: [...input.returns] } : {}) },
     }
   },
   each: (input) => ({
+    ...(input.activity === undefined ? {} : { activity: input.activity }),
     kind: "workflow",
     endStates: [everySubWorkflowTaskEnded],
     workflow: { name: input.workflow.name, each: input.each, ...(input.collect !== undefined ? { collect: input.collect } : {}) },
@@ -248,6 +256,7 @@ export const make = <
   const Steps extends Record<string, AnyStep<Fields["Type"]>>,
 >(input: {
   readonly name: string
+  readonly title?: string
   /**
    * The npm package it comes from. A workflow package's build writes it from the package's own `package.json` and
    * repository (`jive-abstract-agentic-workflow`); it is never written by hand.
@@ -279,10 +288,20 @@ export const make = <
         ? { id, kind: "change", field: event.field, ...(event.resumes !== undefined ? { resumes: event.resumes } : {}) }
         : event.kind === "list"
           ? { id, kind: "list", key: event.key, leftAs: event.leftAs }
-          : { id, kind: event.kind },
+          : { id, kind: event.kind, ...(event.source === undefined ? {} : { source: { resource: event.source.resource, eventTypes: [...event.source.eventTypes] } }) },
   )
   const graphSteps: Array<GraphStep> = Object.entries(steps).map(([id, step]): GraphStep => {
-    if (step.kind === "workflow") return { id, kind: "workflow", endStates: [...step.endStates], workflow: step.workflow }
+    const activity = step.activity === undefined ? {} : { activity: {
+      title: step.activity.title,
+      description: step.activity.description,
+      ...(step.activity.effects === undefined ? {} : { effects: [...step.activity.effects] }),
+      ...(step.activity.question === undefined ? {} : { question: step.activity.question }),
+      ...(step.kind === "workflow" || step.activity?.kind === undefined ? {} : { kind: step.activity.kind }),
+      ...(step.kind === "workflow" || step.activity?.classifiers === undefined ? {} : {
+        classifiers: step.activity.classifiers.map(({ icon, name, kind }) => ({ icon, name, kind })),
+      }),
+    } }
+    if (step.kind === "workflow") return { id, kind: "workflow", ...activity, endStates: [...step.endStates], workflow: step.workflow }
     const access: StepAccessGraph = {
       services: step.access.services.map((service) => service.key),
       ...(step.access.tasks !== undefined ? { tasks: { read: [...step.access.tasks.read], write: [...step.access.tasks.write] } } : {}),
@@ -291,6 +310,7 @@ export const make = <
     return {
       id,
       kind: step.kind,
+      ...activity,
       ...(step.machine === undefined ? {} : {
         machine: {
           ...step.machine,
@@ -322,10 +342,15 @@ export const make = <
     runnableSteps,
     graph: {
       name: input.name,
+      ...(input.title === undefined ? {} : { title: input.title }),
       endStates: [...input.endStates],
       events,
       steps: graphSteps,
-      lines: input.lines.map((line) => ({ id: lineIdOf(line), from: line.from, to: line.to, ...(line.limit !== undefined ? { limit: { ...line.limit } } : {}) })),
+      lines: input.lines.map((line) => ({
+        id: lineIdOf(line), from: line.from, to: line.to,
+        ...(line.limit !== undefined ? { limit: { ...line.limit } } : {}),
+        ...(line.guard === undefined ? {} : { guard: line.guard }),
+      })),
       budgets: input.budgets,
       ...(input.retention !== undefined ? { retention: { ...input.retention } } : {}),
       ...(input.inProgress !== undefined ? { inProgress: { ...input.inProgress } } : {}),

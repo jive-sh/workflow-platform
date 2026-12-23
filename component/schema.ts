@@ -1,6 +1,7 @@
 import { defineSchema, defineTable } from "convex/server"
 import { v } from "convex/values"
 import {
+  activityUsageValidator,
   budgetsValidator,
   graphValidator,
   reviewValidator,
@@ -84,6 +85,7 @@ export default defineSchema({
    * `place` is `line:<line id>`, `step:<step id>` or `end:<end state>`; `enteredAt` orders each place's queue.
    */
   flows: defineTable({
+    admittedAt: v.optional(v.number()),
     /** An interrupted step has no run yet. Its first real run retries from this queue. */
     resumeFrom: v.optional(v.object({ step: v.string(), place: v.string() })),
     workflow: v.string(),
@@ -125,6 +127,9 @@ export default defineSchema({
     /** Which try of this task in this step the run is, counting from 1. */
     call: v.number(),
     spend: stepSpendValidator,
+    usage: v.optional(v.array(activityUsageValidator)),
+    usageIncomplete: v.optional(v.boolean()),
+    metered: v.optional(v.boolean()),
     used: stepUsedValidator,
     agent: v.optional(v.string()),
     files: v.array(v.string()),
@@ -140,6 +145,7 @@ export default defineSchema({
     .index("by_workflow_budget_status", ["workflow", "budget", "status"])
     .index("by_workflow_worker_status", ["workflow", "worker", "status"])
     .index("by_flow_status", ["flow", "status"])
+    .index("by_workflow_ended", ["workflow", "endedAt"])
     .index("by_task", ["task"])
     .index("by_workflow_step_started", ["workflow", "step", "startedAt"]),
 

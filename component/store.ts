@@ -403,7 +403,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   }
 
   *insertFlow(input: { readonly workflow: string; readonly task: Id<"tasks">; readonly startedBy: string; readonly place: string }) {
-    const id = yield* Effect.promise(() => this.ctx.db.insert("flows", { ...input, enteredAt: this.now }))
+    const id = yield* Effect.promise(() => this.ctx.db.insert("flows", { ...input, enteredAt: this.now, admittedAt: this.now }))
     return yield* this.reload(id, "flow")
   }
 
@@ -597,6 +597,9 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         ...(Option.isSome(input.measurements)
           ? {
               spend: input.measurements.value.spend,
+              metered: true,
+              ...(input.measurements.value.usageIncomplete ? { usageIncomplete: true } : {}),
+              ...(input.measurements.value.usage === undefined ? {} : { usage: input.measurements.value.usage }),
               used: input.measurements.value.used,
               files: input.measurements.value.files,
               transcripts: input.measurements.value.transcripts,

@@ -2,6 +2,7 @@ import { Effect, Option } from "effect"
 import type { AgentRunInput, AgentRunResult, IAgentRunner } from "../src/definition/agent-runner"
 import type { IProgramBuild, ProgramBuildResult, UnitCompiled } from "../src/definition/program-build"
 import type { TaskFile } from "../src/graph"
+import type { ActivityUsage } from "../src/activity"
 import { noSpend, type StepMeasurements, type StepSpend } from "../src/graph"
 
 /**
@@ -9,6 +10,8 @@ import { noSpend, type StepMeasurements, type StepSpend } from "../src/graph"
  * run it made through the metered `AgentRunner`. Steps that start processes or compile report those themselves.
  */
 export class StepMeter {
+  private readonly usage: ActivityUsage[] = []
+  private usageIncomplete = false
   private spend: StepSpend = noSpend
   private agent: string | undefined = undefined
   private transcripts: Array<TaskFile> = []
@@ -45,6 +48,8 @@ export class StepMeter {
   }
 
   private addAgentRun(result: AgentRunResult) {
+    if (result.usage?.length) this.usage.push(...result.usage)
+    else this.usageIncomplete = true
     this.spend = {
       fresh: this.spend.fresh + result.spend.fresh,
       cacheWrite: this.spend.cacheWrite + result.spend.cacheWrite,
@@ -61,13 +66,16 @@ export class StepMeter {
   /** The step's figures so far, with what the step itself reported about processes it started. */
   measurements(input: {
     readonly files: ReadonlyArray<string>
-    readonly reported: { readonly childCpuSeconds?: number; readonly compiles?: number }
+    readonly reported: { readonly childCpuSeconds?: number; readonly compiles?: number; readonly usage?: readonly ActivityUsage[] }
     readonly fingerprint: Option.Option<string>
   }) {
     return Effect.sync((): StepMeasurements => {
       const cpu = process.cpuUsage(this.cpuAtStart)
+      const usage = [...this.usage, ...(input.reported.usage ?? [])]
       this.peakRssBytes = Math.max(this.peakRssBytes, process.memoryUsage().rss)
       return {
+        ...(usage.length ? { usage } : {}),
+        ...(this.usageIncomplete ? { usageIncomplete: true } : {}),
         spend: { ...this.spend, compiles: this.spend.compiles + (input.reported.compiles ?? 0) },
         used: {
           ownCpuSeconds: (cpu.user + cpu.system) / 1_000_000,

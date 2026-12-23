@@ -444,6 +444,7 @@ export const importTask = mutation({
     })
     await ctx.db.insert("flows", {
       workflow, task, startedBy, place, enteredAt,
+      ...(createdAt === undefined ? {} : { admittedAt: createdAt }),
       ...(resumeFrom === undefined ? {} : { resumeFrom }),
       ...(travelled.length === 0 ? {} : { travelled }),
       ...(priorFailures === 0 ? {} : { priorFailures }),

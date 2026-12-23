@@ -1,4 +1,5 @@
 import type { MachineSpec } from "../compute/machine"
+import type { ActivityDescription, ActivityUsage, RunnableActivity } from "../activity"
 import type { Context, Effect, Option } from "effect"
 import type { BoundResource, Retention, Retries, SubWorkflow, TaskFile, TaskNote } from "../graph"
 import type { Tasks } from "./tasks"
@@ -39,7 +40,7 @@ export interface StepOutcome<EndState extends string, Fields> {
   readonly fields?: Partial<Fields>
   readonly files?: ReadonlyArray<{ readonly name: string; readonly bytes: Uint8Array }>
   /** What the step measured of processes it started, which the worker cannot see. */
-  readonly used?: { readonly childCpuSeconds?: number; readonly compiles?: number }
+  readonly used?: { readonly childCpuSeconds?: number; readonly compiles?: number; readonly usage?: readonly ActivityUsage[] }
   /** What the step has to say about the task, such as why it matched or what blocked it; kept on the step's run. */
   readonly note?: string
   /** What the step read of its inputs, as one fingerprint; the step's next run is given it as `lastFingerprint`. */
@@ -83,6 +84,7 @@ export type Granted<Services extends ReadonlyArray<ServiceKey>, Grant extends Ta
  * of its CPU budget. `Services` are what its `run` requires, which its `access` declares.
  */
 export interface RunnableStep<Fields, EndState extends string, Services = never> {
+  readonly activity?: RunnableActivity
   readonly kind: "code" | "agent"
   readonly machine?: MachineSpec
   readonly endStates: ReadonlyArray<EndState>
@@ -101,6 +103,7 @@ export interface RunnableStep<Fields, EndState extends string, Services = never>
 
 /** A step that is another workflow; it runs inside Convex and takes none of its own workflow's budget. */
 export interface SubWorkflowStep<EndState extends string> {
+  readonly activity?: ActivityDescription
   readonly kind: "workflow"
   readonly endStates: ReadonlyArray<EndState>
   readonly workflow: SubWorkflow

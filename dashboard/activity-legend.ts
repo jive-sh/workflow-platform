@@ -1,0 +1,87 @@
+import type { ActivityStep } from "../src/activity"
+import { icon, type SymbolName } from "./activity-icons"
+import { activityStyles } from "./activity-styles"
+
+export const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = "") => {
+  const result = document.createElement(tag)
+  result.className = className
+  if (text) result.textContent = text
+  if (result instanceof HTMLButtonElement) result.type = "button"
+  return result
+}
+
+export interface Detail { title: string; description: string }
+export const kinds: Record<ActivityStep["kind"], Detail> = {
+  code: { title: "Deterministic work", description: "Code follows fixed rules." },
+  agent: { title: "Agentic work", description: "An agent chooses how to complete the task." },
+  decision: { title: "Decision model", description: "A model evaluates the input and returns a verdict." },
+  human: { title: "Human approval", description: "A person reviews the work and signs off." },
+  subworkflow: { title: "Run workflow", description: "Start the named workflow and wait for it to finish." },
+}
+
+const operations = {
+  event: { title: "Event", description: "A resource sends an event to its subscribers." },
+  action: { title: "Action", description: "The step calls a resource’s action." },
+  send: { title: "Enqueue", description: "Start a task in another workflow without waiting." },
+  enqueue: { title: "Direct enqueue", description: "A caller can add a task directly." },
+  timer: { title: "Timer", description: "A schedule starts a task." },
+}
+
+export function diagramFrame(host: HTMLElement) {
+  const root = host.attachShadow({ mode: "open" })
+  const editor = element("section", "editor")
+  root.append(element("style", "", activityStyles), editor)
+  const preference = matchMedia("(prefers-color-scheme: dark)")
+  let dark: boolean | undefined
+  const apply = () => editor.classList.toggle("light", !(dark ?? preference.matches))
+  preference.addEventListener("change", apply)
+  return {
+    editor,
+    theme(value: boolean | undefined) { dark = value; apply() },
+    destroy() { preference.removeEventListener("change", apply); host.remove() },
+  }
+}
+
+export function activityLegend() {
+  const toolbar = element("div", "toolbar")
+  const title = element("strong")
+  const toggle = element("button", "key-toggle", "Key")
+  toggle.insertAdjacentHTML("beforeend", '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>')
+  const key = element("section")
+  key.id = "key"
+  key.hidden = true
+  key.setAttribute("aria-label", "Diagram key")
+  toggle.setAttribute("aria-expanded", "false")
+  toggle.setAttribute("aria-controls", key.id)
+  toggle.onclick = () => {
+    key.hidden = !key.hidden
+    toggle.setAttribute("aria-expanded", String(!key.hidden))
+  }
+  toolbar.append(title, toggle)
+  const item = (symbol: HTMLElement, detail: Detail) => {
+    const row = element("div", "key-item")
+    const copy = element("div")
+    copy.append(element("strong", "", detail.title), element("span", "", detail.description))
+    row.append(symbol, copy)
+    key.append(row)
+  }
+  for (const [name, detail] of Object.entries(kinds)) item(icon(name as SymbolName), detail)
+  item(element("span", "route-icon"), { title: "Routing", description: "The diamond routes tasks along the labelled arrows." })
+  for (const [name, detail] of Object.entries(operations)) item(icon(name as SymbolName), detail)
+  key.append(
+    element("p", "", "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos appear in order of preference."),
+    element("p", "", "Select a running or queued count to see current tasks. Arrivals count tasks entering a step during the selected period. Workflow statistics use whole tasks. Step statistics use tasks that finished that step."),
+  )
+  return { toolbar, title, toggle, key }
+}
+
+export function mountActivityLegend({ element: container, dark }: { element: HTMLElement; dark?: boolean }) {
+  const host = element("div")
+  container.replaceChildren(host)
+  const frame = diagramFrame(host)
+  frame.theme(dark)
+  const legend = activityLegend()
+  legend.title.textContent = "Activity diagram"
+  frame.editor.append(legend.toolbar, legend.key)
+  return { destroy: frame.destroy }
+}
