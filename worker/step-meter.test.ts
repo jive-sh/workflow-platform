@@ -2,6 +2,27 @@ import { describe, expect, test } from "bun:test"
 import { Effect, Option } from "effect"
 import { type IProgramBuild, ProgramBuildFailed } from "../src/definition/program-build"
 import { StepMeter } from "./step-meter"
+import { noSpend } from "../src/graph"
+
+test("a priced call does not erase the earlier missing provider charge", async () => {
+  const meter = new StepMeter()
+  const usage = [{ provider: "example", model: "draft", unit: "usd", value: 1 }] as const
+  const runner = meter.meteredAgentRunner({
+    *run({ prompt }) {
+      return {
+        output: "", agent: "example", transcript: { name: "log", ref: "ref" },
+        stoppedAtTurnLimit: false, spend: noSpend, ...(prompt === "priced" ? { usage } : {}),
+      }
+    },
+  })
+  const result = await Effect.runPromise(Effect.gen(function* () {
+    yield* runner.run({ prompt: "unpriced", files: [] })
+    yield* runner.run({ prompt: "priced", files: [] })
+    return yield* meter.measurements({ files: [], reported: {}, fingerprint: Option.none() })
+  }))
+  expect(result.usage).toEqual([...usage])
+  expect(result.usageIncomplete).toBe(true)
+})
 
 /** A build whose whole-program builds compile three functions, and whose unit compiles always compile. */
 const build: IProgramBuild = {

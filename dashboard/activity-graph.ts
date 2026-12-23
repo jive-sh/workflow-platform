@@ -68,7 +68,8 @@ export const layoutActivity = ({ boxes, connections }: { boxes: ActivityBox[]; c
       "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
       "elk.layered.spacing.nodeNodeBetweenLayers": "24", "elk.spacing.nodeNode": "22",
       "elk.spacing.edgeNode": "12", "elk.padding": "[top=8,left=12,bottom=12,right=12]",
-      "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
+      "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
+      "elk.layered.nodePlacement.bk.fixedAlignment": "BALANCED",
     },
     children: boxes.map(box => ({
       ...box,

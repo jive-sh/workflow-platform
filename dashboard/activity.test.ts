@@ -53,6 +53,15 @@ test("a diagram without a named end uses the whole workflow completion count exa
 
 const stats = { total: 60000, p50: 0, p90: 0.1, p99: 1000 }
 
+test("a two-way decision and merge fit a phone without horizontal scrolling", async () => {
+  const nodes = ["in", "first", "question", "left", "right", "a", "b", "l", "r", "merge", "last", "end"]
+  const boxes = nodes.map(id => ({ id, width: ["first", "last"].includes(id) ? 308 : ["a", "b"].includes(id) ? 170 : 110, height: 40 }))
+  const paths = { in: ["first"], first: ["question"], question: ["left", "right"], left: ["a"], right: ["b"], a: ["l"], b: ["r"], l: ["merge"], r: ["merge"], merge: ["last"], last: ["end"] }
+  const connections = Object.entries(paths).flatMap(([from, targets]) => targets.map(to => ({ from, to, arrow: true })))
+  const layout = await layoutActivity({ boxes, connections })
+  expect(layout.width).toBeLessThanOrEqual(388)
+})
+
 test("the package supplies each verb, destination and event name, with dedicated symbols for calls and events", () => {
   const action = { op: "action", name: "counterSign", resource: "ledger" } as const
   expect(effectDetail(action)).toMatchObject({ symbol: "action", label: "counterSign", target: "ledger" })

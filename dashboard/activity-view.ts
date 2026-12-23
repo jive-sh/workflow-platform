@@ -84,7 +84,7 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     }[metric]
     const window = runtime?.workflow.windows[hours]
     const totals = element("div", "totals")
-    totals.append(element("span", "", window?.count == null ? "Arrivals unavailable" : window.count + " arrivals"),
+    totals.append(element("span", "", window?.count == null ? "Arrivals unavailable" : window.count === 1 ? "1 arrival" : window.count + " arrivals"),
       element("span", "", window?.completed == null ? "Finished unavailable" : window.completed + " finished"))
     summary.replaceChildren(element("strong", "", "Whole workflow · " + periods[hours]), totals, reading(filters, window))
     width = canvas.clientWidth
