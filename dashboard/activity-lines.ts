@@ -7,33 +7,35 @@ interface Wire {
   path: SVGPolylineElement
 }
 
-// ELK routes orthogonally. Test the actual segments in diagram coordinates so a
-// wide hover target on one line never hides a neighbouring branch.
-function distanceToWire(point: ElkPoint, points: ElkPoint[]) {
-  let distance = Infinity
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1]!
-    const b = points[i]!
-    const dx = Math.max(0, Math.min(a.x, b.x) - point.x, point.x - Math.max(a.x, b.x))
-    const dy = Math.max(0, Math.min(a.y, b.y) - point.y, point.y - Math.max(a.y, b.y))
-    distance = Math.min(distance, Math.hypot(dx, dy))
-  }
-  return distance
-}
+// ELK segments are orthogonal. Project onto each segment to distinguish shared
+// strokes from equally distant parallel lines on opposite sides of the pointer.
+const clamp = (value: number, a: number, b: number) => Math.max(Math.min(a, b), Math.min(value, Math.max(a, b)))
 
-/** Keep a traced branch through a crossing, allowing a pixel of pointer jitter. */
-export function wireAt(lines: Pick<Wire, "link" | "points">[], point: ElkPoint, scale: number, active: Connection[][]) {
-  let nearest = 7
-  let match: Connection | undefined
+export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connection[][],
+  point: ElkPoint, scale: number, active: Connection[][]) {
+  let nearest = Infinity
+  let hit: ElkPoint | undefined
+  const matches = new Set<Connection>()
   for (const { link, points } of lines) {
-    const distance = distanceToWire(point, points) * scale
-    if (distance > 7) continue
-    const score = distance - (active.some(route => route.includes(link)) ? 1 : 0)
-    if (match && score >= nearest) continue
-    nearest = score
-    match = link
+    // Allow one pixel of jitter while following a single branch through a crossing.
+    const following = active.length === 1 && active[0]!.includes(link)
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1]!
+      const b = points[i]!
+      const x = clamp(point.x, a.x, b.x)
+      const y = clamp(point.y, a.y, b.y)
+      const distance = Math.hypot(point.x - x, point.y - y) * scale
+      if (distance > 7) continue
+      const score = distance - (following ? 1 : 0)
+      if (score < nearest) {
+        nearest = score
+        hit = { x, y }
+        matches.clear()
+      }
+      if (score === nearest && hit?.x === x && hit.y === y) matches.add(link)
+    }
   }
-  return match
+  return routes.filter(route => route.some(link => matches.has(link)))
 }
 
 export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
@@ -102,12 +104,11 @@ export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
       const bounds = flow.getBoundingClientRect()
       const scale = bounds.width / layout.width!
       const point = { x: (event.clientX - bounds.left) / scale, y: (event.clientY - bounds.top) / scale }
-      const wire = wireAt(lines, point, scale, active)
-      if (wire) matches = routes.filter(route => route.includes(wire))
+      matches = routesAt(lines, routes, point, scale, active)
     }
     // Keep the branch being followed across a crossing or shared stem. Entering
     // a stem directly shows every route it serves until the pointer picks one.
-    const previous = matches.filter(route => active.includes(route))
-    trace(previous.length ? previous : matches.length ? matches : through(focused))
+    if (active.length === 1 && matches.includes(active[0]!)) return
+    trace(matches.length ? matches : through(focused))
   }
 }

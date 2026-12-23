@@ -3,7 +3,7 @@ import type { ActivityWorkflow } from "../src/activity"
 import { jev } from "../src/activity"
 import { effectDetail, modelDetail } from "./activity-card"
 import { activityGraph, followEntry, layoutActivity } from "./activity-graph"
-import { wireAt } from "./activity-lines"
+import { routesAt } from "./activity-lines"
 import { durationText, taskCount, timing, usageLine } from "./activity-readings"
 
 const workflow: ActivityWorkflow = {
@@ -54,6 +54,34 @@ test("every route including loops gets an inline label between the decision and 
   }
 })
 
+test("entering an ELK decision stem traces every exit until the pointer follows one branch", async () => {
+  const { nodes, connections, routes } = activityGraph(workflow)
+  const boxes = Array.from(nodes.keys(), id => ({ id, width: 132, height: 50 }))
+  const layout = await layoutActivity({ boxes, connections })
+  const lines = layout.edges!.map(edge => {
+    const link = connections[Number(edge.id.slice("path:".length))]!
+    const section = edge.sections![0]!
+    return { link, points: [section.startPoint, ...section.bendPoints ?? [], section.endPoint] }
+  })
+  const exits = lines.filter(line => line.link.from === "decision:review")
+  const choices = routes.filter(route => route[0]!.from === "node:review")
+  expect(exits).toHaveLength(3)
+  expect(choices).toHaveLength(3)
+  const start = exits[0]!.points[0]!
+  const split = Math.min(...exits.map(line => line.points[1]!.y))
+  expect(split).toBeGreaterThan(start.y)
+  const stem = { x: start.x, y: (start.y + split) / 2 }
+  for (const order of [lines, lines.toReversed()]) {
+    const shared = routesAt(order, routes, stem, 1, [])
+    expect(shared).toEqual(choices)
+    for (const exit of exits) {
+      const branch = routesAt(order, routes, exit.points.at(-1)!, 1, shared)
+      expect(branch).toEqual([choices.find(route => route.includes(exit.link))!])
+      expect(routesAt(order, routes, stem, 1, branch)).toEqual(branch)
+    }
+  }
+})
+
 test("the pointer follows the selected route through a crossing and can leave it at any zoom", () => {
   const { routes } = activityGraph(workflow)
   const retry = routes.find(route => route.some(link => link.from === "line:again"))!
@@ -62,11 +90,17 @@ test("the pointer follows the selected route through a crossing and can leave it
   const horizontal = { link: across[1]!, points: [{ x: 0, y: 40 }, { x: 80, y: 40 }] }
   for (const scale of [0.2, 1, 4]) {
     const lines = [horizontal, vertical]
-    expect(wireAt(lines, { x: 20, y: 40 }, scale, [retry])).toBe(vertical.link)
-    expect(wireAt(lines, { x: 20 + 0.5 / scale, y: 40 }, scale, [retry])).toBe(vertical.link)
-    expect(wireAt(lines, { x: 45, y: 40 }, scale, [retry])).toBe(horizontal.link)
-    expect(wireAt(lines, { x: 50, y: 80 }, scale, [])).toBe(vertical.link)
-    expect(wireAt(lines, { x: 50, y: 80 + 8 / scale }, scale, [retry])).toBeUndefined()
+    expect(routesAt(lines, routes, { x: 20, y: 40 }, scale, [retry])).toEqual([retry])
+    expect(routesAt(lines, routes, { x: 20 + 0.5 / scale, y: 40 }, scale, [retry])).toEqual([retry])
+    expect(routesAt(lines, routes, { x: 45, y: 40 }, scale, [retry])).toEqual([across])
+    expect(routesAt(lines, routes, { x: 50, y: 80 }, scale, [])).toEqual([retry])
+    expect(routesAt(lines, routes, { x: 50, y: 80 + 8 / scale }, scale, [retry])).toEqual([])
+    const overlap = { link: across[1]!, points: [{ x: 60, y: 80 }, { x: 30, y: 80 }] }
+    const shared = routesAt([vertical, overlap], routes, { x: 45, y: 80 + 1 / scale }, scale, [])
+    expect(shared).toEqual([retry, across])
+    expect(routesAt([vertical, overlap], routes, { x: 65, y: 80 }, scale, shared)).toEqual([retry])
+    const parallel = { ...overlap, points: [{ x: 30, y: 82 }, { x: 60, y: 82 }] }
+    expect(routesAt([vertical, parallel], routes, { x: 45, y: 81 }, scale, [])).toHaveLength(1)
   }
 })
 
