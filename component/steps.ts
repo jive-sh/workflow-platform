@@ -48,7 +48,7 @@ export const activityRuntime = query({
       if (end !== undefined) liveComplete = true
       const flows = ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => {
         const at = q.eq("workflow", workflow).eq("place", place)
-        return end === undefined ? at : at.gte("enteredAt", from).lte("enteredAt", asOf)
+        return end === undefined ? at : at.gte("enteredAt", from)
       })
       for await (const flow of flows) {
         if (!fits(flow)) return incompleteFlows()
