@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import type { ActivityWorkflow } from "../src/activity"
 import { jev } from "../src/activity"
 import { effectDetail, modelDetail } from "./activity-card"
-import { activityGraph, layoutActivity } from "./activity-graph"
+import { activityGraph, followEntry, layoutActivity } from "./activity-graph"
 import { durationText, taskCount, timing, usageLine } from "./activity-readings"
 
 const workflow: ActivityWorkflow = {
@@ -52,6 +52,13 @@ test("a diagram without a named end uses the whole workflow completion count exa
 })
 
 const stats = { total: 60000, p50: 0, p90: 0.1, p99: 1000 }
+
+test("the first live snapshot and filters follow the start until a manual pan", () => {
+  expect(followEntry({ previous: undefined, current: 0 })).toBe(true)
+  expect(followEntry({ previous: 123, current: 123 })).toBe(true)
+  expect(followEntry({ previous: 123, current: 0 })).toBe(false)
+  expect(followEntry({ previous: 0, current: 100 })).toBe(false)
+})
 
 test("a two-way decision and merge fit a phone without horizontal scrolling", async () => {
   const nodes = ["in", "first", "question", "left", "right", "a", "b", "l", "r", "merge", "last", "end"]

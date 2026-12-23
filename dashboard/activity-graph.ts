@@ -60,6 +60,10 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
 
 export interface ActivityBox { id: string; width: number; height: number }
 
+/** A redraw follows the start until the reader moves the viewport away from the position we set. */
+export const followEntry = ({ previous, current }: { previous: number | undefined; current: number }) =>
+  previous === undefined || Math.abs(current - previous) < 1
+
 export const layoutActivity = ({ boxes, connections }: { boxes: ActivityBox[]; connections: Connection[] }) => {
   const graph: ElkNode = {
     id: "diagram",

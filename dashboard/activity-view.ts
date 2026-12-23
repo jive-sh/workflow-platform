@@ -1,7 +1,7 @@
 import type { ActivityData, ActivitySelection, ActivityView } from "./activity"
 import { activityCard, reading } from "./activity-card"
 import { activityDetails } from "./activity-details"
-import { activityGraph, layoutActivity } from "./activity-graph"
+import { activityGraph, followEntry, layoutActivity } from "./activity-graph"
 import { activityLegend, diagramFrame, element } from "./activity-legend"
 import { periods, statisticLabel, type Filters } from "./activity-readings"
 
@@ -54,7 +54,8 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
   let selected = ""
   let sequence = 0
   let width = 0
-  let centre = true
+  let entryOffset: number | undefined
+  let panned = false
 
   function select(selection: ActivitySelection) {
     selected = selected === selection.key ? "" : selection.key
@@ -122,12 +123,16 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
         box.style.top = positioned.y + "px"
       }
       flow.prepend(drawLines(layout, connections))
+      const previousLeft = canvas.scrollLeft
+      panned ||= !followEntry({ previous: entryOffset, current: previousLeft })
       flow.classList.remove("measuring")
       canvas.replaceChildren(flow)
-      if (centre) {
+      if (panned) {
+        canvas.scrollLeft = previousLeft
+      } else {
         const start = flow.querySelector<HTMLElement>(".start")
         if (start) canvas.scrollLeft = start.getBoundingClientRect().left - canvas.getBoundingClientRect().left + canvas.scrollLeft - (width - start.offsetWidth) / 2
-        centre = false
+        entryOffset = canvas.scrollLeft
       }
     }).catch(() => {
       if (!signal.aborted && generation === sequence) canvas.replaceChildren(element("p", "empty", "Diagram unavailable"))
@@ -168,7 +173,8 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
       if (current) current.inert = true
       if (next.workflow.id !== data.workflow.id) {
         canvas.replaceChildren()
-        centre = true
+        entryOffset = undefined
+        panned = false
         selected = ""
       }
       const { runtime: _previous, ...options } = data
