@@ -170,6 +170,8 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .jive-removed .name { text-decoration:line-through }
 .jive-changed { outline:2px solid var(--accent) }
 .inspect { cursor:pointer }
+.line-handle { width:24px; height:14px; margin:auto; background:linear-gradient(var(--edge),var(--edge)) center/1.5px 100% no-repeat }
+.line-handle.inspect:hover { background-size:3px 100% }
 .inspect:hover { text-decoration:underline }
 #tasks li > div { min-width:0 }
 #tasks .age { white-space:normal; max-width:46%; text-align:right }

@@ -83,10 +83,12 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
       usage: "Usage by model and subscription window",
     }[metric]
     const window = runtime?.workflow.windows[hours]
+    settings.hidden = context.hidden = runtime === undefined
     const totals = element("div", "totals")
     totals.append(element("span", "", window?.count == null ? "Arrivals unavailable" : window.count === 1 ? "1 arrival" : window.count + " arrivals"),
       element("span", "", window?.completed == null ? "Finished unavailable" : window.completed + " finished"))
-    summary.replaceChildren(element("strong", "", "Whole workflow · " + periods[hours]), totals, reading(filters, window))
+    if (runtime) summary.replaceChildren(element("strong", "", "Whole workflow · " + periods[hours]), totals, reading(filters, window))
+    else summary.replaceChildren(element("span", "missing", "Task counts and metrics unavailable"))
     width = canvas.clientWidth
     if (!width) return
     const flow = element("div", "flow measuring")
@@ -105,8 +107,8 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
       question.parentElement!.style.setProperty("--question-room", Math.max(17, question.offsetHeight / 2) + "px")
     }
     for (const badges of Array.from(flow.querySelectorAll<HTMLElement>(".badges"))) {
-      const running = badges.parentElement!.querySelector<HTMLElement>(".running")!
-      badges.style.maxWidth = Math.max(31, badges.parentElement!.offsetWidth - running.offsetWidth) + "px"
+      const running = badges.parentElement!.querySelector<HTMLElement>(".running")
+      badges.style.maxWidth = Math.max(31, badges.parentElement!.offsetWidth - (running?.offsetWidth ?? 0)) + "px"
       badges.parentElement!.style.setProperty("--badge-room", badges.offsetHeight - 6 + "px")
     }
     const measured = Array.from(boxes, ([id, box]) => ({ id, width: box.offsetWidth, height: box.offsetHeight }))

@@ -137,7 +137,8 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         const { symbol, detail } = modelDetail(model, index)
         badges.append(details.badge(symbol, "model", detail))
       }
-      const running = details.count({ label: workflow.title + " › " + step.title, data: runtime?.steps[step.id], asOf, status: "running" })
+      node.append(badges)
+      if (runtime) node.append(details.count({ label: workflow.title + " › " + step.title, data: runtime.steps[step.id], asOf, status: "running" }))
       const copy = element("button", "copy")
       copy.setAttribute("aria-pressed", String(scene.selected === "step:" + (step.originalId ?? step.id)))
       copy.append(element("strong", "name", step.title), element("span", "description", step.description))
@@ -150,8 +151,9 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         button.append(element("span", "verb", label), element("span", "target", target))
         effects.append(button)
       }
-      footer.append(effects, reading(filters, runtime?.steps[step.id]?.windows[hours], step.models))
-      node.append(badges, running, copy, footer)
+      footer.append(effects)
+      if (runtime) footer.append(reading(filters, runtime.steps[step.id]?.windows[hours], step.models))
+      node.append(copy, footer)
       return annotate(node, copy, `step:${step.originalId ?? step.id}`, step.title)
     }
     case "decision": {
@@ -172,6 +174,10 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       const node = element("div", "count")
       node.dataset["edge"] = edge.id
       if (edge.guard) node.append(element("span", "guard", edge.guard))
+      if (!runtime) {
+        if (!edge.guard) node.className = "line-handle"
+        return annotate(node, node, `line:${edge.id}`, edge.guard ?? "To " + destination.title)
+      }
       const fallback = shape.terminal ? runtime?.ends?.[edge.to] : runtime?.steps[edge.to]
       const line = runtime?.edges[edge.id] ?? (shape.unique ? fallback : undefined)
       const window = line?.windows[hours]
@@ -194,6 +200,7 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       return annotate(node, node, `end:${shape.end.originalId ?? shape.end.id}`, shape.end.title)
     }
     case "finished": {
+      if (!runtime) return element("div", "line-handle")
       const value = runtime?.workflow.windows[hours].completed
       return element("div", "count movement final", (value == null ? "Finished unavailable" : value + " finished") + " · " + periods[hours])
     }

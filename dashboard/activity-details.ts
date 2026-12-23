@@ -105,7 +105,8 @@ export function activityDetails({ editor, signal }: { editor: HTMLElement; signa
     for (const task of tasks ?? []) {
       const row = element("li")
       const description = element("div")
-      description.append(element("strong", "", task.title), element("span", "task-id", task.id))
+      description.append(element("strong", "", task.title))
+      if (task.title !== task.id) description.append(element("span", "task-id", task.id))
       if (task.details) description.append(element("span", "task-path", task.details))
       const age = element("span", "age", (status === "queued" ? "Waiting " : "Running ") + durationText(Math.max(0, asOf - task.since)))
       age.append(element("span", "", new Date(task.since).toLocaleString()))
