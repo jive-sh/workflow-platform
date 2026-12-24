@@ -152,9 +152,9 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .flow > * { position:absolute }
 .flow > .placed, .flow > .final { width:max-content }
 .flow > .wires { inset:0; width:100%; height:100%; color:var(--edge); pointer-events:none }
-.wires polyline { stroke:currentColor; fill:none; stroke-width:1.5; stroke-linejoin:round }
+.wires > path, .crossing-icon path { stroke:currentColor; fill:none; stroke-width:1.5; stroke-linejoin:round }
 .tracing .wires { color:var(--accent) }
-.tracing polyline:not(.traced) { color:var(--edge); opacity:.45 }
+.tracing .wires > path:not(.traced) { color:var(--edge); opacity:.45 }
 .wires .traced { stroke-width:3.5; filter:drop-shadow(0 0 2px var(--panel)) }
 .flow .traced :is(.activity,.count,.start,.end), .traced:is(.count,.end) { box-shadow:0 0 0 3px var(--accent) }
 .traced .diamond { background:var(--accent) }

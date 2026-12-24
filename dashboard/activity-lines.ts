@@ -1,10 +1,11 @@
 import type { ElkPoint } from "elkjs/lib/elk-api"
+import { crossingPaths, type WirePoint } from "./activity-crossings"
 import type { activityGraph, Connection, layoutActivity } from "./activity-graph"
 
 interface Wire {
   link: Connection
-  points: ElkPoint[]
-  path: SVGPolylineElement
+  points: WirePoint[]
+  path: SVGPathElement
 }
 
 // ELK segments are orthogonal. Project onto each segment to distinguish shared
@@ -18,14 +19,10 @@ export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connect
   const matches = new Set<Connection>()
   for (const { link, points } of lines) {
     // Allow one pixel of jitter while following a single branch through a crossing.
-    const following = active.length === 1 && active[0]!.includes(link)
-    for (let i = 1; i < points.length; i++) {
-      const a = points[i - 1]!
-      const b = points[i]!
-      const x = clamp(point.x, a.x, b.x)
-      const y = clamp(point.y, a.y, b.y)
+    const selected = active.some(route => route.includes(link))
+    const consider = (x: number, y: number, following: boolean) => {
       const distance = Math.hypot(point.x - x, point.y - y) * scale
-      if (distance > 7) continue
+      if (distance > 7) return
       const score = distance - (following ? 1 : 0)
       if (score < nearest) {
         nearest = score
@@ -33,6 +30,23 @@ export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connect
         matches.clear()
       }
       if (score === nearest && hit?.x === x && hit.y === y) matches.add(link)
+    }
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1]!
+      const b = points[i]!
+      const following = selected && (active.length === 1 || b.via !== undefined)
+      if (b.via === "arc" && point.x > a.x) {
+        // Project radially onto the right semicircle. The adjacent straight
+        // segments already cover both ends for a pointer to its left.
+        const centerY = (a.y + b.y) / 2
+        const dx = point.x - a.x
+        const dy = point.y - centerY
+        const ratio = Math.abs(b.y - a.y) / (2 * Math.hypot(dx, dy))
+        consider(a.x + dx * ratio, centerY + dy * ratio, following)
+      }
+      // A new trace picks the visible stroke. An existing trace can also
+      // continue straight through the gap or across the chord of the bend.
+      if (!b.via || following) consider(clamp(point.x, a.x, b.x), clamp(point.y, a.y, b.y), following)
     }
   }
   return routes.filter(route => route.some(link => matches.has(link)))
@@ -45,20 +59,22 @@ export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
   wires.setAttribute("class", "wires")
   wires.setAttribute("aria-hidden", "true")
   wires.innerHTML = '<defs><marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M3 1 8 5 3 9" fill="none" stroke="currentColor" stroke-width="1.5"/></marker></defs>'
-  const lines: Wire[] = []
-  for (const edge of layout.edges ?? []) {
+  const sections = (layout.edges ?? []).flatMap(edge => {
     const link = connections[Number(edge.id.slice("path:".length))]!
-    for (const section of edge.sections ?? []) {
-      const path = svg("polyline")
-      const points = [section.startPoint, ...section.bendPoints ?? [], section.endPoint]
-      path.setAttribute("points", points.map(point => point.x + "," + point.y).join(" "))
-      path.dataset["from"] = link.from
-      path.dataset["to"] = link.to
-      if (link.arrow) path.setAttribute("marker-end", "url(#arrow)")
-      wires.append(path)
-      lines.push({ link, points, path })
-    }
-  }
+    return (edge.sections ?? []).map(section => ({
+      link, arrow: link.arrow, points: [section.startPoint, ...section.bendPoints ?? [], section.endPoint],
+    }))
+  })
+  const lines: Wire[] = crossingPaths(sections).map(({ points, d }, index) => {
+    const { link } = sections[index]!
+    const path = svg("path")
+    path.setAttribute("d", d)
+    path.dataset["from"] = link.from
+    path.dataset["to"] = link.to
+    if (link.arrow) path.setAttribute("marker-end", "url(#arrow)")
+    wires.append(path)
+    return { link, points, path }
+  })
   flow.prepend(wires)
 
   let active: Connection[][] = []

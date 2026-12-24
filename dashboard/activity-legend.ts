@@ -1,4 +1,5 @@
 import type { ActivityStep } from "../src/activity"
+import { crossingPaths } from "./activity-crossings"
 import { mergeGeometry } from "./activity-graph"
 import { icon, type SymbolName } from "./activity-icons"
 import { activityStyles } from "./activity-styles"
@@ -18,6 +19,16 @@ export function mergeIcon(inputs: number) {
   const outline = points.map(point => point.x + "," + point.y).join(" ")
   const symbol = element("div", "merge-icon")
   symbol.innerHTML = `<svg aria-hidden="true" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><polygon points="${outline}"/></svg>`
+  return symbol
+}
+
+function crossingIcon() {
+  const symbol = element("div", "glyph crossing-icon")
+  const paths = crossingPaths([
+    { points: [{ x: 1, y: 12 }, { x: 23, y: 12 }] },
+    { points: [{ x: 10, y: 1 }, { x: 10, y: 23 }] },
+  ])
+  symbol.innerHTML = `<svg aria-hidden="true" width="100%" height="100%" viewBox="0 0 24 24"><path d="${paths.map(path => path.d).join(" ")}"/></svg>`
   return symbol
 }
 
@@ -78,6 +89,7 @@ export function activityLegend() {
   for (const [name, detail] of Object.entries(kinds)) item(icon(name as SymbolName), detail)
   item(element("span", "route-icon"), { title: "Routing", description: "The diamond routes tasks along the labelled arrows." })
   item(mergeIcon(2), { title: "Merge", description: "A task follows any one of the incoming paths and continues along the single arrow." })
+  item(crossingIcon(), { title: "Crossing", description: "A semicircle shows where two paths cross without joining." })
   for (const [name, detail] of Object.entries(operations)) item(icon(name as SymbolName), detail)
   key.append(
     element("p", "", "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos appear in order of preference."),

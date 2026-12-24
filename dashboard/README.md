@@ -33,9 +33,10 @@ around the pointer or the midpoint between your fingers. Select the percentage b
 To link two diagrams, pass the same `panGroup: new Set()` instance to both calls to `mountActivity`. Panning
 moves both diagrams by the same distance on screen. Zoom and reset affect only the current diagram.
 
-Hover over an arrow or focus its label to trace a route. A diamond marks a decision. Where several routes lead
-to the same step or end state, each arrow meets its own peak on a merge. One arrow leads from the bottom point
-to the destination. A task can take any one of these routes without waiting for the others.
+Hover over an arrow or focus its label to trace a route. A small semicircle marks paths that cross without connecting.
+A diamond marks a decision. Where several routes lead to the same step or end state, each arrow meets its own
+peak on a merge. One arrow leads from the bottom point to the destination. A task can take any one of these
+routes without waiting for the others.
 
 Select a running or waiting count to open the task list. A partial list shows how many tasks it covers.
 **Waiting now** counts tasks currently on each arrow into a step. **Arrivals** counts tasks that entered during
