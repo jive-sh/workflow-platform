@@ -3,7 +3,7 @@ import type { ActivityWorkflow } from "../src/activity"
 import { jev } from "../src/activity"
 import { effectDetail, modelDetail } from "./activity-card"
 import { activityGraph, followEntry, layoutActivity, mergeGeometry } from "./activity-graph"
-import { routesAt } from "./activity-lines"
+import { routesAt, routesToHighlight } from "./activity-lines"
 import { durationText, taskCount, timing, usageLine } from "./activity-readings"
 
 const workflow: ActivityWorkflow = {
@@ -71,13 +71,15 @@ test("entering an ELK decision stem traces every exit until the pointer follows 
   const tip = entry.points.at(-1)!
   const stem = { x: tip.x, y: (tip.y + entry.points.at(-2)!.y) / 2 }
   for (const order of [lines, lines.toReversed()]) {
-    const shared = routesAt(order, routes, stem, 1, [])
+    const shared = routesToHighlight(routesAt(order, routes, stem, 1, []), [])
     expect(shared).toEqual(choices)
     for (const exit of exits) {
       const branch = routesAt(order, routes, exit.points[0]!, 1, shared)
       expect(branch).toEqual([choices.find(route => route.includes(exit.link))!])
       expect(routesAt(order, routes, exit.points.at(-1)!, 1, branch)).toEqual(branch)
-      expect(routesAt(order, routes, stem, 1, branch)).toEqual(branch)
+      const hits = routesAt(order, routes, stem, 1, branch)
+      expect(hits).toEqual(choices)
+      expect(routesToHighlight(hits, branch)).toEqual(branch)
     }
   }
 })

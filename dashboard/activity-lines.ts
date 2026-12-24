@@ -52,6 +52,10 @@ export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connect
   return routes.filter(route => route.some(link => matches.has(link)))
 }
 
+/** Keep the chosen branch on a shared stem. Entering the stem directly shows every route. */
+export const routesToHighlight = (matches: Connection[][], active: Connection[][]) =>
+  active.length === 1 && matches.includes(active[0]!) ? active : matches
+
 export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
   layout: Awaited<ReturnType<typeof layoutActivity>>, { connections, routes }: ReturnType<typeof activityGraph>) {
   const svg = <K extends keyof SVGElementTagNameMap>(tag: K) => document.createElementNS("http://www.w3.org/2000/svg", tag)
@@ -122,9 +126,6 @@ export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
       const point = { x: (event.clientX - bounds.left) / scale, y: (event.clientY - bounds.top) / scale }
       matches = routesAt(lines, routes, point, scale, active)
     }
-    // Keep the branch being followed across a crossing or shared stem. Entering
-    // a stem directly shows every route it serves until the pointer picks one.
-    if (active.length === 1 && matches.includes(active[0]!)) return
-    trace(matches.length ? matches : through(focused))
+    trace(matches.length ? routesToHighlight(matches, active) : through(focused))
   }
 }
