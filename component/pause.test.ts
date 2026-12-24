@@ -64,4 +64,7 @@ test("a paused registration queues a sub-workflow step until the resume wake", a
   await mutation(api.workflows.setPaused, { workflow, paused: false })
   await backend.finishAllScheduledFunctions(() => {})
   expect((await query(api.workflows.counts, { workflow })).ends[0]?.tasks).toBe(1)
+  const runtime = await query(api.steps.activityRuntime, { workflow, asOf: Date.now() })
+  expect(runtime.steps["delegate"]!.windows[1].finishedThrough).toBe(1)
+  expect(runtime.edges[lineIdOf(flows[0])]!.windows[1].finishedThrough).toBe(1)
 })

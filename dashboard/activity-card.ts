@@ -2,8 +2,9 @@ import type { ActivityEffect, ActivityInput, ActivityModel, ActivityWindow } fro
 import type { ActivityData, ActivitySelection } from "./activity"
 import type { ActivityShape } from "./activity-graph"
 import type { activityDetails } from "./activity-details"
+import { finishedWindow, historicalCount } from "./activity-history"
 import { element, kinds, mergeIcon, type Detail } from "./activity-legend"
-import { timing, usageLine, periods, type Filters } from "./activity-readings"
+import { timing, usageLine, type Filters } from "./activity-readings"
 import { differenceMark } from "./compare"
 import type { SymbolName } from "./activity-icons"
 
@@ -82,7 +83,7 @@ interface Scene {
 export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
   const { data, filters, details } = scene
   const { workflow, runtime } = data
-  const { hours, stat, metric } = filters
+  const { hours, stat, metric, mode } = filters
   const asOf = runtime?.asOf ?? 0
   const annotate = (node: HTMLElement, target: HTMLElement, key: ActivitySelection["key"], label: string) => {
     const selection = { workflow: workflow.id, key, label }
@@ -151,8 +152,18 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         badges.append(details.badge(symbol, "model", detail))
       }
       node.append(badges)
-      if (runtime) node.append(details.count({ label: workflow.title + " › " + step.title, data: runtime.steps[step.id], asOf, status: "running" }))
       const copy = element("button", "copy")
+      if (runtime) {
+        if (mode === "now") {
+          node.append(details.count({
+            label: workflow.title + " › " + step.title, data: runtime.steps[step.id], asOf, status: "running",
+          }, "step-count running"))
+        } else {
+          const count = historicalCount({ runtime, hours, place: { kind: "step", id: step.id } })
+          node.append(element("span", "step-count", count))
+          copy.setAttribute("aria-description", "Finished tasks through this step: " + count)
+        }
+      }
       copy.setAttribute("aria-pressed", String(scene.selected === "step:" + (step.originalId ?? step.id)))
       copy.append(element("strong", "name", step.title), element("span", "description", step.description))
       const effects = element("div", "effects")
@@ -164,8 +175,9 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         effects.append(button)
       }
       node.append(copy, effects)
-      if (runtime) {
-        const pill = reading(filters, runtime.steps[step.id]?.windows[hours], step.models)
+      if (runtime && mode === "finished") {
+        const window = finishedWindow({ runtime, hours, place: { kind: "step", id: step.id } })
+        const pill = reading(filters, window, step.models)
         pill.classList.add("step-metric")
         node.append(pill)
       }
@@ -193,35 +205,39 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       node.setAttribute("aria-label", (edge.guard ? edge.guard + " · " : "") + "To " + destination.title)
       node.dataset["edge"] = edge.id
       if (edge.guard) node.append(element("span", "guard", edge.guard))
-      if (!runtime) {
+      if (!runtime || shape.terminal) {
         if (!edge.guard) node.className = "line-handle"
         return annotate(node, node, `line:${edge.id}`, edge.guard ?? "To " + destination.title)
       }
-      const fallback = shape.terminal ? runtime?.ends?.[edge.to] : runtime?.steps[edge.to]
-      const line = runtime?.edges[edge.id] ?? (shape.unique ? fallback : undefined)
-      const window = line?.windows[hours]
-      if (shape.terminal && shape.unique) {
-        const completed = runtime?.ends?.[edge.to]?.windows[hours].completed
-        node.append(element("span", "", completed == null ? "Finished unavailable" : completed + " finished"))
-      } else if (!shape.terminal && filters.mode === "arrivals") {
-        const value = window?.count
-        const noun = "enqueued"
-        node.append(element("span", "", value == null ? noun + " unavailable" : value + " " + noun))
-      } else if (!shape.terminal) {
+      if (mode === "now") {
+        const line = runtime.edges[edge.id] ?? (shape.unique ? runtime.steps[edge.to] : undefined)
         node.append(details.count({ label: workflow.title + " › " + destination.title, data: line, status: "queued", asOf }))
-      } else if (!edge.guard) node.append(element("span", "", destination.title))
-      if (metric === "time" && !shape.terminal) node.append(element("span", "wait", timing({ stats: window?.wait, stat })))
+      } else {
+        const place = { kind: "edge", id: edge.id } as const
+        const count = historicalCount({ runtime, hours, place })
+        node.append(element("span", "", count))
+        const wait = metric === "time" ? timing({ stats: finishedWindow({ runtime, hours, place })?.wait, stat }) : undefined
+        if (wait) node.append(element("span", "wait", wait))
+        node.setAttribute("aria-description", "Finished tasks through this queue: " + count + (wait ? ". Wait " + wait : ""))
+      }
       return annotate(node, node, `line:${edge.id}`, edge.guard ?? "To " + destination.title)
     }
     case "end": {
       const node = element("div", "terminal")
       node.append(element("div", "end"), element("strong", "", shape.end.title))
+      if (runtime && mode === "finished") {
+        const count = historicalCount({ runtime, hours, place: { kind: "end", id: shape.end.id } })
+        node.append(element("span", "count", count))
+        node.setAttribute("aria-description", "Tasks that finished here: " + count)
+      }
       return annotate(node, node, `end:${shape.end.originalId ?? shape.end.id}`, shape.end.title)
     }
     case "finished": {
-      if (!runtime) return element("div", "line-handle")
-      const value = runtime?.workflow.windows[hours].completed
-      return element("div", "count movement final", (value == null ? "Finished unavailable" : value + " finished") + " · " + periods[hours])
+      if (!runtime || mode === "now") return element("div", "line-handle")
+      const count = historicalCount({ runtime, hours, place: { kind: "finished" } })
+      const node = element("div", "count movement final", count)
+      node.setAttribute("aria-description", "Tasks that finished here: " + count)
+      return node
     }
     case "stop": {
       const stop = element("div", "end")

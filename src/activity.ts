@@ -88,6 +88,8 @@ export type ActivityUsageStats = ActivityAccount & { readonly stats: ActivitySta
 export interface ActivityWindow {
   readonly count: number | null
   readonly completed: number | null
+  /** Distinct runs that finished the workflow in this window and ever visited this step or queue. */
+  readonly finishedThrough?: number | null
   readonly time: ActivityStats | null
   readonly wait: ActivityStats | null
   readonly cpu: ActivityStats | null

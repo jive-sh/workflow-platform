@@ -22,7 +22,10 @@ function showWorkflow(element: HTMLElement, workflow: ActivityWorkflow) {
 ```
 
 The host supplies the [definition and measurements](../src/activity.ts). Use [`activityOfGraph`](../src/activity-graph.ts)
-to convert a registered graph and [`activityRuntime`](../src/activity-runtime.ts) to summarize task history.
+to convert a registered graph and [`activityRuntime(history, { metrics: "finished" })`](../src/activity-runtime.ts)
+to summarize task history for the diagram. The one-argument call keeps statistics by step completion time
+for other consumers. Without `finishedThrough`, the diagram still shows live counts but marks the affected
+Finished counts and metrics as unavailable.
 Each update to the same workflow replaces the snapshot and keeps the reader’s filters, zoom and position on the canvas.
 Omitting the snapshot clears the measurements.
 
@@ -38,12 +41,17 @@ A diamond marks a decision. Where several routes lead to the same step or end st
 peak on a merge. One arrow leads from the bottom point to the destination. A task can take any one of these
 routes without waiting for the others.
 
-Select a running or waiting count to open the task list. A partial list shows how many tasks it covers.
-**Waiting now** counts tasks currently on each arrow into a step. **Arrivals** counts tasks that entered during
-the selected period. In the Time view, the number beside the count shows the selected waiting time statistic.
+**In progress** opens by default. The header shows how many tasks are waiting and running across the workflow.
+Each arrow into a step shows the tasks waiting there, including retries. Each step shows the tasks running there.
+Select a count to open its task list. A partial list shows how many tasks it covers.
 
-The whole workflow figure uses completed tasks. The pill on each card’s lower-right border shows the selected
-metric for tasks that finished that step.
+**Finished** shows tasks that finished the workflow in the last hour, 24 hours or 7 days. Each queue, step and
+end state shows how many of those tasks reached it and their percentage of the total. A task that retried a step
+counts once there. A dash means no tasks finished. Unavailable means the snapshot lacks the necessary history.
+
+Only **Finished** shows metrics and time controls. Switching views keeps your selections. The workflow metric,
+the lower-right pill on each step and the wait statistic on each arrow in Time all cover the same finished tasks.
+Their earlier visits count even if they happened before the selected period.
 The Usage tab separates dollar charges by provider and model, and percentages by subscription and quota window.
 Configured models without measurements are labelled separately.
 

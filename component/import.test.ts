@@ -103,6 +103,8 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
     expect(result.steps["requeueDue"]!.windows[hours].completed).toBe(950)
     expect(result.edges[edge]!.windows[hours].count).toBe(1233)
     expect(result.edges[timer]!.windows[hours].count).toBe(951)
+    expect(result.steps["check"]!.windows[hours].finishedThrough).toBe(1230)
+    expect(result.edges[timer]!.windows[hours].finishedThrough).toBe(950)
   }
   // The attempt payload budget cannot invalidate complete flow measurements.
   await t.run(async (ctx) => {
@@ -116,6 +118,8 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
   expect(limited.ends!["checked"]!.windows[168].completed).toBe(1230)
   expect(limited.workflow.windows[168].completed).toBe(total)
   expect(limited.steps["check"]!.windows[168].completed).toBeNull()
+  expect(limited.steps["check"]!.windows[168].finishedThrough).toBeNull()
+  expect(limited.edges[edge]!.windows[168].finishedThrough).toBeNull()
   expect(limited.workflow.windows[168].wait).toBeNull()
 })
 
@@ -140,14 +144,18 @@ test("a task spanning the oldest window includes earlier attempts once in its fi
   })
   const result = await t.query(api.steps.activityRuntime, { workflow, asOf })
   expect(result.workflow.windows[168]).toMatchObject({ count: 0, completed: 1, cpu: { total: 3000 } })
-  expect(result.steps["check"]!.windows[1]).toMatchObject({ count: 0, completed: 1, cpu: { total: 3000 } })
+  expect(result.steps["check"]!.windows[1]).toMatchObject({ count: 0, completed: 1, finishedThrough: 1, cpu: { total: 3000 } })
+  expect(result.edges[graph.lines[0]!.id]!.windows[1].finishedThrough).toBe(1)
 })
 
 test("imported elapsed time comes from the original admission and is unavailable if its time is missing", async () => {
   const { t, load } = await fixture()
   await t.mutation(load, snapshot)
   const read = () => t.query(component.steps.activityRuntime, { workflow, asOf: 100 })
-  expect((await read()).workflow.windows[1].time?.total).toBe(25)
+  const imported = await read()
+  expect(imported.workflow.windows[1]).toMatchObject({ time: { total: 25 }, completed: 1 })
+  expect(imported.steps["check"]!.windows[1].finishedThrough).toBeNull()
+  expect(imported.edges[graph.lines[0]!.id]!.windows[1].finishedThrough).toBeNull()
   // A subscription can observe a later completion before its next clock refresh.
   const before = await t.query(component.steps.activityRuntime, { workflow, asOf: 20 })
   expect(before.workflow.windows[1]).toMatchObject({ count: 1, completed: 0 })

@@ -74,30 +74,25 @@ const sampleOf = (attempts: readonly ActivityAttempt[], endedAt: number, start: 
   }
 }
 
-const attemptSamples = (attempts: readonly ActivityAttempt[]) => {
-  const result: Sample[] = []
-  for (const group of groupByRun(attempts).values()) {
-    const last = group[group.length - 1]!
-    if (last.settled !== false) result.push(sampleOf(group, group.reduce((max, attempt) => Math.max(max, attempt.endedAt), 0), group[0]!.startedAt))
-  }
-  return result
-}
-
 interface Series {
   readonly samples: readonly Sample[] | null
+  /** In Finished, sample dates are workflow finishes. Keep the place's own completion dates separately. */
+  readonly visits?: { readonly localEnds: readonly number[] | null; readonly missingAt: number }
   readonly arrivals: readonly number[] | null
   readonly running: readonly ActivityTask[] | null
   readonly queued: readonly ActivityTask[] | null
 }
 
-const measurements = (asOf: number, { samples, arrivals, running, queued }: Series): ActivityMeasurements => {
+const measurements = (asOf: number, { samples, visits, arrivals, running, queued }: Series): ActivityMeasurements => {
   const window = (hours: ActivityHours): ActivityWindow => {
     const from = asOf - hours * 3_600_000
     const within = (at: number) => at >= from && at <= asOf
-    const finished = samples?.filter(({ endedAt }) => within(endedAt)) ?? []
+    const available = samples !== null && !(visits && within(visits.missingAt))
+    const finished = available ? samples.filter(({ endedAt }) => within(endedAt)) : []
     return {
       count: arrivals?.filter(within).length ?? null,
-      completed: samples === null ? null : finished.length,
+      completed: visits ? visits.localEnds?.filter(within).length ?? null : samples === null ? null : finished.length,
+      ...(visits ? { finishedThrough: available ? finished.length : null } : {}),
       time: stats(finished.map((sample) => sample.time)),
       wait: stats(finished.map((sample) => sample.wait)),
       cpu: stats(finished.map((sample) => sample.cpu)),
@@ -118,31 +113,80 @@ const publicTask = ({ id, title, since, details }: ActivityTask): ActivityTask =
 const distinctTasks = (tasks: readonly ActivityTask[] | null) =>
   tasks === null ? null : [...new Map(tasks.map((task) => [task.id, publicTask(task)])).values()]
 
-/** Durations are assigned to the window in which the task finished, including work that began earlier. */
-export const activityRuntime = (history: ActivityHistory): ActivityRuntime => {
+/**
+ * By default each place reports metrics for runs that finished there during the window.
+ * Pass `{ metrics: "finished" }` for the dashboard. Steps and incoming queues then report
+ * `finishedThrough` and metrics for runs that finished the workflow during the window,
+ * including earlier attempts through that finish. Local arrivals and completions stay unchanged.
+ */
+export const activityRuntime = (history: ActivityHistory, options?: { readonly metrics: "finished" }): ActivityRuntime => {
   const { workflow, asOf, completions, running, queued } = history
   const inference = new Set(workflow.steps.filter((step) => step.kind === "agent" || step.kind === "decision").map((step) => step.id))
   const attempts = history.attempts?.filter((a) => a.startedAt <= a.endedAt && a.endedAt <= asOf)
     .map((attempt) => inference.has(attempt.step) && !attempt.usage?.length ? { ...attempt, usageIncomplete: true } : attempt)
     .sort((a, b) => a.startedAt - b.startedAt) ?? null
   const runs = groupByRun(attempts ?? [])
-  const completed = completions?.map((completion) => {
+  const byFinish = options?.metrics === "finished"
+  const finishes = new Map<string, ActivityCompletion>()
+  const destinations = new Map(workflow.edges.map((edge) => [edge.id, edge.to]))
+  const steps = new Set(workflow.steps.map(({ id }) => id))
+  // All windows end at asOf, so only the latest gap can affect their coverage.
+  let missingAt = completions === null || attempts === null ? asOf : -Infinity
+  const missingEdgeAt = new Map<string, number>()
+  if (byFinish) {
+    for (const completion of completions ?? []) {
+      const key = runKey(completion)
+      if (completion.endedAt <= asOf && completion.endedAt > (finishes.get(key)?.endedAt ?? -Infinity)) {
+        finishes.set(key, completion)
+      }
+    }
+  }
+  const completed = (byFinish && completions ? [...finishes.values()] : completions)?.map((completion) => {
     const { end, queuedAt, startedAt, endedAt } = completion
-    const sample = sampleOf(runs.get(runKey(completion)) ?? [], endedAt, queuedAt ?? startedAt)
+    const group = runs.get(runKey(completion)) ?? []
+    const visits = byFinish ? group.filter((attempt) => attempt.endedAt <= endedAt) : group
+    if (byFinish) {
+      if (!visits.length) missingAt = Math.max(missingAt, endedAt)
+      for (const attempt of visits) {
+        if (attempt.edge === undefined || destinations.get(attempt.edge) !== attempt.step) {
+          missingEdgeAt.set(attempt.step, Math.max(missingEdgeAt.get(attempt.step) ?? -Infinity, endedAt))
+        }
+      }
+    }
+    const sample = sampleOf(visits, endedAt, queuedAt ?? startedAt)
     return {
       end, ...sample,
+      ...(byFinish && !visits.length ? { usage: null } : {}),
       ...(!measured(sample.wait) && startedAt !== undefined && queuedAt !== undefined ? { wait: startedAt - queuedAt } : {}),
     }
   }) ?? null
-  const destinations = new Map(workflow.edges.map((edge) => [edge.id, edge.to]))
   const byPlace = (id: string, place: "edge" | "step") => {
+    const step = place === "step" ? id : destinations.get(id)!
+    const trackVisits = byFinish && steps.has(step)
     const records = attempts?.filter((attempt) => attempt[place] === id) ?? null
     const active = distinctTasks(running?.filter((task) => place === "step" && task.step === id) ?? null)
     const waiting = distinctTasks(queued?.filter((task) => place === "edge"
       ? "edge" in task && task.edge === id
       : ("edge" in task ? destinations.get(task.edge) : task.step) === id) ?? null)
-    const arrivals = records === null ? null : [...groupByRun(records).values()].map(([first]) => first!.queuedAt ?? first!.startedAt)
-    const latest = new Map(records?.map((record) => [runKey(record), record]))
+    const groups = groupByRun(records ?? [])
+    const arrivals = records === null ? null : [...groups.values()].map(([first]) => first!.queuedAt ?? first!.startedAt)
+    const localEnds: number[] = []
+    const samples: Sample[] = []
+    for (const [key, group] of groups) {
+      const settled = group[group.length - 1]!.settled !== false
+      const localEnd = group.reduce((max, attempt) => Math.max(max, attempt.endedAt), 0)
+      if (settled) localEnds.push(localEnd)
+      if (!trackVisits) {
+        if (settled) samples.push(sampleOf(group, localEnd, group[0]!.startedAt))
+        continue
+      }
+      const finish = finishes.get(key)
+      if (!finish) continue
+      const visits = group.filter((attempt) => attempt.endedAt <= finish.endedAt && attempt.step === step)
+      if (!visits.length) continue
+      const last = visits.reduce((max, attempt) => Math.max(max, attempt.endedAt), 0)
+      samples.push({ ...sampleOf(visits, last, visits[0]!.startedAt), endedAt: finish.endedAt })
+    }
     const live = new Map<string, number>()
     for (const task of queued ?? []) {
       if (place === "edge" ? "edge" in task && task.edge === id : ("edge" in task ? destinations.get(task.edge) : task.step) === id) {
@@ -153,9 +197,15 @@ export const activityRuntime = (history: ActivityHistory): ActivityRuntime => {
       if (task[place] === id) live.set(JSON.stringify([task.id, task.runId]), task.queuedAt ?? task.since)
     }
     for (const [task, at] of live) {
-      if (latest.get(task)?.settled !== false) arrivals?.push(at)
+      if (groups.get(task)?.at(-1)?.settled !== false) arrivals?.push(at)
     }
-    return measurements(asOf, { running: active, queued: waiting, arrivals, samples: records === null ? null : attemptSamples(records) })
+    return measurements(asOf, {
+      running: active, queued: waiting, arrivals, samples: records === null ? null : samples,
+      ...(trackVisits ? { visits: {
+        localEnds: records === null ? null : localEnds,
+        missingAt: place === "edge" ? Math.max(missingAt, missingEdgeAt.get(step) ?? -Infinity) : missingAt,
+      } } : {}),
+    })
   }
   return {
     asOf,

@@ -60,15 +60,15 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .name { font-size:14px; font-weight:620; letter-spacing:-.012em }
 .description { color:var(--muted); font-size:12.5px; line-height:1.4 }
 
-.settings { justify-content:space-between; padding:11px 18px 8px; gap:8px; border-bottom:0; background:#171621 }
+.settings { justify-content:space-between; padding:8px 18px 11px; gap:8px; border-bottom:1px solid #313045; background:#171621 }
 .setting > span { display:block; font-size:11.5px; color:#c6c4d6; margin:0 0 5px 3px; font-weight:500 }
 .settings button { white-space:nowrap; font-size:12px; padding:0 11px; height:30px }
 .route-icon { flex-shrink:0; width:13px; height:13px; border:1.5px solid var(--accent); margin:3px; transform:rotate(45deg) }
 #hint ul { list-style:none; padding:0; margin:0 }
 #hint li+li { margin-top:8px; border-top:1px solid #4e4a63; padding-top:8px }
-.running, .count, .step-metric { font-variant-numeric:tabular-nums; font-size:11px; border-radius:7px; border:1px solid; padding:4px 8px }
-.running, .count { white-space:nowrap; line-height:1; font-weight:550 }
-.running { position:absolute; right:var(--badge-right); top:-11px; color:#a2f4d9; border-color:#326452; background:#173b34; z-index:1 }
+.step-count, .count, .step-metric { font-variant-numeric:tabular-nums; font-size:11px; border-radius:7px; border:1px solid; padding:4px 8px }
+.step-count, .count { line-height:1; font-weight:550 }
+.step-count { position:absolute; right:var(--badge-right); top:-11px; max-width:calc(100% - 32px); overflow-wrap:anywhere; color:#a2f4d9; border-color:#326452; background:#173b34; z-index:1 }
 .running:hover, .running[aria-describedby] { background:#255a4c; color:#f2fffa; border-color:#82d9b8 }
 .count { position:relative; display:flex; align-items:center; gap:7px; color:#d0cde4; background:#201f30; border-color:#3c394f; padding:4px 8px; z-index:1 }
 .count::before, .running::before { content:""; position:absolute; inset:-4px }
@@ -85,7 +85,7 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .question { position:relative; text-align:center; max-width:64px; line-height:1.2; font-size:12px; font-weight:600; color:#f2edff }
 .glyph img { width:100%; height:100%; border-radius:50% }
 [data-symbol=typesafe] { font-size:19px }
-.context { display:flex; align-items:center; justify-content:space-between; gap:9px; padding:0 18px 10px; background:#171621; border-bottom:1px solid #313045 }
+.context { display:flex; align-items:center; justify-content:space-between; gap:9px; padding:10px 18px; background:#171621; border-bottom:1px solid #313045 }
 .context button { font-size:11px; line-height:1; padding:6px 9px; white-space:nowrap; color:var(--muted); border-radius:6px }
 .context button:hover { color:white }
 .context .segmented { flex-shrink:0 }
@@ -169,14 +169,13 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .badges { max-width:calc(100% - 75px); flex-wrap:wrap }
 .badge { flex-shrink:0 }
 .copy { padding-top:19px }
-.activity:has(.model) .copy { padding-top:var(--badge-room,19px) }
+.activity:has(.model, .step-count) .copy { padding-top:max(19px,var(--badge-room,19px)) }
 .count { max-width:var(--lane); white-space:normal; flex-wrap:wrap; justify-content:center; line-height:1.25; text-align:center; gap:4px 6px }
 .count > * { overflow-wrap:anywhere }
 .count .wait:only-child { border:0; padding:0 }
 .guard { border:none; padding:0 }
 .running[disabled],.queued[disabled] { cursor:default; color:var(--muted); background:var(--panel); border-color:var(--border) }
 .running[disabled] { font-size:10px }
-.branch .running { max-width:calc(100% - 32px); white-space:normal; overflow-wrap:anywhere }
 .running[disabled]:hover,.queued[disabled]:hover { text-decoration:none }
 .final { max-width:var(--card) }
 .terminal { display:grid; place-items:center; gap:6px; max-width:var(--lane); text-align:center; font-size:12px }
@@ -184,6 +183,9 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .question { width:48%; max-width:none }
 .workflow-summary { display:flex; align-items:center; justify-content:space-between; gap:6px 14px; flex-wrap:wrap; padding:12px 18px; border-bottom:1px solid var(--border); background:var(--panel); font-size:12px }
 .workflow-summary .totals { display:flex; flex-wrap:wrap; gap:5px 12px; color:var(--muted) }
+.workflow-count:enabled { color:var(--ink); font-weight:550 }
+.workflow-count:enabled:hover { text-decoration:underline }
+.workflow-count:disabled { cursor:default }
 .usage { width:100%; padding:5px 0; font-size:11.5px; display:grid; gap:6px }
 .usage-row { display:flex; align-items:center; flex-wrap:wrap; gap:2px 6px; border-top:1px solid var(--border); padding-top:6px }
 .usage-row .account { display:block; color:var(--muted) }
@@ -229,7 +231,7 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
   .branch .badges { left:-5px; top:-11px; gap:3px }
   .branch .kind { width:27px; height:27px; border-radius:8px; font-size:15px }
   .branch { --badge-right:-5px }
-  .branch .running, .branch .step-metric { padding-inline:5px }
+  .branch .step-count, .branch .step-metric { padding-inline:5px }
   .count .wait { flex-basis:100%; border:none; padding-left:0 }
 }
 @container (max-width:540px) {
@@ -238,7 +240,7 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
   .branch .effect { display:grid; grid-template-columns:14px 1fr; row-gap:1px }
   .branch .target { grid-column:1/-1 }
   .branch .measurement { margin-left:0 }
-  .branch .running { font-size:10px }
+  .branch .step-count { font-size:10px }
   .branch .model { width:23px; height:23px }
   .branch .badges { max-width:calc(100% - 84px) }
 }
@@ -264,6 +266,6 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .light .start,.light .end::after { background:#312655 }
 .light .end { border-color:#312655 }
 .light :is(.diamond,.merge-icon) { --routing-fill:#eeeafa }
-.light .running:not([disabled],.zero) { background:#daf8ed; border-color:#73c1a6; color:#175a44 }
+.light .step-count:not([disabled],.zero) { background:#daf8ed; border-color:#73c1a6; color:#175a44 }
 .light :is(#tasks li,#hint li,#hint::after,.wait,#key p) { border-color:var(--border) }
 `

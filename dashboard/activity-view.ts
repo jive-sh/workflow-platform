@@ -8,6 +8,16 @@ import { periods, statisticLabel, type Filters } from "./activity-readings"
 import { activityViewport } from "./activity-viewport"
 import type { DiagramPanGroup } from "./linked-panning"
 
+type Control = Pick<HTMLElement, "hidden">
+
+export function showActivityControls(
+  { context, settings, units }: { context: Control; settings: Control; units: Control },
+  mode: Filters["mode"] | undefined,
+) {
+  context.hidden = mode === undefined
+  settings.hidden = units.hidden = mode !== "finished"
+}
+
 export function renderActivity({ host, data: initial }: { host: HTMLElement; data: ActivityData }, panGroup?: DiagramPanGroup): ActivityView {
   let data = initial
   const filters: Filters = { metric: "time", stat: "p90", hours: 24, mode: "now" }
@@ -22,13 +32,12 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
   const units = element("span")
   units.id = "units"
   units.setAttribute("aria-live", "polite")
-  context.append(units)
   const canvas = element("section", "canvas")
   const definition = element("details")
   definition.id = "definition"
   const source = element("pre")
   definition.append(element("summary", "", "View definition"), source)
-  editor.append(legend.toolbar, legend.key, settings, context, summary, canvas, definition)
+  editor.append(legend.toolbar, legend.key, context, settings, summary, canvas, definition)
   const details = activityDetails({ editor, signal })
   const viewport = activityViewport(canvas, signal, details.dismiss, panGroup)
   legend.toolbar.insertBefore(viewport.controls, legend.toggle)
@@ -50,25 +59,32 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     details.dismiss()
     const generation = ++sequence
     const { workflow, runtime } = data
-    const { hours, metric } = filters
+    const { hours, metric, mode } = filters
     frame.theme(data.dark)
     legend.title.textContent = workflow.title
     legend.toggle.hidden = data.showLegend === false
     if (legend.toggle.hidden) legend.key.hidden = true
     canvas.setAttribute("aria-label", workflow.title)
     source.textContent = JSON.stringify(workflow, null, 2)
-    units.textContent = {
-      time: "Step time on cards · Waiting time on arrows",
-      cpu: "CPU time for completed tasks",
-      usage: "Usage by model and subscription window",
-    }[metric]
-    const window = runtime?.workflow.windows[hours]
-    settings.hidden = context.hidden = runtime === undefined
-    const totals = element("div", "totals")
-    totals.append(element("span", "", window?.count == null ? "Arrivals unavailable" : window.count === 1 ? "1 arrival" : window.count + " arrivals"),
-      element("span", "", window?.completed == null ? "Finished unavailable" : window.completed + " finished"))
-    if (runtime) summary.replaceChildren(element("strong", "", "Whole workflow · " + periods[hours]), totals, reading(filters, window))
-    else summary.replaceChildren(element("span", "missing", "Task counts and metrics unavailable"))
+    showActivityControls({ context, settings, units }, runtime ? mode : undefined)
+    if (!runtime) {
+      summary.replaceChildren(element("span", "missing", "Task counts and metrics unavailable"))
+    } else if (mode === "now") {
+      const totals = element("div", "totals")
+      for (const status of ["queued", "running"] as const) {
+        totals.append(details.count({ label: workflow.title, data: runtime.workflow, status, asOf: runtime.asOf }, "workflow-count"))
+      }
+      summary.replaceChildren(element("strong", "", "Whole workflow"), totals)
+    } else {
+      units.textContent = {
+        time: "Step time on cards · Waiting time on arrows",
+        cpu: "CPU time for completed tasks",
+        usage: "Usage by model and subscription window",
+      }[metric]
+      const window = runtime.workflow.windows[hours]
+      const totals = element("div", "totals", window?.completed == null ? "Finished unavailable" : window.completed + " finished")
+      summary.replaceChildren(element("strong", "", "Whole workflow · " + periods[hours]), totals, reading(filters, window))
+    }
     width = canvas.clientWidth
     if (!width) return
     const flow = element("div", "flow measuring")
@@ -88,9 +104,9 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
       question.parentElement!.style.setProperty("--question-room", Math.max(17, question.offsetHeight / 2) + "px")
     }
     for (const badges of Array.from(flow.querySelectorAll<HTMLElement>(".badges"))) {
-      const running = badges.parentElement!.querySelector<HTMLElement>(".running")
-      badges.style.maxWidth = Math.max(31, badges.parentElement!.offsetWidth - (running?.offsetWidth ?? 0)) + "px"
-      badges.parentElement!.style.setProperty("--badge-room", badges.offsetHeight - 6 + "px")
+      const count = badges.parentElement!.querySelector<HTMLElement>(".step-count")
+      badges.style.maxWidth = Math.max(31, badges.parentElement!.offsetWidth - (count?.offsetWidth ?? 0)) + "px"
+      badges.parentElement!.style.setProperty("--badge-room", Math.max(badges.offsetHeight, count?.offsetHeight ?? 0) - 6 + "px")
     }
     const clearances = Array.from(flow.querySelectorAll<HTMLElement>(".step-metric"), pill => {
       const card = pill.parentElement!
@@ -121,7 +137,11 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     group.dataset["control"] = key
     for (const value of choices) {
       const button = element("button", "", label(value))
-      button.dataset[key] = String(value)
+      // Keep the original selector for hosts that automate the second tab.
+      button.dataset[key] = key === "mode" && value === "finished" ? "arrivals" : String(value)
+      if (key === "mode") button.setAttribute("aria-description", value === "now"
+        ? "Inspect tasks waiting or running now, regardless of when they started."
+        : "Show counts, percentages and statistics for tasks that finished the workflow in the selected period.")
       button.setAttribute("aria-pressed", String(filters[key] === value))
       button.onclick = () => {
         filters[key] = value
@@ -136,7 +156,8 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
   controls("metric", "Metric", ["time", "usage", "cpu"], value => ({ time: "Time", usage: "Usage", cpu: "CPU" })[value])
   controls("stat", "Statistic", ["total", "p50", "p90", "p99"], statisticLabel)
   controls("hours", "Lookback", [1, 24, 168], value => periods[value])
-  controls("mode", "Arrow counts", ["now", "arrivals"], value => value === "now" ? "Waiting now" : "Arrivals")
+  controls("mode", "Diagram counts", ["now", "finished"], value => value === "now" ? "In progress" : "Finished")
+  context.append(units)
   const resize = new ResizeObserver(() => { if (width !== canvas.clientWidth) draw() })
   resize.observe(canvas)
   draw()

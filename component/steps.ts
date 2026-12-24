@@ -5,8 +5,10 @@ import type { Doc } from "./_generated/dataModel"
 import { noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph"
 import { placeAtStartOf } from "../src/graph"
 import { activityOfGraph } from "../src/activity-graph"
-import { activityRuntime as summarize } from "../src/activity-runtime"
-import type { ActivityAttempt, ActivityCompletion, ActivityTask } from "../src/activity"
+import { activityRuntime as summarizeActivity } from "../src/activity-runtime"
+import type { ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityTask } from "../src/activity"
+
+const summarize = (history: ActivityHistory) => summarizeActivity(history, { metrics: "finished" })
 
 /** A single consistent snapshot. Never return task payloads, worker identifiers, notes or transcripts. */
 export const activityRuntime = query({

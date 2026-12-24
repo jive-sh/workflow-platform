@@ -5,7 +5,7 @@ export interface Filters {
   metric: "time" | "usage" | "cpu"
   stat: Statistic
   hours: ActivityHours
-  mode: "now" | "arrivals"
+  mode: "now" | "finished"
 }
 
 export const periods = { 1: "1h", 24: "24h", 168: "7d" }

@@ -60,3 +60,80 @@ test("large queues retain exact totals with bounded task details", () => {
   }
   expect(JSON.stringify(runtime).length).toBeLessThan(65_536)
 })
+
+const finished = { metrics: "finished" } as const
+const hour = 3_600_000
+const review: ActivityWorkflow = {
+  ...workflow,
+  steps: [...workflow.steps, { id: "review", title: "Review", description: "", kind: "code" }],
+  edges: [...workflow.edges, { id: "next", from: "write", to: "review" }, { id: "end", from: "review", to: "done" }],
+  ends: [{ id: "done", title: "Done" }],
+}
+
+test("Finished ranks visits by workflow finish, retaining local counts and grouping retries before ranking", () => {
+  const asOf = 200 * hour
+  const completion = { taskId: "t", runId: "r", endedAt: asOf - hour, end: "done" }
+  const recent = { ...attempt, queuedAt: asOf - 60, startedAt: asOf - 50, endedAt: asOf, cpuMs: 90 }
+  const data = {
+    ...history, workflow: review, asOf,
+    attempts: [
+      { ...attempt, settled: false }, { ...attempt, startedAt: 30, endedAt: 45 },
+      { ...attempt, queuedAt: 48, startedAt: 50, endedAt: 60 },
+      { ...attempt, step: "review", edge: "next", startedAt: asOf - hour - 5, endedAt: asOf - hour },
+      recent, // A later record for the same identity is outside the finished run.
+      { ...recent, taskId: "unfinished" }, { ...recent, runId: "open" },
+      { ...attempt, runId: "other" }, { ...attempt, taskId: "other" },
+      { ...recent, runId: "future" },
+    ],
+    completions: [
+      completion, completion, { ...completion, runId: "other", endedAt: asOf - 24 * hour },
+      { ...completion, taskId: "other", endedAt: asOf - 168 * hour },
+      { ...completion, runId: "future", endedAt: asOf + 1 },
+    ],
+  }
+  const local = activityRuntime(data)
+  const runtime = activityRuntime(data, finished)
+  expect(local.steps["write"]!.windows[1]).not.toHaveProperty("finishedThrough")
+  expect(local.steps["write"]!.windows[1].cpu?.total).toBe(366)
+  for (const { hours, count } of [{ hours: 1, count: 1 }, { hours: 24, count: 2 }, { hours: 168, count: 3 }] as const) {
+    expect(runtime.workflow.windows[hours].completed).toBe(count)
+    expect(runtime.ends!["done"]!.windows[hours].completed).toBe(count)
+    for (const place of [runtime.steps["write"]!, runtime.edges["queue"]!]) {
+      expect(place.windows[hours].finishedThrough).toBe(count)
+      expect(place.windows[hours].completed).toBe(4)
+      expect(place.windows[hours].count).toBe(3)
+    }
+  }
+  expect(runtime.steps["write"]!.windows[1]).toMatchObject({
+    time: { total: 50 }, wait: { total: 12 }, cpu: { total: 6 },
+    usage: [{ provider: "p", model: "m", unit: "usd", stats: { total: 3 } }],
+  })
+  expect(runtime.edges["queue"]!.windows[168].cpu).toEqual({ total: 10, p50: 2, p90: 6, p99: 6 })
+  expect(runtime.steps["review"]!.windows[1].time?.total).toBe(5)
+  expect(runtime.edges["end"]!.windows[1]).not.toHaveProperty("finishedThrough")
+  expect(JSON.stringify(runtime)).not.toContain("unfinished")
+})
+
+test("Finished distinguishes missing history, missing incoming queues, unvisited places and no completions", () => {
+  const asOf = 3 * hour
+  const completion = { taskId: "t", runId: "r", endedAt: asOf, end: "done" }
+  const { edge: _, ...unattributed } = attempt
+  const data = { ...history, workflow: review, asOf, attempts: [unattributed], completions: [completion] }
+  const result = activityRuntime(data, finished)
+  expect(result.steps["write"]!.windows[1]).toMatchObject({ finishedThrough: 1, time: { total: 15 } })
+  expect(result.edges["queue"]!.windows[1]).toMatchObject({ finishedThrough: null, wait: null })
+  expect(result.steps["review"]!.windows[1].finishedThrough).toBe(0)
+  expect(result.edges["next"]!.windows[1].finishedThrough).toBe(0)
+  const partial = activityRuntime({ ...data, completions: [completion, { ...completion, runId: "missing", endedAt: hour }] }, finished)
+  expect(partial.steps["write"]!.windows[1].finishedThrough).toBe(1)
+  expect(partial.workflow.windows[24].completed).toBe(2)
+  expect(partial.steps["write"]!.windows[24]).toMatchObject({ finishedThrough: null, time: null })
+  expect(partial.edges["next"]!.windows[24].finishedThrough).toBeNull()
+  for (const unavailable of [{ attempts: null }, { completions: null }]) {
+    const runtime = activityRuntime({ ...data, ...unavailable }, finished)
+    expect(runtime.steps["write"]!.windows[1].finishedThrough).toBeNull()
+    expect(runtime.edges["next"]!.windows[1].finishedThrough).toBeNull()
+  }
+  const empty = activityRuntime({ ...data, completions: [] }, finished)
+  expect(empty.steps["write"]!.windows[24]).toMatchObject({ completed: 1, finishedThrough: 0, time: null, usage: null })
+})

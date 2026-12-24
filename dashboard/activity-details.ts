@@ -119,13 +119,13 @@ export function activityDetails({ editor, signal }: { editor: HTMLElement; signa
     dialog.showModal()
   }
 
-  const count = (input: TaskList) => {
+  const count = (input: TaskList, className: string = input.status) => {
     const value = taskCount(input)
     const text = taskCountText({ status: input.status, value })
-    const button = element("button", input.status, text)
+    const button = element("button", className, text)
     button.classList.toggle("zero", value === 0)
     button.disabled = value === undefined
-    button.setAttribute("aria-label", input.label + " · " + text)
+    button.setAttribute("aria-label", input.label + " · In progress · " + text)
     button.setAttribute("aria-haspopup", "dialog")
     button.onclick = () => open(input)
     return button

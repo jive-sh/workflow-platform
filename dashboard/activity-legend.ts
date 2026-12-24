@@ -93,7 +93,8 @@ export function activityLegend() {
   for (const [name, detail] of Object.entries(operations)) item(icon(name as SymbolName), detail)
   key.append(
     element("p", "", "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos appear in order of preference."),
-    element("p", "", "Select a running or waiting count to see current tasks. Arrivals count tasks entering a step during the selected period. Workflow statistics use whole tasks. Step statistics use tasks that finished that step."),
+    element("p", "", "In progress shows tasks waiting on arrows and running in steps, regardless of when they started. Select a count to inspect the tasks."),
+    element("p", "", "Finished includes only tasks that finished the workflow in the selected period. Counts and percentages show how many reached each queue, step or end. Statistics include work on those tasks before the period began."),
   )
   return { toolbar, title, toggle, key }
 }
