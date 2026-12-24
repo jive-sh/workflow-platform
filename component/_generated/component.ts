@@ -52,6 +52,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     places: {
+      pendingForUpgrade: FunctionReference<
+        "query",
+        "internal",
+        { lines: Array<string>; workflow: string },
+        Array<{
+          enteredAt: number;
+          fields: any;
+          files: Array<{ name: string; ref: string }>;
+          line: string;
+          startedBy: string;
+          task: string;
+        }> | null,
+        Name
+      >;
       tasksAt: FunctionReference<
         "query",
         "internal",

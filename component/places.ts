@@ -1,9 +1,52 @@
 import { paginationOptsValidator } from "convex/server"
-import { v } from "convex/values"
-import { inputPlacesOf, placeAtStartOf, placeRefValidator } from "../src/graph"
+import { getDocumentSize, v } from "convex/values"
+import { inputPlacesOf, placeAtStartOf, placeRefValidator, taskFileValidator } from "../src/graph"
 import type { Doc } from "./_generated/dataModel"
 import { type QueryCtx, query } from "./_generated/server"
 import { notesOf } from "./notes"
+
+/**
+ * Read only the inputs a deployment needs to validate queued work in its registration transaction.
+ * No attempt, transcript or note reads. A null result must hold the upgrade, never authorize a subset.
+ */
+export const pendingForUpgrade = query({
+  args: { workflow: v.string(), lines: v.array(v.string()) },
+  returns: v.union(v.null(), v.array(v.object({
+    line: v.string(), task: v.id("tasks"), startedBy: v.string(), enteredAt: v.number(),
+    fields: v.any(), files: v.array(taskFileValidator),
+  }))),
+  handler: async (ctx, { workflow, lines }) => {
+    if (lines.length > 64) return null
+    const registration = await ctx.db.query("workflows").withIndex("by_name", q => q.eq("name", workflow)).unique()
+    if (!registration) return null
+    const places = new Set<string>()
+    const pending = []
+    const limit = 4 * 1024 * 1024
+    let bytes = getDocumentSize(registration)
+    for (const id of lines) {
+      const line = registration.graph.lines.find(one => one.id === id)
+      if (!line || !("step" in line.to)) return null
+      const place = placeAtStartOf(line)
+      if (places.has(place)) return null
+      places.add(place)
+      const flows = ctx.db.query("flows").withIndex("by_workflow_place_entered", q =>
+        q.eq("workflow", workflow).eq("place", place))
+      for await (const flow of flows) {
+        bytes += getDocumentSize(flow)
+        if (pending.length >= 256 || bytes > limit || flow.resumeFrom) return null
+        const task = await ctx.db.get(flow.task)
+        if (!task || task.workflow !== workflow) return null
+        bytes += getDocumentSize(task)
+        if (bytes > limit) return null
+        pending.push({
+          line: id, task: flow.task, startedBy: flow.startedBy, enteredAt: flow.enteredAt,
+          fields: task.fields, files: task.files,
+        })
+      }
+    }
+    return pending
+  },
+})
 
 /** The latest thing said about a task, by a step or by a call that sent it back, or undefined when nothing has been. */
 const latestNoteOf = async (ctx: QueryCtx, task: Doc<"tasks">): Promise<string | undefined> => {
