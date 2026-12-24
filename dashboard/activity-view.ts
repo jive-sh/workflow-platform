@@ -1,8 +1,8 @@
 import type { ActivityData, ActivitySelection, ActivityView } from "./activity"
 import { activityCard, metricClearance, reading } from "./activity-card"
 import { activityDetails } from "./activity-details"
-import { activityGraph, layoutActivity } from "./activity-graph"
-import { activityLegend, diagramFrame, element } from "./activity-legend"
+import { activityGraph, decisionGeometry, decisionWidth, layoutActivity } from "./activity-graph"
+import { activityLegend, diagramFrame, element, routingOutline } from "./activity-legend"
 import { drawLines } from "./activity-lines"
 import { periods, statisticLabel, type Filters } from "./activity-readings"
 import { activityViewport } from "./activity-viewport"
@@ -88,7 +88,8 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     width = canvas.clientWidth
     if (!width) return
     const flow = element("div", "flow measuring")
-    flow.style.setProperty("--card", Math.min(308, Math.max(138, width - 42)) + "px")
+    const cardWidth = Math.min(308, Math.max(138, width - 42))
+    flow.style.setProperty("--card", cardWidth + "px")
     flow.style.setProperty("--lane", Math.min(272, Math.max(132, Math.floor((width - 48) / 2))) + "px")
     const graph = activityGraph(workflow)
     const { nodes, connections } = graph
@@ -100,9 +101,21 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     }
     canvas.querySelector(".measuring")?.remove()
     canvas.append(flow)
-    for (const question of Array.from(flow.querySelectorAll<HTMLElement>(".question"))) {
-      question.parentElement!.style.setProperty("--question-room", Math.max(17, question.offsetHeight / 2) + "px")
+    // Measure the natural text first, then let the browser wrap it at the chosen width.
+    const decisions = Array.from(nodes).flatMap(([id, shape]) => {
+      if (shape.kind !== "decision") return []
+      const box = boxes.get(id)!
+      const questionWidth = box.querySelector<HTMLElement>(".question")!.offsetWidth
+      const { outputs } = shape
+      return [{ box, outputs, width: decisionWidth({ outputs, questionWidth, cardWidth }) }]
+    })
+    for (const { box, outputs, width } of decisions) {
+      box.style.width = width + "px"
+      box.style.setProperty("--peak", width / (2 * outputs) + "px")
     }
+    // Keep comment buttons outside the interactive question, inside the outline.
+    const rooms = decisions.map(({ box }) => ({ box, height: box.querySelector<HTMLElement>(".annotation")?.offsetHeight }))
+    for (const { box, height } of rooms) if (height) box.style.setProperty("--annotation-room", height + "px")
     for (const badges of Array.from(flow.querySelectorAll<HTMLElement>(".badges"))) {
       const count = badges.parentElement!.querySelector<HTMLElement>(".step-count")
       badges.style.maxWidth = Math.max(31, badges.parentElement!.offsetWidth - (count?.offsetWidth ?? 0)) + "px"
@@ -114,6 +127,12 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     })
     for (const { card, space } of clearances) if (space) card.style.marginBottom = space + "px"
     const measured = Array.from(boxes, ([id, box]) => ({ id, width: box.offsetWidth, height: box.offsetHeight }))
+    for (const box of measured) {
+      const shape = nodes.get(box.id)!
+      if (shape.kind !== "decision") continue
+      const decision = boxes.get(box.id)!.querySelector<HTMLElement>(".decision")!
+      decision.insertAdjacentHTML("afterbegin", routingOutline(decisionGeometry(shape.outputs, box)))
+    }
     void layoutActivity({ boxes: measured, connections }).then(layout => {
       if (signal.aborted || generation !== sequence) return
       flow.style.width = layout.width + "px"

@@ -63,7 +63,6 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .settings { justify-content:space-between; padding:8px 18px 11px; gap:8px; border-bottom:1px solid #313045; background:#171621 }
 .setting > span { display:block; font-size:11.5px; color:#c6c4d6; margin:0 0 5px 3px; font-weight:500 }
 .settings button { white-space:nowrap; font-size:12px; padding:0 11px; height:30px }
-.route-icon { flex-shrink:0; width:13px; height:13px; border:1.5px solid var(--accent); margin:3px; transform:rotate(45deg) }
 #hint ul { list-style:none; padding:0; margin:0 }
 #hint li+li { margin-top:8px; border-top:1px solid #4e4a63; padding-top:8px }
 .step-count, .count, .step-metric { font-variant-numeric:tabular-nums; font-size:11px; border-radius:7px; border:1px solid; padding:4px 8px }
@@ -76,13 +75,15 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .guard { color:#d3bfff; font-weight:650; padding-right:7px; border-right:1px solid #5a526f }
 .end { width:23px; height:23px; border-radius:50%; border:2px solid #e9e7f8; display:grid; place-items:center }
 .end::after { content:""; width:11px; height:11px; border-radius:50%; background:#e9e7f8 }
-.diamond, .merge-icon { --routing-fill:#242136 }
-.diamond { display:grid; place-items:center; width:calc(2 * var(--radius-x)); height:calc(2 * var(--radius-y)); position:relative; margin:0 auto; background:var(--edge); clip-path:polygon(50% 0, 100% 50%, 50% 100%, 0 50%) }
-.diamond::before { content:""; position:absolute; inset:1.5px 3px; background:var(--routing-fill); clip-path:inherit }
-.merge-icon { width:max-content; flex-shrink:0 }
-.merge-icon svg { display:block; overflow:visible; fill:var(--routing-fill); stroke:var(--edge); stroke-width:var(--line) }
-.key-item .merge-icon svg { width:20px; height:15px; margin-top:2px; stroke:var(--accent); stroke-width:2.4 }
-.question { position:relative; text-align:center; max-width:64px; line-height:1.2; font-size:12px; font-weight:600; color:#f2edff }
+.decision, .merge-icon, .route-icon { --routing-fill:#242136 }
+.merge-icon, .route-icon { width:max-content; flex-shrink:0 }
+:is(.decision,.merge-icon,.route-icon) > svg { display:block; overflow:visible; fill:var(--routing-fill); stroke:var(--edge); stroke-width:var(--line) }
+.key-item :is(.merge-icon,.route-icon) svg { width:20px; height:15px; margin-top:2px; stroke:var(--accent); stroke-width:2.4 }
+.decision { position:relative; padding:calc(var(--peak,0px) + 8px + var(--annotation-room,0px)) 8px }
+.decision > svg { position:absolute; inset:0 }
+.question { display:block; position:relative; text-align:center; text-wrap:balance; overflow-wrap:anywhere; line-height:1.5; font-size:12px; font-weight:600; color:#f2edff }
+.decision + .annotation { position:absolute; inset-inline:4px; bottom:calc(var(--peak) + 4px); margin:0 }
+.decision:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
 .glyph img { width:100%; height:100%; border-radius:50% }
 [data-symbol=typesafe] { font-size:19px }
 .context { display:flex; align-items:center; justify-content:space-between; gap:9px; padding:10px 18px; background:#171621; border-bottom:1px solid #313045 }
@@ -157,9 +158,7 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .tracing .wires > path:not(.traced) { color:var(--edge); opacity:.45 }
 .wires .traced { stroke-width:3.5; filter:drop-shadow(0 0 2px var(--panel)) }
 .flow .traced :is(.activity,.count,.start,.end), .traced:is(.count,.end) { box-shadow:0 0 0 3px var(--accent) }
-.traced .diamond { background:var(--accent) }
-.traced .diamond::before { inset:4px 6px }
-.traced.merge svg { stroke:var(--accent); stroke-width:3.5 }
+.traced .decision > svg, .traced.merge svg { stroke:var(--accent); stroke-width:3.5 }
 .traced .line-handle, .traced.line-handle { background:linear-gradient(var(--accent),var(--accent)) center/3.5px 100% no-repeat }
 .start-area { position:relative; display:flex; align-items:flex-end; justify-content:center; height:42px; min-width:94px }
 .start-area .triggers { bottom:13px }
@@ -179,8 +178,6 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .running[disabled]:hover,.queued[disabled]:hover { text-decoration:none }
 .final { max-width:var(--card) }
 .terminal { display:grid; place-items:center; gap:6px; max-width:var(--lane); text-align:center; font-size:12px }
-.diamond { height:auto; min-height:66px; width:min(180px,var(--card)); padding:var(--question-room,17px) 0 }
-.question { width:48%; max-width:none }
 .workflow-summary { display:flex; align-items:center; justify-content:space-between; gap:6px 14px; flex-wrap:wrap; padding:12px 18px; border-bottom:1px solid var(--border); background:var(--panel); font-size:12px }
 .workflow-summary .totals { display:flex; flex-wrap:wrap; gap:5px 12px; color:var(--muted) }
 .workflow-count:enabled { color:var(--ink); font-weight:550 }
@@ -265,7 +262,7 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .light .badge:hover .glyph { color:#452888 }
 .light .start,.light .end::after { background:#312655 }
 .light .end { border-color:#312655 }
-.light :is(.diamond,.merge-icon) { --routing-fill:#eeeafa }
+.light :is(.decision,.merge-icon,.route-icon) { --routing-fill:#eeeafa }
 .light .step-count:not([disabled],.zero) { background:#daf8ed; border-color:#73c1a6; color:#175a44 }
 .light :is(#tasks li,#hint li,#hint::after,.wait,#key p) { border-color:var(--border) }
 `

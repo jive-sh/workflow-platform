@@ -37,9 +37,13 @@ To link two diagrams, pass the same `panGroup: new Set()` instance to both calls
 moves both diagrams by the same distance on screen. Zoom and reset affect only the current diagram.
 
 Hover over an arrow or focus its label to trace a route. A small semicircle marks paths that cross without connecting.
-A diamond marks a decision. Where several routes lead to the same step or end state, each arrow meets its own
-peak on a merge. One arrow leads from the bottom point to the destination. A task can take any one of these
-routes without waiting for the others.
+
+At a decision, one arrow enters above the question. Follow the arrow from each bottom point to read its answer.
+The shape widens for more answers or a longer question and grows taller when the text wraps.
+Answers keep separate arrows even when they lead to the same step or end state.
+
+A merge has the opposite shape. Each incoming arrow meets its own peak, and one arrow leads from the bottom
+point to the destination. A task can take any one of these routes without waiting for the others.
 
 **In progress** opens by default. The header shows how many tasks are waiting and running across the workflow.
 Each arrow into a step shows the tasks waiting there, including retries. Each step shows the tasks running there.

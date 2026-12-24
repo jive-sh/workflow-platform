@@ -47,10 +47,12 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
   validate and compile this into the resulting convex workflow ... people will write effect code and then we have this
   in between step which generates valid convex from it"). Layout is automatic for now ("auto layout is how we'll do
   things for now").
-- **Decided: the diagrams look like classic activity diagrams**: vertical layout, clean lines, plain decision diamonds
-  rather than BPMN's X gateways. ("i do like the look and feel of the classic activity diagrams better (vertical layout,
+- **Decided: the diagrams look like classic activity diagrams** with a vertical layout and clean lines.
+  ("i do like the look and feel of the classic activity diagrams better (vertical layout,
   the lines look cleaner, the gates are less confusing. the bpmn gates are weird)") The [activity diagram](dashboard/README.md)
-  uses the compiled workflow graph for layout and selection.
+  uses the compiled workflow graph for layout and selection. A decision mirrors a merge. One arrow enters at
+  the top point. The shape expands around the centered question, with one bottom point per outgoing route.
+  Each arrow leads to its answer, including routes that share a destination.
 - **Default in effect: the editor offers only the platform's types**: its palette, its change-type menu and its rules
   are replaced so only our step kinds, event types, decisions and end states can be placed, each with its icon, and the
   compiler's checks are enforced live as rules while drawing.
@@ -171,7 +173,7 @@ package's `src/index.ts`, never by its display text, through attributes in the `
 | A code step | service task | `jive:kind="code"`, `jive:export` |
 | An agent step | task with its generative model resources drawn in priority order | `jive:kind="agent"`, `jive:export` |
 | A sub-workflow | call activity; parallel multi-instance for one task per list entry | `jive:kind="workflow"`, `jive:export`, `jive:each` |
-| A decision on a step's end state | exclusive gateway, drawn as a plain diamond | `jive:ends` (the step), each outgoing flow named by an end state |
+| A decision on a step's end state | exclusive gateway with one point per outgoing route | `jive:ends` (the step), each outgoing flow named by an end state |
 | An end state | end event | `jive:end` |
 
 The compiler fails when an export is missing or its kind differs, when a branch names a state its step doesn't declare,

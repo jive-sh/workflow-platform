@@ -31,7 +31,7 @@ test("every route including loops gets an inline label between the decision and 
   expect(nodes.get("line:again")).toMatchObject({ kind: "line", edge: { guard: "Revise" } })
   expect(nodes.get("decision:review")).toMatchObject({ kind: "decision", step: { question: "Accept?" } })
   expect(nodes.get("node:draft")).toMatchObject({ step: { effects: [{ op: "action", name: "counterSign", resource: "ledger" }] } })
-  expect(connections).toContainEqual({ from: "decision:review", to: "line:again", arrow: false })
+  expect(connections).toContainEqual({ from: "decision:review", to: "line:again", arrow: true })
   expect(connections).toContainEqual({ from: "line:again", to: "merge:draft", arrow: true })
   expect(connections).toContainEqual({ from: "merge:draft", to: "node:draft", arrow: true })
   const retry = routes.find(route => route.some(link => link.to === "line:again"))!
@@ -67,16 +67,16 @@ test("entering an ELK decision stem traces every exit until the pointer follows 
   const choices = routes.filter(route => route[0]!.from === "node:review")
   expect(exits).toHaveLength(3)
   expect(choices).toHaveLength(3)
-  const start = exits[0]!.points[0]!
-  const split = Math.min(...exits.map(line => line.points[1]!.y))
-  expect(split).toBeGreaterThan(start.y)
-  const stem = { x: start.x, y: (start.y + split) / 2 }
+  const entry = lines.find(line => line.link.to === "decision:review")!
+  const tip = entry.points.at(-1)!
+  const stem = { x: tip.x, y: (tip.y + entry.points.at(-2)!.y) / 2 }
   for (const order of [lines, lines.toReversed()]) {
     const shared = routesAt(order, routes, stem, 1, [])
     expect(shared).toEqual(choices)
     for (const exit of exits) {
-      const branch = routesAt(order, routes, exit.points.at(-1)!, 1, shared)
+      const branch = routesAt(order, routes, exit.points[0]!, 1, shared)
       expect(branch).toEqual([choices.find(route => route.includes(exit.link))!])
+      expect(routesAt(order, routes, exit.points.at(-1)!, 1, branch)).toEqual(branch)
       expect(routesAt(order, routes, stem, 1, branch)).toEqual(branch)
     }
   }

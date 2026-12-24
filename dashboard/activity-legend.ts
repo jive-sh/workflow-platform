@@ -1,6 +1,6 @@
 import type { ActivityStep } from "../src/activity"
 import { crossingPaths } from "./activity-crossings"
-import { mergeGeometry } from "./activity-graph"
+import { decisionGeometry, mergeGeometry } from "./activity-graph"
 import { icon, type SymbolName } from "./activity-icons"
 import { activityStyles } from "./activity-styles"
 
@@ -14,11 +14,14 @@ export const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className
 
 export interface Detail { title: string; description: string }
 
-export function mergeIcon(inputs: number) {
-  const { width, height, points } = mergeGeometry(inputs)
+export function routingOutline({ width, height, points }: ReturnType<typeof mergeGeometry>) {
   const outline = points.map(point => point.x + "," + point.y).join(" ")
+  return `<svg aria-hidden="true" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><polygon points="${outline}"/></svg>`
+}
+
+export function mergeIcon(inputs: number) {
   const symbol = element("div", "merge-icon")
-  symbol.innerHTML = `<svg aria-hidden="true" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><polygon points="${outline}"/></svg>`
+  symbol.innerHTML = routingOutline(mergeGeometry(inputs))
   return symbol
 }
 
@@ -87,7 +90,9 @@ export function activityLegend() {
     key.append(row)
   }
   for (const [name, detail] of Object.entries(kinds)) item(icon(name as SymbolName), detail)
-  item(element("span", "route-icon"), { title: "Routing", description: "The diamond routes tasks along the labelled arrows." })
+  const decision = element("div", "route-icon")
+  decision.innerHTML = routingOutline(decisionGeometry(2, mergeGeometry(2)))
+  item(decision, { title: "Decision", description: "Follow the arrow from each bottom point to read the answer." })
   item(mergeIcon(2), { title: "Merge", description: "A task follows any one of the incoming paths and continues along the single arrow." })
   item(crossingIcon(), { title: "Crossing", description: "A semicircle shows where two paths cross without joining." })
   for (const [name, detail] of Object.entries(operations)) item(icon(name as SymbolName), detail)

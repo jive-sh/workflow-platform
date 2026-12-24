@@ -185,7 +185,7 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
     }
     case "decision": {
       const { step } = shape
-      const node = element("div", "diamond")
+      const node = element("div", "decision diamond")
       const question = step.question ?? step.title + "?"
       node.append(element("span", "question", question))
       return annotate(node, node, `decision:${step.originalId ?? step.id}`, question)
@@ -199,15 +199,15 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       return merge
     }
     case "line": {
-      const { edge, destination } = shape
+      const { edge, destination, label } = shape
       const node = element("div", "count")
       node.tabIndex = 0
       node.setAttribute("aria-label", (edge.guard ? edge.guard + " · " : "") + "To " + destination.title)
       node.dataset["edge"] = edge.id
-      if (edge.guard) node.append(element("span", "guard", edge.guard))
+      if (label) node.append(element("span", "guard", label))
       if (!runtime || shape.terminal) {
-        if (!edge.guard) node.className = "line-handle"
-        return annotate(node, node, `line:${edge.id}`, edge.guard ?? "To " + destination.title)
+        if (!label) node.className = "line-handle"
+        return annotate(node, node, `line:${edge.id}`, label || "To " + destination.title)
       }
       if (mode === "now") {
         const line = runtime.edges[edge.id] ?? (shape.unique ? runtime.steps[edge.to] : undefined)
@@ -220,7 +220,7 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         if (wait) node.append(element("span", "wait", wait))
         node.setAttribute("aria-description", "Finished tasks through this queue: " + count + (wait ? ". Wait " + wait : ""))
       }
-      return annotate(node, node, `line:${edge.id}`, edge.guard ?? "To " + destination.title)
+      return annotate(node, node, `line:${edge.id}`, label || "To " + destination.title)
     }
     case "end": {
       const node = element("div", "terminal")

@@ -4,9 +4,9 @@ import type { ActivityEdge, ActivityInput, ActivityNode, ActivityStep, ActivityW
 export type ActivityShape =
   | { kind: "start"; input: ActivityInput }
   | { kind: "step"; step: ActivityStep; branch: boolean }
-  | { kind: "decision"; step: ActivityStep }
+  | { kind: "decision"; step: ActivityStep; outputs: number }
   | { kind: "merge"; inputs: number }
-  | { kind: "line"; edge: ActivityEdge; destination: ActivityNode; terminal: boolean; unique: boolean }
+  | { kind: "line"; edge: ActivityEdge; destination: ActivityNode; terminal: boolean; unique: boolean; label: string }
   | { kind: "end"; end: ActivityNode }
   | { kind: "finished" }
   | { kind: "stop" }
@@ -46,8 +46,9 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
     const branch = arrivals.some(edge => (outgoing.get(edge.from)?.length ?? 0) > 1)
     const id = "node:" + step.id
     nodes.set(id, { kind: "step", step, branch })
-    if ((outgoing.get(step.id)?.length ?? 0) > 1) {
-      nodes.set("decision:" + step.id, { kind: "decision", step })
+    const outputs = outgoing.get(step.id)?.length ?? 0
+    if (outputs > 1) {
+      nodes.set("decision:" + step.id, { kind: "decision", step, outputs })
       splits.set(step.id, link(id, "decision:" + step.id))
     }
   }
@@ -59,12 +60,15 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
     const destination = destinations.get(edge.to)
     if (!destination || !nodes.has(source(edge.from))) throw new Error("Unknown endpoint for " + edge.id)
     const label = "line:" + edge.id
-    nodes.set(label, { kind: "line", edge, destination, terminal: ends.has(edge.to), unique: incoming.get(edge.to)?.length === 1 })
     const split = splits.get(edge.from)
+    nodes.set(label, {
+      kind: "line", edge, destination, terminal: ends.has(edge.to), unique: incoming.get(edge.to)?.length === 1,
+      label: edge.guard || (split ? destination.title : ""),
+    })
     const join = joins.get(edge.to)
     routes.push([
       ...(split ? [split] : []),
-      link(source(edge.from), label, false),
+      link(source(edge.from), label, split !== undefined),
       link(label, join?.from ?? "node:" + edge.to),
       ...(join ? [join] : []),
     ])
@@ -81,27 +85,44 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
 
 export interface ActivityBox { id: string; width: number; height: number }
 
-const mergePeak = ({ width, inputs, index }: { width: number; inputs: number; index: number }) =>
-  ({ x: width * (index + 0.5) / inputs, y: 0 })
+const peakX = (width: number, count: number, index: number) => width * (index + 0.5) / count
 
-export function mergeGeometry(inputs: number) {
-  // Each 45° peak, the vertical sides and the outlet are equally tall.
-  const unit = 8
-  const width = 2 * unit * inputs
-  const height = 3 * unit
+function routingGeometry(count: number, width: number, height: number) {
+  const unit = width / (2 * count)
   const points = [{ x: 0, y: unit }]
-  for (let index = 0; index < inputs; index++) {
-    const peak = mergePeak({ width, inputs, index })
-    points.push(peak, { x: peak.x + unit, y: unit })
+  for (let index = 0; index < count; index++) {
+    const x = peakX(width, count, index)
+    points.push({ x, y: 0 }, { x: x + unit, y: unit })
   }
   points.push(
-    { x: width, y: 2 * unit },
-    { x: width / 2 + unit, y: 2 * unit },
+    { x: width, y: height - unit },
+    { x: width / 2 + unit, y: height - unit },
     { x: width / 2, y: height },
-    { x: width / 2 - unit, y: 2 * unit },
-    { x: 0, y: 2 * unit },
+    { x: width / 2 - unit, y: height - unit },
+    { x: 0, y: height - unit },
   )
   return { width, height, points }
+}
+
+export function mergeGeometry(inputs: number) {
+  const unit = 8
+  return routingGeometry(inputs, 2 * unit * inputs, 3 * unit)
+}
+
+// Start with one 42px span per answer at the diagram's 12px question size.
+// Aim for three lines before wrapping further at the card width. Whole-pixel
+// half-spans keep the measured box and its 45° tips on the same coordinates.
+export function decisionWidth({ outputs, questionWidth, cardWidth }: {
+  outputs: number; questionWidth: number; cardWidth: number
+}) {
+  const halves = 2 * outputs
+  const preferred = Math.ceil((questionWidth / 3 + 16) / halves)
+  return halves * Math.max(21, Math.min(preferred, Math.floor(cardWidth / halves)))
+}
+
+export function decisionGeometry(outputs: number, { width, height }: Pick<ActivityBox, "width" | "height">) {
+  const { points } = routingGeometry(outputs, width, height)
+  return { width, height, points: points.map(({ x, y }) => ({ x, y: height - y })) }
 }
 
 /** A redraw follows the start until the reader moves the viewport away from the position we set. */
@@ -110,13 +131,23 @@ export const followEntry = ({ previous, current }: { previous: number | undefine
 
 export const layoutActivity = ({ boxes, connections }: { boxes: ActivityBox[]; connections: Connection[] }) => {
   const incoming = Map.groupBy(connections, link => link.to)
+  const outgoing = Map.groupBy(connections, link => link.from)
   const target = (link: Connection) => link.to.startsWith("merge:") ? "merge-in:" + link.from : "in:" + link.to
+  const source = (link: Connection) => link.from.startsWith("decision:") ? "decision-out:" + link.to : "out:" + link.from
   const inputs = (box: ActivityBox) => {
     const links = incoming.get(box.id) ?? []
     const north = { width: 0, height: 0, layoutOptions: { "elk.port.side": "NORTH" } }
     if (!box.id.startsWith("merge:")) return [{ ...north, id: "in:" + box.id, x: box.width / 2, y: 0 }]
     return links.map((link, index) => ({
-      ...north, id: target(link), ...mergePeak({ width: box.width, inputs: links.length, index }),
+      ...north, id: target(link), x: peakX(box.width, links.length, index), y: 0,
+    }))
+  }
+  const outputs = (box: ActivityBox) => {
+    const south = { width: 0, height: 0, y: box.height, layoutOptions: { "elk.port.side": "SOUTH" } }
+    if (!box.id.startsWith("decision:")) return [{ ...south, id: "out:" + box.id, x: box.width / 2 }]
+    const links = outgoing.get(box.id) ?? []
+    return links.map((link, index) => ({
+      ...south, id: source(link), x: peakX(box.width, links.length, index),
     }))
   }
   const graph: ElkNode = {
@@ -133,12 +164,9 @@ export const layoutActivity = ({ boxes, connections }: { boxes: ActivityBox[]; c
     children: boxes.map(box => ({
       ...box,
       layoutOptions: { "elk.portConstraints": "FIXED_POS" },
-      ports: [
-        ...inputs(box),
-        { id: "out:" + box.id, x: box.width / 2, y: box.height, width: 0, height: 0, layoutOptions: { "elk.port.side": "SOUTH" } },
-      ],
+      ports: [...inputs(box), ...outputs(box)],
     })),
-    edges: connections.map((link, index) => ({ id: "path:" + index, sources: ["out:" + link.from], targets: [target(link)] })),
+    edges: connections.map((link, index) => ({ id: "path:" + index, sources: [source(link)], targets: [target(link)] })),
   }
   return new ELK().layout(graph)
 }
