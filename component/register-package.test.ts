@@ -25,6 +25,58 @@ const graph: WorkflowGraph = {
 
 const answering = { name: "jive-agentic-workflow-answer", version: "0.1.0", repository: "https://github.com/jive-sh/jive-agentic-workflow-answer" }
 
+test("naming the input and outcome keeps queued work, and a worker must return the stable outcome ID", async () => {
+  const t = convexTest(schema, modules)
+  const workflow = graph.name
+  await t.mutation(api.workflows.register, { graph })
+  const task = await t.mutation(api.tasks.create, { workflow, fields: {} })
+  const before = (await t.query(api.tasks.get, { task }))?.places
+  expect(before).toEqual([{ startedBy: "arrives", place: "line:event.arrives>step.reply" }])
+  await t.mutation(api.workflows.register, {
+    graph: { ...graph, lines: graph.lines.map(line => ({ ...line, guard: "event" in line.from ? "On message" : "Reply sent" })) },
+  })
+  expect((await t.query(api.tasks.get, { task }))?.places).toEqual(before)
+  const taken = await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "reply" }], leaseMs: 60_000 })
+  const run = taken!.run
+  await expect(t.mutation(api.worker.complete, { workflow, run, endState: "Reply sent" })).rejects.toThrow("has no end state Reply sent")
+  await t.mutation(api.worker.complete, { workflow, run, endState: "replied" })
+  expect((await t.query(api.tasks.get, { task }))?.places).toEqual([{ startedBy: "arrives", place: "end:answered" }])
+})
+
+test("a legacy run can finish after a model group upgrade while the next task requires its bound model", async () => {
+  const t = convexTest(schema, modules)
+  const workflow = graph.name
+  const selected = { resource: "writer", model: "writer-model", connector: "Studio" }
+  const take = (modelChoice?: typeof selected) => t.mutation(api.worker.take, {
+    worker: "test", leaseMs: 60_000, steps: [{ workflow, step: "reply", ...(modelChoice && { modelChoice }) }],
+  })
+  await t.mutation(api.workflows.register, { graph, package: answering })
+  const first = await t.mutation(api.tasks.create, { workflow, fields: {} })
+  const existing = await take()
+  expect(existing?.task.id).toBe(first)
+  const waiting = await t.mutation(api.tasks.create, { workflow, fields: {} })
+  const places = (await t.query(api.tasks.get, { task: waiting }))?.places
+  const grouped: WorkflowGraph = {
+    ...graph,
+    resources: { writer: { provider: "agentic", type: "generative-inference", permissions: ["generate"] } },
+    modelGroups: { writing: { kind: "agent", choices: [{ resource: selected.resource, model: selected.model }] } },
+    steps: [{ ...graph.steps[0]!, modelGroup: "writing", access: { services: ["AgentRunner"], resources: ["writer"] } }],
+  }
+  await t.mutation(api.workflows.register, { graph: grouped, package: { ...answering, version: "0.2.0" } })
+  await t.mutation(api.worker.complete, { workflow, run: existing!.run, endState: "replied" })
+  expect((await t.query(api.tasks.get, { task: first }))?.stepRuns[0]?.modelChoice).toBeUndefined()
+  expect(await take()).toBeNull()
+  expect((await t.query(api.tasks.get, { task: waiting }))?.places).toEqual(places)
+  const next = await take(selected)
+  expect(next?.task.id).toBe(waiting)
+  expect(next?.modelChoice).toEqual(selected)
+  await t.mutation(api.worker.complete, { workflow, run: next!.run, endState: "replied" })
+  await t.mutation(api.workflows.register, { graph, package: answering })
+  expect((await t.query(api.tasks.get, { task: waiting }))?.stepRuns[0]?.modelChoice).toEqual(selected)
+  const restored = await t.mutation(api.tasks.create, { workflow, fields: {} })
+  expect((await take())?.task.id).toBe(restored)
+})
+
 test("registering a workflow records the package it comes from, and get returns it", async () => {
   const t = convexTest(schema, modules)
   await t.mutation(api.workflows.register, { graph, package: answering })

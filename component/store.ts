@@ -132,6 +132,7 @@ export interface IWorkflowStore {
   /** Counts running step runs up to `upTo`, so a full budget is known without reading every run. */
   countRunning(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }): Effect.fn.Return<number>
   insertStepRun(input: {
+    readonly modelChoice?: NonNullable<StepRunRow["modelChoice"]>
     readonly flow: FlowRow
     readonly step: string
     readonly version: string
@@ -528,6 +529,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   }
 
   *insertStepRun(input: {
+    readonly modelChoice?: NonNullable<StepRunRow["modelChoice"]>
     readonly flow: FlowRow
     readonly step: string
     readonly version: string
@@ -553,6 +555,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         files: [],
         transcripts: [],
         ...(Option.isSome(input.worker) ? { worker: input.worker.value } : {}),
+        ...(input.modelChoice && { modelChoice: input.modelChoice }),
       }),
     )
     if (Option.isSome(input.leaseMs)) {

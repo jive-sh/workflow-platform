@@ -1,5 +1,6 @@
 import { v } from "convex/values"
 import { Option } from "effect"
+import { modelChoiceValidator } from "../src/model-selection"
 import { outsideFailureValidator, skippedOtherValidator, stepMeasurementsValidator, taskFileValidator, taskNoteValidator } from "../src/graph"
 import { internal } from "./_generated/api"
 import { internalMutation, mutation, query } from "./_generated/server"
@@ -10,7 +11,7 @@ import { runEngine } from "./runEngine"
 export const take = mutation({
   args: {
     worker: v.string(),
-    steps: v.array(v.object({ workflow: v.string(), step: v.string() })),
+    steps: v.array(v.object({ workflow: v.string(), step: v.string(), modelChoice: v.optional(modelChoiceValidator) })),
     leaseMs: v.number(),
   },
   returns: v.union(
@@ -21,6 +22,7 @@ export const take = mutation({
       step: v.string(),
       task: v.object({ id: v.id("tasks"), fields: v.any(), files: v.array(taskFileValidator), notes: v.array(taskNoteValidator) }),
       lastFingerprint: v.optional(v.string()),
+      modelChoice: v.optional(modelChoiceValidator),
     }),
   ),
   handler: async (ctx, args) => {
@@ -119,11 +121,21 @@ export const oldestTakeable = mutation({
 /** Which step a run is of, its task, and whether it is still running; the workforce reads it to check the step's access. */
 export const runOf = query({
   args: { run: v.string() },
-  returns: v.union(v.null(), v.object({ workflow: v.string(), step: v.string(), task: v.id("tasks"), status: v.string() })),
+  returns: v.union(v.null(), v.object({
+    workflow: v.string(), step: v.string(), task: v.id("tasks"), status: v.string(), modelChoice: v.optional(modelChoiceValidator),
+  })),
   handler: async (ctx, args) => {
     const id = ctx.db.normalizeId("stepRuns", args.run)
     const run = id === null ? null : await ctx.db.get(id)
-    return run === null ? null : { workflow: run.workflow, step: run.step, task: run.task, status: run.status }
+    if (run === null) return null
+    // A delayed scheduler must not extend the window in which a worker can use the account.
+    const leased = run.status === "running" && run.modelChoice !== undefined
+    const lease = leased ? await ctx.db.query("leases").withIndex("by_run", q => q.eq("run", run._id)).unique() : null
+    return {
+      workflow: run.workflow, step: run.step, task: run.task,
+      status: leased && (!lease || lease.expiresAt <= Date.now()) ? "expired" : run.status,
+      ...(run.modelChoice && { modelChoice: run.modelChoice }),
+    }
   },
 })
 

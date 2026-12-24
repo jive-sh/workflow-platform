@@ -1,5 +1,6 @@
 import { defineSchema, defineTable } from "convex/server"
 import { v } from "convex/values"
+import { modelChoiceValidator } from "../src/model-selection"
 import {
   activityUsageValidator,
   budgetsValidator,
@@ -132,6 +133,7 @@ export default defineSchema({
     metered: v.optional(v.boolean()),
     used: stepUsedValidator,
     agent: v.optional(v.string()),
+    modelChoice: v.optional(modelChoiceValidator),
     files: v.array(v.string()),
     /** The transcripts of the agent runs the step made. */
     transcripts: v.array(taskFileValidator),

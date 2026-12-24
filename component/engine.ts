@@ -1,6 +1,7 @@
 import { compareValues, type Value } from "convex/values"
 import { Effect, Option } from "effect"
 import { MACHINE_BATCH } from "../src/compute/machine"
+import { acceptsModel, type SelectedModel } from "../src/model-selection"
 import type { Reservation, Capacity } from "../src/compute/bindings"
 import {
   budgetOfStepKind,
@@ -822,6 +823,7 @@ export const moveToFront = function* (input: {
 }
 
 export interface TakenStep {
+  readonly modelChoice?: SelectedModel
   readonly run: Id<"stepRuns">
   readonly workflow: string
   readonly step: string
@@ -837,14 +839,18 @@ export interface TakenStep {
  */
 export const take = function* (input: {
   readonly worker: string
-  readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>
+  readonly steps: ReadonlyArray<OfferedStep>
   readonly leaseMs: number
 }): Run<Option.Option<TakenStep>> {
   const store = yield* WorkflowStore
-  const maybeChoice = yield* nextTakeable(input.steps)
+  const maybeChoice = yield* nextTakeable({ steps: input.steps, claim: true })
   if (Option.isNone(maybeChoice)) return Option.none()
   const choice = maybeChoice.value
-  const run = yield* store.insertStepRun({ flow: choice.flow, step: choice.step.id, version: choice.workflow.version, budget: choice.budget, worker: Option.some(input.worker), leaseMs: Option.some(input.leaseMs) })
+  const run = yield* store.insertStepRun({
+    flow: choice.flow, step: choice.step.id, version: choice.workflow.version, budget: choice.budget,
+    worker: Option.some(input.worker), leaseMs: Option.some(input.leaseMs),
+    ...(choice.modelChoice && { modelChoice: choice.modelChoice }),
+  })
   yield* store.moveFlow({ flow: choice.flow._id, place: stepPlace(choice.step.id), enteredAt: store.now })
   yield* store.scheduleLeaseCheck({ run: run._id, at: store.now + input.leaseMs })
   const task = yield* taskWithId(choice.flow.task)
@@ -855,6 +861,7 @@ export const take = function* (input: {
   return Option.some({
     run: run._id,
     workflow: choice.workflow.name,
+    ...(run.modelChoice && { modelChoice: run.modelChoice }),
     step: choice.step.id,
     task: { id: task._id, fields: task.fields, files: [...task.files], notes: [...notes] },
     ...(Option.isSome(maybeFingerprint) ? { lastFingerprint: maybeFingerprint.value } : {}),
@@ -866,19 +873,33 @@ export const take = function* (input: {
  * components can take from whichever has waited longest. Read in the same transaction as the `take` that follows.
  */
 export const oldestTakeable = function* (input: { readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> }): Run<Option.Option<number>> {
-  const maybeChoice = yield* nextTakeable(input.steps)
+  const maybeChoice = yield* nextTakeable({ steps: input.steps, claim: false })
   return Option.map(maybeChoice, (choice) => choice.flow.enteredAt)
 }
 
-const nextTakeable = function* (
-  steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>,
-): Run<Option.Option<{ readonly workflow: WorkflowRow; readonly step: GraphStep; readonly budget: keyof Budgets; readonly flow: FlowRow }>> {
+interface OfferedStep {
+  readonly workflow: string
+  readonly step: string
+  readonly modelChoice?: SelectedModel
+}
+
+interface Takeable {
+  readonly workflow: WorkflowRow
+  readonly step: GraphStep
+  readonly budget: keyof Budgets
+  readonly flow: FlowRow
+  readonly modelChoice?: SelectedModel
+}
+
+const nextTakeable = function* ({ steps, claim }: { steps: ReadonlyArray<OfferedStep>; claim: boolean }): Run<Option.Option<Takeable>> {
   const store = yield* WorkflowStore
-  let maybeChoice: Option.Option<{ readonly workflow: WorkflowRow; readonly step: GraphStep; readonly budget: keyof Budgets; readonly flow: FlowRow }> = Option.none()
+  let maybeChoice = Option.none<Takeable>()
   for (const wanted of steps) {
     const workflow = yield* workflowNamed(wanted.workflow)
     if (workflow.paused === true) continue
     const step = yield* stepNamed({ workflow, step: wanted.step })
+    // The organization probes queue heads before checking account capacity in the same transaction.
+    if (claim && !acceptsModel({ graph: workflow.graph, step, choice: wanted.modelChoice })) continue
     const budget = budgetOfStepKind(step.kind)
     if (budget === "none") continue
     const running = yield* store.countRunning({ workflow: workflow.name, budget, upTo: workflow.budgets[budget] })
@@ -892,7 +913,7 @@ const nextTakeable = function* (
       head.enteredAt < maybeChoice.value.flow.enteredAt ||
       (head.enteredAt === maybeChoice.value.flow.enteredAt && head._creationTime < maybeChoice.value.flow._creationTime)
     ) {
-      maybeChoice = Option.some({ workflow, step, budget, flow: head })
+      maybeChoice = Option.some({ workflow, step, budget, flow: head, ...(wanted.modelChoice && { modelChoice: wanted.modelChoice }) })
     }
   }
   return maybeChoice
@@ -1295,6 +1316,12 @@ export const fail = function* (input: {
 export const heartbeat = function* (input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }): Run<void> {
   const store = yield* WorkflowStore
   const run = yield* runningRun(input.run)
+  if (run.modelChoice) {
+    const maybeExpiry = yield* store.leaseExpiryOf(run._id)
+    if (Option.isNone(maybeExpiry) || maybeExpiry.value <= store.now) {
+      return yield* Effect.fail(new StepRunNotRunning({ run: run._id, status: "expired" }))
+    }
+  }
   yield* store.extendLease({ run: run._id, leaseMs: input.leaseMs })
 }
 

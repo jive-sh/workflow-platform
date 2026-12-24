@@ -10,6 +10,8 @@ export {
   type CompleteInput,
   type ReportedOtherWrite,
   type TakenStep,
+  type TakeInput,
+  type WorkerModelOffer,
   type WorkerFunctions,
   type WorkflowBudgets,
   WorkflowPlatformClient,

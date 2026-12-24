@@ -100,6 +100,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
       requirements: await input.resources.requirementsFor(ctx, workflow),
       holdAgents: definition.graph.steps.some((step) => step.kind === "agent") && (await input.readSpendingLimit(ctx)).holds,
       modelAvailable: async (names, bound) => (await input.resources.firstAvailableModel(ctx, workflow, names, bound)) !== null,
+      modelChoiceAvailable: async (group, bound) => input.resources.modelChoiceAvailable?.(ctx, workflow, group, bound) ?? false,
     })
     const capabilities = new Map<string, WorkerCapability>()
     for (const [step, machine] of machines.byStep) {

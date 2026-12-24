@@ -1,4 +1,5 @@
 import { paginationOptsValidator } from "convex/server"
+import { modelChoiceValidator } from "../src/model-selection"
 import { getDocumentSize, v, type Value } from "convex/values"
 import { query } from "./_generated/server"
 import type { Doc } from "./_generated/dataModel"
@@ -305,6 +306,7 @@ export const stepRuns = query({
         endState: v.optional(v.string()),
         error: v.optional(v.string()),
         agent: v.optional(v.string()),
+        modelChoice: v.optional(modelChoiceValidator),
         spend: stepSpendValidator,
         transcripts: v.array(taskFileValidator),
         skippedOthers: v.optional(v.array(skippedOtherValidator)),
@@ -332,6 +334,7 @@ export const stepRuns = query({
         ...(run.endState !== undefined ? { endState: run.endState } : {}),
         ...(run.error !== undefined ? { error: run.error } : {}),
         ...(run.agent !== undefined ? { agent: run.agent } : {}),
+        ...(run.modelChoice && { modelChoice: run.modelChoice }),
         spend: run.spend,
         transcripts: run.transcripts,
         ...(run.skippedOthers !== undefined ? { skippedOthers: run.skippedOthers } : {}),

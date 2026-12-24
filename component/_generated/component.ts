@@ -133,6 +133,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             endState?: string;
             endedAt?: number;
             error?: string;
+            modelChoice?: { connector: string; model: string; resource: string };
             skippedOthers?: Array<{
               reason: string;
               task: string;
@@ -284,6 +285,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             endedAt?: number;
             error?: string;
             files: Array<string>;
+            modelChoice?: { connector: string; model: string; resource: string };
             note?: string;
             skippedOthers?: Array<{
               reason: string;
@@ -577,7 +579,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "query",
         "internal",
         { run: string },
-        null | { status: string; step: string; task: string; workflow: string },
+        null | {
+          modelChoice?: { connector: string; model: string; resource: string };
+          status: string;
+          step: string;
+          task: string;
+          workflow: string;
+        },
         Name
       >;
       take: FunctionReference<
@@ -585,11 +593,16 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           leaseMs: number;
-          steps: Array<{ step: string; workflow: string }>;
+          steps: Array<{
+            modelChoice?: { connector: string; model: string; resource: string };
+            step: string;
+            workflow: string;
+          }>;
           worker: string;
         },
         null | {
           lastFingerprint?: string;
+          modelChoice?: { connector: string; model: string; resource: string };
           run: string;
           step: string;
           task: {
@@ -666,6 +679,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               limit?: { giveUp: string; times: number };
               to: { step: string } | { end: string };
             }>;
+            modelGroups?: NonNullable<import("../../src/graph").WorkflowGraph["modelGroups"]>;
             name: string;
             resources?: Record<
               string,
@@ -674,6 +688,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               activity?: NonNullable<import("../../src/graph").GraphStep["activity"]>;
+              modelGroup?: string;
               access?: {
                 resources?: Array<string>;
                 services: Array<string>;
@@ -754,6 +769,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               limit?: { giveUp: string; times: number };
               to: { step: string } | { end: string };
             }>;
+            modelGroups?: NonNullable<import("../../src/graph").WorkflowGraph["modelGroups"]>;
             name: string;
             resources?: Record<
               string,
@@ -762,6 +778,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               activity?: NonNullable<import("../../src/graph").GraphStep["activity"]>;
+              modelGroup?: string;
               access?: {
                 resources?: Array<string>;
                 services: Array<string>;

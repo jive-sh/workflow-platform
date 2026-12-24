@@ -7,7 +7,7 @@ import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
 import { OutsideServiceUnavailable } from "../src/definition/outside-service"
 import { noSpend, type OutsideFailure, problemsOf, type StepMeasurements, type TaskFile } from "../src/graph"
-import { type IResourceCalls, type IWorkflowPlatformClient, PlatformCallFailed, type TakenStep, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
+import { type IResourceCalls, type IWorkflowPlatformClient, PlatformCallFailed, type TakenStep, type TakeInput, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { admittedSteps, workOnce } from "./worker"
 
 const counted = Workflow.make({
@@ -53,7 +53,9 @@ class FakePlatform implements IWorkflowPlatformClient {
     return this.budgetsRead
   }
   handsOut: TakenStep = taken;
-  *take(input: { readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> }) {
+  readonly requests: TakeInput[] = []
+  *take(input: TakeInput) {
+    this.requests.push(input)
     this.takes.push(input.steps)
     return this.handsOut
   }
@@ -187,6 +189,12 @@ describe("asking take only where a budget can admit", () => {
   })
 })
 
+const generation = { provider: "agentic", type: "generative-inference", permissions: ["generate"] } as const
+const drafting = {
+  resources: { primary: generation },
+  modelGroups: { drafting: { kind: "agent", choices: [{ resource: "primary", model: "writer" }] } },
+} as const
+
 describe("what a step may use", () => {
   /** A step that asks for the agent runner; whether it declared it decides whether it compiles and whether it gets it. */
   const asksForAgents = function* () {
@@ -199,14 +207,15 @@ describe("what a step may use", () => {
   test("a step's run may require only the services its access lists", () => {
     const declared = Workflow.make({
       name: "declared",
+      ...drafting,
       task: TaskSchema.make({ fields: Schema.Struct({}) }),
       endStates: ["done"],
       budgets: { agents: 1, cpu: 1 },
       events: { arrive: { kind: "task" } },
       steps: (step) => ({
-        think: step.agent({ endStates: ["done"], access: { services: [AgentRunner] }, run: asksForAgents }),
+        think: step.agent({ modelGroup: "drafting", endStates: ["done"], access: { services: [AgentRunner] }, run: asksForAgents }),
         // @ts-expect-error the step lists no services, so its run may not use the agent runner
-        guess: step.agent({ endStates: ["done"], run: asksForAgents }),
+        guess: step.agent({ modelGroup: "drafting", endStates: ["done"], run: asksForAgents }),
         // @ts-expect-error the step lists the file store, not the agent runner
         write: step.code({ endStates: ["done"], access: { services: [FileStore] }, run: asksForAgents }),
       }),
@@ -218,8 +227,8 @@ describe("what a step may use", () => {
       ],
     })
     expect(declared.graph.steps.map((step) => ({ step: step.id, access: step.access }))).toEqual([
-      { step: "think", access: { services: ["AgentRunner"] } },
-      { step: "guess", access: { services: [] } },
+      { step: "think", access: { services: ["AgentRunner"], resources: ["primary"] } },
+      { step: "guess", access: { services: [], resources: ["primary"] } },
       { step: "write", access: { services: ["FileStore"] } },
     ])
   })
@@ -227,11 +236,12 @@ describe("what a step may use", () => {
   test("a worker given a step whose service it lacks refuses to start, naming the step and the service", async () => {
     const thinking = Workflow.make({
       name: "thinking",
+      ...drafting,
       task: TaskSchema.make({ fields: Schema.Struct({}) }),
       endStates: ["done"],
       budgets: { agents: 1, cpu: 0 },
       events: { arrive: { kind: "task" } },
-      steps: (step) => ({ think: step.agent({ endStates: ["done"], access: { services: [AgentRunner] }, run: asksForAgents }) }),
+      steps: (step) => ({ think: step.agent({ modelGroup: "drafting", endStates: ["done"], access: { services: [AgentRunner] }, run: asksForAgents }) }),
       lines: [
         { from: { event: "arrive" }, to: { step: "think" } },
         { from: { step: "think", endState: "done" }, to: { end: "done" } },
@@ -492,6 +502,7 @@ describe("a worker narrowed to some steps", () => {
     return { endState: "done" as const }
   }
   const split = Workflow.make({
+    ...drafting,
     name: "counted",
     task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
     endStates: ["done"],
@@ -499,7 +510,7 @@ describe("a worker narrowed to some steps", () => {
     events: { arrive: { kind: "task" } },
     steps: (step) => ({
       count: step.code({ endStates: ["done"], run: function* () { return { endState: "done" as const } } }),
-      think: step.agent({ endStates: ["done"], access: { services: [AgentRunner] }, run: asksForAgents }),
+      think: step.agent({ modelGroup: "drafting", endStates: ["done"], access: { services: [AgentRunner] }, run: asksForAgents }),
     }),
     lines: [
       { from: { event: "arrive" }, to: { step: "count" } },
@@ -604,16 +615,21 @@ describe("a step's resource calls", () => {
 })
 
 describe("a step using prioritized inference resources", () => {
-  const declaration = { provider: "agentic", type: "generative-inference" }
+  const declaration = generation
+  const modelChoice = { resource: "secondary", model: "writer", connector: "Backup" }
   const workflow = Workflow.make({
     name: "counted",
     task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
     endStates: ["done"],
     budgets: { agents: 1, cpu: 0 },
-    resources: { primary: declaration, secondary: declaration, classify: { provider: "classifier", type: "classifier" } },
+    resources: { primary: declaration, secondary: declaration, classify: { provider: "classifier", type: "classifier", permissions: ["classify"] } },
+    modelGroups: { drafting: { kind: "agent", choices: [
+      { resource: "primary", model: "writer" }, { resource: "secondary", model: "writer" },
+    ] } },
     events: { arrive: { kind: "task" } },
     steps: (step) => ({
       count: step.agent({
+        modelGroup: "drafting",
         endStates: ["done"],
         access: { services: [AgentRunner], resources: ["primary", "classify", "secondary"] },
         run: function* () {
@@ -645,7 +661,7 @@ describe("a step using prioritized inference resources", () => {
       forResource(selected) {
         return { *run(input) {
           yield* Effect.mapError(
-            Effect.gen(() => selected.resources.call({ resource: selected.resource, module: "inference", function: "generate", args: { id: selected.binding.instance, prompt: input.prompt } })),
+            Effect.gen(() => selected.resources.call({ resource: selected.resource, module: "inference", function: "generate", args: { id: selected.binding.instance, prompt: input.prompt, model: selected.model } })),
             (cause) => new AgentRunFailed({ cause }),
           )
           return { output: "reply", agent: "test", transcript: { name: "log", ref: "ref" }, stoppedAtTurnLimit: false, spend: noSpend }
@@ -662,15 +678,24 @@ describe("a step using prioritized inference resources", () => {
   }
 
   test("every inference request in a run uses the selected installed resource", async () => {
-    const { calls, platform } = await execute({ modelResource: "secondary" })
+    const { calls, platform } = await execute({ modelChoice })
     expect(platform.calls).toEqual(["complete"])
+    expect(platform.requests[0]?.modelGroups).toBe(true)
     expect(calls).toEqual(["draft", "revise"].map((prompt) => ({
-      run: taken.run, resource: "secondary", module: "inference", function: "generate", args: { id: binding.instance, prompt },
+      run: taken.run, resource: "secondary", module: "inference", function: "generate", args: { id: binding.instance, prompt, model: "writer" },
     })))
   })
 
   test("missing, unbound and classification selections refuse the step before its code runs", async () => {
-    for (const selection of [{}, { modelResource: "primary" }, { modelResource: "classify" }, { modelResource: "undeclared" }]) {
+    for (const selection of [
+      {}, { modelResource: "secondary" }, { modelChoice, modelResource: "primary" },
+      { modelChoice: { ...modelChoice, resource: "primary" } },
+      { modelChoice: { ...modelChoice, model: "unknown" } },
+      { modelChoice: { ...modelChoice, resource: "classify" } },
+      { modelChoice: { ...modelChoice, resource: "undeclared" } },
+      { modelChoice, resources: { secondary: { ...binding, type: "classifier" } } },
+      { modelChoice, resources: { secondary: { ...binding, connection: "worker", instance: "writer" } } },
+    ]) {
       const { calls, platform } = await execute(selection)
       expect(calls).toEqual([])
       expect(platform.failures).toHaveLength(1)

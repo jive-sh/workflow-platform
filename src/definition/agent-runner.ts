@@ -58,7 +58,7 @@ export interface AgentRunInput {
  */
 export interface IAgentRunner {
   /** A runner using the selected connector for every inference request in this step. Its calls are scoped to this run and resource. */
-  forResource?(input: { readonly resource: string; readonly binding: BoundResource; readonly resources: IResources }): IAgentRunner
+  forResource?(input: { readonly resource: string; readonly model?: string; readonly binding: BoundResource; readonly resources: IResources }): IAgentRunner
   run(input: AgentRunInput): Effect.fn.Return<AgentRunResult, AgentRunFailed>
 }
 

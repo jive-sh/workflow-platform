@@ -1,6 +1,7 @@
 import { migrationArgs, migrationOwnerValidator } from "../src/migration"
 import { compareValues, ConvexError, convexToJson, type Value, v } from "convex/values"
 import { Option } from "effect"
+import { modelChoiceValidator } from "../src/model-selection"
 import {
   createsTasks,
   lineFrom,
@@ -66,6 +67,7 @@ const stepRunValidator = v.object({
   spend: stepSpendValidator,
   used: stepUsedValidator,
   agent: v.optional(v.string()),
+  modelChoice: v.optional(modelChoiceValidator),
   files: v.array(v.string()),
   note: v.optional(v.string()),
   transcripts: v.array(taskFileValidator),
@@ -117,6 +119,7 @@ export const get = query({
         files: run.files,
         transcripts: run.transcripts,
         ...(run.agent !== undefined ? { agent: run.agent } : {}),
+        ...(run.modelChoice && { modelChoice: run.modelChoice }),
         startedAt: run.startedAt,
         ...(run.worker !== undefined ? { worker: run.worker } : {}),
         ...(run.endedAt !== undefined ? { endedAt: run.endedAt } : {}),

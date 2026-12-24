@@ -1,0 +1,86 @@
+import { expect, test } from "bun:test"
+import { convexTest } from "convex-test"
+import { lineIdOf, type WorkflowGraph } from "../src/graph"
+import { api } from "./_generated/api"
+import schema from "./schema"
+
+const modules = Object.fromEntries(
+  [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)].filter(path => !path.endsWith(".test.ts"))
+    .map(path => [`./${path}`, () => import(`./${path}`)]),
+)
+const workflow = "review"
+const primary = { model: "writer", resource: "primary", connector: "First" }
+const backup = { ...primary, resource: "backup", connector: "Second" }
+const judge = { model: "jev", resource: "judge", connector: "Reviewer" }
+const generation = { provider: "agentic", type: "generative-inference", permissions: ["generate"] }
+const graph: WorkflowGraph = {
+  name: workflow,
+  events: [{ id: "arrive", kind: "task" }],
+  resources: { primary: generation, backup: generation, judge: { provider: "classifier", type: "classifier", permissions: ["classify"] } },
+  modelGroups: {
+    writing: { kind: "agent", choices: [primary, backup].map(({ resource, model }) => ({ resource, model })) },
+    checking: { kind: "decision", choices: [{ resource: judge.resource, model: judge.model }] },
+  },
+  steps: [
+    { id: "write", kind: "agent", modelGroup: "writing", access: { services: ["AgentRunner"], resources: ["primary", "backup"] },
+      endStates: ["written"], retries: { limit: 3, delayMs: 0, giveUp: "written" } },
+    { id: "check", kind: "code", modelGroup: "checking", access: { services: ["Resources"], resources: ["judge"] },
+      activity: { kind: "decision", title: "Check", description: "Check the draft" }, endStates: ["done"] },
+  ],
+  endStates: ["done"],
+  lines: ([
+    { from: { event: "arrive" }, to: { step: "write" } },
+    { from: { step: "write", endState: "written" }, to: { step: "check" } },
+    { from: { step: "check", endState: "done" }, to: { end: "done" } },
+  ] as const).map(line => ({ ...line, id: lineIdOf(line) })),
+  budgets: { agents: 1, cpu: 1 },
+}
+
+const fixture = async (definition = graph) => {
+  const t = convexTest(schema, modules)
+  await t.mutation(api.workflows.register, { graph: definition })
+  const task = await t.mutation(api.tasks.create, { workflow, fields: {} })
+  const take = (step: string, modelChoice?: typeof primary) => t.mutation(api.worker.take, {
+    worker: "worker", leaseMs: 60_000, steps: [{ workflow, step, ...(modelChoice && { modelChoice }) }],
+  })
+  return { t, take, task }
+}
+
+test("no claim or budget is consumed by a missing, mismatched or unauthorized model choice", async () => {
+  const { t, take, task } = await fixture({ ...graph, resources: { ...graph.resources, primary: { ...generation, permissions: [] } } })
+  for (const choice of [undefined, primary, judge, { ...backup, model: "other" }, { ...backup, connector: " " }]) {
+    expect(await take("write", choice)).toBeNull()
+  }
+  expect((await t.query(api.tasks.get, { task }))?.stepRuns).toEqual([])
+  expect((await take("write", backup))?.modelChoice).toEqual(backup)
+})
+
+test("a retry can return to the first account, a decision uses its own group, and later edits preserve history", async () => {
+  const { t, take, task } = await fixture()
+  const attempt = await take("write", backup)
+  expect((await t.query(api.worker.runOf, { run: attempt!.run }))?.modelChoice).toEqual(backup)
+  await t.mutation(api.worker.fail, { run: attempt!.run, error: "retry" })
+  const retry = await take("write", primary)
+  await t.mutation(api.worker.complete, { workflow, run: retry!.run, endState: "written" })
+  expect(await take("check", primary)).toBeNull()
+  const check = await take("check", judge)
+  await t.mutation(api.worker.complete, { workflow, run: check!.run, endState: "done" })
+  await t.mutation(api.workflows.register, { graph: {
+    ...graph, modelGroups: { ...graph.modelGroups, writing: { kind: "agent", choices: [{ resource: "primary", model: "new" }] } },
+  } })
+  expect((await t.query(api.tasks.get, { task }))?.stepRuns.map(run => run.modelChoice)).toEqual([backup, primary, judge])
+  const runs = await t.query(api.steps.stepRuns, { workflow, step: "write", paginationOpts: { numItems: 5, cursor: null } })
+  expect(runs.page.map(run => run.modelChoice)).toEqual([primary, backup])
+})
+
+test("expired leases cannot authorize another inference call or be revived by a late heartbeat", async () => {
+  const { t, take } = await fixture()
+  const { run } = (await take("write", primary))!
+  await t.run(async ctx => {
+    const lease = await ctx.db.query("leases").withIndex("by_run", q => q.eq("run", run)).unique()
+    await ctx.db.patch(lease!._id, { expiresAt: 0 })
+  })
+  expect((await t.query(api.worker.runOf, { run }))?.status).toBe("expired")
+  await expect(t.mutation(api.worker.heartbeat, { run, leaseMs: 60_000 })).rejects.toThrow("expired")
+  expect((await t.query(api.worker.runOf, { run }))?.status).toBe("expired")
+})

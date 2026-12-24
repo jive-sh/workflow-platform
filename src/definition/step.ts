@@ -3,9 +3,12 @@ import type { ActivityDescription, ActivityUsage, RunnableActivity } from "../ac
 import type { Context, Effect, Option } from "effect"
 import type { BoundResource, Retention, Retries, SubWorkflow, TaskFile, TaskNote } from "../graph"
 import type { Tasks } from "./tasks"
+import type { SelectedModel } from "../model-selection"
 
 export interface StepInput<Fields> {
   readonly taskId: string
+  /** The routing decision for this claim. Credential material stays in the connector. */
+  readonly modelChoice?: Readonly<SelectedModel>
   readonly fields: Fields
   readonly files: ReadonlyArray<TaskFile>
   /**

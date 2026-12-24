@@ -1,7 +1,7 @@
 import type { FunctionReference, GenericMutationCtx } from "convex/server"
 import { compareValues, convexToJson, type Infer } from "convex/values"
 import type { WorkflowDefinition } from "../definition/workflow"
-import { computeResourcesOf, generativeResourceNames, type BoundResource, type WorkflowGraph, type WorkflowPackage } from "../graph"
+import { computeResourcesOf, generativeResourceNames, isModelAlternative, type BoundResource, type WorkflowGraph, type WorkflowPackage } from "../graph"
 import type { providerMachineValidator } from "./machine"
 
 type BoundRequest = {
@@ -34,6 +34,7 @@ export interface WorkerRequest {
 }
 
 export type Requirement = { name: string } & ({ status: "bound"; binding: BoundResource } | { status: "unbound"; reason: string })
+type RegisteredGroup = NonNullable<WorkflowGraph["modelGroups"]>[string]
 
 /** The app owns its resource inventory and signing key. Nothing from a task supplies a binding or a function. */
 export interface ComputeLauncherInput {
@@ -49,6 +50,8 @@ export interface ComputeLauncherInput {
     requirementsFor(ctx: GenericMutationCtx<any>, workflow: string): Promise<ReadonlyArray<Requirement>>
     firstAvailableModel(ctx: GenericMutationCtx<any>, workflow: string, names: ReadonlyArray<string>,
       bound: Readonly<Record<string, BoundResource>>): Promise<{ binding: BoundResource } | null>
+    modelChoiceAvailable?(ctx: GenericMutationCtx<any>, workflow: string, group: RegisteredGroup,
+      bound: Readonly<Record<string, BoundResource>>): Promise<boolean>
     workerCapability(ctx: GenericMutationCtx<any>, request: WorkerRequest): Promise<WorkerCapability | null>
   }
   readonly readSpendingLimit: (ctx: GenericMutationCtx<any>) => Promise<{ holds: boolean }>
@@ -89,6 +92,7 @@ export async function boundMachines(input: {
   mount: string
   holdAgents: boolean
   modelAvailable?: (names: ReadonlyArray<string>, bound: Readonly<Record<string, BoundResource>>) => Promise<boolean>
+  modelChoiceAvailable?: (group: RegisteredGroup, bound: Readonly<Record<string, BoundResource>>) => Promise<boolean>
   workerScopedPool?: string | undefined
 }) {
   const available: Capacity[] = []
@@ -98,7 +102,10 @@ export async function boundMachines(input: {
   const packageName = registered.package?.name
   const bindings = new Map<string, BoundResource>()
   for (const requirement of input.requirements) {
-    if (requirement.status === "unbound") return { available, byStep }
+    if (requirement.status === "unbound") {
+      if (isModelAlternative(definition.graph, requirement.name)) continue
+      return { available, byStep }
+    }
     const binding = requirement.binding
     if (input.workerScopedPool !== undefined && binding.provider === "compute" && binding.connection.startsWith(input.mount + ":")) {
       if (binding.type === "worker" && binding.instance !== input.workerScopedPool) return { available, byStep }
@@ -130,19 +137,25 @@ export async function boundMachines(input: {
       })
       if (filesystems.length !== spec.filesystems.length) continue
       const resolved = { resource, binding: worker, connection, pool: worker.instance, module, machine: { ...spec, filesystems } }
+      const group = step.modelGroup === undefined ? undefined : graph.modelGroups?.[step.modelGroup]
+      if (step.modelGroup !== undefined && !group) continue
       // Canonical Convex field order makes the fingerprint independent of object insertion order.
       const access = (step.access?.resources ?? []).map((name) => ({
         name, declaration: graph.resources?.[name] ?? null, binding: bindings.get(name) ?? null,
       }))
       const bytes = new TextEncoder().encode(JSON.stringify(convexToJson({
-        mount: input.mount, step, access, resolved, package: registered.package ?? null,
+        mount: input.mount, step, access, resolved, package: registered.package ?? null, ...(group && { group }),
       })))
       const digest = await crypto.subtle.digest("SHA-256", bytes)
       const identity = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("")
       byStep.set(id, { ...resolved, identity })
       if (input.holdAgents && step.kind === "agent") continue
-      const models = generativeResourceNames(graph, step)
-      if (models.length && input.modelAvailable && !await input.modelAvailable(models, Object.fromEntries(bindings))) continue
+      if (group) {
+        if (!input.modelChoiceAvailable || !await input.modelChoiceAvailable(group, Object.fromEntries(bindings))) continue
+      } else {
+        const models = generativeResourceNames(graph, step)
+        if (models.length && input.modelAvailable && !await input.modelAvailable(models, Object.fromEntries(bindings))) continue
+      }
       ready.push(id)
     }
     available.push({ resource, ...(most === undefined ? {} : { most }), steps: ready })
