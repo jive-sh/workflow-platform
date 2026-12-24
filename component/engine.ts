@@ -136,11 +136,16 @@ const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFl
  * The head of the queue in front of a step: the task that has waited longest across every line into it, among those
  * its workflow's in-progress limit lets start.
  */
-const headInFrontOf = function* (input: { readonly workflow: WorkflowRow; readonly step: string }): Run<Option.Option<FlowRow>> {
+const headInFrontOf = function* (input: { readonly workflow: WorkflowRow; readonly step: string; readonly drainOnly?: boolean }): Run<Option.Option<FlowRow>> {
   const store = yield* WorkflowStore
   const maybeAdmits = yield* admissionOf(input.workflow)
   let maybeOldest = yield* store.interruptedAt({ workflow: input.workflow.name, step: input.step })
+  // During a package upgrade the previous worker can resume interrupted work and drain downstream queues only.
+  const entryPlaces = input.drainOnly
+    ? new Set(input.workflow.graph.lines.filter(line => "event" in line.from).map(placeAtEndOf))
+    : undefined
   for (const place of inputPlacesOf(input.workflow.graph, input.step)) {
+    if (entryPlaces?.has(place)) continue
     let maybeHead: Option.Option<FlowRow> = Option.none()
     if (Option.isNone(maybeAdmits)) maybeHead = yield* store.headOf({ workflow: input.workflow.name, place })
     else {
@@ -872,7 +877,7 @@ export const take = function* (input: {
  * When the task `take` would give for these steps entered its queue, so a workforce running several workflow
  * components can take from whichever has waited longest. Read in the same transaction as the `take` that follows.
  */
-export const oldestTakeable = function* (input: { readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> }): Run<Option.Option<number>> {
+export const oldestTakeable = function* (input: { readonly steps: ReadonlyArray<Omit<OfferedStep, "modelChoice">> }): Run<Option.Option<number>> {
   const maybeChoice = yield* nextTakeable({ steps: input.steps, claim: false })
   return Option.map(maybeChoice, (choice) => choice.flow.enteredAt)
 }
@@ -880,6 +885,7 @@ export const oldestTakeable = function* (input: { readonly steps: ReadonlyArray<
 interface OfferedStep {
   readonly workflow: string
   readonly step: string
+  readonly drainOnly?: boolean
   readonly modelChoice?: SelectedModel
 }
 
@@ -904,7 +910,7 @@ const nextTakeable = function* ({ steps, claim }: { steps: ReadonlyArray<Offered
     if (budget === "none") continue
     const running = yield* store.countRunning({ workflow: workflow.name, budget, upTo: workflow.budgets[budget] })
     if (running >= workflow.budgets[budget]) continue
-    const maybeHead = yield* headInFrontOf({ workflow, step: step.id })
+    const maybeHead = yield* headInFrontOf({ workflow, step: step.id, ...(wanted.drainOnly && { drainOnly: true }) })
     if (store.pendingRetryOrder) return Option.none()
     if (Option.isNone(maybeHead)) continue
     const head = maybeHead.value

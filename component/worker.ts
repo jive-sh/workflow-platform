@@ -7,11 +7,13 @@ import { internalMutation, mutation, query } from "./_generated/server"
 import * as Engine from "./engine"
 import { runEngine } from "./runEngine"
 
+const offeredStep = { workflow: v.string(), step: v.string(), drainOnly: v.optional(v.boolean()) }
+
 /** Takes the task that has waited longest in front of any of the given steps whose workflow budget has room, or null. */
 export const take = mutation({
   args: {
     worker: v.string(),
-    steps: v.array(v.object({ workflow: v.string(), step: v.string(), modelChoice: v.optional(modelChoiceValidator) })),
+    steps: v.array(v.object({ ...offeredStep, modelChoice: v.optional(modelChoiceValidator) })),
     leaseMs: v.number(),
   },
   returns: v.union(
@@ -113,7 +115,7 @@ export const expireLease = internalMutation({
 
 /** When the task `take` would give entered its queue, or null; read inside the workforce's `take` transaction. */
 export const oldestTakeable = mutation({
-  args: { steps: v.array(v.object({ workflow: v.string(), step: v.string() })) },
+  args: { steps: v.array(v.object(offeredStep)) },
   returns: v.union(v.null(), v.number()),
   handler: async (ctx, args) => Option.getOrNull(await runEngine(ctx, Engine.oldestTakeable(args))),
 })

@@ -571,7 +571,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       oldestTakeable: FunctionReference<
         "mutation",
         "internal",
-        { steps: Array<{ step: string; workflow: string }> },
+        { steps: Array<{ drainOnly?: boolean; step: string; workflow: string }> },
         null | number,
         Name
       >;
@@ -594,6 +594,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           leaseMs: number;
           steps: Array<{
+            drainOnly?: boolean;
             modelChoice?: { connector: string; model: string; resource: string };
             step: string;
             workflow: string;

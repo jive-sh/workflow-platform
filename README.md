@@ -44,6 +44,11 @@ own compatible platform dependency until you update its source.
    grouped workflows. Provide compatible workers for those steps. A claim without a matching model choice
    cannot take work from a grouped step.
 
+Before replacing a registration, an organization can let an older worker finish interrupted or downstream
+work. Set the internal `drainOnly: true` flag on the same steps in both `worker.oldestTakeable` and
+`worker.take`. The component skips the input queues for all starting events. Only the organization sets
+this flag, after checking the worker version, permissions and model choice against the registered workflow.
+
 ## A workflow
 
 ```ts
@@ -343,8 +348,9 @@ organization, caller, connection, pool, worker ID and bound read and removal han
 the workflow module and resolved machine, including filesystem IDs. Worker tokens are signed at dispatch
 and never stored on the receipt. The connector checks creator ownership on each lifecycle operation.
 
-For steps that use model accounts, supply the organization's existing
-`resources.firstAvailableModel(ctx, workflow, names, bound)`. The launcher skips steps without capacity.
+For grouped steps, supply `resources.modelChoiceAvailable(ctx, workflow, group, bound)`. Return true
+when an authorized choice has capacity for its exact model. Without this check the launcher skips those steps.
+Older definitions continue to use `resources.firstAvailableModel(ctx, workflow, names, bound)`.
 Immediately before provider creation the launcher rechecks the installation, assignment, spending hold and
 model availability. The engine checks the current queue, pause state, budgets and run limits in that same
 transaction. It counts dispatched machines first, then matches reservations to waiting work in queue order.

@@ -98,3 +98,37 @@ test("a legacy claim keeps its original heartbeat and run detail contract", asyn
   expect(detail?.status).toBe("running")
   expect(detail).not.toHaveProperty("modelChoice")
 })
+
+test.each([{ throughEnd: false }, { throughEnd: true }])("a draining worker can resume and finish but cannot start intake (throughEnd=$throughEnd)", async ({ throughEnd }) => {
+  const entry = { from: { event: "arrive" }, to: { end: "ready" } }
+  const next = { from: { end: "ready" }, to: { step: "write" } }
+  const legacy: WorkflowGraph = {
+    name: workflow, events: graph.events, budgets: graph.budgets,
+    steps: [{ id: "write", kind: "code", endStates: ["written"] }, { id: "check", kind: "code", endStates: ["done"] }],
+    endStates: throughEnd ? ["ready", "done"] : ["done"],
+    lines: throughEnd ? [...[entry, next].map(line => ({ ...line, id: lineIdOf(line) })), ...graph.lines.slice(1)] : graph.lines,
+  }
+  const { t, task } = await fixture(legacy)
+  const steps = ["write", "check"].map(step => ({ workflow, step, drainOnly: true }))
+  const oldest = () => t.mutation(api.worker.oldestTakeable, { steps })
+  const drain = () => t.mutation(api.worker.take, { worker: "old", steps, leaseMs: 60_000 })
+  expect(await oldest()).toBeNull()
+  expect(await drain()).toBeNull()
+  const interrupted = await t.mutation(api.tasks.create, { workflow, fields: {} })
+  await t.run(async ctx => {
+    const flow = await ctx.db.query("flows").withIndex("by_task_started_by", q => q.eq("task", interrupted)).unique()
+    await ctx.db.patch(flow!._id, { place: "step:write", resumeFrom: { step: "write", place: flow!.place } })
+  })
+  expect(await oldest()).not.toBeNull()
+  const resumed = await drain()
+  expect(resumed?.task.id).toBe(interrupted)
+  await t.mutation(api.worker.complete, { workflow, run: resumed!.run, endState: "written" })
+  expect(await oldest()).not.toBeNull()
+  const downstream = await drain()
+  expect(downstream).toMatchObject({ step: "check", task: { id: interrupted } })
+  await t.mutation(api.worker.complete, { workflow, run: downstream!.run, endState: "done" })
+  expect(await oldest()).toBeNull()
+  expect(await drain()).toBeNull()
+  const fresh = await t.mutation(api.worker.take, { worker: "new", steps: [{ workflow, step: "write" }], leaseMs: 60_000 })
+  expect(fresh?.task.id).toBe(task)
+})
