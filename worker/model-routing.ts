@@ -1,4 +1,5 @@
 import type { Effect } from "effect"
+import { displayLabel } from "../src/activity-models"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { generativeResourceNames, type BoundResource, type GraphStep, type WorkflowGraph } from "../src/graph"
 import { acceptsModel } from "../src/model-selection"
@@ -19,14 +20,22 @@ export function* modelCapabilities(input: {
     if (!steps.some(step => step.modelGroup !== undefined)) continue
     grouped = true
     if (!input.options.modelOffers) continue
-    const choices = Object.values(workflow.graph.modelGroups ?? {}).flatMap(group => group.choices)
+    const groups = workflow.graph.modelGroups ?? {}
+    const choices = steps.flatMap(step => {
+      if (step.modelGroup === undefined) return []
+      const own = groups[step.modelGroup]?.choices ?? []
+      if (step.kind !== "agent") return own
+      const classifiers = Object.values(groups).flatMap(group => group.kind === "decision"
+        ? group.choices.filter(choice => step.access?.resources?.includes(choice.resource)) : [])
+      return [...own, ...classifiers]
+    })
     const reported = yield* input.options.modelOffers(workflow)
     for (const { resource, model, connector, available, windows } of reported) {
-      if (!steps.some(step => step.access?.resources?.includes(resource)) ||
-          !choices.some(choice => choice.resource === resource && choice.model === model)) continue
+      if (!displayLabel(connector) || !choices.some(choice => choice.resource === resource && choice.model === model)) continue
       offers.push({
         workflow: workflow.name, resource, model, connector, available,
-        ...(windows === undefined ? {} : { windows: windows?.map(({ window, remainingPercent }) => ({ window, remainingPercent })) ?? null }),
+        ...(windows === undefined ? {} : { windows: windows?.filter(row => displayLabel(row.window))
+          .map(({ window, remainingPercent }) => ({ window, remainingPercent })) ?? null }),
       })
     }
   }
@@ -66,6 +75,18 @@ export function selectedModel(input: {
   if (binding.connection === "worker") {
     if (!choice || binding.instance !== choice.model || !offers?.some(offer => offer.workflow === taken.workflow &&
       offer.resource === resource && offer.model === choice.model && offer.connector === choice.connector && offer.available)) return "refused"
+    // A writer can also need a local classifier. Its grant is independent of the writer selection.
+    if (step.kind === "agent") {
+      for (const name of step.access?.resources ?? []) {
+        const extra = graph.resources?.[name]
+        if (extra?.provider !== "classifier" || extra.type !== "classifier") continue
+        const classifier = taken.resources?.[name]
+        if (!extra.permissions?.includes("classify") || classifier?.connection !== "worker" ||
+            classifier.provider !== extra.provider || classifier.type !== extra.type ||
+            !offers.some(offer => offer.workflow === taken.workflow && offer.resource === name &&
+              offer.model === classifier.instance && offer.available)) return "refused"
+      }
+    }
   }
   if (choice && step.activity?.kind === "decision" && binding.instance !== choice.model) return "refused"
   return { resource, binding }

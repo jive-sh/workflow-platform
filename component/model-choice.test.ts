@@ -48,7 +48,7 @@ const fixture = async (definition = graph) => {
 
 test("no claim or budget is consumed by a missing, mismatched or unauthorized model choice", async () => {
   const { t, take, task } = await fixture({ ...graph, resources: { ...graph.resources, primary: { ...generation, permissions: [] } } })
-  for (const choice of [undefined, primary, judge, { ...backup, model: "other" }, { ...backup, connector: " " }]) {
+  for (const choice of [undefined, primary, judge, { ...backup, model: "other" }, { ...backup, connector: " " }, { ...backup, connector: "/private/account" }]) {
     expect(await take("write", choice)).toBeNull()
   }
   expect((await t.query(api.tasks.get, { task }))?.stepRuns).toEqual([])
@@ -83,4 +83,18 @@ test("expired leases cannot authorize another inference call or be revived by a 
   expect((await t.query(api.worker.runOf, { run }))?.status).toBe("expired")
   await expect(t.mutation(api.worker.heartbeat, { run, leaseMs: 60_000 })).rejects.toThrow("expired")
   expect((await t.query(api.worker.runOf, { run }))?.status).toBe("expired")
+})
+
+test("a legacy claim keeps its original heartbeat and run detail contract", async () => {
+  const { modelGroups: _groups, ...legacy } = graph
+  const { t, take } = await fixture({ ...legacy, steps: legacy.steps.map(({ modelGroup: _group, ...step }) => step) })
+  const { run } = (await take("write"))!
+  await t.run(async ctx => {
+    const lease = await ctx.db.query("leases").withIndex("by_run", q => q.eq("run", run)).unique()
+    await ctx.db.patch(lease!._id, { expiresAt: 0 })
+  })
+  await t.mutation(api.worker.heartbeat, { run, leaseMs: 60_000 })
+  const detail = await t.query(api.worker.runOf, { run })
+  expect(detail?.status).toBe("running")
+  expect(detail).not.toHaveProperty("modelChoice")
 })

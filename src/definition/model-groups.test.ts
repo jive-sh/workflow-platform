@@ -50,7 +50,7 @@ const workflow = Workflow.make({
 test("the graph and runnable grant exactly the selected group's resources and explicit step resources", () => {
   const { graph, runnableSteps } = workflow
   expect(problemsOf(graph)).toEqual([])
-  expect(graph.modelGroups).toEqual(groups)
+  expect<unknown>(graph.modelGroups).toEqual(groups)
   expect(graph.steps.map(step => step.modelGroup)).toEqual(["drafting", "drafting", "revision", "checking"])
   expect(graph.steps.map(step => step.access?.resources)).toEqual([
     ["primary", "spare", "files"], ["primary", "spare", "files"], ["spare", "files"], ["judge"],

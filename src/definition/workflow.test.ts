@@ -129,6 +129,8 @@ describe("a workflow's resources", () => {
 describe("the package a workflow comes from", () => {
   const settings = {
     name: "packaged",
+    modelGroups,
+    resources: { writer: { provider: "agentic", type: "generative-inference", permissions: ["generate"] } },
     task: Fn,
     endStates: ["written"],
     budgets: { agents: 1, cpu: 1 },

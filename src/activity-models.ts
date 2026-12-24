@@ -14,7 +14,7 @@ type ResolveModel = (choice: ModelChoice) => ActivityModelBinding | undefined
 type ModelGraph = Pick<WorkflowGraph, "resources" | "modelGroups">
 
 // The caller supplies display labels. Never substitute a binding key, path or sign-in address.
-const displayLabel = (value: string) => value.trim().length > 0 && !/[\\/@\u0000-\u001f]/.test(value)
+export const displayLabel = (value: string) => value.trim().length > 0 && !/[\\/@\u0000-\u001f]/.test(value)
 
 /** Use the same ordered selection at claim time and when reporting the next choice. Never publish the resource key. */
 export const firstAvailableModel = ({ group, resolve }: {
