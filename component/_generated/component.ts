@@ -122,6 +122,19 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         import("../../src/activity").ActivityRuntime,
         Name
       >;
+      recentRuns: FunctionReference<
+        "query",
+        "internal",
+        { limit: number; step: string; workflow: string },
+        Array<{
+          endState?: string;
+          endedAt?: number;
+          error?: string;
+          modelChoice?: { connector: string; model: string; resource: string };
+          status: string;
+        }>,
+        Name
+      >;
       stepRuns: FunctionReference<
         "query",
         "internal",

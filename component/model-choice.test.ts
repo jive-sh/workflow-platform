@@ -73,6 +73,28 @@ test("a retry can return to the first account, a decision uses its own group, an
   expect(runs.page.map(run => run.modelChoice)).toEqual([primary, backup])
 })
 
+test("one query reads the latest model choices across steps without exposing task or worker details", async () => {
+  const { t, take } = await fixture()
+  const first = (await take("write", backup))!
+  await t.mutation(api.worker.fail, { run: first.run, error: "retry" })
+  const retry = (await take("write", primary))!
+  await t.mutation(api.worker.complete, { workflow, run: retry.run, endState: "written" })
+  await take("check", judge)
+  const [writing, checking] = await t.query(async ctx => {
+    const recent = (step: string) => ctx.runQuery(api.steps.recentRuns, { workflow, step, limit: 10 })
+    return [await recent("write"), await recent("check")] as const
+  })
+  expect(writing).toEqual([
+    { status: "ended", endedAt: expect.any(Number), endState: "written", modelChoice: primary },
+    { status: "failed", endedAt: expect.any(Number), error: "retry", modelChoice: backup },
+  ])
+  expect(checking).toEqual([{ status: "running", modelChoice: judge }])
+  const recent = (limit: number, name = workflow) => t.query(api.steps.recentRuns, { workflow: name, step: "write", limit })
+  expect(await recent(1)).toEqual(writing.slice(0, 1))
+  expect(await recent(10, "other")).toEqual([])
+  for (const limit of [-1, 0, 1.5, 11]) await expect(recent(limit)).rejects.toThrow("integer from 1 to 10")
+})
+
 test("expired leases cannot authorize another inference call or be revived by a late heartbeat", async () => {
   const { t, take } = await fixture()
   const { run } = (await take("write", primary))!
@@ -97,6 +119,7 @@ test("a legacy claim keeps its original heartbeat and run detail contract", asyn
   const detail = await t.query(api.worker.runOf, { run })
   expect(detail?.status).toBe("running")
   expect(detail).not.toHaveProperty("modelChoice")
+  expect(await t.query(api.steps.recentRuns, { workflow, step: "write", limit: 1 })).toEqual([{ status: "running" }])
 })
 
 test.each([{ throughEnd: false }, { throughEnd: true }])("a draining worker can resume and finish but cannot start intake (throughEnd=$throughEnd)", async ({ throughEnd }) => {

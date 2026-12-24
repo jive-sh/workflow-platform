@@ -343,6 +343,36 @@ export const subWorkflowSpend = query({
   },
 })
 
+const runResult = {
+  status: v.string(),
+  endedAt: v.optional(v.number()),
+  endState: v.optional(v.string()),
+  error: v.optional(v.string()),
+  modelChoice: v.optional(modelChoiceValidator),
+}
+
+const resultOf = (run: Doc<"stepRuns">) => ({
+  status: run.status,
+  ...(run.endedAt !== undefined ? { endedAt: run.endedAt } : {}),
+  ...(run.endState !== undefined ? { endState: run.endState } : {}),
+  ...(run.error !== undefined ? { error: run.error } : {}),
+  ...(run.modelChoice && { modelChoice: run.modelChoice }),
+})
+
+/** An authorized host can inspect several steps in one query without consuming a pagination cursor. */
+export const recentRuns = query({
+  args: { workflow: v.string(), step: v.string(), limit: v.number() },
+  returns: v.array(v.object(runResult)),
+  handler: async (ctx, { workflow, step, limit }) => {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10) throw new Error("limit must be an integer from 1 to 10")
+    const runs = await ctx.db.query("stepRuns")
+      .withIndex("by_workflow_step_started", q => q.eq("workflow", workflow).eq("step", step))
+      .order("desc")
+      .take(limit)
+    return runs.map(resultOf)
+  },
+})
+
 /**
  * One step's runs, newest first, a page at a time: those that started at or after `since` when given. Each run comes
  * with its task, which try it was, when it started and ended, how it ended, its agent, spend and transcripts.
@@ -354,13 +384,9 @@ export const stepRuns = query({
       v.object({
         task: v.id("tasks"),
         call: v.number(),
-        status: v.string(),
+        ...runResult,
         startedAt: v.number(),
-        endedAt: v.optional(v.number()),
-        endState: v.optional(v.string()),
-        error: v.optional(v.string()),
         agent: v.optional(v.string()),
-        modelChoice: v.optional(modelChoiceValidator),
         spend: stepSpendValidator,
         transcripts: v.array(taskFileValidator),
         skippedOthers: v.optional(v.array(skippedOtherValidator)),
@@ -382,13 +408,9 @@ export const stepRuns = query({
       page: runs.page.map((run) => ({
         task: run.task,
         call: run.call,
-        status: run.status,
+        ...resultOf(run),
         startedAt: run.startedAt,
-        ...(run.endedAt !== undefined ? { endedAt: run.endedAt } : {}),
-        ...(run.endState !== undefined ? { endState: run.endState } : {}),
-        ...(run.error !== undefined ? { error: run.error } : {}),
         ...(run.agent !== undefined ? { agent: run.agent } : {}),
-        ...(run.modelChoice && { modelChoice: run.modelChoice }),
         spend: run.spend,
         transcripts: run.transcripts,
         ...(run.skippedOthers !== undefined ? { skippedOthers: run.skippedOthers } : {}),
