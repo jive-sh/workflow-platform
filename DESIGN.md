@@ -50,9 +50,17 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
 - **Decided: the diagrams look like classic activity diagrams** with a vertical layout and clean lines.
   ("i do like the look and feel of the classic activity diagrams better (vertical layout,
   the lines look cleaner, the gates are less confusing. the bpmn gates are weird)") The [activity diagram](dashboard/README.md)
-  uses the compiled workflow graph for layout and selection. A decision mirrors a merge. One arrow enters at
-  the top point. The shape expands around the centered question, with one bottom point per outgoing route.
-  Each arrow leads to its answer, including routes that share a destination.
+  uses the compiled workflow graph for layout and selection. Each task receives a line at its top point.
+  Each outcome has its own label and exit on the task’s bottom edge. Paths that share a destination meet
+  at a merge with one peak per path and a single outlet. A crossing has a fixed-radius semicircle.
+  Lines meet tasks, merges and ends directly. The direction comes from each task's intake and outcome points.
+- **Decided (2026-12-24): one outcome names one queue.** Its label appears on the step and on its path.
+  An exclusive gateway in the BPMN source maps the step's outcome IDs to their destinations. In the activity
+  diagram, each outcome appears on the step itself.
+- **Decided (2026-12-24): each agent and decision step names a compatible model group.** Each numbered
+  preference names a workflow resource and an exact model. The organization binds the resource to an account.
+  The active choice applies to new work. The run record keeps the choice made when that worker took the step.
+  Both the model groups and step assignments are read-only on the workflow page.
 - **Default in effect: the editor offers only the platform's types**: its palette, its change-type menu and its rules
   are replaced so only our step kinds, event types, decisions and end states can be placed, each with its icon, and the
   compiler's checks are enforced live as rules while drawing.

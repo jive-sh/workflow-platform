@@ -1,25 +1,30 @@
 import { expect, test } from "bun:test"
-import { metricClearance } from "./activity-card"
+import type { ActivityStats, ActivityUsageStats } from "../src/activity"
+import { statistics, statisticLabel, timing, usageLine } from "./activity-readings"
 
-test.each([
-  { name: "a short time leaves the arrow on the card border", width: 308, left: 220, annotated: false, expected: 0 },
-  { name: "comments below a short time clear the badge", width: 308, left: 220, annotated: true, expected: 11 },
-  { name: "a missing measurement on a narrow branch crosses the arrow", width: 132, left: 12, annotated: false, expected: 11 },
-  { name: "a badge starting at the arrow moves its origin down", width: 272, left: 136, annotated: false, expected: 11 },
-])("$name", ({ width, left, annotated, expected }) => {
-  expect(metricClearance({
-    card: { clientWidth: width, clientHeight: 100 },
-    metric: { offsetLeft: left, offsetTop: 88, offsetHeight: 23 },
-    annotated,
-  })).toBe(expected)
+const legacy = { total: 12, p50: 0, p90: 12, p99: 12 }
+const stats: ActivityStats = { ...legacy, average: 3 }
+
+test("Finished offers the mean and three percentiles for the same measurements", () => {
+  expect(statistics.map(statisticLabel)).toEqual(["Average", "p50", "p90", "p99"])
+  expect(statistics.map(stat => timing({ stats, stat }))).toEqual([
+    "Average: 3ms", "p50: 0ms", "p90: 12ms", "p99: 12ms",
+  ])
+  expect(timing({ stats: { ...stats, average: 0 }, stat: "average" })).toBe("Average: 0ms")
+  expect(timing({ stats: null, stat: "average" })).toBe("Average: Not measured")
 })
 
-test("wrapped model charges and subscriptions only add their overhang to the measured card", () => {
-  for (const height of [72, 164, 280]) {
-    expect(metricClearance({
-      card: { clientWidth: 138, clientHeight: 90 + height - 10 },
-      metric: { offsetLeft: 8, offsetTop: 90, offsetHeight: height },
-      annotated: true,
-    })).toBe(10)
-  }
+test("each usage row retains its account and uses its own mean, including zero and tiny charges", () => {
+  const usd = { provider: "Provider", model: "Model", unit: "usd", stats } as const
+  const percent = {
+    ...usd, unit: "percent", subscription: "Long subscription name for the review team", window: "7d",
+  } as const
+  const average = (row: ActivityUsageStats) => usageLine({ row, stat: "average" })
+  expect(average(percent)).toEqual({
+    model: "Provider · Model", account: "Long subscription name for the review team · 7d", amount: "Average: 3%",
+  })
+  expect(average({ ...percent, stats: legacy }).amount).toBe("Average: Unavailable")
+  expect(average({ ...usd, stats: legacy }).amount).toBe("Average: Unavailable")
+  expect(average({ ...usd, stats: { ...stats, average: 0 } }).amount).toBe("Average: $0.00")
+  expect(average({ ...usd, stats: { ...stats, average: 0.0000001 } }).amount).toBe("Average: <$0.000001")
 })

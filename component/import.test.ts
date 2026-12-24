@@ -123,6 +123,57 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
   expect(limited.workflow.windows[168].wait).toBeNull()
 })
 
+test("Finished averages metered runs in each Convex window in milliseconds, dollars and subscription points", async () => {
+  const t = convexTest(schema, modules)
+  await t.mutation(api.workflows.register, { graph, paused: true })
+  const edge = graph.lines[0]!.id
+  const hour = 3_600_000
+  const asOf = Date.now()
+  await t.run(async (ctx) => {
+    for (const { age, wait, duration, ownCpuSeconds, childCpuSeconds, usd, points } of [
+      { age: 0, wait: 0, duration: 0, ownCpuSeconds: 0, childCpuSeconds: 0, usd: 0, points: 0 },
+      { age: 2, wait: 3, duration: 8, ownCpuSeconds: 0.125, childCpuSeconds: 0.25, usd: 0.25, points: 0.5 },
+      { age: 25, wait: 12, duration: 100, ownCpuSeconds: 0.5, childCpuSeconds: 1, usd: 2, points: 4 },
+    ]) {
+      const endedAt = asOf - age * hour
+      const startedAt = endedAt - duration
+      const admittedAt = startedAt - wait
+      const task = await ctx.db.insert("tasks", { workflow, fields: {}, files: [] })
+      const flow = await ctx.db.insert("flows", {
+        workflow, task, startedBy: "arrive", place: "end:done", enteredAt: endedAt, admittedAt,
+      })
+      await ctx.db.insert("stepRuns", {
+        workflow, task, flow, step: "check", budget: "cpu", status: "ended", call: 1, version: "legacy",
+        startedAt, endedAt, takenFrom: { place: "line:" + edge, enteredAt: admittedAt },
+        metered: true, used: { ...nothingUsed, ownCpuSeconds, childCpuSeconds },
+        usage: [
+          { provider: "p", model: "m", unit: "usd", value: usd },
+          { provider: "p", model: "m", unit: "percent", subscription: "plan", window: "week", value: points },
+        ],
+        spend: noSpend, files: [], transcripts: [],
+      })
+    }
+  })
+  const runtime = await t.query(api.steps.activityRuntime, { workflow, asOf })
+  for (const { hours, count, time, wait, cpu, usd, points } of [
+    { hours: 1, count: 1, time: 0, wait: 0, cpu: 0, usd: 0, points: 0 },
+    { hours: 24, count: 2, time: 4, wait: 1.5, cpu: 187.5, usd: 0.125, points: 0.25 },
+    { hours: 168, count: 3, time: 36, wait: 5, cpu: 625, usd: 0.75, points: 1.5 },
+  ] as const) {
+    for (const place of [runtime.workflow, runtime.ends!["done"]!]) {
+      expect(place.windows[hours]).toMatchObject({ completed: count, time: { average: time + wait } })
+    }
+    expect(runtime.steps["check"]!.windows[hours]).toMatchObject({ finishedThrough: count, time: { average: time } })
+    expect(runtime.edges[edge]!.windows[hours]).toMatchObject({ finishedThrough: count, wait: { average: wait } })
+    for (const place of [runtime.workflow, runtime.ends!["done"]!, runtime.steps["check"]!]) {
+      expect(place.windows[hours]).toMatchObject({
+        cpu: { average: cpu },
+        usage: [{ unit: "usd", stats: { average: usd } }, { unit: "percent", stats: { average: points } }],
+      })
+    }
+  }
+})
+
 test("a task spanning the oldest window includes earlier attempts once in its final measurements", async () => {
   const t = convexTest(schema, modules)
   await t.mutation(api.workflows.register, { graph, paused: true })

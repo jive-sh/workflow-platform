@@ -25,8 +25,8 @@ test("steps and queues use visits by finished runs from the selected window, nev
   for (const place of [{ kind: "step", id: "review" }, { kind: "edge", id: "enter" }] as const) {
     expect(finishedWindow({ runtime, hours: 1, place })).toBe(visits.windows[1])
     expect(finishedWindow({ runtime, hours: 24, place })).toBe(visits.windows[24])
-    expect(historicalCount({ runtime, hours: 1, place })).toBe("1 · 25%")
-    expect(historicalCount({ runtime, hours: 24, place })).toBe("6 · 75%")
+    expect(historicalCount({ runtime, hours: 1, place })).toBe(place.kind === "step" ? "1 ran · 25%" : "1 · 25%")
+    expect(historicalCount({ runtime, hours: 24, place })).toBe(place.kind === "step" ? "6 ran · 75%" : "6 · 75%")
   }
 })
 
@@ -44,6 +44,13 @@ test("invalid visit counts hide local metrics as well as percentages", () => {
 test("a measured zero is valid only with a measured workflow total", () => {
   const window = { ...windowOf(0), finishedThrough: 0 }
   const edges = { enter: readings(window) }
+  const steps = { review: readings(window) }
+  const stepCount = (total: number | null) => historicalCount({
+    runtime: { ...snapshot(total), steps }, hours: 168, place: { kind: "step", id: "review" },
+  })
+  expect(stepCount(0)).toBe("0 ran · —")
+  expect(stepCount(4)).toBe("0 ran · 0%")
+  expect(stepCount(null)).toBe("Unavailable")
   const place = { kind: "edge", id: "enter" } as const
   expect(finishedWindow({ runtime: { ...snapshot(0), edges }, hours: 1, place })).toBe(window)
   expect(finishedWindow({ runtime: { ...snapshot(null), edges }, hours: 1, place })).toBeUndefined()

@@ -10,6 +10,8 @@ interface TaskList {
   asOf: number
 }
 
+export const badgeLabel = ({ title, description }: Detail) => title + ". " + description.replaceAll("\n", ". ")
+
 export function activityDetails({ editor, signal }: { editor: HTMLElement; signal: AbortSignal }) {
   const hint = element("div")
   hint.id = "hint"
@@ -47,7 +49,7 @@ export function activityDetails({ editor, signal }: { editor: HTMLElement; signa
 
   function withHint(button: HTMLButtonElement, detail: Detail) {
     button.type = "button"
-    button.setAttribute("aria-label", detail.title + '. ' + detail.description)
+    button.setAttribute("aria-label", badgeLabel(detail))
     function show() {
       if (active !== button) dismiss()
       active = button

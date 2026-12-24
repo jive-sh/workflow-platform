@@ -38,6 +38,7 @@ export interface StepRun {
   /** Why the run failed, when it did. */
   readonly error: string | null
   readonly agent: string | null
+  readonly modelChoice?: { readonly model: string; readonly connector: string }
   /** Null for a step with no agent. */
   readonly tokens: number | null
   readonly costUsd: number | null
@@ -110,6 +111,7 @@ const runsBlock = (input: StepRuns, now: number): string => {
         <div class="jive-task-head"><span class="jive-task-name">${escape(run.taskName)}, try ${number(run.call)}</span>
           <span class="jive-task-age">${duration(now - run.endedAt)} ago</span></div>
         <div>${ended}; agent: ${run.agent === null ? "not recorded" : escape(run.agent)}; ${spent}</div>
+        ${run.modelChoice ? `<div>${escape(run.modelChoice.model)} via ${escape(run.modelChoice.connector)}</div>` : ""}
         <div>${links}</div>
       </li>`
     })

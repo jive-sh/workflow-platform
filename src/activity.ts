@@ -5,6 +5,19 @@ export type ActivityInput = { readonly originalId?: string } & (
   | { readonly id: string; readonly name: "enqueue" }
 )
 
+/** Input queue name for a snapshot without a workflow-supplied label. */
+export const activityInputTitle = (input: ActivityInput): string => {
+  switch (input.name) {
+    case "timer": return input.schedule
+    case "enqueue": return "Manual trigger"
+    case "event": {
+      const events = input.eventTypes.join(" or ")
+      if (input.resource === "workflow.list" || input.resource === "workflow.task") return events
+      return "On " + (events || input.resource).replace(/[._-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2")
+    }
+  }
+}
+
 export type ActivityEffect =
   | { readonly op: "action" | "event"; readonly resource: string; readonly name: string }
   | { readonly op: "enqueue"; readonly target: string }
@@ -13,6 +26,28 @@ export type ActivityEffect =
 export interface ActivityModel {
   readonly icon: string
   readonly name: string
+  /** A permitted display name, never a resource key, account path or connection ID. */
+  readonly connector?: string
+  /** Authorized snapshots only. Null means unavailable, [] means unsupported. */
+  readonly windows?: readonly ActivityModelWindow[] | null
+}
+
+export interface ActivityModelWindow {
+  readonly window: string
+  /** Remaining percentage points. Zero is a reading, null is an unknown reading. */
+  readonly remainingPercent: number | null
+}
+
+export interface ActivityModelGroup {
+  readonly kind: "agent" | "decision"
+  readonly title?: string
+  readonly choices: readonly ActivityModel[]
+}
+
+export interface ActivityRuntimeModelGroup {
+  readonly choices: readonly ActivityModel[]
+  /** Zero-based preference for new work. Null means no eligible choice. */
+  readonly active: number | null
 }
 
 export interface ActivityClassifier extends ActivityModel {
@@ -39,11 +74,11 @@ export type RunnableActivity = ActivityDescription & (
 )
 
 export type ActivityStep = ActivityNode & ActivityDescription & (
-  | { readonly kind: "code" | "human"; readonly models?: never; readonly workflow?: never }
-  | { readonly kind: "agent"; readonly models?: readonly ActivityModel[]; readonly workflow?: never }
-  | { readonly kind: "decision"; readonly models: readonly ActivityClassifier[]; readonly workflow?: never }
+  | { readonly kind: "code" | "human"; readonly modelGroup?: never; readonly models?: never; readonly workflow?: never }
+  | { readonly kind: "agent"; readonly modelGroup?: string; readonly models?: readonly ActivityModel[]; readonly workflow?: never }
+  | { readonly kind: "decision"; readonly modelGroup?: string; readonly models: readonly ActivityClassifier[]; readonly workflow?: never }
   /** A call waits for this child to finish. An independent enqueue is an effect. */
-  | { readonly kind: "subworkflow"; readonly workflow: string; readonly models?: never }
+  | { readonly kind: "subworkflow"; readonly workflow: string; readonly modelGroup?: never; readonly models?: never }
 )
 
 export interface ActivityEdge {
@@ -54,6 +89,7 @@ export interface ActivityEdge {
 }
 
 export interface ActivityWorkflow extends ActivityNode {
+  readonly modelGroups?: Readonly<Record<string, ActivityModelGroup>>
   readonly inputs: readonly ActivityInput[]
   readonly steps: readonly ActivityStep[]
   readonly edges: readonly ActivityEdge[]
@@ -69,7 +105,10 @@ export interface ActivityTask extends ActivityNode {
 
 export type ActivityHours = 1 | 24 | 168
 export interface ActivityStats {
+  /** Retained for older readers that require the sum. */
   readonly total: number
+  /** Mean of the samples ranked below. Older snapshots omit it, and each account can have a different sample count. */
+  readonly average?: number
   readonly p50: number
   readonly p90: number
   readonly p99: number
@@ -106,6 +145,8 @@ export interface ActivityMeasurements {
 
 export interface ActivityRuntime {
   readonly asOf: number
+  /** Omitted groups have no current routing report. Past invocations keep their recorded choice. */
+  readonly modelGroups?: Readonly<Record<string, ActivityRuntimeModelGroup>>
   readonly workflow: ActivityMeasurements
   readonly steps: Readonly<Record<string, ActivityMeasurements>>
   readonly edges: Readonly<Record<string, ActivityMeasurements>>
@@ -140,6 +181,7 @@ export interface ActivityCompletion {
 
 export interface ActivityHistory {
   readonly workflow: ActivityWorkflow
+  readonly modelGroups?: Readonly<Record<string, ActivityRuntimeModelGroup>>
   readonly asOf: number
   readonly attempts: readonly ActivityAttempt[] | null
   readonly completions: readonly ActivityCompletion[] | null

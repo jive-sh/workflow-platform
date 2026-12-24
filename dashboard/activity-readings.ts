@@ -1,6 +1,7 @@
 import type { ActivityHours, ActivityMeasurements, ActivityStats, ActivityUsageStats } from "../src/activity"
 
-export type Statistic = keyof ActivityStats
+export const statistics = ["average", "p50", "p90", "p99"] as const satisfies readonly (keyof ActivityStats)[]
+export type Statistic = typeof statistics[number]
 export interface Filters {
   metric: "time" | "usage" | "cpu"
   stat: Statistic
@@ -21,21 +22,25 @@ export const durationText = (ms: number) => {
     (rest ? " " + rest + (unit === 3600 ? "m" : "s") : "")
 }
 
-export const statisticLabel = (stat: Statistic) => stat === "total" ? "Total" : stat
+export const statisticLabel = (stat: Statistic) => stat === "average" ? "Average" : stat
 
-export const timing = ({ stats, stat }: { stats: ActivityStats | null | undefined; stat: Statistic }) =>
-  statisticLabel(stat) + ": " + (stats ? durationText(stats[stat]) : "Not measured")
+export const timing = ({ stats, stat }: { stats: ActivityStats | null | undefined; stat: Statistic }) => {
+  const value = stats?.[stat]
+  return statisticLabel(stat) + ": " + (!stats ? "Not measured" : value == null ? "Unavailable" : durationText(value))
+}
 
 export const usageLine = ({ row, stat }: { row: ActivityUsageStats; stat: Statistic }) => {
   const value = row.stats[stat]
   const model = row.provider + " · " + row.model
   const label = statisticLabel(stat) + ": "
+  const account = row.unit === "percent" ? row.subscription + " · " + row.window : ""
+  if (value == null) return { model, account, amount: label + "Unavailable" }
   if (row.unit === "usd") {
     const amount = value > 0 && value < 0.000001 ? "<$0.000001"
       : value.toLocaleString("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 })
-    return { model, account: "", amount: label + amount }
+    return { model, account, amount: label + amount }
   }
-  return { model, account: row.subscription + " · " + row.window, amount: label + Number(value.toPrecision(4)) + "%" }
+  return { model, account, amount: label + Number(value.toPrecision(4)) + "%" }
 }
 
 export const taskStatusLabel = { running: "running", queued: "waiting" } as const

@@ -35,6 +35,7 @@ export interface StepRunRow {
   readonly endState?: string
   readonly error?: string
   readonly agent?: string
+  readonly modelChoice?: { readonly model: string; readonly connector: string }
   readonly spend: StepStatsResult["spend"]
   readonly transcripts: ReadonlyArray<TaskFile>
 }
@@ -150,6 +151,7 @@ const finishedRuns = Effect.fn(function* (options: WorkflowInspectionOptions, re
       endState: run.endState ?? null,
       error: run.error ?? null,
       agent: run.agent ?? null,
+      ...(run.modelChoice && { modelChoice: { model: run.modelChoice.model, connector: run.modelChoice.connector } }),
       tokens: step.kind === "agent" ? tokensOf(run.spend) : null,
       costUsd: step.kind === "agent" ? run.spend.costUsd : null,
       transcripts: run.transcripts.map(file => ({ name: file.name, href: options.fileHref?.(file) ?? null })),
@@ -180,7 +182,9 @@ interface Live {
 const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, step: GraphStep, name: string, live?: Live) {
   const extra = [...accessWords(step, options.serviceWords)]
   const count = live?.counts.steps.find(each => each.step === step.id)
-  const models = live ? count?.modelPriority ?? [] : generativeResourceNames(options.graph, step)
+  const models = step.modelGroup === undefined
+    ? live ? count?.modelPriority ?? [] : generativeResourceNames(options.graph, step)
+    : options.graph.modelGroups?.[step.modelGroup]?.choices.map(choice => choice.model) ?? []
   if (models.length) extra.push(`Model priority: ${models.join(" → ")}`)
   if (step.activity?.description) extra.unshift(step.activity.description)
   if (!live) {

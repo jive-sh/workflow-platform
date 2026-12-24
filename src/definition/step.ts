@@ -84,7 +84,11 @@ export type Granted<Services extends ReadonlyArray<ServiceKey>, Grant extends Ta
  * of its CPU budget. `Services` are what its `run` requires, which its `access` declares.
  */
 export interface RunnableStep<Fields, EndState extends string, Services = never> {
+  /** Display names for the step's outcomes, projected onto their queues when building the graph. */
+  readonly outcomeLabels?: ReadonlyMap<string, string>
   readonly activity?: RunnableActivity
+  /** The name of this step's ordered connector and model preferences in the workflow. */
+  readonly modelGroup?: string
   readonly kind: "code" | "agent"
   readonly machine?: MachineSpec
   readonly endStates: ReadonlyArray<EndState>
@@ -103,6 +107,7 @@ export interface RunnableStep<Fields, EndState extends string, Services = never>
 
 /** A step that is another workflow; it runs inside Convex and takes none of its own workflow's budget. */
 export interface SubWorkflowStep<EndState extends string> {
+  readonly outcomeLabels?: ReadonlyMap<string, string>
   readonly activity?: ActivityDescription
   readonly kind: "workflow"
   readonly endStates: ReadonlyArray<EndState>

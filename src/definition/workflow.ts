@@ -1,4 +1,5 @@
 import type { MachineSpec } from "../compute/machine"
+import { type DeclaredResources, type GroupName, type ModelGroups, modelGroupProblems, modelGroupsOf } from "../model-groups"
 import type { ActivityDescription, RunnableActivity } from "../activity"
 import { Cause, Effect, Exit, Option, Schema } from "effect"
 import {
@@ -7,8 +8,8 @@ import {
   type GraphEvent,
   type GraphStep,
   lineIdOf,
+  outcomeProblemsOf,
   resumableEndsOf,
-  type ResourceDeclaration,
   type Retention,
   type ReviewSettings,
   type StepAccessGraph,
@@ -46,7 +47,7 @@ export interface WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, 
   readonly runnableSteps: Readonly<Record<string, RunnableStep<Fields["Type"], string, Services>>>
 }
 
-export type EventDefinition<Fields, Encoded = Record<string, unknown>> =
+export type EventDefinition<Fields, Encoded = Record<string, unknown>> = { readonly title?: string } & (
   | { readonly kind: "task" | "request"; readonly source?: { readonly resource: string; readonly eventTypes: readonly string[] } }
   | { readonly kind: "change"; readonly field: keyof Fields & string; readonly resumes?: string }
   /**
@@ -61,6 +62,7 @@ export type EventDefinition<Fields, Encoded = Record<string, unknown>> =
    * string field `key`, and one whose item leaves the list before it ends ends in `leftAs`, one of the workflow's end states.
    */
   | { readonly kind: "list"; readonly key: StringFieldOf<Fields>; readonly leftAs: string }
+)
 
 /** The fields of `Fields` that hold a string. */
 type StringFieldOf<Fields> = { [K in keyof Fields]: Fields[K] extends string ? K : never }[keyof Fields] & string
@@ -71,10 +73,13 @@ type ListFieldOf<Fields, Entry> = { [K in keyof Fields]: Fields[K] extends Reado
 /** The fields a parent and its sub-workflow's tasks both have, with the same type: those a child can return to its parent. */
 type SharedFieldOf<Fields, Child> = { [K in keyof Fields & keyof Child]: Child[K] extends Fields[K] ? K : never }[keyof Fields & keyof Child] & string
 
+/** A step returns the stable ID. Its optional display name also names the queue leaving that outcome. */
+export type Outcome<Id extends string> = Id | { readonly id: Id; readonly label: string }
+export type Outcomes<Id extends string> = readonly [Outcome<Id>, ...Outcome<Id>[]]
+
 /** A step's code: what it may use (`access`), and its `run`, which may require only that. */
 interface RunnableStepInput<Fields, EndState extends string, Services extends ReadonlyArray<ServiceKey>, Grant extends TasksGrant | undefined> {
-  readonly activity?: RunnableActivity
-  readonly endStates: ReadonlyArray<EndState>
+  readonly endStates: Outcomes<EndState>
   readonly machine?: MachineSpec
   readonly access?: StepAccess<Services, Grant>
   readonly run: (input: StepInput<Fields>) => Effect.fn.Return<StepOutcome<NoInfer<EndState>, Fields>, unknown, NoInfer<Granted<Services, Grant>>>
@@ -83,13 +88,26 @@ interface RunnableStepInput<Fields, EndState extends string, Services extends Re
   readonly retention?: Retention
 }
 
-export interface StepBuilder<Fields> {
-  code<const EndState extends string, const Services extends ReadonlyArray<ServiceKey> = [], const Grant extends TasksGrant | undefined = undefined>(
-    input: RunnableStepInput<Fields, EndState, Services, Grant>,
-  ): RunnableStep<Fields, EndState, Granted<Services, Grant>>
-  agent<const EndState extends string, const Services extends ReadonlyArray<ServiceKey> = [], const Grant extends TasksGrant | undefined = undefined>(
-    input: RunnableStepInput<Fields, EndState, Services, Grant>,
-  ): RunnableStep<Fields, EndState, Granted<Services, Grant>>
+type CodeActivity<Group extends string> =
+  | { readonly activity?: Exclude<RunnableActivity, { kind: "decision" }>; readonly modelGroup?: never }
+  | { readonly activity: Extract<RunnableActivity, { kind: "decision" }>; readonly modelGroup: Group }
+
+/** Check standalone steps against the groups of the workflow that imports them, too. */
+type Assignment<Groups extends ModelGroups> =
+  | { readonly kind: "agent"; readonly modelGroup: GroupName<Groups, "agent"> }
+  | { readonly kind: "code"; readonly modelGroup?: GroupName<Groups, "decision"> }
+  | { readonly kind: "workflow" }
+
+export interface StepBuilder<Fields, Groups extends ModelGroups = {}> {
+  code<const EndState extends string, const Group extends GroupName<Groups, "decision"> = never, const Services extends ReadonlyArray<ServiceKey> = [], const Grant extends TasksGrant | undefined = undefined>(
+    input: RunnableStepInput<Fields, EndState, Services, Grant> & CodeActivity<Group>,
+  ): RunnableStep<Fields, EndState, Granted<Services, Grant>> & { readonly kind: "code"; readonly modelGroup?: Group }
+  agent<const EndState extends string, const Group extends GroupName<Groups, "agent">, const Services extends ReadonlyArray<ServiceKey> = [], const Grant extends TasksGrant | undefined = undefined>(
+    input: RunnableStepInput<Fields, EndState, Services, Grant> & {
+      readonly activity?: ActivityDescription & { readonly kind?: never; readonly classifiers?: never }
+      readonly modelGroup: Group
+    },
+  ): RunnableStep<Fields, EndState, Granted<Services, Grant>> & { readonly kind: "agent"; readonly modelGroup: Group }
   /**
    * One task of `workflow` with this task's fields; the step ends with the end state that task reaches. An end the
    * child's change events resume is no end of this step: the step waits on while the child is parked there.
@@ -113,7 +131,7 @@ export interface StepBuilder<Fields> {
     readonly access?: StepAccess<Services, Grant>
     readonly read: (input: StepInput<Fields>) => Effect.fn.Return<string, unknown, NoInfer<Granted<Services, Grant>>>
     readonly settledBy: ReadonlyArray<string>
-  }): RunnableStep<Fields, "changed" | "unchanged", Granted<Services, Grant>>
+  }): RunnableStep<Fields, "changed" | "unchanged", Granted<Services, Grant>> & { readonly kind: "code"; readonly modelGroup?: never }
   /**
    * Reads a declared item list, the `list` event `list`: `read` returns every item on it now, each as its task's fields,
    * and the step ends "synced" once the list's tasks are in step with it (each new item a task, each item gone from it
@@ -124,7 +142,7 @@ export interface StepBuilder<Fields> {
     readonly access?: StepAccess<Services, Grant>
     readonly list: string
     readonly read: (input: StepInput<Fields>) => Effect.fn.Return<ReadonlyArray<Fields>, unknown, NoInfer<Granted<Services, Grant>>>
-  }): RunnableStep<Fields, "synced", Granted<Services, Grant>>
+  }): RunnableStep<Fields, "synced", Granted<Services, Grant>> & { readonly kind: "code"; readonly modelGroup?: never }
   /**
    * One task of `workflow` per entry of the list field `each`; the step ends with `ended` once all of them have.
    * With `collect`, each one that ends in `collect.endState` has its fields appended to the list field `collect.into`.
@@ -145,7 +163,6 @@ type LineStartOf<Steps extends Record<string, AnyStep<any>>, Events, EndState ex
 type LineEndOf<Steps, EndState extends string> = { readonly step: keyof Steps & string } | { readonly end: EndState }
 
 export interface LineDefinition<Steps extends Record<string, AnyStep<any>>, Events, EndState extends string> {
-  readonly guard?: string
   readonly from: LineStartOf<Steps, Events, EndState>
   readonly to: LineEndOf<Steps, EndState>
   /**
@@ -162,7 +179,31 @@ const accessOf = (access: { readonly services?: ReadonlyArray<ServiceKey>; reado
   ...(access?.resources !== undefined && access.resources.length > 0 ? { resources: [...access.resources] } : {}),
 })
 
-const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
+const outcomesOf = <Id extends string>(outcomes: Outcomes<Id>) => {
+  const endStates = outcomes.map(outcome => typeof outcome === "string" ? outcome : outcome.id)
+  const outcomeLabels = new Map<string, string>()
+  for (const outcome of outcomes) {
+    if (typeof outcome !== "string") outcomeLabels.set(outcome.id, outcome.label)
+  }
+  return outcomeLabels.size ? { endStates, outcomeLabels } : { endStates }
+}
+
+/** Bind BPMN outcome names to prebuilt steps. Each outcome can have only one name across code and diagram. */
+export const withOutcomeLabels = <Step extends { readonly endStates: readonly string[]; readonly outcomeLabels?: ReadonlyMap<string, string> }>(
+  step: Step,
+  labels: Readonly<Partial<Record<NoInfer<Step["endStates"][number]>, string>>>,
+): Step => {
+  const outcomeLabels = new Map(step.outcomeLabels)
+  for (const [id, label] of Object.entries(labels)) {
+    if (!step.endStates.includes(id)) throw new Error(`Cannot label unknown outcome ${id}`)
+    if (outcomeLabels.has(id)) throw new Error(`Outcome ${id} already has a label`)
+    if (typeof label !== "string" || !label.trim()) throw new Error(`Outcome ${id} needs a nonempty label`)
+    outcomeLabels.set(id, label)
+  }
+  return { ...step, outcomeLabels }
+}
+
+const stepBuilder = <Fields, Groups extends ModelGroups>(): StepBuilder<Fields, Groups> => ({
   syncList: (input) => ({
     kind: "code",
     endStates: ["synced"],
@@ -186,9 +227,10 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     },
   }),
   code: (input) => ({
+    ...(input.modelGroup === undefined ? {} : { modelGroup: input.modelGroup }),
     ...(input.activity === undefined ? {} : { activity: input.activity }),
     kind: "code",
-    endStates: input.endStates,
+    ...outcomesOf(input.endStates),
     access: accessOf(input.access),
     ...(input.machine === undefined ? {} : { machine: input.machine }),
     run: input.run,
@@ -196,9 +238,10 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
     ...(input.retention !== undefined ? { retention: input.retention } : {}),
   }),
   agent: (input) => ({
+    modelGroup: input.modelGroup,
     ...(input.activity === undefined ? {} : { activity: input.activity }),
     kind: "agent",
-    endStates: input.endStates,
+    ...outcomesOf(input.endStates),
     access: accessOf(input.access),
     ...(input.machine === undefined ? {} : { machine: input.machine }),
     run: input.run,
@@ -228,7 +271,10 @@ const stepBuilder = <Fields>(): StepBuilder<Fields> => ({
  * `workflow` and `each` a workflow's `steps` gets, so a package can build its steps as values of their own and export
  * them, each step's requirements inferred from its `access` as there. `Workflow.make`'s `steps` then returns them.
  */
-export const stepsOf = <Fields extends FieldsSchema>(_task: TaskSchema<Fields>): StepBuilder<Fields["Type"]> => stepBuilder<Fields["Type"]>()
+export const stepsOf = <Fields extends FieldsSchema, const Groups extends ModelGroups = {}>(
+  _task: TaskSchema<Fields>,
+  _modelGroups?: Groups,
+): StepBuilder<Fields["Type"], Groups> => stepBuilder<Fields["Type"], Groups>()
 
 /**
  * A timer's turn task: what the task schema decodes from the fields the timer names (`{}` when none), encoded as Convex
@@ -253,7 +299,9 @@ export const make = <
   Fields extends FieldsSchema,
   const EndState extends string,
   const Events extends Record<string, EventDefinition<Fields["Type"], Fields["Encoded"]>>,
-  const Steps extends Record<string, AnyStep<Fields["Type"]>>,
+  const Steps extends Record<string, AnyStep<Fields["Type"]> & Assignment<NoInfer<Groups>>>,
+  const Resources extends DeclaredResources = {},
+  const Groups extends ModelGroups<NoInfer<Resources>> = {},
 >(input: {
   readonly name: string
   readonly title?: string
@@ -273,14 +321,18 @@ export const make = <
    */
   readonly inProgress?: { readonly limit: number; readonly per?: keyof Fields["Type"] & string }
   /** The resources it depends on, by the name its steps' `access.resources` uses; the organization binds each. */
-  readonly resources?: Readonly<Record<string, ResourceDeclaration>>
+  readonly resources?: Resources
+  /** Steps choose a group by name. Each choice identifies one declared resource and one exact model. */
+  readonly modelGroups?: Groups
   /** What the workflow does, in words, shown at the top of its page; a compiled diagram's process documentation. */
   readonly description?: string
   readonly events: Events
-  readonly steps: (step: StepBuilder<Fields["Type"]>) => Steps
+  readonly steps: (step: StepBuilder<Fields["Type"], NoInfer<Groups>>) => Steps
   readonly lines: ReadonlyArray<LineDefinition<NoInfer<Steps>, NoInfer<Events>, NoInfer<EndState>>>
 }): WorkflowDefinition<Fields, EndState, ServicesOfSteps<Steps>> => {
-  const steps = input.steps(stepBuilder<Fields["Type"]>())
+  const steps = input.steps(stepBuilder<Fields["Type"], Groups>())
+  const modelGroups = modelGroupsOf(input.modelGroups ?? {})
+  const runnableSteps: Record<string, RunnableStep<Fields["Type"], string, ServicesOfSteps<Steps>>> = {}
   const events: Array<GraphEvent> = Object.entries(input.events).map(([id, event]): GraphEvent =>
     event.kind === "timer"
       ? { id, kind: "timer", everyMs: event.everyMs, ...turnFieldsOf({ schema: input.task.fields, named: Option.fromUndefinedOr(event.fields) }) }
@@ -302,14 +354,20 @@ export const make = <
       }),
     } }
     if (step.kind === "workflow") return { id, kind: "workflow", ...activity, endStates: [...step.endStates], workflow: step.workflow }
+    const group = step.modelGroup !== undefined && Object.hasOwn(modelGroups, step.modelGroup) ? modelGroups[step.modelGroup] : undefined
+    const resources = group === undefined ? step.access.resources
+      : [...new Set([...group.choices.map(choice => choice.resource), ...(step.access.resources ?? [])])]
+    runnableSteps[id] = resources === step.access.resources || resources === undefined
+      ? step : { ...step, access: { ...step.access, resources } }
     const access: StepAccessGraph = {
       services: step.access.services.map((service) => service.key),
       ...(step.access.tasks !== undefined ? { tasks: { read: [...step.access.tasks.read], write: [...step.access.tasks.write] } } : {}),
-      ...(step.access.resources !== undefined ? { resources: [...step.access.resources] } : {}),
+      ...(resources !== undefined ? { resources: [...resources] } : {}),
     }
     return {
       id,
       kind: step.kind,
+      ...(step.modelGroup === undefined ? {} : { modelGroup: step.modelGroup }),
       ...activity,
       ...(step.machine === undefined ? {} : {
         machine: {
@@ -330,11 +388,7 @@ export const make = <
       ...(step.retention !== undefined ? { retention: { ...step.retention } } : {}),
     }
   })
-  const runnableSteps: Record<string, RunnableStep<Fields["Type"], string, ServicesOfSteps<Steps>>> = {}
-  for (const [id, step] of Object.entries(steps)) {
-    if (step.kind !== "workflow") runnableSteps[id] = step
-  }
-  return {
+  const definition: WorkflowDefinition<Fields, EndState, ServicesOfSteps<Steps>> = {
     name: input.name,
     package: Option.fromNullishOr(input.package),
     task: input.task,
@@ -346,11 +400,16 @@ export const make = <
       endStates: [...input.endStates],
       events,
       steps: graphSteps,
-      lines: input.lines.map((line) => ({
-        id: lineIdOf(line), from: line.from, to: line.to,
-        ...(line.limit !== undefined ? { limit: { ...line.limit } } : {}),
-        ...(line.guard === undefined ? {} : { guard: line.guard }),
-      })),
+      ...(Object.keys(modelGroups).length ? { modelGroups } : {}),
+      lines: input.lines.map(({ from, to, limit }) => {
+        const guard = "step" in from ? steps[from.step]?.outcomeLabels?.get(from.endState)
+          : "event" in from ? input.events[from.event]?.title : undefined
+        return {
+          id: lineIdOf({ from, to }), from, to,
+          ...(limit === undefined ? {} : { limit: { ...limit } }),
+          ...(guard === undefined ? {} : { guard }),
+        }
+      }),
       budgets: input.budgets,
       ...(input.retention !== undefined ? { retention: { ...input.retention } } : {}),
       ...(input.inProgress !== undefined ? { inProgress: { ...input.inProgress } } : {}),
@@ -369,4 +428,7 @@ export const make = <
       ...(input.description !== undefined ? { description: input.description } : {}),
     },
   }
+  const problems = [...modelGroupProblems(definition.graph, true), ...outcomeProblemsOf(definition.graph)]
+  if (problems.length) throw new TypeError(problems.join("\n"))
+  return definition
 }

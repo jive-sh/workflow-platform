@@ -3,10 +3,10 @@ import type { ActivityData, ActivitySelection } from "./activity"
 import type { ActivityShape } from "./activity-graph"
 import type { activityDetails } from "./activity-details"
 import { finishedWindow, historicalCount } from "./activity-history"
-import { element, kinds, mergeIcon, type Detail } from "./activity-legend"
+import { element, kinds, mergeIcon, outcomeTip, type Detail } from "./activity-legend"
+import { modelProvider, stepModelReadouts } from "./activity-models"
 import { timing, usageLine, type Filters } from "./activity-readings"
 import { differenceMark } from "./compare"
-import type { SymbolName } from "./activity-icons"
 
 const inputDetail = (input: ActivityInput): Detail => {
   switch (input.name) {
@@ -24,25 +24,17 @@ export const effectDetail = (effect: ActivityEffect) => {
   return { symbol: effect.op, label: effect.name, target: effect.resource, description: effect.op === "action" ? "Resource action" : "Resource event" }
 }
 
-export const modelDetail = (model: ActivityModel, index: number): { symbol: SymbolName; provider: string; detail: Detail } => {
-  const known = { openai: "OpenAI", anthropic: "Anthropic", typesafe: "TypeSafe" }
-  const symbol = model.icon === "openai" || model.icon === "anthropic" || model.icon === "typesafe" ? model.icon : "model"
-  const provider = symbol === "model" ? model.icon : known[symbol]
-  const role = "kind" in model && model.kind === "classification" ? "Decision model" : index === 0 ? "First choice" : "Fallback " + index
-  return { symbol, provider, detail: { title: model.name, description: provider + " · " + role } }
-}
-
 export function reading(filters: Filters, window: ActivityWindow | undefined, configured: readonly ActivityModel[] = []) {
   const { metric, stat } = filters
   if (metric !== "usage") {
     const stats = window?.[metric]
-    return element("span", stats ? "measurement" : "measurement missing", timing({ stats, stat }))
+    return element("span", stats?.[stat] == null ? "measurement missing" : "measurement", timing({ stats, stat }))
   }
   const usage = element("div", "usage")
   if (!window?.usage?.length) {
     if (configured.length && !window?.usage) {
-      for (const [index, model] of configured.entries()) {
-        const { provider } = modelDetail(model, index)
+      for (const model of configured) {
+        const { provider } = modelProvider(model)
         usage.append(element("span", "usage-row missing", "Configured · " + provider + " · " + model.name + " · Not measured"))
       }
     } else usage.append(element("span", "missing", window?.usage ? "No usage" : "Usage not measured"))
@@ -53,23 +45,35 @@ export function reading(filters: Filters, window: ActivityWindow | undefined, co
     const item = element("div", "usage-row")
     const label = element("div", "", model)
     if (account) label.append(element("span", "account", account))
-    item.append(label, element("span", "measurement", amount))
+    item.append(label, element("span", row.stats[stat] == null ? "measurement missing" : "measurement", amount))
     usage.append(item)
   }
   return usage
 }
 
-interface MetricPlacement {
-  card: Pick<HTMLElement, "clientWidth" | "clientHeight">
-  metric: Pick<HTMLElement, "offsetLeft" | "offsetTop" | "offsetHeight">
-  annotated: boolean
+export const taskIntake = 8
+
+/** The layout includes the peak in the wrapper, above the card's own content box. */
+export function taskOutline({ width, height }: { width: number; height: number }) {
+  const mid = width / 2
+  const radius = 13
+  return `M${radius} 0 H${mid - taskIntake} L${mid} ${-taskIntake} L${mid + taskIntake} 0 H${width - radius}`
+    + ` Q${width} 0 ${width} ${radius} V${height - radius} Q${width} ${height} ${width - radius} ${height}`
+    + ` H${radius} Q0 ${height} 0 ${height - radius} V${radius} Q0 0 ${radius} 0 Z`
 }
 
-/** The arrow leaves from the bottom centre. Only move it down if the pill crosses
- * that point or if comments or comparison marks need space below the pill. */
-export function metricClearance({ card, metric, annotated }: MetricPlacement) {
-  if (!annotated && metric.offsetLeft > card.clientWidth / 2) return 0
-  return Math.max(0, metric.offsetTop + metric.offsetHeight - card.clientHeight)
+const commentBubble = '<svg aria-hidden="true" width="20" height="20" viewBox="-10 -10 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M-6 -6h12a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-7l-5 3v-3a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2Z"/></svg>'
+
+export function commentControl({ selection, commentCounts, onComment }: Pick<ActivityData, "commentCounts" | "onComment"> & {
+  selection: ActivitySelection
+}) {
+  const count = commentCounts?.get(selection.key) ?? 0
+  if (!onComment || (!count && !selection.key.startsWith("step:"))) return
+  return {
+    text: count ? String(count) : "",
+    label: selection.label + " · " + count + (count === 1 ? " comment" : " comments"),
+    open: () => onComment(selection),
+  }
 }
 
 interface Scene {
@@ -88,22 +92,29 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
   const annotate = (node: HTMLElement, target: HTMLElement, key: ActivitySelection["key"], label: string) => {
     const selection = { workflow: workflow.id, key, label }
     node.dataset["key"] = key
-    const count = data.commentCounts?.get(key) ?? 0
+    const task = key.startsWith("step:")
     const difference = data.compare?.differences.get(key)
     const mark = data.compare && difference ? differenceMark({ difference, side: data.compare.side }) : undefined
     const custom = data.differences?.get(key)
     const annotation = element("div", "annotation")
     if (mark || custom) {
       node.classList.add(mark?.marker ?? "jive-" + (custom === "new" ? "added" : custom))
-      annotation.append(element("span", "mark", mark?.tag ?? custom?.toUpperCase()))
+      const tag = element("span", "mark", mark?.tag ?? custom?.toUpperCase())
+      if (task) target.after(tag)
+      else annotation.append(tag)
     }
-    if (data.onComment && (count || key.startsWith("step:"))) {
-      const comments = element("button", "comment", count ? String(count) : "+")
-      comments.setAttribute("aria-label", label + " · " + count + " comments")
-      comments.onclick = () => data.onComment?.(selection)
-      annotation.append(comments)
+    const control = commentControl({ ...data, selection })
+    if (control) {
+      const comments = element("button", "comment", control.text)
+      comments.setAttribute("aria-label", control.label)
+      comments.onclick = control.open
+      if (task) {
+        comments.insertAdjacentHTML("afterbegin", commentBubble)
+        node.append(comments)
+      } else annotation.append(comments)
     }
     const wrapper = element("div", "placed")
+    if (task) wrapper.style.paddingTop = taskIntake + "px"
     wrapper.append(node)
     if (annotation.childElementCount) wrapper.append(annotation)
     if (data.onSelect || data.onComment || target.classList.contains("copy")) {
@@ -147,9 +158,10 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       badges.append(details.badge(step.kind, "kind", step.workflow
         ? { title: "Run " + step.workflow, description: "Wait for this workflow to finish before continuing." }
         : kinds[step.kind]))
-      for (const [index, model] of (step.models ?? []).entries()) {
-        const { symbol, detail } = modelDetail(model, index)
-        badges.append(details.badge(symbol, "model", detail))
+      for (const { symbol, detail, active } of stepModelReadouts({ step, workflow, runtime })) {
+        const badge = details.badge(symbol, "model", detail)
+        if (active) badge.dataset["active"] = "true"
+        badges.append(badge)
       }
       node.append(badges)
       const copy = element("button", "copy")
@@ -159,8 +171,13 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
             label: workflow.title + " › " + step.title, data: runtime.steps[step.id], asOf, status: "running",
           }, "step-count running"))
         } else {
-          const count = historicalCount({ runtime, hours, place: { kind: "step", id: step.id } })
-          node.append(element("span", "step-count", count))
+          const selection = { runtime, hours, place: { kind: "step", id: step.id } } as const
+          const count = historicalCount(selection)
+          const badge = element("div", "step-count finished")
+          const measurement = reading(filters, finishedWindow(selection), step.models)
+          measurement.classList.add("step-metric")
+          badge.append(element("span", "visits", count), measurement)
+          node.append(badge)
           copy.setAttribute("aria-description", "Finished tasks through this step: " + count)
         }
       }
@@ -175,20 +192,28 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         effects.append(button)
       }
       node.append(copy, effects)
-      if (runtime && mode === "finished") {
-        const window = finishedWindow({ runtime, hours, place: { kind: "step", id: step.id } })
-        const pill = reading(filters, window, step.models)
-        pill.classList.add("step-metric")
-        node.append(pill)
+      const id = step.originalId ?? step.id
+      const decisionKey = `decision:${id}` as const
+      // Keep existing reviews attached to the original question, inside the task.
+      if (shape.outcomes.length > 1 && (step.question || data.commentCounts?.has(decisionKey)
+        || data.compare?.differences.has(decisionKey) || data.differences?.has(decisionKey))) {
+        const question = step.question || "Outcomes"
+        const text = element("div", "question", question)
+        node.append(annotate(text, text, decisionKey, question))
       }
-      return annotate(node, copy, `step:${step.originalId ?? step.id}`, step.title)
-    }
-    case "decision": {
-      const { step } = shape
-      const node = element("div", "decision diamond")
-      const question = step.question ?? step.title + "?"
-      node.append(element("span", "question", question))
-      return annotate(node, node, `decision:${step.originalId ?? step.id}`, question)
+      const outcomes = element("div", "outcomes")
+      for (const { id, label } of shape.outcomes) {
+        const button = element("button", "outcome", label)
+        button.dataset["outcome"] = id
+        button.setAttribute("aria-label", step.title + " · " + label)
+        button.onclick = () => scene.select({ workflow: workflow.id, key: `line:${id}`, label })
+        outcomes.append(button)
+      }
+      // Legacy diagrams can omit their terminal edge entirely.
+      if (!shape.outcomes.length) outcomes.append(element("span", "outcome", "Finished"))
+      for (const badge of Array.from(outcomes.children)) badge.insertAdjacentHTML("beforeend", outcomeTip)
+      node.append(outcomes)
+      return annotate(node, copy, `step:${id}`, step.title)
     }
     case "merge": {
       const merge = mergeIcon(shape.inputs)
@@ -202,12 +227,11 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       const { edge, destination, label } = shape
       const node = element("div", "count")
       node.tabIndex = 0
-      node.setAttribute("aria-label", (edge.guard ? edge.guard + " · " : "") + "To " + destination.title)
+      node.setAttribute("aria-label", label + " · To " + destination.title)
       node.dataset["edge"] = edge.id
-      if (label) node.append(element("span", "guard", label))
+      node.append(element("span", "guard", label))
       if (!runtime || shape.terminal) {
-        if (!label) node.className = "line-handle"
-        return annotate(node, node, `line:${edge.id}`, label || "To " + destination.title)
+        return annotate(node, node, `line:${edge.id}`, label)
       }
       if (mode === "now") {
         const line = runtime.edges[edge.id] ?? (shape.unique ? runtime.steps[edge.to] : undefined)
@@ -215,12 +239,12 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       } else {
         const place = { kind: "edge", id: edge.id } as const
         const count = historicalCount({ runtime, hours, place })
-        node.append(element("span", "", count))
+        node.append(element("span", "queue-count", count))
         const wait = metric === "time" ? timing({ stats: finishedWindow({ runtime, hours, place })?.wait, stat }) : undefined
         if (wait) node.append(element("span", "wait", wait))
         node.setAttribute("aria-description", "Finished tasks through this queue: " + count + (wait ? ". Wait " + wait : ""))
       }
-      return annotate(node, node, `line:${edge.id}`, label || "To " + destination.title)
+      return annotate(node, node, `line:${edge.id}`, label)
     }
     case "end": {
       const node = element("div", "terminal")

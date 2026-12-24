@@ -2,6 +2,7 @@ import type {
   ActivityAccount, ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityHours, ActivityMeasurements,
   ActivityRuntime, ActivityStats, ActivityTask, ActivityUsage, ActivityUsageStats, ActivityWindow,
 } from "./activity"
+import { runtimeModelGroups } from "./activity-models"
 
 interface Sample {
   readonly endedAt: number
@@ -18,7 +19,8 @@ const stats = (samples: readonly (number | undefined)[]): ActivityStats | null =
   const values = samples.filter(measured).sort((a, b) => a - b)
   if (values.length === 0 || samples.length !== values.length) return null
   const percentile = (fraction: number) => values[Math.ceil(values.length * fraction) - 1]!
-  return { total: values.reduce((sum, value) => sum + value, 0), p50: percentile(.5), p90: percentile(.9), p99: percentile(.99) }
+  const total = values.reduce((sum, value) => sum + value, 0)
+  return { total, average: total / values.length, p50: percentile(.5), p90: percentile(.9), p99: percentile(.99) }
 }
 
 const usageOf = (samples: readonly Sample[]): ActivityUsageStats[] | null => {
@@ -228,6 +230,7 @@ export const activityRuntime = (history: ActivityHistory, options?: { readonly m
   }
   return {
     asOf,
+    ...(history.modelGroups === undefined ? {} : { modelGroups: runtimeModelGroups(history) }),
     workflow: measurements(asOf, {
       samples: completed, arrivals: history.arrivals ?? null,
       running: distinctTasks(running), queued: distinctTasks(queued),

@@ -75,7 +75,8 @@ const stats = {
   spend: { fresh: 100, output: 10, cacheRead: 20, cacheWrite: 5, costUsd: 1.25 },
   wallSeconds: 45, perTask: { wallSeconds: { median: 12, p90: 22 } },
 }
-const run = { task: "first", call: 2, endedAt: 100, endState: "done", agent: "editor", spend: stats.spend, transcripts: [{ name: "log", ref: "ref" }] }
+const run = { task: "first", call: 2, endedAt: 100, endState: "done", agent: "editor",
+  modelChoice: { resource: "private-routing-key", model: "Writer <2>", connector: "Research & Editing" }, spend: stats.spend, transcripts: [{ name: "log", ref: "ref" }] }
 const page = { page: [{ task: "first", fields: { title: "First" }, enteredAt: 10, note: "Check this", run: { worker: "worker", call: 2 } }], isDone: true, continueCursor: "" }
 const counts = (tasks: number) => ({
   steps: [{ step: "review", tasks, modelPriority: ["installed"], blockedReason: "No capacity" }],
@@ -121,6 +122,8 @@ test("selections before counts, live refresh, all-time stats, transcripts, close
     "Model priority: installed", "Stats, all runs so far", "median 12 s", "135 tokens", "Finished, try 2", "agent: editor", 'href="/files/ref"']) {
     expect(view.panel.innerHTML).toContain(text)
   }
+  expect(view.panel.innerHTML).toContain("Writer &lt;2&gt; via Research &amp; Editing")
+  expect(view.panel.innerHTML).not.toContain("private-routing-key")
   expect(view.panel.innerHTML.match(/Finished, try 2/g)).toHaveLength(1)
   view.update(counts(4))
   await Bun.sleep(0)

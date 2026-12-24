@@ -56,17 +56,37 @@ export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connect
 export const routesToHighlight = (matches: Connection[][], active: Connection[][]) =>
   active.length === 1 && matches.includes(active[0]!) ? active : matches
 
+/** Index whole routes once, including both ends of a retry without duplicating a self-loop. */
+export function traceRoutes(routes: Connection[][]) {
+  const index = new Map<string, Connection[][]>()
+  for (const route of routes) {
+    const ids = new Set(route.flatMap(link => [link.from, link.to]))
+    for (const id of ids) {
+      const paths = index.get(id)
+      if (paths) paths.push(route)
+      else index.set(id, [route])
+    }
+  }
+  const at = (id: string) => index.get(id) ?? []
+  return {
+    at,
+    outcome({ source, edge }: { source: string; edge: string | undefined }) {
+      // A legacy Finished outlet has no queue ID and can share its tail with other tasks.
+      return edge === undefined ? at(source).filter(route => route[0]?.from === source) : at("line:" + edge)
+    },
+  }
+}
+
 export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
-  layout: Awaited<ReturnType<typeof layoutActivity>>, { connections, routes }: ReturnType<typeof activityGraph>) {
-  const svg = <K extends keyof SVGElementTagNameMap>(tag: K) => document.createElementNS("http://www.w3.org/2000/svg", tag)
+  layout: Awaited<ReturnType<typeof layoutActivity>>, { connections, routes, nodes }: ReturnType<typeof activityGraph>) {
+  const svg = <K extends keyof SVGElementTagNameMap>(tag: K) => flow.ownerDocument.createElementNS("http://www.w3.org/2000/svg", tag)
   const wires = svg("svg")
   wires.setAttribute("class", "wires")
   wires.setAttribute("aria-hidden", "true")
-  wires.innerHTML = '<defs><marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M3 1 8 5 3 9" fill="none" stroke="currentColor" stroke-width="1.5"/></marker></defs>'
   const sections = (layout.edges ?? []).flatMap(edge => {
     const link = connections[Number(edge.id.slice("path:".length))]!
     return (edge.sections ?? []).map(section => ({
-      link, arrow: link.arrow, points: [section.startPoint, ...section.bendPoints ?? [], section.endPoint],
+      link, points: [section.startPoint, ...section.bendPoints ?? [], section.endPoint],
     }))
   })
   const lines: Wire[] = crossingPaths(sections).map(({ points, d }, index) => {
@@ -75,57 +95,58 @@ export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
     path.setAttribute("d", d)
     path.dataset["from"] = link.from
     path.dataset["to"] = link.to
-    if (link.arrow) path.setAttribute("marker-end", "url(#arrow)")
     wires.append(path)
     return { link, points, path }
   })
   flow.prepend(wires)
 
+  const index = traceRoutes(routes)
+  const targets = new Map<Element, { paths: Connection[][]; task: boolean }>()
+  for (const [id, box] of boxes) {
+    const task = nodes.get(id)?.kind === "step"
+    targets.set(box, { paths: index.at(id), task })
+    if (task) box.querySelectorAll<HTMLElement>(".outcome").forEach(outcome => {
+      const paths = index.outcome({ source: id, edge: outcome.dataset["outcome"] })
+      targets.set(outcome, { paths, task: false })
+    })
+  }
   let active: Connection[][] = []
-  let focused = ""
+  let focused: Connection[][] = []
   function trace(next: Connection[][]) {
     if (next.length === active.length && next.every((route, i) => active[i] === route)) return
     active = next
     const links = new Set(active.flat())
-    const nodes = new Set<string>()
     for (const { link, path } of lines) {
       const selected = links.has(link)
       path.classList.toggle("traced", selected)
-      if (selected) {
-        nodes.add(link.from)
-        nodes.add(link.to)
-        wires.append(path)
-      }
+      if (selected) wires.append(path)
     }
-    for (const [id, box] of boxes) box.classList.toggle("traced", nodes.has(id))
-    flow.classList.toggle("tracing", links.size > 0)
+    const selected = new Set(active)
+    for (const [target, { paths }] of targets) target.classList.toggle("traced", paths.some(path => selected.has(path)))
   }
 
-  const labels = new Map<Element, string>()
-  for (const [id, box] of boxes) {
-    if (id.startsWith("line:") || id === "finished" || id.startsWith("decision:") || id.startsWith("merge:")) labels.set(box, id)
+  function routesOf(target: Element) {
+    const label = target.closest(".outcome, .badge, .comment, .flow > *")
+    const match = label && targets.get(label)
+    return match && !match.task ? match.paths : []
   }
-  function labelOf(target: EventTarget | null) {
-    if (!(target instanceof Element)) return ""
-    const box = target.closest(".flow > *")
-    return box ? labels.get(box) ?? "" : ""
-  }
-  const through = (id: string) => routes.filter(route => route.some(link => link.to === id))
   flow.addEventListener("focusin", event => {
-    focused = event.target instanceof Element && event.target.matches(":focus-visible") ? labelOf(event.target) : ""
-    trace(through(focused))
+    focused = event.target instanceof Element && event.target.matches(":focus-visible") ? routesOf(event.target) : []
+    trace(focused)
   })
-  flow.addEventListener("focusout", () => { focused = ""; trace([]) })
-  flow.onpointerleave = () => trace(through(focused))
+  flow.addEventListener("focusout", () => { focused = []; trace([]) })
+  flow.onpointerleave = () => trace(focused)
   flow.onpointermove = event => {
-    if (event.pointerType === "touch" || event.buttons) return
-    let matches = through(labelOf(event.target))
+    if (event.pointerType === "touch" || event.buttons || !(event.target instanceof Element)) return
+    if (event.target.closest(".badge, .comment")) return trace([])
+    if (event.target.closest(".traced > .activity") && !event.target.closest(".outcome")) return
+    let matches = routesOf(event.target)
     if (event.target === flow) {
       const bounds = flow.getBoundingClientRect()
       const scale = bounds.width / layout.width!
       const point = { x: (event.clientX - bounds.left) / scale, y: (event.clientY - bounds.top) / scale }
       matches = routesAt(lines, routes, point, scale, active)
     }
-    trace(matches.length ? routesToHighlight(matches, active) : through(focused))
+    trace(matches.length ? routesToHighlight(matches, active) : focused)
   }
 }

@@ -6,7 +6,8 @@ import * as TaskSchema from "./task-schema"
 import * as Workflow from "./workflow"
 
 const Fn = TaskSchema.make({ fields: Schema.Struct({ name: Schema.String, inputs: Schema.String }) })
-const step = Workflow.stepsOf(Fn)
+const modelGroups = { writing: { kind: "agent", choices: [{ resource: "writer", model: "test" }] } } as const
+const step = Workflow.stepsOf(Fn, modelGroups)
 
 /** Steps a package exports on their own, as a compiled diagram binds its elements to them. */
 export const gate = step.inputsChanged({
@@ -16,6 +17,7 @@ export const gate = step.inputsChanged({
   },
 })
 export const write = step.agent({
+  modelGroup: "writing",
   endStates: ["written"],
   access: { services: [AgentRunner] },
   run: function* (task) {
@@ -29,6 +31,8 @@ describe("steps built outside a workflow", () => {
   test("go into a workflow as they are, their access and gate kept in its graph", () => {
     const workflow = Workflow.make({
       name: "exported",
+      modelGroups,
+      resources: { writer: { provider: "agentic", type: "generative-inference" } },
       task: Fn,
       endStates: ["written", "unchanged"],
       budgets: { agents: 1, cpu: 1 },
@@ -44,7 +48,7 @@ describe("steps built outside a workflow", () => {
     expect(problemsOf(workflow.graph)).toEqual([])
     expect(workflow.graph.steps.map((graphStep) => ({ id: graphStep.id, access: graphStep.access, settledBy: graphStep.inputsSettledBy }))).toEqual([
       { id: "gate", access: { services: [] }, settledBy: ["written"] },
-      { id: "write", access: { services: ["AgentRunner"] }, settledBy: undefined },
+      { id: "write", access: { services: ["AgentRunner"], resources: ["writer"] }, settledBy: undefined },
     ])
   })
 

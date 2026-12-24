@@ -1,0 +1,48 @@
+import { expect, test } from "bun:test"
+import type { ActivitySelection } from "./activity"
+import { commentControl, taskIntake, taskOutline } from "./activity-card"
+import { layoutActivity } from "./activity-graph"
+
+test.each([
+  { name: "narrow branch", width: 132, height: 256 },
+  { name: "odd width", width: 277, height: 98 },
+  { name: "wrapped description and effects", width: 308, height: 213.5 },
+])("the incoming wire ends on the $name border peak", async ({ width, height }) => {
+  const layout = await layoutActivity({
+    boxes: [{ id: "line:input", width: 90, height: 30 }, { id: "node:task", width, height: height + taskIntake }],
+    connections: [{ from: "line:input", to: "node:task" }],
+  })
+  const task = layout.children!.find(box => box.id === "node:task")!
+  const end = layout.edges![0]!.sections![0]!.endPoint
+  const x = end.x - task.x!
+  const y = end.y - task.y! - taskIntake
+  expect({ x, y }).toEqual({ x: width / 2, y: -8 })
+  const outline = taskOutline({ width, height })
+  expect(outline).toContain(`H${x - 8} L${x} ${y} L${x + 8} 0 H`)
+  expect(outline).toContain(`V${height - 13}`)
+})
+
+const selection = { workflow: "review", key: "step:original", label: "Review" } as const
+
+test.each([
+  { count: 0, text: "", label: "Review · 0 comments" },
+  { count: 1, text: "1", label: "Review · 1 comment" },
+  { count: 126, text: "126", label: "Review · 126 comments" },
+])("the task bubble opens the original selection with $count comments", ({ count, text, label }) => {
+  const opened: ActivitySelection[] = []
+  const control = commentControl({
+    selection, commentCounts: new Map([[selection.key, count]]), onComment: item => opened.push(item),
+  })
+  expect(control).toMatchObject({ text, label })
+  expect(opened).toHaveLength(0)
+  control!.open()
+  expect(opened).toEqual([selection])
+})
+
+test("only tasks offer a new discussion and read-only views have no comment button", () => {
+  expect(commentControl({ selection, commentCounts: new Map([[selection.key, 2]]) })).toBeUndefined()
+  const line = { ...selection, key: "line:input" } as const
+  const onComment = () => {}
+  expect(commentControl({ selection: line, onComment })).toBeUndefined()
+  expect(commentControl({ selection: line, onComment, commentCounts: new Map([[line.key, 4]]) })?.text).toBe("4")
+})

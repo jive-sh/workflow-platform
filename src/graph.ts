@@ -1,6 +1,7 @@
 import { runsBundledWorker } from "./compute/command"
 import { machineValidator } from "./compute/machine"
 import { AgentRunner } from "./definition/agent-runner"
+import { modelGroupProblems, modelGroupsValidator } from "./model-groups"
 import { Option } from "effect"
 import { type Infer, v } from "convex/values"
 
@@ -114,6 +115,7 @@ const activityValidator = v.object({
 export const stepValidator = v.object({
   id: v.string(),
   activity: v.optional(activityValidator),
+  modelGroup: v.optional(v.string()),
   kind: stepKindValidator,
   machine: v.optional(machineValidator),
   endStates: v.array(v.string()),
@@ -230,6 +232,7 @@ export const graphValidator = v.object({
   inProgress: v.optional(v.object({ limit: v.number(), per: v.optional(v.string()) })),
   /** The resources it depends on, by the name its steps' access uses. Absent depends on none. */
   resources: v.optional(v.record(v.string(), resourceDeclarationValidator)),
+  modelGroups: v.optional(modelGroupsValidator),
   /** What the workflow does, in words, for the top of its page: its diagram's process documentation. Absent says nothing. */
   description: v.optional(v.string()),
 })
@@ -293,9 +296,22 @@ export const entryStepOfEvent = (graph: WorkflowGraph, event: string): GraphStep
 export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray<string> =>
   graph.lines.filter((line) => "step" in line.to && line.to.step === step).map(placeAtStartOf)
 
-/** The generative resources a step may use, in the order its author listed them in access.resources. */
+/** A missing alternative blocks just the steps that cannot select another model. Other dependencies remain mandatory. */
+export const isModelAlternative = (graph: WorkflowGraph, name: string): boolean => {
+  if (!graph.modelGroups || graph.events.some(event => "source" in event && event.source?.resource === name)) return false
+  const users = graph.steps.filter(step => step.access?.resources?.includes(name))
+  return users.length > 0 && users.every(step => step.modelGroup !== undefined &&
+    graph.modelGroups?.[step.modelGroup]?.choices.some(choice => choice.resource === name))
+}
+
+/** Preserve every declared choice in order. Older graphs used access.resources as their priority list. */
 export const generativeResourceNames = (graph: WorkflowGraph, step: GraphStep): ReadonlyArray<string> => {
-  if (step.kind !== "agent" || !step.access?.services.includes(AgentRunner.key)) return []
+  if (step.kind !== "agent") return []
+  if (step.modelGroup !== undefined) {
+    const group = graph.modelGroups?.[step.modelGroup]
+    return group?.kind === "agent" ? group.choices.map(choice => choice.resource) : []
+  }
+  if (!step.access?.services.includes(AgentRunner.key)) return []
   return (step.access.resources ?? []).filter((name) => {
     const resource = graph.resources?.[name]
     return resource?.provider === "agentic" && resource.type === "generative-inference"
@@ -320,16 +336,19 @@ export const computeResourcesOf = (graph: WorkflowGraph): ReadonlyArray<{ readon
 /** Events that bring a new task into the workflow; a change event starts a flow for a task already in it. */
 export const createsTasks = (event: GraphEvent) => event.kind !== "change"
 
-/** Every structural problem in a graph, so a broken definition is refused at registration, not mid-run. */
-export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
-  const problems: Array<string> = []
+/** Check the same outcome-to-queue contract for new declarations and registered graphs. */
+export const outcomeProblemsOf = (graph: WorkflowGraph): string[] => {
+  const problems: string[] = []
   const steps = new Map(graph.steps.map((step) => [step.id, step]))
   const events = new Map(graph.events.map((event) => [event.id, event]))
   if (steps.size !== graph.steps.length) problems.push("two steps share an id")
   if (events.size !== graph.events.length) problems.push("two events share an id")
   const ends = new Set(graph.endStates)
+  if (ends.size !== graph.endStates.length) problems.push("two workflow end states share an id")
+  if (new Set(graph.lines.map(line => line.id)).size !== graph.lines.length) problems.push("two lines share an id")
   const starts: Array<LineStart> = []
   for (const line of graph.lines) {
+    if (line.guard !== undefined && !line.guard.trim()) problems.push(`line ${line.id} has an empty label`)
     if (line.id !== lineIdOf(line)) problems.push(`line ${line.id} should have id ${lineIdOf(line)}`)
     if (starts.some((start) => sameStart(start, line.from))) problems.push(`two lines leave ${lineIdOf(line).split(">")[0]}`)
     starts.push(line.from)
@@ -357,6 +376,25 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
   }
   for (const event of graph.events) {
     if (Option.isNone(lineFrom(graph, { event: event.id }))) problems.push(`event ${event.id} has no line out of it`)
+  }
+  for (const step of graph.steps) {
+    if (!step.endStates.length) problems.push(`step ${step.id} has no outcomes`)
+    if (step.endStates.some(id => !id.trim())) problems.push(`step ${step.id} has an empty outcome ID`)
+    if (new Set(step.endStates).size !== step.endStates.length) problems.push(`step ${step.id} declares an outcome twice`)
+    for (const endState of step.endStates) {
+      if (Option.isNone(lineFrom(graph, { step: step.id, endState }))) problems.push(`end state ${endState} of step ${step.id} has nowhere to go`)
+    }
+    if (inputPlacesOf(graph, step.id).length === 0) problems.push(`step ${step.id} has no line into it`)
+  }
+  return problems
+}
+
+/** Every structural problem in a graph, so a broken definition is refused at registration, not mid-run. */
+export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
+  const problems = [...modelGroupProblems(graph), ...outcomeProblemsOf(graph)]
+  const events = new Map(graph.events.map(event => [event.id, event]))
+  const ends = new Set(graph.endStates)
+  for (const event of graph.events) {
     if (event.kind === "change" && event.resumes !== undefined && !ends.has(event.resumes)) problems.push(`event ${event.id} resumes unknown end state ${event.resumes}`)
     if (event.kind === "timer" && event.fieldsProblem !== undefined) problems.push(`timer event ${event.id} cannot start a turn: ${event.fieldsProblem}`)
     if (event.kind === "timer" && event.fieldsProblem === undefined && event.fields === undefined) problems.push(`timer event ${event.id} has no fields for its turn task`)
@@ -391,10 +429,6 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
       if (step.retries.delayMs < 0) problems.push(`step ${step.id} waits no less than 0 ms between tries`)
       if (!step.endStates.includes(step.retries.giveUp)) problems.push(`step ${step.id} gives up through ${step.retries.giveUp}, which is not one of its end states`)
     }
-    for (const endState of step.endStates) {
-      if (Option.isNone(lineFrom(graph, { step: step.id, endState }))) problems.push(`end state ${endState} of step ${step.id} has nowhere to go`)
-    }
-    if (inputPlacesOf(graph, step.id).length === 0) problems.push(`step ${step.id} has no line into it`)
   }
   // A worker started for one compute resource takes only its steps, so a step can't run on two kinds of machine.
   const workers = computeResourcesOf(graph)

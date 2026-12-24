@@ -1,10 +1,11 @@
 import type { ActivityData, ActivitySelection, ActivityView } from "./activity"
-import { activityCard, metricClearance, reading } from "./activity-card"
+import { activityCard, reading, taskOutline } from "./activity-card"
 import { activityDetails } from "./activity-details"
-import { activityGraph, decisionGeometry, decisionWidth, layoutActivity } from "./activity-graph"
-import { activityLegend, diagramFrame, element, routingOutline } from "./activity-legend"
+import { activityGraph, layoutActivity } from "./activity-graph"
+import { activityLegend, diagramFrame, element } from "./activity-legend"
 import { drawLines } from "./activity-lines"
-import { periods, statisticLabel, type Filters } from "./activity-readings"
+import { modelPanelsHtml } from "./activity-model-panels"
+import { periods, statisticLabel, statistics, type Filters } from "./activity-readings"
 import { activityViewport } from "./activity-viewport"
 import type { DiagramPanGroup } from "./linked-panning"
 
@@ -33,11 +34,13 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
   units.id = "units"
   units.setAttribute("aria-live", "polite")
   const canvas = element("section", "canvas")
+  const modelPanels = element("div", "model-panels")
+  modelPanels.innerHTML = modelPanelsHtml(data)
   const definition = element("details")
   definition.id = "definition"
   const source = element("pre")
   definition.append(element("summary", "", "View definition"), source)
-  editor.append(legend.toolbar, legend.key, context, settings, summary, canvas, definition)
+  editor.append(legend.toolbar, legend.key, context, settings, summary, canvas, modelPanels, definition)
   const details = activityDetails({ editor, signal })
   const viewport = activityViewport(canvas, signal, details.dismiss, panGroup)
   legend.toolbar.insertBefore(viewport.controls, legend.toggle)
@@ -101,37 +104,36 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     }
     canvas.querySelector(".measuring")?.remove()
     canvas.append(flow)
-    // Measure the natural text first, then let the browser wrap it at the chosen width.
-    const decisions = Array.from(nodes).flatMap(([id, shape]) => {
-      if (shape.kind !== "decision") return []
-      const box = boxes.get(id)!
-      const questionWidth = box.querySelector<HTMLElement>(".question")!.offsetWidth
-      const { outputs } = shape
-      return [{ box, outputs, width: decisionWidth({ outputs, questionWidth, cardWidth }) }]
+    // Fit every exit in one row. The left corner stays clear for the comment control.
+    const rails = Array.from(flow.querySelectorAll<HTMLElement>(".outcomes"), rail => {
+      const card = rail.parentElement!
+      const { width, height } = rail.getBoundingClientRect()
+      const commentWidth = card.querySelector<HTMLElement>(":scope > .comment")?.offsetWidth ?? 0
+      // A short branch may need to widen for the count and time. Usage rows wrap inside the badge.
+      const badge = card.querySelector(".step-count.finished")
+      const badgeRoom = badge ? card.getBoundingClientRect().right - badge.getBoundingClientRect().left + 12 : 0
+      return { card, width, height, commentWidth, badgeRoom }
     })
-    for (const { box, outputs, width } of decisions) {
-      box.style.width = width + "px"
-      box.style.setProperty("--peak", width / (2 * outputs) + "px")
+    for (const { card, width, height, commentWidth, badgeRoom } of rails) {
+      card.style.minWidth = Math.max(width + Math.max(32, commentWidth) + 20, 2 * badgeRoom) + "px"
+      card.parentElement!.style.setProperty("--outcome-half", height / 2 + "px")
     }
-    // Keep comment buttons outside the interactive question, inside the outline.
-    const rooms = decisions.map(({ box }) => ({ box, height: box.querySelector<HTMLElement>(".annotation")?.offsetHeight }))
-    for (const { box, height } of rooms) if (height) box.style.setProperty("--annotation-room", height + "px")
     for (const badges of Array.from(flow.querySelectorAll<HTMLElement>(".badges"))) {
       const count = badges.parentElement!.querySelector<HTMLElement>(".step-count")
-      badges.style.maxWidth = Math.max(31, badges.parentElement!.offsetWidth - (count?.offsetWidth ?? 0)) + "px"
       badges.parentElement!.style.setProperty("--badge-room", Math.max(badges.offsetHeight, count?.offsetHeight ?? 0) - 6 + "px")
     }
-    const clearances = Array.from(flow.querySelectorAll<HTMLElement>(".step-metric"), pill => {
-      const card = pill.parentElement!
-      return { card, space: metricClearance({ card, metric: pill, annotated: card.nextElementSibling !== null }) }
+    const measured = Array.from(boxes, ([id, box]) => {
+      const bounds = box.getBoundingClientRect()
+      // Measure before viewport transforms so even wrapped labels leave from their exact tips.
+      const tips = Array.from(box.querySelectorAll(".outcome > svg"), tip => tip.getBoundingClientRect())
+      const exits = tips.map(tip => tip.left + tip.width / 2 - bounds.left)
+      return { id, width: bounds.width, height: (tips[0]?.bottom ?? bounds.bottom) - bounds.top, exits }
     })
-    for (const { card, space } of clearances) if (space) card.style.marginBottom = space + "px"
-    const measured = Array.from(boxes, ([id, box]) => ({ id, width: box.offsetWidth, height: box.offsetHeight }))
-    for (const box of measured) {
-      const shape = nodes.get(box.id)!
-      if (shape.kind !== "decision") continue
-      const decision = boxes.get(box.id)!.querySelector<HTMLElement>(".decision")!
-      decision.insertAdjacentHTML("afterbegin", routingOutline(decisionGeometry(shape.outputs, box)))
+    const outlines = rails.map(({ card }) => ({
+      card, path: taskOutline(card.getBoundingClientRect()),
+    }))
+    for (const { card, path } of outlines) {
+      card.insertAdjacentHTML("afterbegin", `<svg class="task-outline" aria-hidden="true"><path d="${path}"/></svg>`)
     }
     void layoutActivity({ boxes: measured, connections }).then(layout => {
       if (signal.aborted || generation !== sequence) return
@@ -173,7 +175,7 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     container.append(group)
   }
   controls("metric", "Metric", ["time", "usage", "cpu"], value => ({ time: "Time", usage: "Usage", cpu: "CPU" })[value])
-  controls("stat", "Statistic", ["total", "p50", "p90", "p99"], statisticLabel)
+  controls("stat", "Statistic", statistics, statisticLabel)
   controls("hours", "Lookback", [1, 24, 168], value => periods[value])
   controls("mode", "Diagram counts", ["now", "finished"], value => value === "now" ? "In progress" : "Finished")
   context.append(units)
@@ -192,6 +194,7 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
       }
       const { runtime: _previous, ...options } = data
       data = { ...options, ...next }
+      modelPanels.innerHTML = modelPanelsHtml(data)
       draw()
     },
     setCommentCounts(commentCounts) {

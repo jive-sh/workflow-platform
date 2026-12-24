@@ -17,6 +17,17 @@ test("redraws follow the start until a pan on either axis or a zoom", () => {
   expect(entryView(layout)).toMatchObject({ x: 145, y: 0, scale: 1 })
 })
 
+test("recentering uses the latest entry at 100% and resumes following layout changes", () => {
+  const panned = panView({ view: initial, dx: -10_000, dy: 10_000 })
+  const zoomed = zoomView({ view: panned, requested: 2, from: { x: 80, y: 120 } })
+  const snapshot = { width: 320, entry: 580.5 }
+  expect(entryView({ ...snapshot, previous: zoomed })).toEqual(zoomed)
+
+  const centered = entryView(snapshot)
+  expect(centered).toMatchObject({ x: -420.5, y: 0, scale: 1 })
+  expect(entryView({ width: 320, entry: 110, previous: centered })).toMatchObject({ x: 50, y: 0, scale: 1 })
+})
+
 test("panning far beyond the graph in both directions preserves fractional pixels", () => {
   const far = panView({ view: initial, dx: 100_000_000.25, dy: -100_000_000.5 })
   expect(far.x).toBe(99_999_685)

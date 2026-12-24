@@ -15,7 +15,7 @@ decomp-service workflow onto this one.
 bun add @jive-sh/workflow-platform convex effect
 ```
 
-It ships its source, and three entry points:
+The package includes the following entry points.
 
 | Import | Holds |
 | --- | --- |
@@ -28,6 +28,22 @@ Write `.js` in the import: TypeScript and Convex's bundler both resolve it to th
 writes `@jive-sh/workflow-platform/component/_generated/component.js` into an app installing the component, for the
 component's API types.
 
+## Upgrading to 4.0
+
+Existing Convex registrations and run records can stay in place. Older graphs retain their queue IDs,
+labels and model routing. A package that still calls an earlier version of `Workflow.make` must resolve its
+own compatible platform dependency until you update its source.
+
+1. Give each step at least one [outcome](#outcomes-and-input-names). Move each line label to its outcome
+   or input and keep the existing IDs and destinations.
+2. Declare [model groups](#agent-models-and-decision-models) for agent and decision steps. Rebuild any
+   generated workflows with a compiler that emits the outcome names and passes through the groups.
+3. Deploy readers before new data producers. Strict snapshot decoders must accept optional `average`,
+   `modelGroup` and `modelGroups` fields and the optional connector and allowance fields on model records.
+4. Install the component and the organization’s model selection and authorization code before registering
+   grouped workflows. Provide compatible workers for those steps. A claim without a matching model choice
+   cannot take work from a grouped step.
+
 ## A workflow
 
 ```ts
@@ -39,10 +55,10 @@ export const review = Workflow.make({
   task: TaskSchema.make({ fields: Schema.Struct({ title: Schema.String, good: Schema.Boolean }) }),
   endStates: ["approved", "rejected"],
   budgets: { agents: 0, cpu: 1 },
-  events: { arrive: { kind: "task" } },
+  events: { arrive: { kind: "task", title: "Review submitted" } },
   steps: (step) => ({
     check: step.code({
-      endStates: ["ok", "bad"],
+      endStates: [{ id: "ok", label: "Passed" }, { id: "bad", label: "Needs changes" }],
       run: function* (task) {
         return { endState: task.fields.good ? ("ok" as const) : ("bad" as const) }
       },
@@ -58,6 +74,23 @@ export const review = Workflow.make({
 
 A package that builds its steps as values of their own, to export them (as a compiled diagram binds its elements to
 them), gets the same builder outside a workflow from `Workflow.stepsOf(taskSchema)` (1.1.0).
+
+### Outcomes and input names
+
+Each step declares one or more outcomes in `endStates`. An outcome names the queue that leaves the step.
+Use a string for the ID or supply `{ id, label }` for a custom display name. Return its ID from `run`
+and route that ID exactly once in `lines`, including retries and failures. A line that leads directly to
+a workflow end finishes the task. Two outcomes that lead to the same step keep separate queues.
+
+When migrating a handwritten workflow, move a line's `guard` to its outcome's `label` and name the
+trigger with `events.<id>.title`. Keep the existing event, step and outcome IDs and destinations to preserve
+queued work and historical line IDs. Generic step helpers should accept a nonempty tuple such as
+`readonly [string, ...string[]]`.
+
+For a BPMN package, keep each display name in one place. The compiler can bind a diagram's guard to an
+exported step with `Workflow.withOutcomeLabels(check, { ok: "Passed" })`. It rejects unknown IDs and
+attempts to rename an already labelled outcome. Rebuild the package from its sources. Stored graphs still
+use the existing line `guard` field, and older graphs without names display the trigger or outcome ID in words.
 
 A step's `access` lists what its code may use: services (the platform's or an organization's) and the workflows whose
 tasks it may read and write. Nothing listed grants nothing, a `run` that uses anything else fails to compile, and the
@@ -431,17 +464,50 @@ run: function* () {
 4. The connector checks the grant, opens its sealed credential, does the work, and answers. The answer, a
    `{ status: "refused", reason }` included, is the step's to read, typically through its provider's typed client.
 
-### Model account priority
+### Agent models and Decision models
 
-An agent step that uses `AgentRunner` can list its generative resources in preferred order alongside the other
-resources it needs. Each name has an ordinary workflow declaration with provider `agentic`, type
-`generative-inference` and the connector's generation permission. Bind each declaration to an installed connection
-and resource ID in the organization. For example, a step listing `["primary", "repository", "backup"]` tries
-`primary` then `backup` when those two declarations provide generation.
+Declare `modelGroups` alongside `resources` in `Workflow.make`. Each choice pairs a workflow resource with an exact
+model ID. The organization binds each resource to a connector account. Two accounts can offer the same model, and
+different steps can share a group. Put the most preferred choice first.
 
-The organization selects an account before starting the run. When all accounts are busy or exhausted the step stays
-on its queue, and the dashboard shows it as blocked. Workers continue polling. A run keeps its selected account
-across its inference calls, and the organization's spending limit still applies to new agent runs.
+```ts
+import type { ModelGroups } from "@jive-sh/workflow-platform"
+
+const generation = { provider: "agentic", type: "generative-inference", permissions: ["generate"] } as const
+const resources = {
+  primary: generation,
+  backup: generation,
+  evaluator: { provider: "classifier", type: "classifier", permissions: ["classify"] },
+} as const
+
+const modelGroups = {
+  writing: {
+    kind: "agent",
+    title: "Drafting",
+    choices: [
+      { resource: "primary", model: "claude-opus-4-6" },
+      { resource: "backup", model: "claude-opus-4-6" },
+    ],
+  },
+  checking: { kind: "decision", choices: [{ resource: "evaluator", model: "jev" }] },
+} as const satisfies ModelGroups<typeof resources>
+```
+
+Use the model IDs and permission names supported by the installed connectors. Pass these same `modelGroups` to
+`Workflow.stepsOf(taskSchema, modelGroups)` when exporting steps separately. On `step.agent`, specify
+`modelGroup: "writing"`. On `step.code` with `activity.kind: "decision"`, specify `modelGroup: "checking"`.
+Ordinary code and human steps omit the group. The builder adds the selected group's resources to the step's
+explicit access. Continue declaring the services the step uses, such as `AgentRunner` or `Resources`.
+
+An empty group, a missing selection, an unknown group or a group of the wrong kind fails type checking.
+`Workflow.make` checks dynamic declarations too. Compilers can call `modelGroupDeclarationProblems` before
+constructing the workflow to report errors against individual steps and groups. Graphs saved before groups
+were introduced retain their existing resource order.
+
+The organization checks bindings and grants before selecting the first available resource and model in order.
+If no choice is available, the task stays in its queue. A successful claim records `modelChoice` on the step run.
+The worker receives that choice through `StepInput.modelChoice`. Changing priorities affects new claims and leaves
+previous run records intact. The organization's spending limit still applies to new agent runs.
 
 The worker needs an `AgentRunner.forResource` adapter for the installed generative connector. The adapter uses the
 run's scoped resource client for inference and returns the usual transcript and spend. Classifier resources serve

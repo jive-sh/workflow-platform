@@ -1,6 +1,6 @@
 import type { ActivityStep } from "../src/activity"
 import { crossingPaths } from "./activity-crossings"
-import { decisionGeometry, mergeGeometry } from "./activity-graph"
+import { mergeGeometry } from "./activity-graph"
 import { icon, type SymbolName } from "./activity-icons"
 import { activityStyles } from "./activity-styles"
 
@@ -18,6 +18,8 @@ export function routingOutline({ width, height, points }: ReturnType<typeof merg
   const outline = points.map(point => point.x + "," + point.y).join(" ")
   return `<svg aria-hidden="true" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><polygon points="${outline}"/></svg>`
 }
+
+export const outcomeTip = '<svg aria-hidden="true" width="16" height="8" viewBox="0 0 16 8"><path d="M0 0 8 8 16 0"/></svg>'
 
 export function mergeIcon(inputs: number) {
   const symbol = element("div", "merge-icon")
@@ -90,15 +92,15 @@ export function activityLegend() {
     key.append(row)
   }
   for (const [name, detail] of Object.entries(kinds)) item(icon(name as SymbolName), detail)
-  const decision = element("div", "route-icon")
-  decision.innerHTML = routingOutline(decisionGeometry(2, mergeGeometry(2)))
-  item(decision, { title: "Decision", description: "Follow the arrow from each bottom point to read the answer." })
-  item(mergeIcon(2), { title: "Merge", description: "A task follows any one of the incoming paths and continues along the single arrow." })
+  const outcome = element("div", "outcome", "Yes")
+  outcome.insertAdjacentHTML("beforeend", outcomeTip)
+  item(outcome, { title: "Outcome", description: "Follow the line from a task’s bottom label to its matching queue or end." })
+  item(mergeIcon(2), { title: "Merge", description: "A task follows any one of the incoming paths and continues along the single line." })
   item(crossingIcon(), { title: "Crossing", description: "A semicircle shows where two paths cross without joining." })
   for (const [name, detail] of Object.entries(operations)) item(icon(name as SymbolName), detail)
   key.append(
-    element("p", "", "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos appear in order of preference."),
-    element("p", "", "In progress shows tasks waiting on arrows and running in steps, regardless of when they started. Select a count to inspect the tasks."),
+    element("p", "", "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos appear in order of preference. A green dot marks the active model for new tasks."),
+    element("p", "", "In progress shows tasks waiting on paths and running in steps, regardless of when they started. Select a count to inspect the tasks."),
     element("p", "", "Finished includes only tasks that finished the workflow in the selected period. Counts and percentages show how many reached each queue, step or end. Statistics include work on those tasks before the period began."),
   )
   return { toolbar, title, toggle, key }

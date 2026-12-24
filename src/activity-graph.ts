@@ -1,5 +1,8 @@
-import type { ActivityInput, ActivityModel, ActivityStep, ActivityWorkflow } from "./activity"
+import { activityInputTitle, type ActivityInput, type ActivityModel, type ActivityModelGroup, type ActivityStep, type ActivityWorkflow } from "./activity"
+import { declaredModelGroups, displayModel } from "./activity-models"
 import { generativeResourceNames, type GraphEvent, type GraphStep, type WorkflowGraph } from "./graph"
+
+export { activityModelGroups, firstAvailableModel, type ActivityModelBinding } from "./activity-models"
 
 const words = (id: string) => id.replace(/[-_]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2")
 
@@ -22,7 +25,12 @@ const inputOf = (event: GraphEvent, id: string): ActivityInput => {
   }
 }
 
-const stepOf = (graph: WorkflowGraph, step: GraphStep, models: Readonly<Record<string, ActivityModel>>): ActivityStep => {
+const stepOf = ({ graph, step, models, groups }: {
+  readonly graph: WorkflowGraph
+  readonly step: GraphStep
+  readonly models: Readonly<Record<string, ActivityModel>>
+  readonly groups: Readonly<Record<string, ActivityModelGroup>>
+}): ActivityStep => {
   const details = {
     id: step.id,
     title: step.activity?.title ?? words(step.id),
@@ -31,25 +39,36 @@ const stepOf = (graph: WorkflowGraph, step: GraphStep, models: Readonly<Record<s
     ...(step.activity?.question === undefined ? {} : { question: step.activity.question }),
   }
   if (step.kind === "workflow" && step.workflow) return { ...details, kind: "subworkflow", workflow: step.workflow.name }
+  const modelGroup = step.modelGroup
+  const group = modelGroup !== undefined && Object.hasOwn(groups, modelGroup) ? groups[modelGroup] : undefined
   if (step.activity?.kind === "decision") {
+    if (modelGroup !== undefined && group?.kind === "decision") return {
+      ...details, kind: "decision", modelGroup,
+      models: group.choices.map(model => ({ ...model, kind: "classification" as const })),
+    }
     const bound = (step.access?.resources ?? []).flatMap((id) => {
       const model = Object.hasOwn(models, id) ? models[id] : undefined
       if (!model || graph.resources?.[id]?.type !== "classifier") return []
-      return [{ icon: model.icon, name: model.name, kind: "classification" as const }]
+      return [{ ...displayModel(model.name, model), kind: "classification" as const }]
     })
-    return { ...details, kind: "decision", models: bound.length ? bound : step.activity.classifiers ?? [] }
+    const classifiers = bound.length ? bound : (step.activity.classifiers ?? []).map(({ name, icon, kind }) => ({ name, icon, kind }))
+    return { ...details, kind: "decision", models: classifiers }
   }
   if (step.activity?.kind === "human") return { ...details, kind: "human" }
   if (step.kind !== "agent") return { ...details, kind: "code" }
+  if (modelGroup !== undefined && group?.kind === "agent") {
+    return { ...details, kind: "agent", modelGroup, models: group.choices }
+  }
   const priority = generativeResourceNames(graph, step).flatMap((id) => {
     const model = Object.hasOwn(models, id) ? models[id] : undefined
-    return model === undefined ? [] : [{ icon: model.icon, name: model.name }]
+    return model === undefined ? [] : [displayModel(model.name, model)]
   })
   return { ...details, kind: "agent", models: priority }
 }
 
 /** Keep executable step and line IDs. Older graphs allow an event, end and step to share a name. */
 export const activityOfGraph = (graph: WorkflowGraph, models: Readonly<Record<string, ActivityModel>> = {}): ActivityWorkflow => {
+  const groups = declaredModelGroups({ graph, models })
   const ids = new Set(graph.steps.map((step) => step.id))
   const unique = (name: string, prefix: string) => {
     let id = name
@@ -57,22 +76,24 @@ export const activityOfGraph = (graph: WorkflowGraph, models: Readonly<Record<st
     ids.add(id)
     return id
   }
-  const inputs = new Map(graph.events.map((event) => [event.id, unique(event.id, "event:")]))
+  const inputs = new Map<string, ActivityInput>(graph.events.map(event => {
+    const id = unique(event.id, "event:")
+    return [event.id, { ...inputOf(event, id), ...(id === event.id ? {} : { originalId: event.id }) }] as const
+  }))
   const ends = new Map(graph.endStates.map((end) => [end, unique(end, "end:")]))
   return {
     id: graph.name,
     title: graph.title ?? words(graph.name),
-    inputs: graph.events.map((event) => {
-      const id = inputs.get(event.id)!
-      return { ...inputOf(event, id), ...(id === event.id ? {} : { originalId: event.id }) }
-    }),
-    steps: graph.steps.map((step) => stepOf(graph, step, models)),
+    inputs: [...inputs.values()],
+    ...(graph.modelGroups === undefined ? {} : { modelGroups: groups }),
+    steps: graph.steps.map(step => stepOf({ graph, step, models, groups })),
     ends: graph.endStates.map((end) => ({ id: ends.get(end)!, title: words(end), ...(ends.get(end) === end ? {} : { originalId: end }) })),
     edges: graph.lines.map(({ id, from, to, guard }) => ({
       id,
-      from: "event" in from ? inputs.get(from.event)! : "step" in from ? from.step : ends.get(from.end)!,
+      from: "event" in from ? inputs.get(from.event)!.id : "step" in from ? from.step : ends.get(from.end)!,
       to: "step" in to ? to.step : ends.get(to.end)!,
-      ...(guard !== undefined ? { guard } : "step" in from ? { guard: words(from.endState) } : {}),
+      guard: guard ?? ("event" in from ? activityInputTitle(inputs.get(from.event)!)
+        : "step" in from ? words(from.endState) : words(from.end)),
     })),
   }
 }

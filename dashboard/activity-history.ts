@@ -22,9 +22,9 @@ export function finishedWindow({ runtime, hours, place }: Selection<Visit>): Act
 }
 
 /** Round a complete breakdown together. Equal remainders follow the order of the ends. */
-function share(counts: readonly number[], index: number, total: number) {
-  const count = counts[index]!
-  if (!total) return "0 · —"
+function share(counts: readonly number[], index: number, total: number, suffix = "") {
+  const count = counts[index]! + suffix
+  if (!total) return count + " · —"
   // Increase precision only when a small nonzero share could disappear.
   const smallest = counts.reduce((min, n) => n > 0 ? Math.min(min, n) : min, total)
   const scale = 10 ** Math.max(1, Math.ceil(Math.log10(total / smallest)) - 2)
@@ -54,5 +54,5 @@ export function historicalCount({ runtime, hours, place }: Selection<Place>): st
   }
   const count = finishedWindow({ runtime, hours, place })?.finishedThrough
   // Visits overlap. The complement is the finished runs that never visited this one place.
-  return count == null ? "Unavailable" : share([count, total - count], 0, total)
+  return count == null ? "Unavailable" : share([count, total - count], 0, total, place.kind === "step" ? " ran" : "")
 }

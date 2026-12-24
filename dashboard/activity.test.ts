@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test"
 import type { ActivityWorkflow } from "../src/activity"
 import { jev } from "../src/activity"
-import { effectDetail, modelDetail } from "./activity-card"
+import { effectDetail } from "./activity-card"
 import { activityGraph, followEntry, layoutActivity, mergeGeometry } from "./activity-graph"
 import { routesAt, routesToHighlight } from "./activity-lines"
+import { modelProvider, stepModelReadouts } from "./activity-models"
 import { durationText, taskCount, timing, usageLine } from "./activity-readings"
 
 const workflow: ActivityWorkflow = {
@@ -26,16 +27,17 @@ const workflow: ActivityWorkflow = {
   ],
 }
 
-test("every route including loops gets an inline label between the decision and its destination", async () => {
+test("every route including loops gets an inline label between the source and its destination", async () => {
   const { nodes, connections, routes } = activityGraph(workflow)
   expect(nodes.get("line:again")).toMatchObject({ kind: "line", edge: { guard: "Revise" } })
-  expect(nodes.get("decision:review")).toMatchObject({ kind: "decision", step: { question: "Accept?" } })
+  expect(nodes.has("decision:review")).toBe(false)
+  expect(nodes.get("node:review")).toMatchObject({ kind: "step", step: { question: "Accept?" } })
   expect(nodes.get("node:draft")).toMatchObject({ step: { effects: [{ op: "action", name: "counterSign", resource: "ledger" }] } })
-  expect(connections).toContainEqual({ from: "decision:review", to: "line:again", arrow: true })
-  expect(connections).toContainEqual({ from: "line:again", to: "merge:draft", arrow: true })
-  expect(connections).toContainEqual({ from: "merge:draft", to: "node:draft", arrow: true })
+  expect(connections).toContainEqual({ from: "node:review", to: "line:again" })
+  expect(connections).toContainEqual({ from: "line:again", to: "merge:draft" })
+  expect(connections).toContainEqual({ from: "merge:draft", to: "node:draft" })
   const retry = routes.find(route => route.some(link => link.to === "line:again"))!
-  expect(retry.map(link => link.from)).toEqual(["node:review", "decision:review", "line:again", "merge:draft"])
+  expect(retry.map(link => link.from)).toEqual(["node:review", "line:again", "merge:draft"])
   expect(retry.at(-1)?.to).toBe("node:draft")
   const boxes = Array.from(nodes.keys(), id => ({ id, width: 132, height: 50 }))
   const layout = await layoutActivity({ boxes, connections })
@@ -43,7 +45,7 @@ test("every route including loops gets an inline label between the decision and 
   const top = (id: string) => layout.children!.find(box => box.id === id)!.y!
   expect(top("node:in")).toBeLessThan(top("merge:draft"))
   expect(top("node:draft")).toBeLessThan(top("node:review"))
-  expect(top("node:review")).toBeLessThan(top("decision:review"))
+  expect(top("node:review")).toBeLessThan(top("line:accept"))
   for (const edge of layout.edges ?? []) expect(edge.sections).toHaveLength(1)
   for (const edge of workflow.edges) {
     const box = layout.children!.find(child => child.id === "line:" + edge.id)!
@@ -54,7 +56,7 @@ test("every route including loops gets an inline label between the decision and 
   }
 })
 
-test("entering an ELK decision stem traces every exit until the pointer follows one branch", async () => {
+test("tracing a retry down a shared merge outlet keeps that retry selected", async () => {
   const { nodes, connections, routes } = activityGraph(workflow)
   const boxes = Array.from(nodes.keys(), id => ({ id, width: 132, height: 50 }))
   const layout = await layoutActivity({ boxes, connections })
@@ -63,23 +65,17 @@ test("entering an ELK decision stem traces every exit until the pointer follows 
     const section = edge.sections![0]!
     return { link, points: [section.startPoint, ...section.bendPoints ?? [], section.endPoint] }
   })
-  const exits = lines.filter(line => line.link.from === "decision:review")
-  const choices = routes.filter(route => route[0]!.from === "node:review")
-  expect(exits).toHaveLength(3)
-  expect(choices).toHaveLength(3)
-  const entry = lines.find(line => line.link.to === "decision:review")!
-  const tip = entry.points.at(-1)!
-  const stem = { x: tip.x, y: (tip.y + entry.points.at(-2)!.y) / 2 }
+  const choices = routes.filter(route => route.at(-1)!.from === "merge:draft")
+  const outlet = lines.find(line => line.link.from === "merge:draft")!
+  expect(choices).toHaveLength(2)
   for (const order of [lines, lines.toReversed()]) {
-    const shared = routesToHighlight(routesAt(order, routes, stem, 1, []), [])
+    const shared = routesAt(order, routes, outlet.points[0]!, 1, [])
     expect(shared).toEqual(choices)
-    for (const exit of exits) {
-      const branch = routesAt(order, routes, exit.points[0]!, 1, shared)
-      expect(branch).toEqual([choices.find(route => route.includes(exit.link))!])
-      expect(routesAt(order, routes, exit.points.at(-1)!, 1, branch)).toEqual(branch)
-      const hits = routesAt(order, routes, stem, 1, branch)
-      expect(hits).toEqual(choices)
-      expect(routesToHighlight(hits, branch)).toEqual(branch)
+    for (const route of choices) {
+      const branch = lines.find(line => line.link === route[0])!
+      const selected = routesAt(order, routes, branch.points[0]!, 1, shared)
+      expect(selected).toEqual([route])
+      expect(routesToHighlight(shared, selected)).toEqual([route])
     }
   }
 })
@@ -88,7 +84,7 @@ test("the pointer follows the selected route through a crossing and can leave it
   const { routes } = activityGraph(workflow)
   const retry = routes.find(route => route.some(link => link.from === "line:again"))!
   const across = routes.find(route => route.some(link => link.from === "line:accept"))!
-  const vertical = { link: retry[2]!, points: [{ x: 20, y: 0 }, { x: 20, y: 80 }, { x: 70, y: 80 }] }
+  const vertical = { link: retry[1]!, points: [{ x: 20, y: 0 }, { x: 20, y: 80 }, { x: 70, y: 80 }] }
   const horizontal = { link: across[1]!, points: [{ x: 0, y: 40 }, { x: 80, y: 40 }] }
   for (const scale of [0.2, 1, 4]) {
     const lines = [horizontal, vertical]
@@ -107,7 +103,7 @@ test("the pointer follows the selected route through a crossing and can leave it
 })
 
 for (const count of [2, 3, 4, 5, 6, 8, 16]) {
-  test(`a merge with ${count} alternatives has one arrow per peak and a single centered outlet`, async () => {
+  test(`a merge with ${count} alternatives has one line per peak and a single centered outlet`, async () => {
     const { width, height, points } = mergeGeometry(count)
     expect(height).toBe(mergeGeometry(2).height)
     const unit = height / 3
@@ -127,8 +123,8 @@ for (const count of [2, 3, 4, 5, 6, 8, 16]) {
     const inputs = Array.from({ length: count }, (_, i) => "line:" + i)
     const boxes = [...inputs, "node:last"].map(id => ({ id, width: 110, height: 40 }))
     boxes.push({ id: "merge:last", width, height })
-    const connections = inputs.map(from => ({ from, to: "merge:last", arrow: true }))
-    connections.push({ from: "merge:last", to: "node:last", arrow: true })
+    const connections = inputs.map(from => ({ from, to: "merge:last" }))
+    connections.push({ from: "merge:last", to: "node:last" })
     const layout = await layoutActivity({ boxes, connections })
     const merge = layout.children!.find(box => box.id === "merge:last")!
     for (const [index, input] of inputs.entries()) {
@@ -163,11 +159,11 @@ test("the first live snapshot and filters follow the start until a manual pan", 
   expect(followEntry({ previous: 0, current: 100 })).toBe(false)
 })
 
-test("a two-way decision and merge fit a phone without horizontal scrolling", async () => {
-  const nodes = ["in", "first", "question", "left", "right", "a", "b", "l", "r", "merge", "last", "end"]
+test("a two-outcome task and merge fit a phone without horizontal scrolling", async () => {
+  const nodes = ["in", "first", "left", "right", "a", "b", "l", "r", "merge", "last", "end"]
   const boxes = nodes.map(id => ({ id, width: ["first", "last"].includes(id) ? 308 : ["a", "b"].includes(id) ? 170 : 110, height: 40 }))
-  const paths = { in: ["first"], first: ["question"], question: ["left", "right"], left: ["a"], right: ["b"], a: ["l"], b: ["r"], l: ["merge"], r: ["merge"], merge: ["last"], last: ["end"] }
-  const connections = Object.entries(paths).flatMap(([from, targets]) => targets.map(to => ({ from, to, arrow: true })))
+  const paths = { in: ["first"], first: ["left", "right"], left: ["a"], right: ["b"], a: ["l"], b: ["r"], l: ["merge"], r: ["merge"], merge: ["last"], last: ["end"] }
+  const connections = Object.entries(paths).flatMap(([from, targets]) => targets.map(to => ({ from, to })))
   const layout = await layoutActivity({ boxes, connections })
   expect(layout.width).toBeLessThanOrEqual(388)
 })
@@ -181,15 +177,19 @@ test("the package supplies each verb, destination and event name, with dedicated
 })
 
 test("classifier roles are distinct from generative provider preference", () => {
-  expect(modelDetail(jev, 0).detail.description).toBe("TypeSafe · Decision model")
-  expect(modelDetail({ icon: "openai", name: "GPT" }, 0).detail.description).toBe("OpenAI · First choice")
-  expect(modelDetail({ icon: "anthropic", name: "Claude" }, 1).detail.description).toBe("Anthropic · Fallback 1")
-  expect(modelDetail({ icon: "custom", name: "Model" }, 2).provider).toBe("custom")
+  const task = { id: "review", title: "Review", description: "" }
+  const models = [{ icon: "openai", name: "GPT" }, { icon: "anthropic", name: "Claude" }]
+  const decision = stepModelReadouts({ workflow, runtime: undefined, step: { ...task, kind: "decision", models: [jev] } })
+  const agent = stepModelReadouts({ workflow, runtime: undefined, step: { ...task, kind: "agent", models } })
+  expect(decision[0]!.detail.description).toBe("TypeSafe · Decision model")
+  expect(agent[0]!.detail.description).toBe("OpenAI · First choice")
+  expect(agent[1]!.detail.description).toBe("Anthropic · Fallback 1")
+  expect(modelProvider({ icon: "custom", name: "Model" })).toEqual({ provider: "custom", symbol: "model" })
 })
 
 test("the selected statistic travels with every figure, keeping zero distinct from missing", () => {
   expect(timing({ stats, stat: "p99" })).toBe("p99: 1s")
-  expect(timing({ stats, stat: "total" })).toBe("Total: 1m")
+  expect(timing({ stats, stat: "average" })).toBe("Average: Unavailable")
   expect(timing({ stats, stat: "p50" })).toBe("p50: 0ms")
   expect(timing({ stats: null, stat: "p50" })).toBe("p50: Not measured")
   expect(durationText(59999)).toBe("1m")

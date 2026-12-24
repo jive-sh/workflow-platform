@@ -3,7 +3,7 @@ import type { ActivityMeasurements } from "../src/activity"
 import { taskCount, taskCountText, timing } from "./activity-readings"
 import { showActivityControls } from "./activity-view"
 
-const wait = { total: (252 * 60 + 5) * 60_000, p50: 0, p90: (2 * 60 + 32) * 60_000, p99: 3 * 3_600_000 }
+const wait = { total: 9_120_000, average: 2_280_000, p50: 0, p90: 9_120_000, p99: 9_120_000 }
 
 test("only Finished exposes metric and time controls, and a definition alone hides both views", () => {
   const controls = { context: { hidden: false }, settings: { hidden: false }, units: { hidden: false } }
@@ -34,7 +34,7 @@ test("In progress labels waiting tasks and Finished labels wait times by statist
   expect(taskCountText({ status: "queued", value: 0 })).toBe("0 waiting")
   expect(timing({ stats: wait, stat: "p90" })).toBe("p90: 2h 32m")
   expect(taskCountText({ status: "queued", value: 4 })).toBe("4 waiting")
-  expect(timing({ stats: wait, stat: "total" })).toBe("Total: 252h 5m")
+  expect(timing({ stats: wait, stat: "average" })).toBe("Average: 38m")
 })
 
 test("missing counts stay unavailable and running tasks keep their own label", () => {

@@ -12,11 +12,13 @@ test("the executable definition keeps package-defined inputs, effects, guards, I
   const { graph } = Workflow.make({
     name: "example", title: "Example", task: TaskSchema.make({ fields: Schema.Struct({}) }),
     resources: { spare: generation, primary: generation },
+    modelGroups: { writing: { kind: "agent", choices: [{ resource: "primary", model: "First" }, { resource: "spare", model: "Second" }] } },
     events: { draft: { kind: "task", source: { resource: "chess.match", eventTypes: ["castled"] } } },
     endStates: ["draft"], budgets: { cpu: 1, agents: 1 },
     steps: (step) => ({
       draft: step.agent({
-        endStates: ["ready"], access: { services: [AgentRunner], resources: ["primary", "spare"] },
+        modelGroup: "writing",
+        endStates: [{ id: "ready", label: "Yes" }], access: { services: [AgentRunner] },
         activity: { title: "Draft", description: "Describe the match", question: "Ready?",
           effects: [{ op: "action", resource: "chess.match", name: "annotate" }] },
         run: function* () { return { endState: "ready" as const } },
@@ -24,7 +26,7 @@ test("the executable definition keeps package-defined inputs, effects, guards, I
     }),
     lines: [
       { from: { event: "draft" }, to: { step: "draft" } },
-      { from: { step: "draft", endState: "ready" }, to: { end: "draft" }, guard: "Yes" },
+      { from: { step: "draft", endState: "ready" }, to: { end: "draft" } },
     ],
   })
   const primary = { icon: "a", name: "First", credential: "secret" }

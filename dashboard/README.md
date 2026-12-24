@@ -30,32 +30,36 @@ Each update to the same workflow replaces the snapshot and keeps the reader’s 
 Omitting the snapshot clears the measurements.
 
 Drag the canvas in any direction, even past the edges of the diagram. Scroll or pinch to zoom from 20% to 400%
-around the pointer or the midpoint between your fingers. Select the percentage button to return to the start at
-100% zoom. With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and `Home` or `0` to reset.
+around the pointer or the midpoint between your fingers. Select **Recenter** or the zoom percentage to return
+to the start at 100% zoom. With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and
+`Home` or `0` to reset.
 
 To link two diagrams, pass the same `panGroup: new Set()` instance to both calls to `mountActivity`. Panning
 moves both diagrams by the same distance on screen. Zoom and reset affect only the current diagram.
 
-Hover over an arrow or focus its label to trace a route. A small semicircle marks paths that cross without connecting.
+Each label on the lower edge of a task names an outcome. Follow its point to the queue with the same name
+or to an end state. The card widens to fit every outcome, and long labels wrap. Select a label on the card
+or its path to inspect the same route. Workflow inputs have their own names, such as **Manual trigger**.
 
-At a decision, one arrow enters above the question. Follow the arrow from each bottom point to read its answer.
-The shape widens for more answers or a longer question and grows taller when the text wraps.
-Answers keep separate arrows even when they lead to the same step or end state.
-
-A merge has the opposite shape. Each incoming arrow meets its own peak, and one arrow leads from the bottom
-point to the destination. A task can take any one of these routes without waiting for the others.
+Hover over a line or focus its label to trace a route. A semicircle marks paths that cross without connecting.
+Where several paths lead to the same task or end, each enters a separate peak on a merge. A task follows
+any one of those paths and continues from the bottom point without waiting for the others.
 
 **In progress** opens by default. The header shows how many tasks are waiting and running across the workflow.
-Each arrow into a step shows the tasks waiting there, including retries. Each step shows the tasks running there.
+Each queue label shows how many tasks are waiting, including retries. Each step shows the tasks running there.
 Select a count to open its task list. A partial list shows how many tasks it covers.
 
 **Finished** shows tasks that finished the workflow in the last hour, 24 hours or 7 days. Each queue, step and
 end state shows how many of those tasks reached it and their percentage of the total. A task that retried a step
 counts once there. A dash means no tasks finished. Unavailable means the snapshot lacks the necessary history.
 
-Only **Finished** shows metrics and time controls. Switching views keeps your selections. The workflow metric,
-the lower-right pill on each step and the wait statistic on each arrow in Time all cover the same finished tasks.
-Their earlier visits count even if they happened before the selected period.
+Only **Finished** shows metrics and time controls. Switching views keeps your selections. Each step’s upper-right
+badge shows the count and share (for example, **12 ran · 30%**) above the selected metric. Choose **Average**
+for the arithmetic mean, **p50** for the median, or **p90** or **p99** for a higher percentile. Older snapshots
+without a mean show **Average: Unavailable**.
+
+The workflow, steps and queue waits in **Time** all use tasks that finished in the selected period.
+Their earlier visits count even if they happened before that period.
 The Usage tab separates dollar charges by provider and model, and percentages by subscription and quota window.
 Configured models without measurements are labelled separately.
 
@@ -64,6 +68,19 @@ Both receive the workflow ID, a stable [element key](./element-keys.ts) and the 
 Call `view.setCommentCounts(counts)` to refresh counts. For a key that stays visible while data loads,
 mount `mountActivityLegend({ element })` in a separate container and pass `showLegend: false` to the diagram.
 Call `destroy()` on each view when removing it.
+
+### Model groups and step assignments
+
+When the workflow declares [model groups](../src/activity.ts), two read-only sections appear below the diagram.
+**Model groups** lists each model and connector in priority order. **Active** marks the choice for new tasks.
+**Step assignments** shows each agent or decision step, its group and the active model and connector.
+These choices stay current even in **Finished**. Inspect a run to see which model it used.
+
+Pass the authorized group readings in `runtime.modelGroups` when calling `view.update`.
+Each subscription window shows the percentage remaining. **0%** means exhausted, **Unavailable** means the
+reading is missing and **Subscription windows unsupported** means the connector does not report windows.
+**No eligible model** means no choice can take new tasks. **Active model unknown** means the current choice
+was not reported.
 
 ## Live inspection
 

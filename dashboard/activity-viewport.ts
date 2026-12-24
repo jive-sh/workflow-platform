@@ -4,9 +4,10 @@ import { linkDiagramPanning, type DiagramPanGroup } from "./linked-panning"
 
 export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismiss: () => void, group?: DiagramPanGroup) {
   const stage = element("div", "stage")
-  const controls = element("div", "segmented zoom")
-  controls.setAttribute("role", "group")
-  controls.setAttribute("aria-label", "Diagram zoom")
+  const controls = element("div", "viewport-controls")
+  const zoomControls = element("div", "segmented zoom")
+  zoomControls.setAttribute("role", "group")
+  zoomControls.setAttribute("aria-label", "Diagram zoom")
   const out = element("button", "", "−")
   const reset = element("button")
   const plus = element("button", "", "+")
@@ -14,10 +15,16 @@ export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismi
   reset.setAttribute("aria-label", "Reset zoom")
   reset.title = "Reset zoom and return to start"
   plus.setAttribute("aria-label", "Zoom in")
-  controls.append(out, reset, plus)
+  zoomControls.append(out, reset, plus)
+  const recenter = element("button", "recenter", "Recenter")
+  recenter.setAttribute("aria-description", "Return to the start at 100% zoom.")
+  recenter.insertAdjacentHTML("afterbegin", `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+    <circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2"/><path d="M10 1v4M10 15v4M1 10h4M15 10h4"/>
+  </svg>`)
+  controls.append(zoomControls, recenter)
   canvas.tabIndex = 0
   canvas.style.setProperty("--tile", gridSpacing + "px")
-  canvas.setAttribute("aria-description", "Drag or use arrow keys to pan. Scroll or pinch to zoom. Home returns to the start.")
+  canvas.setAttribute("aria-description", "Drag or use arrow keys to pan. Scroll or pinch to zoom. Select Recenter or press Home or 0 to return to the start at 100% zoom.")
   let entry = 0
   let stageTop = 0
   let view = entryView({ width: 0, entry })
@@ -97,6 +104,7 @@ export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismi
   plus.onclick = zoomIn
   out.onclick = zoomOut
   reset.onclick = start
+  recenter.onclick = start
   canvas.addEventListener("wheel", event => {
     if (!stage.isConnected || (!event.deltaY && !event.deltaX)) return
     event.preventDefault()
