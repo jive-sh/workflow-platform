@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import type { ActivityWorkflow } from "../src/activity"
 import { jev } from "../src/activity"
 import { effectDetail, modelDetail } from "./activity-card"
-import { activityGraph, followEntry, layoutActivity } from "./activity-graph"
+import { activityGraph, followEntry, layoutActivity, mergeGeometry } from "./activity-graph"
 import { routesAt } from "./activity-lines"
 import { durationText, taskCount, timing, usageLine } from "./activity-readings"
 
@@ -104,19 +104,46 @@ test("the pointer follows the selected route through a crossing and can leave it
   }
 })
 
-for (const count of [2, 3, 4, 5]) {
-  test(`each of ${count} incoming arrows ends on a separate point of the merge diamond`, async () => {
+for (const count of [2, 3, 4, 5, 6, 8, 16]) {
+  test(`a merge with ${count} alternatives has one arrow per peak and a single centered outlet`, async () => {
+    const { width, height, points } = mergeGeometry(count)
+    expect(height).toBe(mergeGeometry(2).height)
+    const unit = height / 3
+    expect(width).toBe(2 * unit * count)
+    expect(points).toHaveLength(2 * count + 6)
+    for (let i = 0; i <= 2 * count; i++) {
+      expect(points[i]).toEqual({ x: i * unit, y: i % 2 === 0 ? unit : 0 })
+    }
+    expect(points.slice(-5)).toEqual([
+      { x: width, y: 2 * unit },
+      { x: width / 2 + unit, y: 2 * unit },
+      { x: width / 2, y: height },
+      { x: width / 2 - unit, y: 2 * unit },
+      { x: 0, y: 2 * unit },
+    ])
+
     const inputs = Array.from({ length: count }, (_, i) => "line:" + i)
-    const size = count * 12
-    const boxes = [...inputs, "merge:last"].map(id => ({ id, width: size, height: size }))
+    const boxes = [...inputs, "node:last"].map(id => ({ id, width: 110, height: 40 }))
+    boxes.push({ id: "merge:last", width, height })
     const connections = inputs.map(from => ({ from, to: "merge:last", arrow: true }))
+    connections.push({ from: "merge:last", to: "node:last", arrow: true })
     const layout = await layoutActivity({ boxes, connections })
     const merge = layout.children!.find(box => box.id === "merge:last")!
-    const ends = layout.edges!.map(edge => edge.sections![0]!.endPoint)
-    expect(new Set(ends.map(point => point.x)).size).toBe(count)
-    for (const point of ends) {
-      expect(point.y - merge.y!).toBeCloseTo(Math.abs(point.x - merge.x! - size / 2))
+    for (const [index, input] of inputs.entries()) {
+      const arrow = layout.edges!.find(edge => edge.sources.includes("out:" + input))!.sections![0]!
+      const peak = points[2 * index + 1]!
+      expect(arrow.endPoint).toEqual({ x: merge.x! + peak.x, y: merge.y! + peak.y })
+      const previous = arrow.bendPoints?.at(-1) ?? arrow.startPoint
+      expect(previous.x).toBeCloseTo(arrow.endPoint.x)
+      expect(previous.y).toBeLessThan(arrow.endPoint.y)
     }
+    const outlets = layout.edges!.filter(edge => edge.sources.includes("out:merge:last"))
+    expect(outlets).toHaveLength(1)
+    const outlet = outlets[0]!.sections![0]!
+    expect(outlet.startPoint).toEqual({ x: merge.x! + width / 2, y: merge.y! + height })
+    const next = outlet.bendPoints?.[0] ?? outlet.endPoint
+    expect(next.x).toBeCloseTo(outlet.startPoint.x)
+    expect(next.y).toBeGreaterThan(outlet.startPoint.y)
   })
 }
 

@@ -2,6 +2,7 @@
 // state, and the pie splitting the metric across steps. Worked out from query results already read, so it is the same
 // for a live view and a test.
 import type { GraphStep, WorkflowGraph } from "../src/graph"
+import { taskCountText } from "./activity-readings"
 import { pieHtml, type PieSlice, topSlices } from "./pie"
 import { dollars, duration, tokenWords } from "./words"
 
@@ -96,8 +97,9 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
   if (input.metric === "tasks") {
     for (const step of input.graph.steps) {
       const running = input.counts.steps.find((each) => each.step === step.id)?.tasks ?? 0
-      steps[step.id] = `${running} running`
-      queues[step.id] = `${linesInto(input.graph, step.id).reduce((total, line) => total + tasksOnLine(input.counts, line.id), 0)} queued`
+      const waiting = linesInto(input.graph, step.id).reduce((total, line) => total + tasksOnLine(input.counts, line.id), 0)
+      steps[step.id] = taskCountText({ status: "running", value: running })
+      queues[step.id] = taskCountText({ status: "queued", value: waiting })
       slices.push({ step: step.id, label: input.stepName(step.id), value: running, words: `${running} ${running === 1 ? "task" : "tasks"}` })
     }
     for (const end of input.counts.ends) ends[end.end] = `${end.tasks}`

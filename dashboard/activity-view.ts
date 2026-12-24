@@ -1,5 +1,5 @@
 import type { ActivityData, ActivitySelection, ActivityView } from "./activity"
-import { activityCard, reading } from "./activity-card"
+import { activityCard, metricClearance, reading } from "./activity-card"
 import { activityDetails } from "./activity-details"
 import { activityGraph, layoutActivity } from "./activity-graph"
 import { activityLegend, diagramFrame, element } from "./activity-legend"
@@ -58,7 +58,7 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
     canvas.setAttribute("aria-label", workflow.title)
     source.textContent = JSON.stringify(workflow, null, 2)
     units.textContent = {
-      time: "Step time on cards · Queue time on arrows",
+      time: "Step time on cards · Waiting time on arrows",
       cpu: "CPU time for completed tasks",
       usage: "Usage by model and subscription window",
     }[metric]
@@ -92,6 +92,11 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
       badges.style.maxWidth = Math.max(31, badges.parentElement!.offsetWidth - (running?.offsetWidth ?? 0)) + "px"
       badges.parentElement!.style.setProperty("--badge-room", badges.offsetHeight - 6 + "px")
     }
+    const clearances = Array.from(flow.querySelectorAll<HTMLElement>(".step-metric"), pill => {
+      const card = pill.parentElement!
+      return { card, space: metricClearance({ card, metric: pill, annotated: card.nextElementSibling !== null }) }
+    })
+    for (const { card, space } of clearances) if (space) card.style.marginBottom = space + "px"
     const measured = Array.from(boxes, ([id, box]) => ({ id, width: box.offsetWidth, height: box.offsetHeight }))
     void layoutActivity({ boxes: measured, connections }).then(layout => {
       if (signal.aborted || generation !== sequence) return
@@ -131,7 +136,7 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
   controls("metric", "Metric", ["time", "usage", "cpu"], value => ({ time: "Time", usage: "Usage", cpu: "CPU" })[value])
   controls("stat", "Statistic", ["total", "p50", "p90", "p99"], statisticLabel)
   controls("hours", "Lookback", [1, 24, 168], value => periods[value])
-  controls("mode", "Arrow counts", ["now", "arrivals"], value => value === "now" ? "Queued now" : "Arrivals")
+  controls("mode", "Arrow counts", ["now", "arrivals"], value => value === "now" ? "Waiting now" : "Arrivals")
   const resize = new ResizeObserver(() => { if (width !== canvas.clientWidth) draw() })
   resize.observe(canvas)
   draw()

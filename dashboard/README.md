@@ -23,16 +23,26 @@ function showWorkflow(element: HTMLElement, workflow: ActivityWorkflow) {
 
 The host supplies the [definition and measurements](../src/activity.ts). Use [`activityOfGraph`](../src/activity-graph.ts)
 to convert a registered graph and [`activityRuntime`](../src/activity-runtime.ts) to summarize task history.
-Each update to the same workflow replaces the snapshot and keeps the reader’s filters, zoom and scroll position.
+Each update to the same workflow replaces the snapshot and keeps the reader’s filters, zoom and position on the canvas.
 Omitting the snapshot clears the measurements.
-Select a running or queued count to open the task list. A partial list shows how many tasks it covers.
 
-Hover over an arrow or focus its label to trace the route between steps. Drag to pan. Scroll or pinch over the
-diagram to zoom around the pointer or the midpoint between your fingers. The percentage button resets the zoom
-and returns to the start. To link two diagrams, pass the same `panGroup: new Set()` instance to both calls to
-`mountActivity`. Panning moves both diagrams by the same distance. Zoom and reset affect only the current diagram.
+Drag the canvas in any direction, even past the edges of the diagram. Scroll or pinch to zoom from 20% to 400%
+around the pointer or the midpoint between your fingers. Select the percentage button to return to the start at
+100% zoom. With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and `Home` or `0` to reset.
 
-The whole workflow figure uses completed tasks. Each card uses completions at its step. Arrows show queue waits.
+To link two diagrams, pass the same `panGroup: new Set()` instance to both calls to `mountActivity`. Panning
+moves both diagrams by the same distance on screen. Zoom and reset affect only the current diagram.
+
+Hover over an arrow or focus its label to trace a route. A diamond marks a decision. Where several routes lead
+to the same step or end state, each arrow meets its own peak on a merge. One arrow leads from the bottom point
+to the destination. A task can take any one of these routes without waiting for the others.
+
+Select a running or waiting count to open the task list. A partial list shows how many tasks it covers.
+**Waiting now** counts tasks currently on each arrow into a step. **Arrivals** counts tasks that entered during
+the selected period. In the Time view, the number beside the count shows the selected waiting time statistic.
+
+The whole workflow figure uses completed tasks. The pill on each card’s lower-right border shows the selected
+metric for tasks that finished that step.
 The Usage tab separates dollar charges by provider and model, and percentages by subscription and quota window.
 Configured models without measurements are labelled separately.
 

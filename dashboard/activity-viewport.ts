@@ -1,10 +1,6 @@
-import { followEntry } from "./activity-graph"
+import { entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, zoomView, type Point } from "./activity-transform"
 import { element } from "./activity-legend"
 import { linkDiagramPanning, type DiagramPanGroup } from "./linked-panning"
-
-interface Point { x: number; y: number }
-const minScale = 0.2
-const maxScale = 4
 
 export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismiss: () => void, group?: DiagramPanGroup) {
   const stage = element("div", "stage")
@@ -12,7 +8,7 @@ export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismi
   controls.setAttribute("role", "group")
   controls.setAttribute("aria-label", "Diagram zoom")
   const out = element("button", "", "−")
-  const reset = element("button", "", "100%")
+  const reset = element("button")
   const plus = element("button", "", "+")
   out.setAttribute("aria-label", "Zoom out")
   reset.setAttribute("aria-label", "Reset zoom")
@@ -20,101 +16,130 @@ export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismi
   plus.setAttribute("aria-label", "Zoom in")
   controls.append(out, reset, plus)
   canvas.tabIndex = 0
-  let scale = 1
-  let entryOffset: number | undefined
-  let panned = false
+  canvas.style.setProperty("--tile", gridSpacing + "px")
+  canvas.setAttribute("aria-description", "Drag or use arrow keys to pan. Scroll or pinch to zoom. Home returns to the start.")
+  let entry = 0
+  let stageTop = 0
+  let view = entryView({ width: 0, entry })
+  let notify = () => {}
+  showScale(view.scale)
 
   const link = linkDiagramPanning({
     group: group ?? new Set(),
-    viewport: () => ({ x: -canvas.scrollLeft, y: -canvas.scrollTop, scale }),
-    scroll: ({ dx, dy }) => canvas.scrollBy(-dx, -dy),
-    onViewportChange: listener => {
-      canvas.addEventListener("scroll", listener)
-      return () => canvas.removeEventListener("scroll", listener)
+    viewport: () => view,
+    scroll: pan,
+    onViewportChange(listener) {
+      notify = listener
+      return () => { notify = () => {} }
     },
   })
   signal.addEventListener("abort", link.destroy)
-  canvas.addEventListener("scroll", dismiss, { signal })
 
-  function resize() {
-    const flow = stage.firstElementChild
-    if (!(flow instanceof HTMLElement)) return
-    stage.style.width = parseFloat(flow.style.width) * scale + "px"
-    stage.style.height = parseFloat(flow.style.height) * scale + "px"
-    flow.style.transform = "scale(" + scale + ")"
+  function showScale(scale: number) {
+    canvas.style.setProperty("--grid-scale", String(scale))
     reset.textContent = Math.round(scale * 100) + "%"
     reset.setAttribute("aria-description", reset.textContent)
     out.disabled = scale <= minScale
     plus.disabled = scale >= maxScale
   }
 
+  function apply(next: typeof view) {
+    dismiss()
+    const { x, y, scale } = next
+    const grid = gridOrigin({ x, y: y + stageTop, scale })
+    stage.style.transform = "translate(" + x + "px," + y + "px) scale(" + scale + ")"
+    canvas.style.setProperty("--grid-position", "translate(" + grid.x + "px," + grid.y + "px)")
+    if (scale !== view.scale) showScale(scale)
+    view = next
+    notify()
+  }
+
+  function pan({ dx, dy }: { dx: number; dy: number }) {
+    if (stage.isConnected) apply(panView({ view, dx, dy }))
+  }
+
   function start() {
-    canvas.scrollTop = 0
-    const dot = stage.querySelector(".start")?.getBoundingClientRect()
-    canvas.scrollLeft = dot ? canvas.scrollLeft + dot.left + dot.width / 2
-      - canvas.getBoundingClientRect().left - canvas.clientWidth / 2 : 0
-    entryOffset = canvas.scrollLeft
-    panned = false
+    link.locally(() => apply(entryView({ width: canvas.clientWidth, entry })))
   }
 
   function show(flow: HTMLElement) {
-    link.locally(() => {
-      const { scrollLeft, scrollTop } = canvas
-      panned ||= !followEntry({ previous: entryOffset, current: scrollLeft })
-      stage.replaceChildren(flow)
-      flow.classList.remove("measuring")
-      canvas.replaceChildren(stage)
-      resize()
-      if (panned) canvas.scrollTo(scrollLeft, scrollTop)
-      else {
-        start()
-        canvas.scrollTop = scrollTop
-      }
-    })
+    // Measure the new layout at its natural size, before it inherits the current transform.
+    const bounds = flow.getBoundingClientRect()
+    const dot = flow.querySelector(".start")?.getBoundingClientRect()
+    entry = dot ? dot.left + dot.width / 2 - bounds.left : bounds.width / 2
+    stage.replaceChildren(flow)
+    flow.classList.remove("measuring")
+    if (stage.parentElement !== canvas) canvas.replaceChildren(stage)
+    stageTop = stage.offsetTop
+    link.locally(() => apply(entryView({ width: canvas.clientWidth, entry, previous: view })))
   }
 
   function clear() {
-    link.locally(() => {
-      stage.replaceChildren()
-      canvas.replaceChildren()
-      scale = 1
-      entryOffset = undefined
-      panned = false
-    })
+    stage.replaceChildren()
+    canvas.replaceChildren()
+    entry = 0
+    start()
   }
 
-  function zoom(requested: number, from: Point, to = from) {
+  function zoom({ requested, from, to = from }: { requested: number; from: Point; to?: Point }) {
     if (!stage.isConnected) return
-    dismiss()
-    link.locally(() => {
-      const before = stage.getBoundingClientRect()
-      const next = Math.min(maxScale, Math.max(minScale, requested))
-      const ratio = next / scale
-      scale = next
-      panned = true
-      resize()
-      const after = stage.getBoundingClientRect()
-      canvas.scrollBy(after.left + (from.x - before.left) * ratio - to.x, after.top + (from.y - before.top) * ratio - to.y)
-    })
+    const bounds = canvas.getBoundingClientRect()
+    const top = bounds.top + stageTop
+    const local = (point: Point) => ({ x: point.x - bounds.left, y: point.y - top })
+    link.locally(() => apply(zoomView({ view, requested, from: local(from), to: local(to) })))
   }
   const centre = () => {
     const rect = canvas.getBoundingClientRect()
     return { x: rect.left + canvas.clientWidth / 2, y: rect.top + canvas.clientHeight / 2 }
   }
-  plus.onclick = () => zoom(scale * 1.25, centre())
-  out.onclick = () => zoom(scale / 1.25, centre())
-  reset.onclick = () => link.locally(() => {
-    scale = 1
-    resize()
-    start()
-  })
+  const zoomIn = () => zoom({ requested: view.scale * 1.25, from: centre() })
+  const zoomOut = () => zoom({ requested: view.scale / 1.25, from: centre() })
+  plus.onclick = zoomIn
+  out.onclick = zoomOut
+  reset.onclick = start
   canvas.addEventListener("wheel", event => {
-    if (!event.deltaY || !stage.isConnected) return
+    if (!stage.isConnected || (!event.deltaY && !event.deltaX)) return
     event.preventDefault()
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1
+    if (!event.deltaY) return pan({ dx: -event.deltaX * unit, dy: 0 })
     const rate = event.ctrlKey ? 0.01 : 0.002
-    zoom(scale * Math.exp(-event.deltaY * unit * rate), { x: event.clientX, y: event.clientY })
+    zoom({ requested: view.scale * Math.exp(-event.deltaY * unit * rate), from: { x: event.clientX, y: event.clientY } })
   }, { passive: false, signal })
+
+  canvas.addEventListener("keydown", event => {
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !stage.isConnected) return
+    switch (event.key) {
+      case "ArrowLeft": pan({ dx: 40, dy: 0 }); break
+      case "ArrowRight": pan({ dx: -40, dy: 0 }); break
+      case "ArrowUp": pan({ dx: 0, dy: 40 }); break
+      case "ArrowDown": pan({ dx: 0, dy: -40 }); break
+      case "PageUp": pan({ dx: 0, dy: canvas.clientHeight }); break
+      case "PageDown": pan({ dx: 0, dy: -canvas.clientHeight }); break
+      case "End":
+        link.locally(() => pan({ dx: 0, dy: canvas.clientHeight - stageTop - stage.offsetHeight * view.scale - view.y }))
+        break
+      case " ":
+        if (event.target !== canvas) return
+        pan({ dx: 0, dy: (event.shiftKey ? 1 : -1) * canvas.clientHeight })
+        break
+      case "+": case "=": zoomIn(); break
+      case "-": zoomOut(); break
+      case "Home": case "0": start(); break
+      default: return
+    }
+    event.preventDefault()
+  }, { signal })
+
+  // A clipped canvas cannot scroll a newly focused button into view. Reveal it before its tooltip opens.
+  canvas.addEventListener("focus", event => {
+    const target = event.target
+    if (!(target instanceof HTMLElement) || !stage.contains(target) || pointers.size) return
+    const box = target.getBoundingClientRect()
+    const bounds = canvas.getBoundingClientRect()
+    const dx = box.left < bounds.left || box.right > bounds.right ? (bounds.left + bounds.right - box.left - box.right) / 2 : 0
+    const dy = box.top < bounds.top || box.bottom > bounds.bottom ? (bounds.top + bounds.bottom - box.top - box.bottom) / 2 : 0
+    if (dx || dy) link.locally(() => pan({ dx, dy }))
+  }, { capture: true, signal })
 
   const pointers = new Map<number, Point>()
   let dragged = false
@@ -143,8 +168,10 @@ export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismi
     const before = gesture()
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
     const after = gesture()
-    if (pointers.size === 2) zoom(scale * after.distance / Math.max(1, before.distance), before.point, after.point)
-    else canvas.scrollBy(last.x - event.clientX, last.y - event.clientY)
+    if (pointers.size === 2) {
+      const ratio = before.distance && after.distance ? after.distance / before.distance : 1
+      zoom({ requested: view.scale * ratio, from: before.point, to: after.point })
+    } else pan({ dx: event.clientX - last.x, dy: event.clientY - last.y })
   }, { signal })
   function release(event: PointerEvent) {
     if (event.type === "lostpointercapture" && canvas.hasPointerCapture(event.pointerId)) return

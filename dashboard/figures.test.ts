@@ -76,7 +76,7 @@ describe("the figures of each metric", () => {
     const { badges, pie } = figuresOf(base)
     expect(badges.steps).toEqual({ decompile: "40 running", learnFromBlocked: "0 running", build: "3 running" })
     // Decompile's queue is both lines into it: 5 arriving and 2 sent back.
-    expect(badges.queues).toEqual({ decompile: "7 queued", learnFromBlocked: "1 queued", build: "0 queued" })
+    expect(badges.queues).toEqual({ decompile: "7 waiting", learnFromBlocked: "1 waiting", build: "0 waiting" })
     expect(badges.ends).toEqual({ behaves: "12" })
     expect(pie).toContain("Tasks in each step now")
     expect(pie).toContain("Decompile")

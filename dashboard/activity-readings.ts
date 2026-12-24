@@ -38,7 +38,12 @@ export const usageLine = ({ row, stat }: { row: ActivityUsageStats; stat: Statis
   return { model, account: row.subscription + " · " + row.window, amount: label + Number(value.toPrecision(4)) + "%" }
 }
 
-export type TaskStatus = "running" | "queued"
+export const taskStatusLabel = { running: "running", queued: "waiting" } as const
+export type TaskStatus = keyof typeof taskStatusLabel
+
+export const taskCountText = ({ status, value }: { status: TaskStatus; value: number | undefined }) =>
+  value === undefined ? taskStatusLabel[status] + " unavailable" : value + " " + taskStatusLabel[status]
+
 export const taskCount = ({ data, status }: { data: ActivityMeasurements | undefined; status: TaskStatus }) => {
   const measured = status === "running" ? data?.runningCount : data?.queuedCount
   return measured ?? data?.[status]?.length

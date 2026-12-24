@@ -30,23 +30,31 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
     connections.push(connection)
     return connection
   }
+  const joinArrivals = (id: string) => {
+    const arrivals = incoming.get(id) ?? []
+    if (arrivals.length > 1) {
+      const merge = "merge:" + id
+      nodes.set(merge, { kind: "merge", inputs: arrivals.length })
+      joins.set(id, link(merge, "node:" + id))
+    }
+    return arrivals
+  }
 
   for (const input of workflow.inputs) nodes.set("node:" + input.id, { kind: "start", input })
   for (const step of workflow.steps) {
-    const arrivals = incoming.get(step.id) ?? []
+    const arrivals = joinArrivals(step.id)
     const branch = arrivals.some(edge => (outgoing.get(edge.from)?.length ?? 0) > 1)
     const id = "node:" + step.id
-    if (arrivals.length > 1) {
-      nodes.set("merge:" + step.id, { kind: "merge", inputs: arrivals.length })
-      joins.set(step.id, link("merge:" + step.id, id))
-    }
     nodes.set(id, { kind: "step", step, branch })
     if ((outgoing.get(step.id)?.length ?? 0) > 1) {
       nodes.set("decision:" + step.id, { kind: "decision", step })
       splits.set(step.id, link(id, "decision:" + step.id))
     }
   }
-  for (const end of workflow.ends ?? []) nodes.set("node:" + end.id, { kind: "end", end })
+  for (const end of workflow.ends ?? []) {
+    joinArrivals(end.id)
+    nodes.set("node:" + end.id, { kind: "end", end })
+  }
   for (const edge of workflow.edges) {
     const destination = destinations.get(edge.to)
     if (!destination || !nodes.has(source(edge.from))) throw new Error("Unknown endpoint for " + edge.id)
@@ -73,6 +81,29 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
 
 export interface ActivityBox { id: string; width: number; height: number }
 
+const mergePeak = ({ width, inputs, index }: { width: number; inputs: number; index: number }) =>
+  ({ x: width * (index + 0.5) / inputs, y: 0 })
+
+export function mergeGeometry(inputs: number) {
+  // Each 45° peak, the vertical sides and the outlet are equally tall.
+  const unit = 8
+  const width = 2 * unit * inputs
+  const height = 3 * unit
+  const points = [{ x: 0, y: unit }]
+  for (let index = 0; index < inputs; index++) {
+    const peak = mergePeak({ width, inputs, index })
+    points.push(peak, { x: peak.x + unit, y: unit })
+  }
+  points.push(
+    { x: width, y: 2 * unit },
+    { x: width / 2 + unit, y: 2 * unit },
+    { x: width / 2, y: height },
+    { x: width / 2 - unit, y: 2 * unit },
+    { x: 0, y: 2 * unit },
+  )
+  return { width, height, points }
+}
+
 /** A redraw follows the start until the reader moves the viewport away from the position we set. */
 export const followEntry = ({ previous, current }: { previous: number | undefined; current: number }) =>
   previous === undefined || Math.abs(current - previous) < 1
@@ -80,15 +111,13 @@ export const followEntry = ({ previous, current }: { previous: number | undefine
 export const layoutActivity = ({ boxes, connections }: { boxes: ActivityBox[]; connections: Connection[] }) => {
   const incoming = Map.groupBy(connections, link => link.to)
   const target = (link: Connection) => link.to.startsWith("merge:") ? "merge-in:" + link.from : "in:" + link.to
-  // Each arrow meets the sloping upper edge, leaving half a port spacing at either corner.
   const inputs = (box: ActivityBox) => {
     const links = incoming.get(box.id) ?? []
     const north = { width: 0, height: 0, layoutOptions: { "elk.port.side": "NORTH" } }
     if (!box.id.startsWith("merge:")) return [{ ...north, id: "in:" + box.id, x: box.width / 2, y: 0 }]
-    return links.map((link, index) => {
-      const x = box.width * (index + 0.5) / links.length
-      return { ...north, id: target(link), x, y: 0, layoutOptions: { ...north.layoutOptions, "elk.port.borderOffset": String(-Math.abs(x - box.width / 2)) } }
-    })
+    return links.map((link, index) => ({
+      ...north, id: target(link), ...mergePeak({ width: box.width, inputs: links.length, index }),
+    }))
   }
   const graph: ElkNode = {
     id: "diagram",

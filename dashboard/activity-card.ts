@@ -2,7 +2,7 @@ import type { ActivityEffect, ActivityInput, ActivityModel, ActivityWindow } fro
 import type { ActivityData, ActivitySelection } from "./activity"
 import type { ActivityShape } from "./activity-graph"
 import type { activityDetails } from "./activity-details"
-import { element, kinds, type Detail } from "./activity-legend"
+import { element, kinds, mergeIcon, type Detail } from "./activity-legend"
 import { timing, usageLine, periods, type Filters } from "./activity-readings"
 import { differenceMark } from "./compare"
 import type { SymbolName } from "./activity-icons"
@@ -56,6 +56,19 @@ export function reading(filters: Filters, window: ActivityWindow | undefined, co
     usage.append(item)
   }
   return usage
+}
+
+interface MetricPlacement {
+  card: Pick<HTMLElement, "clientWidth" | "clientHeight">
+  metric: Pick<HTMLElement, "offsetLeft" | "offsetTop" | "offsetHeight">
+  annotated: boolean
+}
+
+/** The arrow leaves from the bottom centre. Only move it down if the pill crosses
+ * that point or if comments or comparison marks need space below the pill. */
+export function metricClearance({ card, metric, annotated }: MetricPlacement) {
+  if (!annotated && metric.offsetLeft > card.clientWidth / 2) return 0
+  return Math.max(0, metric.offsetTop + metric.offsetHeight - card.clientHeight)
 }
 
 interface Scene {
@@ -142,7 +155,6 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       const copy = element("button", "copy")
       copy.setAttribute("aria-pressed", String(scene.selected === "step:" + (step.originalId ?? step.id)))
       copy.append(element("strong", "name", step.title), element("span", "description", step.description))
-      const footer = element("div", "readings")
       const effects = element("div", "effects")
       for (const effect of step.effects ?? []) {
         const { symbol, label, target, description } = effectDetail(effect)
@@ -151,9 +163,12 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         button.append(element("span", "verb", label), element("span", "target", target))
         effects.append(button)
       }
-      footer.append(effects)
-      if (runtime) footer.append(reading(filters, runtime.steps[step.id]?.windows[hours], step.models))
-      node.append(copy, footer)
+      node.append(copy, effects)
+      if (runtime) {
+        const pill = reading(filters, runtime.steps[step.id]?.windows[hours], step.models)
+        pill.classList.add("step-metric")
+        node.append(pill)
+      }
       return annotate(node, copy, `step:${step.originalId ?? step.id}`, step.title)
     }
     case "decision": {
@@ -164,10 +179,11 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       return annotate(node, node, `decision:${step.originalId ?? step.id}`, question)
     }
     case "merge": {
-      const merge = element("div", "merge")
-      merge.style.width = merge.style.height = shape.inputs * 12 + "px"
+      const merge = mergeIcon(shape.inputs)
+      merge.classList.add("merge")
       merge.setAttribute("role", "img")
       merge.setAttribute("aria-label", "Merge")
+      merge.setAttribute("aria-description", shape.inputs + " alternative paths, one exit")
       return merge
     }
     case "line": {
@@ -194,7 +210,7 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       } else if (!shape.terminal) {
         node.append(details.count({ label: workflow.title + " › " + destination.title, data: line, status: "queued", asOf }))
       } else if (!edge.guard) node.append(element("span", "", destination.title))
-      if (metric === "time" && !shape.terminal) node.append(element("span", "wait", "Wait · " + timing({ stats: window?.wait, stat })))
+      if (metric === "time" && !shape.terminal) node.append(element("span", "wait", timing({ stats: window?.wait, stat })))
       return annotate(node, node, `line:${edge.id}`, edge.guard ?? "To " + destination.title)
     }
     case "end": {

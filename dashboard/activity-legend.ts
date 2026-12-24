@@ -1,4 +1,5 @@
 import type { ActivityStep } from "../src/activity"
+import { mergeGeometry } from "./activity-graph"
 import { icon, type SymbolName } from "./activity-icons"
 import { activityStyles } from "./activity-styles"
 
@@ -11,6 +12,15 @@ export const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className
 }
 
 export interface Detail { title: string; description: string }
+
+export function mergeIcon(inputs: number) {
+  const { width, height, points } = mergeGeometry(inputs)
+  const outline = points.map(point => point.x + "," + point.y).join(" ")
+  const symbol = element("div", "merge-icon")
+  symbol.innerHTML = `<svg aria-hidden="true" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><polygon points="${outline}"/></svg>`
+  return symbol
+}
+
 export const kinds: Record<ActivityStep["kind"], Detail> = {
   code: { title: "Deterministic work", description: "Code follows fixed rules." },
   agent: { title: "Agentic work", description: "An agent chooses how to complete the task." },
@@ -67,10 +77,11 @@ export function activityLegend() {
   }
   for (const [name, detail] of Object.entries(kinds)) item(icon(name as SymbolName), detail)
   item(element("span", "route-icon"), { title: "Routing", description: "The diamond routes tasks along the labelled arrows." })
+  item(mergeIcon(2), { title: "Merge", description: "A task follows any one of the incoming paths and continues along the single arrow." })
   for (const [name, detail] of Object.entries(operations)) item(icon(name as SymbolName), detail)
   key.append(
     element("p", "", "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos appear in order of preference."),
-    element("p", "", "Select a running or queued count to see current tasks. Arrivals count tasks entering a step during the selected period. Workflow statistics use whole tasks. Step statistics use tasks that finished that step."),
+    element("p", "", "Select a running or waiting count to see current tasks. Arrivals count tasks entering a step during the selected period. Workflow statistics use whole tasks. Step statistics use tasks that finished that step."),
   )
   return { toolbar, title, toggle, key }
 }

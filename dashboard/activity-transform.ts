@@ -1,0 +1,41 @@
+export interface Point { readonly x: number; readonly y: number }
+
+interface View extends Point {
+  readonly scale: number
+  readonly followStart: boolean
+}
+
+export const minScale = 0.2
+export const maxScale = 4
+export const gridSpacing = 20
+
+/** Keep one extra tile at the leading edge while the graph can travel arbitrarily far. */
+export function gridOrigin({ x, y, scale }: Point & { scale: number }): Point {
+  const pitch = gridSpacing * scale
+  const offset = (position: number) => (position % pitch - pitch) % pitch
+  return { x: offset(x), y: offset(y) }
+}
+
+/** Layout may move the entry when the first snapshot arrives. Only follow it until the reader moves. */
+export function entryView({ width, entry, previous }: { width: number; entry: number; previous?: View }): View {
+  if (previous && !previous.followStart) return previous
+  return { x: width / 2 - entry, y: 0, scale: 1, followStart: true }
+}
+
+export function panView({ view, dx, dy }: { view: View; dx: number; dy: number }): View {
+  return { x: view.x + dx, y: view.y + dy, scale: view.scale, followStart: false }
+}
+
+/** Map the graph point under the cursor (or old pinch midpoint) to the new midpoint. */
+export function zoomView({ view, requested, from, to = from }: {
+  view: View; requested: number; from: Point; to?: Point
+}): View {
+  const scale = Math.max(minScale, Math.min(maxScale, requested))
+  const ratio = scale / view.scale
+  return {
+    x: to.x + (view.x - from.x) * ratio,
+    y: to.y + (view.y - from.y) * ratio,
+    scale,
+    followStart: false,
+  }
+}

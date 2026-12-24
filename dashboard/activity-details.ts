@@ -1,6 +1,6 @@
 import type { ActivityMeasurements } from "../src/activity"
 import { element, type Detail } from "./activity-legend"
-import { durationText, taskCount, type TaskStatus } from "./activity-readings"
+import { durationText, taskCount, taskCountText, taskStatusLabel, type TaskStatus } from "./activity-readings"
 import { icon, type SymbolName } from "./activity-icons"
 
 interface TaskList {
@@ -90,7 +90,7 @@ export function activityDetails({ editor, signal }: { editor: HTMLElement; signa
     dismiss()
     const count = taskCount({ data, status })
     const tasks = data?.[status]
-    const title = element("h2", "", count + " " + status + " now")
+    const title = element("h2", "", taskCountText({ status, value: count }) + " now")
     title.id = "task-title"
     const path = element("div")
     path.append(element("span", "task-path", label), title)
@@ -113,7 +113,7 @@ export function activityDetails({ editor, signal }: { editor: HTMLElement; signa
       row.append(description, age)
       list.append(row)
     }
-    if (count === 0) dialog.append(element("p", "empty", "No tasks are " + status + "."))
+    if (count === 0) dialog.append(element("p", "empty", "No tasks are " + taskStatusLabel[status] + "."))
     else if (!tasks?.length) dialog.append(element("p", "empty", "Task details unavailable"))
     else if (count !== tasks.length) dialog.append(element("p", "empty", "Showing " + tasks.length + " of " + count))
     dialog.showModal()
@@ -121,7 +121,7 @@ export function activityDetails({ editor, signal }: { editor: HTMLElement; signa
 
   const count = (input: TaskList) => {
     const value = taskCount(input)
-    const text = value === undefined ? input.status + " unavailable" : value + " " + input.status
+    const text = taskCountText({ status: input.status, value })
     const button = element("button", input.status, text)
     button.classList.toggle("zero", value === 0)
     button.disabled = value === undefined
