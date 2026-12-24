@@ -7,7 +7,7 @@ import {
   activateComputeScheduler, AgentRunner, computeLauncherFunctions, computeLauncherTables, computeTakeAllowed, COMPUTE_WORKER_ENTRY, type WorkerCapability, type WorkerRequest,
   machineCommand, RESULT_GRACE_MS, problemsOf, TaskSchema, Workflow, MACHINE_BATCH, type MachineSpec,
 } from "../src"
-import type { LauncherComponent, Requirement } from "../src/compute/bindings"
+import { boundMachines, type LauncherComponent, type Requirement } from "../src/compute/bindings"
 import { computeStepsOf } from "../worker/compute-worker"
 import type { ComponentApi } from "./_generated/component"
 import { api } from "./_generated/api"
@@ -228,6 +228,40 @@ async function fixture(options: {
     enqueue: (event = "arrive") => t.mutation(component.tasks.create, { workflow, event, fields: { group: "a" } }),
   }
 }
+
+test("compute checks each step's ordered group, skips unbound alternatives and pins the declaration to its assignment", async () => {
+  const generation = { provider: "agentic", type: "generative-inference", permissions: ["generate"] }
+  const choices = [{ resource: "first", model: "same" }, { resource: "backup", model: "same" }]
+  const graph = {
+    ...definition.graph,
+    resources: { ...definition.graph.resources, first: generation, backup: generation },
+    modelGroups: { writing: { kind: "agent" as const, choices } },
+    steps: definition.graph.steps.map(step => step.id !== "publish" ? step : {
+      ...step, kind: "agent" as const, modelGroup: "writing",
+      access: { services: [AgentRunner.AgentRunner.key], resources: ["machines", "first", "backup"] },
+    }),
+  }
+  const requirements: Requirement[] = [
+    { name: "machines", status: "bound", binding: { provider: "compute", type: "worker", connection: "compute:host", instance: "pool" } },
+    { name: "data", status: "bound", binding: { provider: "compute", type: "filesystem", connection: "compute:host", instance: "pool/data" } },
+    { name: "first", status: "unbound", reason: "no account" },
+    { name: "backup", status: "bound", binding: { ...generation, connection: "provider:backup", instance: "account" } },
+  ]
+  const options = { definition: { ...definition, graph }, registered: { graph }, requirements, mount: "compute", holdAgents: false }
+  expect((await boundMachines(options)).available[0]?.steps).toEqual([])
+  const resolved = await boundMachines({ ...options, modelChoiceAvailable: async (group, bindings) => {
+    expect(group.choices).toEqual(choices)
+    expect(bindings["first"]).toBeUndefined()
+    return bindings["backup"]?.connection === "provider:backup"
+  } })
+  expect(resolved.available[0]?.steps).toEqual(["publish"])
+  const identity = resolved.byStep.get("publish")?.identity
+  expect(identity).toBeDefined()
+  graph.modelGroups.writing.choices = [...choices].reverse()
+  expect((await boundMachines(options)).byStep.get("publish")?.identity).not.toBe(identity)
+  requirements.push({ name: "required", status: "unbound", reason: "unrelated mandatory resource" })
+  expect((await boundMachines(options)).byStep.size).toBe(0)
+})
 
 test("activation owns one recurring wake, recovers cancellation and ignores stale generations", async () => {
   const f = await fixture({ brokenFirst: true })

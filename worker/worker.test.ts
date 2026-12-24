@@ -8,7 +8,7 @@ import * as Workflow from "../src/definition/workflow"
 import { OutsideServiceUnavailable } from "../src/definition/outside-service"
 import { noSpend, type OutsideFailure, problemsOf, type StepMeasurements, type TaskFile } from "../src/graph"
 import { type IResourceCalls, type IWorkflowPlatformClient, PlatformCallFailed, type TakenStep, type TakeInput, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
-import { admittedSteps, workOnce } from "./worker"
+import { admittedSteps, workOnce, type WorkerOptions } from "./worker"
 
 const counted = Workflow.make({
   name: "counted",
@@ -36,6 +36,7 @@ const timedOut = (call: string) => new PlatformCallFailed({ call, cause: "Functi
 
 /** A platform that hands out one task and answers each report as `answers` says, recording every call. */
 class FakePlatform implements IWorkflowPlatformClient {
+  readonly requests: TakeInput[] = []
   readonly calls: Array<string> = []
   readonly failures: Array<string> = []
   /** The outside failure each reported failure carried, or undefined for one it didn't. */
@@ -53,7 +54,6 @@ class FakePlatform implements IWorkflowPlatformClient {
     return this.budgetsRead
   }
   handsOut: TakenStep = taken;
-  readonly requests: TakeInput[] = []
   *take(input: TakeInput) {
     this.requests.push(input)
     this.takes.push(input.steps)
@@ -623,9 +623,12 @@ describe("a step using prioritized inference resources", () => {
     endStates: ["done"],
     budgets: { agents: 1, cpu: 0 },
     resources: { primary: declaration, secondary: declaration, classify: { provider: "classifier", type: "classifier", permissions: ["classify"] } },
-    modelGroups: { drafting: { kind: "agent", choices: [
-      { resource: "primary", model: "writer" }, { resource: "secondary", model: "writer" },
-    ] } },
+    modelGroups: {
+      drafting: { kind: "agent", choices: [
+        { resource: "primary", model: "writer" }, { resource: "secondary", model: "writer" },
+      ] },
+      checking: { kind: "decision", choices: [{ resource: "classify", model: "jev" }] },
+    },
     events: { arrive: { kind: "task" } },
     steps: (step) => ({
       count: step.agent({
@@ -646,8 +649,9 @@ describe("a step using prioritized inference resources", () => {
   })
   const binding = { ...declaration, connection: "installation-2", instance: "resource-2" }
 
-  const execute = async (selection: Partial<TakenStep>) => {
+  const execute = async (selection: Partial<TakenStep>, modelOffers?: WorkerOptions["modelOffers"]) => {
     const calls: unknown[] = []
+    const local: string[] = []
     class Connected extends FakePlatform {
       resourceCalls() {
         const api: IResourceCalls = { *call(input) { calls.push(input); return {} } }
@@ -660,21 +664,27 @@ describe("a step using prioritized inference resources", () => {
       *run() { throw new Error("ambient runner called") },
       forResource(selected) {
         return { *run(input) {
-          yield* Effect.mapError(
-            Effect.gen(() => selected.resources.call({ resource: selected.resource, module: "inference", function: "generate", args: { id: selected.binding.instance, prompt: input.prompt, model: selected.model } })),
-            (cause) => new AgentRunFailed({ cause }),
-          )
+          const generate = Effect.gen(() => selected.resources.call({
+            resource: selected.resource, module: "inference", function: "generate",
+            args: { id: selected.binding.instance, prompt: input.prompt, model: "adapter-default" },
+          }))
+          if (selected.binding.connection === "worker") {
+            const attempt = yield* Effect.result(generate)
+            if (attempt._tag === "Failure") local.push(`${selected.resource}/${selected.model}`)
+          } else {
+            yield* Effect.mapError(generate, (cause) => new AgentRunFailed({ cause }))
+          }
           return { output: "reply", agent: "test", transcript: { name: "log", ref: "ref" }, stoppedAtTurnLimit: false, spend: noSpend }
         } }
       },
     }
     await Effect.runPromise(pipe(
-      Effect.gen(() => workOnce({ worker: "w", workflows: [workflow], leaseMs: 60_000 })),
+      Effect.gen(() => workOnce({ worker: "w", workflows: [workflow], leaseMs: 60_000, ...(modelOffers && { modelOffers }) })),
       Effect.provideService(WorkflowPlatformClient, platform),
       Effect.provideService(FileStore, new UnusedFileStore()),
       Effect.provideService(AgentRunner, runner),
     ))
-    return { calls, platform }
+    return { calls, platform, local }
   }
 
   test("every inference request in a run uses the selected installed resource", async () => {
@@ -702,4 +712,80 @@ describe("a step using prioritized inference resources", () => {
       expect(platform.failures[0]).toContain("bound inference resource")
     }
   })
+
+  test("a device must offer both its selected writer and its additional classifier, and neither gives a remote grant", async () => {
+    const resources = {
+      secondary: { ...binding, connection: "worker", instance: "writer" },
+      classify: { provider: "classifier", type: "classifier", connection: "worker", instance: "jev" },
+    }
+    const exhausted = { ...modelChoice, resource: "primary", connector: "First", available: false, windows: [{ window: "week", remainingPercent: 0 }] }
+    const available = { ...modelChoice, available: true }
+    const classify = { resource: "classify", connector: "Reviewer", model: "jev", available: true }
+    const { platform, local, calls } = await execute({ modelChoice, resources }, function* () {
+      return [
+        { ...exhausted, privatePath: "/private/account" }, available, classify,
+        { ...available, resource: "another" }, { ...available, connector: "/private/account" },
+      ]
+    })
+    expect(platform.requests[0]?.modelOffers).toEqual([exhausted, available, classify].map(offer => ({ ...offer, workflow: "counted" })))
+    expect(platform.calls).toEqual(["complete"])
+    expect(local).toEqual(["secondary/writer", "secondary/writer"])
+    expect(calls).toEqual([])
+    for (const offers of [[available], [{ ...available, available: false }, classify], [{ ...available, connector: "Other" }, classify]]) {
+      const refused = await execute({ modelChoice, resources }, function* () { return offers })
+      expect(refused.platform.calls).toEqual(["fail"])
+      expect(refused.local).toEqual([])
+      expect(refused.calls).toEqual([])
+    }
+  })
+})
+
+test("a decision can invoke only the chosen classifier, and a different bound model stops it before execution", async () => {
+  const calls: unknown[] = []
+  const seen: unknown[] = []
+  const classifier = { provider: "classifier", type: "classifier", permissions: ["classify"] } as const
+  const workflow = Workflow.make({
+    name: taken.workflow, task: counted.task, budgets: { agents: 0, cpu: 1 }, endStates: ["done"],
+    resources: { main: classifier, spare: classifier },
+    modelGroups: { checking: { kind: "decision", choices: [{ resource: "main", model: "jev" }, { resource: "spare", model: "jev" }] } },
+    events: { arrive: { kind: "task" } },
+    steps: step => ({
+      count: step.code({
+        modelGroup: "checking", activity: { kind: "decision", title: "Check", description: "Review the result" },
+        endStates: ["done"], access: { services: [Resources] },
+        run: function* (input) {
+          const api = yield* Resources
+          seen.push({ choice: input.modelChoice, bindings: Object.keys(input.resources ?? {}) })
+          const classify = (resource: string) => Effect.gen(() => api.call({ resource, module: "classifiers", function: "classify" }))
+          yield* Effect.result(classify("main"))
+          yield* classify(input.modelChoice!.resource)
+          return { endState: "done" as const }
+        },
+      }),
+    }),
+    lines: [
+      { from: { event: "arrive" }, to: { step: "count" } },
+      { from: { step: "count", endState: "done" }, to: { end: "done" } },
+    ],
+  })
+  class Connected extends FakePlatform {
+    resourceCalls() {
+      return Option.some<IResourceCalls>({ *call(input) { calls.push(input); return {} } })
+    }
+  }
+  const choice = { resource: "spare", model: "jev", connector: "Reviewer" }
+  for (const instance of ["different", "jev"]) {
+    const platform = new Connected({ complete: true, fail: true })
+    platform.handsOut = { ...taken, modelChoice: choice, resources: {
+      main: { ...classifier, connection: "one", instance: "jev" }, spare: { ...classifier, connection: "two", instance },
+    } }
+    await Effect.runPromise(pipe(
+      Effect.gen(() => workOnce({ worker: "w", workflows: [workflow], leaseMs: 60_000 })),
+      Effect.provideService(WorkflowPlatformClient, platform), Effect.provideService(FileStore, new UnusedFileStore()),
+    ))
+    expect(platform.requests[0]?.modelGroups).toBe(true)
+    expect(platform.calls).toEqual([instance === "jev" ? "complete" : "fail"])
+  }
+  expect(seen).toEqual([{ choice, bindings: ["spare"] }])
+  expect(calls).toEqual([{ run: taken.run, resource: "spare", module: "classifiers", function: "classify", args: {} }])
 })
