@@ -3,7 +3,7 @@ import { getDocumentSize, v, type Value } from "convex/values"
 import { query } from "./_generated/server"
 import type { Doc } from "./_generated/dataModel"
 import { noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph"
-import { placeAtStartOf } from "../src/graph"
+import { lineIdOf, type LineStart, placeAtStartOf } from "../src/graph"
 import { activityOfGraph } from "../src/activity-graph"
 import { activityRuntime as summarizeActivity } from "../src/activity-runtime"
 import type { ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityTask } from "../src/activity"
@@ -19,7 +19,8 @@ export const activityRuntime = query({
     const graph = row.graph
     const definition = activityOfGraph(graph)
     const from = asOf - 7 * 86_400_000
-    const places = new Map(graph.lines.filter((line) => "step" in line.to).map((line) => [placeAtStartOf(line), line.id]))
+    const places = new Map(graph.lines.flatMap(line =>
+      "step" in line.to ? [[placeAtStartOf(line), { id: line.id, step: line.to.step }] as const] : []))
     const terminals = new Map((definition.ends ?? []).flatMap(({ id, originalId }) => {
       const place = `end:${originalId ?? id}`
       return places.has(place) ? [] : [[place, id] as const]
@@ -66,10 +67,11 @@ export const activityRuntime = query({
           const run = await ctx.db.query("stepRuns").withIndex("by_flow_status", (q) =>
             q.eq("flow", flow._id).eq("status", "running")).unique()
           if (run && !fits(run)) return incompleteFlows()
-          const edge = run && places.get(run.takenFrom.place)
+          const input = run && places.get(run.takenFrom.place)
+          const edge = input?.step === step ? input.id : undefined
           running.push({ ...task, step, ...(run ? { queuedAt: run.takenFrom.enteredAt } : {}), ...(edge ? { edge } : {}) })
         } else {
-          const edge = places.get(flow.resumeFrom?.place ?? place)
+          const edge = places.get(flow.resumeFrom?.place ?? place)?.id
           if (edge !== undefined) queued.push({ ...task, edge })
         }
       }
@@ -85,7 +87,11 @@ export const activityRuntime = query({
       }
     }
     const older: Doc<"flows">[] = []
+    const origins = new Map<string, { task: string; from: LineStart; at: number }>()
     for (const flow of flowsInWindow) {
+      if (flow.admittedAt !== undefined) {
+        origins.set(flow._id, { task: flow.task, from: { event: flow.startedBy }, at: flow.admittedAt })
+      }
       let queuedAt = flow.admittedAt
       if (queuedAt === undefined && importsComplete) {
         if (!imported.has(flow.task)) queuedAt = Math.min(Math.floor(flow._creationTime), flow.enteredAt)
@@ -121,15 +127,27 @@ export const activityRuntime = query({
         runs.push(run)
       }
     }
+    // Earlier runs were read last. Replay in take order so retries keep the last successful origin.
+    runs.sort((a, b) => a._creationTime - b._creationTime)
     const attempts: ActivityAttempt[] = runs.flatMap((run) => {
       if (run.endedAt === undefined) return []
-      const edge = places.get(run.takenFrom.place)
+      const input = places.get(run.takenFrom.place)
+      const edge = input?.step === run.step ? input.id : undefined
+      const origin = origins.get(run.flow)
+      // A line encodes both endpoints. A bare end-state queue may have been retargeted.
+      const retired = !input && run.version !== row.version && origin?.task === run.task &&
+        origin.at === run.takenFrom.enteredAt && origin.at <= run.startedAt &&
+        run.takenFrom.place === `line:${lineIdOf({ from: origin.from, to: { step: run.step } })}`
+      if (run.status === "ended") {
+        if (run.endState === undefined) origins.delete(run.flow)
+        else origins.set(run.flow, { task: run.task, from: { step: run.step, endState: run.endState }, at: run.endedAt })
+      }
       const cpu = run.used.ownCpuSeconds + run.used.childCpuSeconds
       return [{
         taskId: run.task, runId: run.flow, step: run.step,
         queuedAt: run.takenFrom.enteredAt, startedAt: run.startedAt, endedAt: run.endedAt,
         settled: run.status === "ended" || completedFlows.has(run.flow),
-        ...(edge === undefined ? {} : { edge }),
+        ...(edge !== undefined ? { edge } : retired ? { retiredEdge: true as const } : {}),
         ...(run.metered || cpu > 0 ? { cpuMs: cpu * 1000 } : {}),
         ...(run.usage === undefined ? {} : { usage: run.usage }),
         ...(run.usageIncomplete ? { usageIncomplete: true } : {}),

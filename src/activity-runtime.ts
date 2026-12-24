@@ -153,6 +153,7 @@ export const activityRuntime = (history: ActivityHistory, options?: { readonly m
       const visited = new Set(visits.map((attempt) => attempt.step))
       const missing = new Set<string>()
       for (const attempt of visits) {
+        if (attempt.edge === undefined && attempt.retiredEdge) continue
         const edge = attempt.edge === undefined ? undefined : edges.get(attempt.edge)
         if (edge?.to !== attempt.step) {
           missingEdgeAt.set(attempt.step, Math.max(missingEdgeAt.get(attempt.step) ?? -Infinity, endedAt))

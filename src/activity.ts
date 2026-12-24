@@ -117,6 +117,8 @@ export interface ActivityAttempt {
   readonly taskId: string
   readonly step: string
   readonly edge?: string
+  /** The recorded input is proven to be outside the current graph. Omit when the origin is unknown. */
+  readonly retiredEdge?: true
   readonly queuedAt?: number
   readonly startedAt: number
   readonly endedAt: number

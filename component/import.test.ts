@@ -148,6 +148,111 @@ test("a task spanning the oldest window includes earlier attempts once in its fi
   expect(result.edges[graph.lines[0]!.id]!.windows[1].finishedThrough).toBe(1)
 })
 
+test("Finished keeps a retried visit on its retired route after the same outcome changes destination", async () => {
+  const t = convexTest(schema, modules)
+  const take = async (step: string) =>
+    (await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step }], leaseMs: 60_000 }))!.run
+  const choose = { id: "choose", kind: "code" as const, endStates: ["chosen"] }
+  const start = { from: { event: "arrive" }, to: { step: "choose" } }
+  const oldStart = { from: { event: "submit" }, to: { step: "choose" } }
+  const chosen = { step: "choose", endState: "chosen" }
+  const retired = { from: chosen, to: { step: "check" } }
+  const check = { ...graph.steps[0]!, retries: { limit: 2, delayMs: 0, giveUp: "ok" } }
+  const finish = graph.lines[1]!
+  await t.mutation(api.workflows.register, { graph: {
+    ...graph, events: [{ id: "submit", kind: "task" }], steps: [choose, check],
+    lines: [oldStart, retired, finish].map(line => ({ ...line, id: lineIdOf(line) })),
+  } })
+  await t.mutation(api.tasks.create, { workflow, fields: { secret: "private payload" } })
+  const predecessor = await take("choose")
+  await t.mutation(api.worker.complete, { workflow, run: predecessor, endState: "chosen" })
+  const first = await take("check")
+  const measurements = { spend: noSpend, used: { ...nothingUsed, ownCpuSeconds: 1 }, files: [], transcripts: [] }
+  await t.mutation(api.worker.fail, { run: first, error: "retry", measurements })
+  const retry = await take("check")
+  await t.mutation(api.worker.complete, { workflow, run: retry, endState: "ok", measurements })
+  const { takenFrom } = (await t.run(ctx => ctx.db.get(first)))!
+  const origin = (await t.run(ctx => ctx.db.get(predecessor)))!
+  expect(takenFrom.enteredAt).toBe(origin.endedAt!)
+  expect((await t.run(ctx => ctx.db.get(retry)))!.takenFrom).toEqual(takenFrom)
+
+  const redirected = { from: chosen, to: { step: "draft" } }
+  const inputs = ["covered", "ready"].map(endState => ({ from: { step: "draft", endState }, to: { step: "check" } }))
+  await t.mutation(api.workflows.register, { graph: {
+    ...graph, steps: [choose, { id: "draft", kind: "code", endStates: ["covered", "ready"] }, check],
+    lines: [start, redirected, ...inputs, finish].map(line => ({ ...line, id: lineIdOf(line) })),
+  } })
+  const read = () => t.query(api.steps.activityRuntime, { workflow, asOf: Date.now() + 1000 })
+  const result = await read()
+  expect(JSON.stringify(result)).not.toContain("private payload")
+  expect(Object.keys(result.edges)).not.toContain(lineIdOf(retired))
+  for (const hours of [24, 168] as const) {
+    expect(result.workflow.windows[hours].completed).toBe(1)
+    expect(result.ends!["done"]!.windows[hours].completed).toBe(1)
+    expect(result.steps["check"]!.windows[hours]).toMatchObject({
+      finishedThrough: 1, cpu: { total: 2000 }, time: { total: expect.any(Number) }, wait: { total: expect.any(Number) },
+    })
+    for (const line of [start, redirected, ...inputs]) {
+      expect(result.edges[lineIdOf(line)]!.windows[hours]).toMatchObject({
+        count: 0, completed: 0, finishedThrough: 0, time: null, wait: null, cpu: null, usage: null,
+      })
+    }
+  }
+
+  await t.mutation(api.tasks.create, { workflow, fields: {} })
+  await t.mutation(api.worker.complete, { workflow, run: await take("choose"), endState: "chosen" })
+  await t.mutation(api.worker.complete, { workflow, run: await take("draft"), endState: "covered" })
+  await t.mutation(api.worker.complete, { workflow, run: await take("check"), endState: "ok", measurements })
+  const mixed = await read()
+  expect(inputs.map(line => mixed.edges[lineIdOf(line)]!.windows[24].finishedThrough)).toEqual([1, 0])
+  expect(mixed.steps["check"]!.windows[24].finishedThrough).toBe(2)
+
+  // A single unproven attempt makes both inputs unavailable, even alongside a proven retry.
+  for (const invalidInput of [
+    { ...takenFrom, enteredAt: takenFrom.enteredAt - 1 },
+    { ...takenFrom, place: "unknown" },
+    { ...takenFrom, place: "line:step.unknown.chosen>step.check" },
+    { ...takenFrom, place: "line:step.choose.chosen>step.other" },
+  ]) {
+    await t.run(ctx => ctx.db.patch(first, { takenFrom: invalidInput }))
+    const invalid = await read()
+    for (const line of inputs) expect(invalid.edges[lineIdOf(line)]!.windows[24].finishedThrough).toBeNull()
+    expect(invalid.steps["check"]!.windows[24]).toMatchObject({ finishedThrough: 2, cpu: { total: 3000 } })
+    expect(invalid.ends!["done"]!.windows[24].completed).toBe(2)
+  }
+  await t.run(async ctx => {
+    await ctx.db.patch(first, { takenFrom })
+    await ctx.db.delete(predecessor)
+  })
+  const pruned = await read()
+  for (const line of inputs) expect(pruned.edges[lineIdOf(line)]!.windows[168].finishedThrough).toBeNull()
+})
+
+test("an end-state queue reused for a different step cannot identify the old input", async () => {
+  const t = convexTest(schema, modules)
+  const pending = { end: "pending" }
+  const start = { from: { event: "arrive" }, to: pending }
+  const finish = graph.lines[1]!
+  const endStates = ["pending", "done"]
+  await t.mutation(api.workflows.register, { graph: {
+    ...graph, endStates,
+    lines: [start, { from: pending, to: { step: "check" } }, finish].map(line => ({ ...line, id: lineIdOf(line) })),
+  } })
+  await t.mutation(api.tasks.create, { workflow, fields: {} })
+  const taken = await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "check" }], leaseMs: 60_000 })
+  await t.mutation(api.worker.complete, { workflow, run: taken!.run, endState: "ok" })
+  const reused = { from: pending, to: { step: "prepare" } }
+  const next = { from: { step: "prepare", endState: "ready" }, to: { step: "check" } }
+  await t.mutation(api.workflows.register, { graph: {
+    ...graph, endStates, steps: [...graph.steps, { id: "prepare", kind: "code", endStates: ["ready"] }],
+    lines: [start, reused, next, finish].map(line => ({ ...line, id: lineIdOf(line) })),
+  } })
+  const result = await t.query(api.steps.activityRuntime, { workflow, asOf: Date.now() + 1000 })
+  expect(result.edges[lineIdOf(reused)]!.windows[24]).toMatchObject({ count: 0, completed: 0, finishedThrough: 0 })
+  expect(result.edges[lineIdOf(next)]!.windows[24].finishedThrough).toBeNull()
+  expect(result.steps["check"]!.windows[24].finishedThrough).toBe(1)
+})
+
 test("imported elapsed time comes from the original admission and is unavailable if its time is missing", async () => {
   const { t, load } = await fixture()
   await t.mutation(load, snapshot)
