@@ -37,10 +37,16 @@ export function allowanceText({ windows }: ActivityModel) {
   ).join("\n")
 }
 
-export function modelProvider({ icon }: ActivityModel): { symbol: SymbolName; provider: string } {
-  const known = { openai: "OpenAI", anthropic: "Anthropic", typesafe: "TypeSafe" }
-  const symbol = icon === "openai" || icon === "anthropic" || icon === "typesafe" ? icon : "model"
-  return { symbol, provider: symbol === "model" ? icon : known[symbol] }
+const providers = [
+  { family: "gpt", symbol: "openai", provider: "OpenAI" },
+  { family: "claude", symbol: "anthropic", provider: "Anthropic" },
+  { family: "jev", symbol: "typesafe", provider: "TypeSafe" },
+] as const
+
+export function modelProvider({ icon, name }: ActivityModel): { symbol: SymbolName; provider: string } {
+  const family = !icon && /^([a-z]+)(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/i.exec(name)?.[1]?.toLowerCase()
+  const known = providers.find(entry => icon ? entry.symbol === icon : entry.family === family)
+  return known ? { symbol: known.symbol, provider: known.provider } : { symbol: "model", provider: icon }
 }
 
 interface ModelReadout {

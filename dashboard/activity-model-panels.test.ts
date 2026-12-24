@@ -27,6 +27,19 @@ const runtime = { modelGroups: {
 
 const visibleText = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()
 
+test("iconless choices keep a provider symbol per slot and on the active assignment", () => {
+  const opus = { name: "claude-opus-5-5", icon: "" }
+  const writing = { kind: "agent", choices: [opus, opus] } as const
+  const definition = { ...workflow, modelGroups: { writing } }
+  const declared = modelPanelsHtml({ workflow: definition })
+  expect(declared.match(/data-symbol="anthropic"/g)).toHaveLength(2)
+  expect(declared).not.toContain("aria-current")
+  const choices = [{ ...opus, connector: "Team A" }, { ...opus, connector: "Team B" }]
+  const html = modelPanelsHtml({ workflow: definition, runtime: { modelGroups: { writing: { choices, active: 1 } } } })
+  expect(html.match(/data-symbol="anthropic"/g)).toHaveLength(3)
+  expect(visibleText(html)).toContain("Write Agentic writing claude-opus-5-5 Team B")
+})
+
 test("preferences keep both connectors and the assigned steps show only the active choice", () => {
   const html = modelPanelsHtml({ workflow, runtime })
   const groups = html.slice(0, html.indexOf("Step assignments"))

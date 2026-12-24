@@ -1,19 +1,33 @@
 import { expect, test } from "bun:test"
 import { jev, type ActivityStep } from "../src/activity"
 import { badgeLabel } from "./activity-details"
-import { allowanceText, resolveModelGroup, stepModelReadouts } from "./activity-models"
+import { allowanceText, modelProvider, resolveModelGroup, stepModelReadouts } from "./activity-models"
 
-const opus = { icon: "anthropic", name: "claude-opus-4-6" }
+const opus = { icon: "", name: "claude-opus-4-6" }
 const choices = [
   { ...opus, connector: "Personal", windows: [{ window: "5h", remainingPercent: 0 }] },
   { ...opus, connector: "Studio", windows: [{ window: "5h", remainingPercent: 7.5 }, { window: "7d", remainingPercent: null }] },
-  { icon: "openai", name: "gpt-5", connector: "Team", windows: null },
+  { icon: "", name: "gpt-6.2-sol", connector: "Team", windows: null },
 ]
 const workflow = { modelGroups: {
   writing: { kind: "agent", title: "Drafting", choices: [opus, opus, choices[2]!] },
   review: { kind: "decision", choices: [jev] },
 } } as const
 const step = { id: "draft", title: "Draft", description: "", kind: "agent", modelGroup: "writing" } as const
+
+test.each([
+  { name: "claude-opus-5-5", icon: "", symbol: "anthropic", provider: "Anthropic" },
+  { name: "gpt-6.2-sol", icon: "", symbol: "openai", provider: "OpenAI" },
+  { name: "jev-latest", icon: "", symbol: "typesafe", provider: "TypeSafe" },
+  { name: "Jev", icon: "", symbol: "typesafe", provider: "TypeSafe" },
+  { name: "claude-opus-5-5", icon: "openai", symbol: "openai", provider: "OpenAI" },
+  { name: "gpt-6.2-sol", icon: "custom", symbol: "model", provider: "custom" },
+  { name: "other-claude-opus", icon: "", symbol: "model", provider: "" },
+  { name: "gptish-6", icon: "", symbol: "model", provider: "" },
+  { name: "jev-latest (Team)", icon: "", symbol: "model", provider: "" },
+])("provider for $name with icon '$icon'", ({ name, icon, symbol, provider }) => {
+  expect(modelProvider({ name, icon })).toEqual({ symbol, provider })
+})
 
 test("each declared slot has its own connector, position and allowance for new tasks", () => {
   const runtime = { modelGroups: { writing: { active: 1, choices } } }
@@ -43,6 +57,7 @@ test("a decision group uses its declaration, including the first position and un
 
 test("missing routing and an explicit lack of eligible choices are different", () => {
   const unknown = stepModelReadouts({ step, workflow, runtime: undefined })
+  expect(unknown.map(badge => badge.symbol)).toEqual(["anthropic", "anthropic", "openai"])
   expect(unknown[0]!.detail.description).toContain("Connector unavailable\nDrafting · 1 of 3\nActive choice unknown")
   expect(unknown.some(badge => badge.active)).toBe(false)
   const runtime = { modelGroups: { writing: { choices, active: null } } }
