@@ -124,6 +124,12 @@ test("Finished distinguishes missing history, missing incoming queues, unvisited
   expect(result.edges["queue"]!.windows[1]).toMatchObject({ finishedThrough: null, wait: null })
   expect(result.steps["review"]!.windows[1].finishedThrough).toBe(0)
   expect(result.edges["next"]!.windows[1].finishedThrough).toBe(0)
+  const pruned = activityRuntime({ ...data, attempts: [{ ...attempt, step: "review", edge: "next" }] }, finished)
+  expect(pruned.steps["write"]!.windows[1].finishedThrough).toBeNull()
+  expect(pruned.edges["queue"]!.windows[1].finishedThrough).toBeNull()
+  expect(pruned.steps["review"]!.windows[1]).toMatchObject({ finishedThrough: 1, time: { total: 15 } })
+  expect(pruned.edges["next"]!.windows[1]).toMatchObject({ finishedThrough: 1, wait: { total: 5 } })
+  expect(pruned.workflow.windows[1].cpu).toBeNull()
   const partial = activityRuntime({ ...data, completions: [completion, { ...completion, runId: "missing", endedAt: hour }] }, finished)
   expect(partial.steps["write"]!.windows[1].finishedThrough).toBe(1)
   expect(partial.workflow.windows[24].completed).toBe(2)
@@ -136,4 +142,29 @@ test("Finished distinguishes missing history, missing incoming queues, unvisited
   }
   const empty = activityRuntime({ ...data, completions: [] }, finished)
   expect(empty.steps["write"]!.windows[24]).toMatchObject({ completed: 1, finishedThrough: 0, time: null, usage: null })
+})
+
+test("Finished follows a pruned chain upstream through cycles without losing the recorded visit", () => {
+  const chain: ActivityWorkflow = {
+    ...review,
+    steps: [...review.steps, { id: "publish", title: "Publish", description: "", kind: "code" }],
+    edges: [
+      ...review.edges,
+      { id: "publishQueue", from: "review", to: "publish" },
+      { id: "rewrite", from: "review", to: "write" },
+      { id: "revisit", from: "publish", to: "write" },
+      { id: "published", from: "publish", to: "done" },
+    ],
+  }
+  const runtime = activityRuntime({
+    ...history, workflow: chain, asOf: 3 * hour,
+    attempts: [{ ...attempt, step: "publish", edge: "publishQueue" }],
+    completions: [{ taskId: "t", runId: "r", endedAt: hour, end: "done" }],
+  }, finished)
+  for (const place of [runtime.steps["write"]!, runtime.steps["review"]!, runtime.edges["queue"]!, runtime.edges["next"]!]) {
+    expect(place.windows[24].finishedThrough).toBeNull()
+    expect(place.windows[1].finishedThrough).toBe(0)
+  }
+  expect(runtime.steps["publish"]!.windows[24]).toMatchObject({ finishedThrough: 1, time: { total: 15 } })
+  expect(runtime.edges["publishQueue"]!.windows[24]).toMatchObject({ finishedThrough: 1, wait: { total: 5 } })
 })

@@ -128,10 +128,12 @@ export const activityRuntime = (history: ActivityHistory, options?: { readonly m
   const runs = groupByRun(attempts ?? [])
   const byFinish = options?.metrics === "finished"
   const finishes = new Map<string, ActivityCompletion>()
-  const destinations = new Map(workflow.edges.map((edge) => [edge.id, edge.to]))
+  const edges = new Map(workflow.edges.map((edge) => [edge.id, edge]))
   const steps = new Set(workflow.steps.map(({ id }) => id))
+  const incoming = Map.groupBy(byFinish ? workflow.edges.filter(edge => steps.has(edge.from)) : [], edge => edge.to)
   // All windows end at asOf, so only the latest gap can affect their coverage.
   let missingAt = completions === null || attempts === null ? asOf : -Infinity
+  const missingStepAt = new Map<string, number>()
   const missingEdgeAt = new Map<string, number>()
   if (byFinish) {
     for (const completion of completions ?? []) {
@@ -145,29 +147,44 @@ export const activityRuntime = (history: ActivityHistory, options?: { readonly m
     const { end, queuedAt, startedAt, endedAt } = completion
     const group = runs.get(runKey(completion)) ?? []
     const visits = byFinish ? group.filter((attempt) => attempt.endedAt <= endedAt) : group
+    let incomplete = byFinish && !visits.length
     if (byFinish) {
-      if (!visits.length) missingAt = Math.max(missingAt, endedAt)
+      if (incomplete) missingAt = Math.max(missingAt, endedAt)
+      const visited = new Set(visits.map((attempt) => attempt.step))
+      const missing = new Set<string>()
       for (const attempt of visits) {
-        if (attempt.edge === undefined || destinations.get(attempt.edge) !== attempt.step) {
+        const edge = attempt.edge === undefined ? undefined : edges.get(attempt.edge)
+        if (edge?.to !== attempt.step) {
           missingEdgeAt.set(attempt.step, Math.max(missingEdgeAt.get(attempt.step) ?? -Infinity, endedAt))
+        } else if (steps.has(edge.from) && !visited.has(edge.from)) {
+          missing.add(edge.from)
+        }
+      }
+      // Retention can remove several earlier visits. Walk each possible predecessor once,
+      // stopping at recorded visits even when a route loops back through them.
+      if (missing.size) incomplete = true
+      for (const step of missing) {
+        missingStepAt.set(step, Math.max(missingStepAt.get(step) ?? -Infinity, endedAt))
+        for (const edge of incoming.get(step) ?? []) {
+          if (!visited.has(edge.from)) missing.add(edge.from)
         }
       }
     }
-    const sample = sampleOf(visits, endedAt, queuedAt ?? startedAt)
+    const sample = sampleOf(incomplete ? [] : visits, endedAt, queuedAt ?? startedAt)
     return {
       end, ...sample,
-      ...(byFinish && !visits.length ? { usage: null } : {}),
+      ...(incomplete ? { usage: null } : {}),
       ...(!measured(sample.wait) && startedAt !== undefined && queuedAt !== undefined ? { wait: startedAt - queuedAt } : {}),
     }
   }) ?? null
   const byPlace = (id: string, place: "edge" | "step") => {
-    const step = place === "step" ? id : destinations.get(id)!
+    const step = place === "step" ? id : edges.get(id)!.to
     const trackVisits = byFinish && steps.has(step)
     const records = attempts?.filter((attempt) => attempt[place] === id) ?? null
     const active = distinctTasks(running?.filter((task) => place === "step" && task.step === id) ?? null)
     const waiting = distinctTasks(queued?.filter((task) => place === "edge"
       ? "edge" in task && task.edge === id
-      : ("edge" in task ? destinations.get(task.edge) : task.step) === id) ?? null)
+      : ("edge" in task ? edges.get(task.edge)?.to : task.step) === id) ?? null)
     const groups = groupByRun(records ?? [])
     const arrivals = records === null ? null : [...groups.values()].map(([first]) => first!.queuedAt ?? first!.startedAt)
     const localEnds: number[] = []
@@ -189,7 +206,7 @@ export const activityRuntime = (history: ActivityHistory, options?: { readonly m
     }
     const live = new Map<string, number>()
     for (const task of queued ?? []) {
-      if (place === "edge" ? "edge" in task && task.edge === id : ("edge" in task ? destinations.get(task.edge) : task.step) === id) {
+      if (place === "edge" ? "edge" in task && task.edge === id : ("edge" in task ? edges.get(task.edge)?.to : task.step) === id) {
         live.set(JSON.stringify([task.id, task.runId]), task.since)
       }
     }
@@ -203,7 +220,8 @@ export const activityRuntime = (history: ActivityHistory, options?: { readonly m
       running: active, queued: waiting, arrivals, samples: records === null ? null : samples,
       ...(trackVisits ? { visits: {
         localEnds: records === null ? null : localEnds,
-        missingAt: place === "edge" ? Math.max(missingAt, missingEdgeAt.get(step) ?? -Infinity) : missingAt,
+        missingAt: Math.max(missingAt, missingStepAt.get(step) ?? -Infinity,
+          place === "edge" ? missingEdgeAt.get(step) ?? -Infinity : -Infinity),
       } } : {}),
     })
   }
