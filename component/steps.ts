@@ -1,7 +1,7 @@
 import { paginationOptsValidator } from "convex/server"
 import { modelChoiceValidator } from "../src/model-selection"
 import { getDocumentSize, v, type Value } from "convex/values"
-import { query } from "./_generated/server"
+import { query, type QueryCtx } from "./_generated/server"
 import type { Doc } from "./_generated/dataModel"
 import { noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph"
 import { lineIdOf, type LineStart, placeAtStartOf } from "../src/graph"
@@ -10,6 +10,72 @@ import { activityRuntime as summarizeActivity } from "../src/activity-runtime"
 import type { ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityTask } from "../src/activity"
 
 const summarize = (history: ActivityHistory) => summarizeActivity(history, { metrics: "finished" })
+
+/** Prioritize whole finished runs. An unread run invalidates only windows containing its finish. */
+async function activityRuns(ctx: QueryCtx, input: {
+  workflow: string
+  from: number
+  asOf: number
+  flows: Doc<"flows">[]
+  completed: Set<string>
+  ranges: number
+  fits: (run: Doc<"stepRuns">) => boolean
+}) {
+  const { workflow, from, asOf, flows, completed, fits } = input
+  let remaining = input.ranges
+  const runs: Doc<"stepRuns">[] = []
+  const finished = flows.filter(flow => completed.has(flow._id) && flow.enteredAt <= asOf)
+  if (finished.length <= remaining) {
+    const read = async (flow: Doc<"flows">) => {
+      if (remaining-- <= 0) return false
+      const start = runs.length
+      for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_ended", q =>
+        q.eq("flow", flow._id).gt("endedAt", undefined).lte("endedAt", asOf))) {
+        if (!fits(run)) {
+          // A prefix could hide a retry or an earlier visit. Keep only complete histories.
+          runs.length = start
+          return false
+        }
+        runs.push(run)
+      }
+      return true
+    }
+    finished.sort((a, b) => b.enteredAt - a.enteredAt)
+    for (const flow of finished) {
+      if (!await read(flow)) return { runs, local: false }
+    }
+    // Local arrivals and completions also need unfinished work and finishes after asOf.
+    const count = runs.length
+    for (const flow of flows) {
+      if (completed.has(flow._id) && flow.enteredAt <= asOf) continue
+      if (!await read(flow)) {
+        runs.length = count
+        return { runs, local: false }
+      }
+    }
+    return { runs, local: true }
+  }
+
+  // Dense archives can contain more finished runs than index ranges. Keep the single
+  // workflow scan for them, plus any histories that began before the seven-day window.
+  const unavailable = { runs: [], local: false }
+  if (remaining-- <= 0) return unavailable
+  for await (const run of ctx.db.query("stepRuns").withIndex("by_workflow_ended", q =>
+    q.eq("workflow", workflow).gte("endedAt", from).lte("endedAt", asOf))) {
+    if (!fits(run)) return unavailable
+    runs.push(run)
+  }
+  for (const flow of flows) {
+    if (flow._creationTime >= from) continue
+    if (remaining-- <= 0) return unavailable
+    for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_ended", q =>
+      q.eq("flow", flow._id).gt("endedAt", undefined).lt("endedAt", from))) {
+      if (!fits(run)) return unavailable
+      runs.push(run)
+    }
+  }
+  return { runs, local: true }
+}
 
 /** A single consistent snapshot. Never return task payloads, worker identifiers, notes or transcripts. */
 export const activityRuntime = query({
@@ -34,7 +100,7 @@ export const activityRuntime = query({
     let completeArrivals = true
     // Leave half of the Convex transaction limits for the caller and the next document.
     // https://docs.convex.dev/production/state/limits
-    let ranges = 0, rows = 0, bytes = 0
+    let ranges = 1, rows = 1, bytes = getDocumentSize(row)
     const fits = (doc: Record<string, Value>) =>
       ++rows <= 16_000 && (bytes += getDocumentSize(doc)) <= 8 * 1024 * 1024
     const history = { workflow: definition, asOf, running, queued }
@@ -80,14 +146,14 @@ export const activityRuntime = query({
     // Native flows predating admittedAt were inserted at admission. Imports instead
     // preserve the source time on the task, or deliberately have no known admission.
     const imported = new Set<string>()
-    let importsComplete = true
-    if (flowsInWindow.some((flow) => flow.admittedAt === undefined)) {
+    const needsImports = flowsInWindow.some(flow => flow.admittedAt === undefined)
+    let importsComplete = !needsImports || ++ranges <= 2048
+    if (needsImports && importsComplete) {
       for await (const source of ctx.db.query("importSources").withIndex("by_source", (q) => q.eq("workflow", workflow))) {
         if (!fits(source)) { importsComplete = false; break }
         imported.add(source.task)
       }
     }
-    const older: Doc<"flows">[] = []
     const origins = new Map<string, { task: string; from: LineStart; at: number }>()
     for (const flow of flowsInWindow) {
       if (flow.admittedAt !== undefined) {
@@ -104,31 +170,17 @@ export const activityRuntime = query({
       }
       if (queuedAt === undefined) completeArrivals = false
       else arrivals.push(queuedAt)
-      if (flow._creationTime < from) older.push(flow)
       const end = terminals.get(flow.place)
       if (end !== undefined) completions.push({
         taskId: flow.task, runId: flow._id, ...(queuedAt === undefined ? {} : { queuedAt }), endedAt: flow.enteredAt, end,
       })
     }
     const snapshot = { ...history, completions, ...(completeArrivals ? { arrivals } : {}) }
-    const incompleteAttempts = () => summarize({ ...snapshot, attempts: null })
-    if (!importsComplete || ranges > 2048) return incompleteAttempts()
-    const runs: Doc<"stepRuns">[] = []
-    for await (const run of ctx.db.query("stepRuns").withIndex("by_workflow_ended", (q) =>
-      q.eq("workflow", workflow).gte("endedAt", from).lte("endedAt", asOf))) {
-      if (!fits(run)) return incompleteAttempts()
-      runs.push(run)
-    }
-    // Only flows already stored before this window can have prior platform attempts.
-    for (const flow of older) {
-      if (++ranges > 2048) return incompleteAttempts()
-      for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_ended", (q) =>
-        q.eq("flow", flow._id).gt("endedAt", undefined).lt("endedAt", from))) {
-        if (!fits(run)) return incompleteAttempts()
-        runs.push(run)
-      }
-    }
-    // Earlier runs were read last. Replay in take order so retries keep the last successful origin.
+    const { runs, local } = await activityRuns(ctx, {
+      workflow, from, asOf, flows: flowsInWindow, completed: completedFlows, fits,
+      ranges: importsComplete ? 2048 - ranges : 0,
+    })
+    // Replay in take order so retries keep the last successful origin.
     runs.sort((a, b) => a._creationTime - b._creationTime)
     const attempts: ActivityAttempt[] = runs.flatMap((run) => {
       if (run.endedAt === undefined) return []
@@ -154,7 +206,9 @@ export const activityRuntime = query({
         ...(run.usageIncomplete ? { usageIncomplete: true } : {}),
       }]
     })
-    return summarize({ ...snapshot, attempts })
+    return summarizeActivity({ ...snapshot, attempts }, {
+      metrics: "finished", ...(!local ? { localCounts: "unavailable" as const } : {}),
+    })
   },
 })
 

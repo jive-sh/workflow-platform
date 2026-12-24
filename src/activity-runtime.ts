@@ -119,9 +119,13 @@ const distinctTasks = (tasks: readonly ActivityTask[] | null) =>
  * By default each place reports metrics for runs that finished there during the window.
  * Pass `{ metrics: "finished" }` for the dashboard. Steps and incoming queues then report
  * `finishedThrough` and metrics for runs that finished the workflow during the window,
- * including earlier attempts through that finish. Local arrivals and completions stay unchanged.
+ * including earlier attempts through that finish. If only finished runs were read, pass
+ * `localCounts: "unavailable"` so partial local arrivals and completions are never displayed.
  */
-export const activityRuntime = (history: ActivityHistory, options?: { readonly metrics: "finished" }): ActivityRuntime => {
+export const activityRuntime = (history: ActivityHistory, options?: {
+  readonly metrics: "finished"
+  readonly localCounts?: "unavailable"
+}): ActivityRuntime => {
   const { workflow, asOf, completions, running, queued } = history
   const inference = new Set(workflow.steps.filter((step) => step.kind === "agent" || step.kind === "decision").map((step) => step.id))
   const attempts = history.attempts?.filter((a) => a.startedAt <= a.endedAt && a.endedAt <= asOf)
@@ -184,12 +188,13 @@ export const activityRuntime = (history: ActivityHistory, options?: { readonly m
     const step = place === "step" ? id : edges.get(id)!.to
     const trackVisits = byFinish && steps.has(step)
     const records = attempts?.filter((attempt) => attempt[place] === id) ?? null
+    const local = records !== null && options?.localCounts !== "unavailable"
     const active = distinctTasks(running?.filter((task) => place === "step" && task.step === id) ?? null)
     const waiting = distinctTasks(queued?.filter((task) => place === "edge"
       ? "edge" in task && task.edge === id
       : ("edge" in task ? edges.get(task.edge)?.to : task.step) === id) ?? null)
     const groups = groupByRun(records ?? [])
-    const arrivals = records === null ? null : [...groups.values()].map(([first]) => first!.queuedAt ?? first!.startedAt)
+    const arrivals = local ? [...groups.values()].map(([first]) => first!.queuedAt ?? first!.startedAt) : null
     const localEnds: number[] = []
     const samples: Sample[] = []
     for (const [key, group] of groups) {
@@ -220,9 +225,9 @@ export const activityRuntime = (history: ActivityHistory, options?: { readonly m
       if (groups.get(task)?.at(-1)?.settled !== false) arrivals?.push(at)
     }
     return measurements(asOf, {
-      running: active, queued: waiting, arrivals, samples: records === null ? null : samples,
+      running: active, queued: waiting, arrivals, samples: records !== null && (local || trackVisits) ? samples : null,
       ...(trackVisits ? { visits: {
-        localEnds: records === null ? null : localEnds,
+        localEnds: local ? localEnds : null,
         missingAt: Math.max(missingAt, missingStepAt.get(step) ?? -Infinity,
           place === "edge" ? missingEdgeAt.get(step) ?? -Infinity : -Infinity),
       } } : {}),

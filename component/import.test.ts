@@ -123,6 +123,109 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
   expect(limited.workflow.windows[168].wait).toBeNull()
 })
 
+test("Finished keeps 836 finished histories when 7,260 attempts exceed the shared byte budget", async () => {
+  const t = convexTest(schema, modules)
+  const next = { from: { step: "check", endState: "draft" }, to: { step: "draft" } }
+  const terminal = { from: { step: "draft", endState: "ok" }, to: { end: "done" } }
+  const input = graph.lines[0]!.id
+  const downstream = lineIdOf(next)
+  await t.mutation(api.workflows.register, { graph: {
+    ...graph,
+    steps: [
+      { id: "check", kind: "code", endStates: ["ok", "draft"] },
+      { id: "draft", kind: "code", endStates: ["ok"] },
+    ],
+    lines: [...graph.lines, { ...next, id: downstream }, { ...terminal, id: lineIdOf(terminal) }],
+  }, paused: true })
+  const hour = 3_600_000
+  const asOf = Date.now()
+  // 89 waiting tasks with 72 calls each. Only the first two are still at intake.
+  // 836 finished tasks have 16 retries, all in the last week. No finishes in the last hour.
+  const waiting = 89, finished = 836
+  const note = "x".repeat(1536)
+  for (let batch = 0; batch < waiting + finished; batch += 20) {
+    await t.run(async ctx => {
+      for (let i = batch; i < Math.min(batch + 20, waiting + finished); i++) {
+        const live = i < waiting
+        const drafting = live && i >= 2
+        const end = asOf - (live ? 48 : i - waiting < 9 ? 2 : 25) * hour
+        const calls = live ? 72 : i - waiting < 16 ? 2 : 1
+        const admittedAt = end - calls * 100
+        const task = await ctx.db.insert("tasks", { workflow, fields: {}, files: [] })
+        const flow = await ctx.db.insert("flows", {
+          workflow, task, startedBy: "arrive", admittedAt,
+          place: live ? "line:" + (drafting ? downstream : input) : "end:done",
+          enteredAt: live ? admittedAt + (drafting ? 100 : 0) : end,
+        })
+        for (let call = 1; call <= calls; call++) {
+          const draft = drafting && call > 1
+          const complete = (drafting && call === 1) || (!live && call === calls)
+          const endedAt = admittedAt + call * 100
+          await ctx.db.insert("stepRuns", {
+            workflow, task, flow, step: draft ? "draft" : "check", budget: "cpu",
+            call: draft ? call - 1 : call, version: "legacy", startedAt: endedAt - 90, endedAt,
+            takenFrom: { place: "line:" + (draft ? downstream : input), enteredAt: admittedAt + (draft ? 100 : 0) },
+            ...(complete ? { status: "ended" as const, endState: live ? "draft" : "ok" }
+              : { status: "failed" as const, note }),
+            spend: noSpend, used: { ...nothingUsed, ownCpuSeconds: 1 }, files: [], transcripts: [],
+          })
+        }
+      }
+    })
+  }
+  const result = await t.query(api.steps.activityRuntime, { workflow, asOf })
+  expect(result.workflow.queuedCount).toBe(89)
+  expect(result.workflow.running).toEqual([])
+  expect(result.edges[input]!.queued).toHaveLength(2)
+  expect(result.edges[downstream]!.queuedCount).toBe(87)
+  for (const [hours, count, retries] of [[1, 0, 0], [24, 9, 9], [168, 836, 16]] as const) {
+    expect(result.workflow.windows[hours].completed).toBe(count)
+    expect(result.ends!["done"]!.windows[hours].completed).toBe(count)
+    for (const place of [result.steps["check"]!, result.edges[input]!]) {
+      expect(place.windows[hours]).toMatchObject({
+        count: null, completed: null, finishedThrough: count,
+        cpu: count ? { average: 1000 * (count + retries) / count } : null,
+        time: count ? { average: (90 * count + 100 * retries) / count } : null,
+      })
+    }
+    for (const place of [result.steps["draft"]!, result.edges[downstream]!]) {
+      expect(place.windows[hours]).toMatchObject({ finishedThrough: 0, time: null, cpu: null })
+    }
+  }
+}, 30_000)
+
+test("a partial retry history invalidates only windows containing that finish", async () => {
+  const t = convexTest(schema, modules)
+  await t.mutation(api.workflows.register, { graph, paused: true })
+  const asOf = Date.now(), edge = graph.lines[0]!.id
+  await t.run(async ctx => {
+    for (const age of [25, 2]) {
+      const end = asOf - age * 3_600_000
+      const task = await ctx.db.insert("tasks", { workflow, fields: {}, files: [] })
+      const flow = await ctx.db.insert("flows", {
+        workflow, task, startedBy: "arrive", admittedAt: end - 100, place: "end:done", enteredAt: end,
+      })
+      const calls = age === 25 ? 10 : 1
+      for (let call = 1; call <= calls; call++) {
+        const endedAt = end - (calls - call) * 10
+        await ctx.db.insert("stepRuns", {
+          workflow, task, flow, step: "check", budget: "cpu", call, version: "legacy",
+          startedAt: endedAt - 5, endedAt, status: call === calls ? "ended" : "failed",
+          takenFrom: { place: "line:" + edge, enteredAt: end - 100 },
+          note: age === 25 ? "x".repeat(850_000) : "", spend: noSpend, used: nothingUsed, files: [], transcripts: [],
+        })
+      }
+    }
+  })
+  const result = await t.query(api.steps.activityRuntime, { workflow, asOf })
+  for (const place of [result.steps["check"]!, result.edges[edge]!]) {
+    expect(place.windows[1]).toMatchObject({ finishedThrough: 0, time: null })
+    expect(place.windows[24]).toMatchObject({ finishedThrough: 1, time: { average: 5 } })
+    expect(place.windows[168]).toMatchObject({ finishedThrough: null, time: null, wait: null })
+  }
+  expect(result.workflow.windows[168]).toMatchObject({ completed: 2, wait: null, time: { average: 100 } })
+})
+
 test("Finished averages metered runs in each Convex window in milliseconds, dollars and subscription points", async () => {
   const t = convexTest(schema, modules)
   await t.mutation(api.workflows.register, { graph, paused: true })
