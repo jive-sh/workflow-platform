@@ -49,7 +49,8 @@ export function modelProvider({ icon, name }: ActivityModel): { symbol: SymbolNa
   return known ? { symbol: known.symbol, provider: known.provider } : { symbol: "model", provider: icon }
 }
 
-interface ModelReadout {
+export interface ModelReadout {
+  group: string
   model: ActivityModel
   symbol: SymbolName
   active: boolean
@@ -73,7 +74,7 @@ export function modelReadouts({ group, choices, active }: ModelPreferences): Mod
       status,
       allowanceText(model),
     ].join("\n")
-    return { model, symbol: modelProvider(model).symbol, active: active === index, detail: { title: model.name, description } }
+    return { group, model, symbol: modelProvider(model).symbol, active: active === index, detail: { title: model.name, description } }
   })
 }
 
@@ -90,7 +91,7 @@ export function stepModelReadouts({ step, workflow, runtime }: ModelData & { ste
     return step.models.map((model, index) => {
       const { symbol, provider } = modelProvider(model)
       const role = step.kind === "decision" ? "Decision model" : index === 0 ? "First choice" : "Fallback " + index
-      return { model, symbol, active: false, detail: { title: model.name, description: provider + " · " + role } }
+      return { group: "Group unavailable", model, symbol, active: false, detail: { title: model.name, description: provider + " · " + role } }
     })
   }
   return modelReadouts({ group: id ?? "Group unavailable", choices: step.models ?? [], active: undefined })

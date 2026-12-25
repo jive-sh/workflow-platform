@@ -30,11 +30,15 @@ Each update to the same workflow replaces the snapshot and keeps the reader’s 
 Omitting the snapshot clears the measurements.
 
 Drag the canvas in any direction, even past the edges of the diagram. Scroll or pinch to zoom from 20% to 400%
-around the pointer or the midpoint between your fingers. Select **Recenter** to center the workflow in the
-visible part of the canvas at your current zoom. Select the zoom percentage to return to the start at 100%.
+around the pointer or the midpoint between your fingers. Select the filled circle to center the next start
+in the visible part of the canvas, or the ringed circle to center the next end. Each button cycles through
+its symbols in workflow order and keeps the current zoom. Select the zoom percentage to return to the first start at 100%.
 With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and `Home` or `0` to reset.
-If a native page scrolls around a WebView, pass `getVisibleRange` to `mountActivity` so **Recenter** can
-account for the part of the WebView that the page clips.
+If a native page scrolls around a WebView, pass `getVisibleRange` to `mountActivity` so the buttons center
+their targets in the part of the WebView that the page shows.
+
+Select **Key** to open a scrollable legend over the diagram. The canvas stays in place.
+Select **Key** again, tap outside it or press `Escape` to close the legend.
 
 Select **Expand workflow** to fill the screen with the canvas. Your zoom and highlighted path stay in place.
 Select **Exit fullscreen** at the top right or press `Escape` to return to the page. The diagram also leaves
@@ -44,7 +48,7 @@ For a native app, pass `onFullscreenChange` to `mountActivity` to resize the sam
 opens or closes fullscreen. Call `view.exitFullscreen()` to handle the device’s Back button.
 
 To link two diagrams, pass the same `panGroup: new Set()` instance to both calls to `mountActivity`. Panning
-moves both diagrams by the same distance on screen. Zoom, **Recenter** and reset affect only the current diagram.
+moves both diagrams by the same distance on screen. Zoom, start and end navigation, and reset affect only the current diagram.
 
 Each label on the lower edge of a task names an outcome. Follow its point to the queue with the same name
 or to an end state. The card widens to fit every outcome, and long labels wrap. Select a label on the card
@@ -81,6 +85,10 @@ mount `mountActivityLegend({ element })` in a separate container and pass `showL
 Call `destroy()` on each view when removing it.
 
 ### Model groups and step assignments
+
+The model icons run down the left side of each task, first choice at the top and smaller fallback icons
+below. A green dot marks the active choice. Hover over, focus or tap the stack to highlight the group
+and see a table of its models, connectors and remaining subscriptions. Tap again or press **Escape** to close it.
 
 When the workflow declares [model groups](../src/activity.ts), two read-only sections appear below the diagram.
 **Model groups** lists each model and connector in priority order. **Active** marks the choice for new tasks.

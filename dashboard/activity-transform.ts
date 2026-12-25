@@ -28,8 +28,8 @@ export function panView({ view, dx, dy }: { view: View; dx: number; dy: number }
 
 type Bounds = Pick<DOMRectReadOnly, "top" | "right" | "bottom" | "left">
 
-export function recenterView({ view, canvas, graph, visible }: {
-  view: View; canvas: Bounds; graph: Pick<DOMRectReadOnly, "top" | "left" | "width" | "height">; visible: Bounds
+export function centerOnSymbol({ view, canvas, symbol, visible }: {
+  view: View; canvas: Bounds; symbol: Pick<DOMRectReadOnly, "top" | "left" | "width" | "height">; visible: Bounds
 }): View {
   const left = Math.max(canvas.left, visible.left)
   const right = Math.min(canvas.right, visible.right)
@@ -39,8 +39,8 @@ export function recenterView({ view, canvas, graph, visible }: {
   const target = right > left && bottom > top ? { left, right, top, bottom } : canvas
   return panView({
     view,
-    dx: (target.left + target.right - graph.width) / 2 - graph.left,
-    dy: (target.top + target.bottom - graph.height) / 2 - graph.top,
+    dx: (target.left + target.right - symbol.width) / 2 - symbol.left,
+    dy: (target.top + target.bottom - symbol.height) / 2 - symbol.top,
   })
 }
 

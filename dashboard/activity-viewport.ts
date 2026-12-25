@@ -1,5 +1,5 @@
 import type { ActivityOptions } from "./activity"
-import { entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, recenterView, zoomView, type Point } from "./activity-transform"
+import { centerOnSymbol, entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, zoomView, type Point } from "./activity-transform"
 import { element } from "./activity-legend"
 import { linkDiagramPanning } from "./linked-panning"
 
@@ -20,15 +20,18 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
   reset.title = "Reset zoom and return to start"
   plus.setAttribute("aria-label", "Zoom in")
   zoomControls.append(out, reset, plus)
-  const recenter = element("button", "recenter", "Recenter")
-  recenter.setAttribute("aria-description", "Center the workflow at the current zoom.")
-  recenter.insertAdjacentHTML("afterbegin", `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-    <circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2"/><path d="M10 1v4M10 15v4M1 10h4M15 10h4"/>
-  </svg>`)
-  controls.append(zoomControls, recenter)
+  controls.append(zoomControls)
+  const destinations = (["start", "end"] as const).map(kind => {
+    const button = element("button", "next-" + kind)
+    button.title = "Next " + kind
+    button.setAttribute("aria-label", button.title)
+    button.disabled = true
+    controls.append(button)
+    return { button, selector: "." + kind, next: 0 }
+  })
   canvas.tabIndex = 0
   canvas.style.setProperty("--tile", gridSpacing + "px")
-  canvas.setAttribute("aria-description", "Drag or use arrow keys to pan. Scroll or pinch to zoom. Select Recenter to center the workflow at the current zoom. Press Home or 0 to return to the start at 100% zoom.")
+  canvas.setAttribute("aria-description", "Drag or use arrow keys to pan. Scroll or pinch to zoom. Next start and Next end center each symbol at the current zoom. Press Home or 0 to return to the start at 100% zoom.")
   let entry = 0
   let stageTop = 0
   let view = entryView({ width: 0, entry })
@@ -72,6 +75,7 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
   }
 
   function start() {
+    for (const destination of destinations) destination.next = 0
     link.locally(() => apply(entryView({ width: canvas.clientWidth, entry })))
   }
 
@@ -79,6 +83,7 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
     // Measure the new layout at its natural size, before it inherits the current transform.
     const bounds = flow.getBoundingClientRect()
     const dot = flow.querySelector(".start")?.getBoundingClientRect()
+    for (const { button, selector } of destinations) button.disabled = !flow.querySelector(selector)
     entry = dot ? dot.left + dot.width / 2 - bounds.left : bounds.width / 2
     stage.replaceChildren(flow)
     flow.classList.remove("measuring")
@@ -88,6 +93,7 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
   }
 
   function clear() {
+    for (const { button } of destinations) button.disabled = true
     stage.replaceChildren()
     canvas.replaceChildren()
     entry = 0
@@ -110,12 +116,11 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
   plus.onclick = zoomIn
   out.onclick = zoomOut
   reset.onclick = start
-  recenter.onclick = () => {
-    if (!stage.isConnected) return
+  function centerSymbol(symbol: Element) {
     const request = ++revision
     const center = (visible: Pick<DOMRectReadOnly, "top" | "bottom" | "left" | "right">) => {
-      if (signal.aborted || request !== revision || !stage.isConnected) return
-      const next = recenterView({ view, canvas: canvas.getBoundingClientRect(), graph: stage.getBoundingClientRect(), visible })
+      if (signal.aborted || request !== revision || !symbol.isConnected) return
+      const next = centerOnSymbol({ view, canvas: canvas.getBoundingClientRect(), symbol: symbol.getBoundingClientRect(), visible })
       link.locally(() => apply(next))
     }
     if (getVisibleRange) {
@@ -130,6 +135,16 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
       center(entries[0]!.intersectionRect)
     })
     observer.observe(canvas)
+  }
+  for (const destination of destinations) {
+    destination.button.onclick = () => {
+      // The stage contains only the displayed layout, in workflow order. A merge shares one end symbol.
+      const symbols = stage.querySelectorAll(destination.selector)
+      if (!symbols.length) return
+      const index = destination.next % symbols.length
+      destination.next = index + 1
+      centerSymbol(symbols[index]!)
+    }
   }
   canvas.addEventListener("wheel", event => {
     if (!stage.isConnected || (!event.deltaY && !event.deltaX)) return

@@ -30,7 +30,9 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
   const { signal } = lifecycle
   const frame = diagramFrame(host)
   const { editor } = frame
-  const legend = activityLegend()
+  const legend = activityLegend({ signal, getVisibleRange })
+  const heading = element("div", "diagram-heading")
+  heading.append(legend.toolbar, legend.key)
   const settings = element("div", "settings")
   const context = element("div", "context")
   const summary = element("div", "workflow-summary")
@@ -44,8 +46,8 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
   definition.id = "definition"
   const source = element("pre")
   definition.append(element("summary", "", "View definition"), source)
-  editor.append(legend.toolbar, legend.key, context, settings, summary, canvas, modelPanels, definition)
-  const details = activityDetails({ editor, signal })
+  editor.append(heading, context, settings, summary, canvas, modelPanels, definition)
+  const details = activityDetails({ editor, signal, getVisibleRange })
   const viewport = activityViewport({ canvas, signal, dismiss: details.dismiss, group: panGroup, getVisibleRange })
   legend.toolbar.insertBefore(viewport.controls, legend.toggle)
   const exitFullscreen = activityFullscreen({ host, editor, toolbar: legend.toolbar, signal, onFullscreenChange })
@@ -75,7 +77,7 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
     frame.theme(data.dark)
     legend.title.textContent = workflow.title
     legend.toggle.hidden = data.showLegend === false
-    if (legend.toggle.hidden) legend.key.hidden = true
+    if (legend.toggle.hidden) legend.close()
     canvas.setAttribute("aria-label", workflow.title)
     source.textContent = JSON.stringify(workflow, null, 2)
     showActivityControls({ context, settings, units }, runtime ? mode : undefined)
@@ -134,8 +136,12 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
       card.parentElement!.style.setProperty("--outcome-half", height / 2 + "px")
     }
     for (const badges of Array.from(flow.querySelectorAll<HTMLElement>(".badges"))) {
-      const count = badges.parentElement!.querySelector<HTMLElement>(".step-count")
-      badges.parentElement!.style.setProperty("--badge-room", Math.max(badges.offsetHeight, count?.offsetHeight ?? 0) - 6 + "px")
+      const card = badges.parentElement!
+      const count = card.querySelector<HTMLElement>(".step-count")
+      // The model stack sits beside the title and ends above the comment button.
+      if (badges.querySelector(".model-stack")) card.style.minHeight = badges.offsetHeight + 8 + "px"
+      const kind = badges.querySelector<HTMLElement>(".kind")!
+      card.style.setProperty("--badge-room", Math.max(kind.offsetHeight, count?.offsetHeight ?? 0) - 6 + "px")
     }
     const measured = Array.from(boxes, ([id, box]) => {
       const bounds = box.getBoundingClientRect()

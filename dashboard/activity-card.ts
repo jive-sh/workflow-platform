@@ -158,11 +158,8 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       badges.append(details.badge(step.kind, "kind", step.workflow
         ? { title: "Run " + step.workflow, description: "Wait for this workflow to finish before continuing." }
         : kinds[step.kind]))
-      for (const { symbol, detail, active } of stepModelReadouts({ step, workflow, runtime })) {
-        const badge = details.badge(symbol, "model", detail)
-        if (active) badge.dataset["active"] = "true"
-        badges.append(badge)
-      }
+      const models = stepModelReadouts({ step, workflow, runtime })
+      if (models.length) badges.append(details.modelStack(models))
       node.append(badges)
       const copy = element("button", "copy")
       if (runtime) {

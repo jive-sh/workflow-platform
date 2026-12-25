@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { entryView, gridOrigin, gridSpacing, panView, recenterView, zoomView } from "./activity-transform"
+import { centerOnSymbol, entryView, gridOrigin, gridSpacing, panView, zoomView } from "./activity-transform"
 
 const initial = entryView({ width: 390, entry: 510.25 })
 
@@ -28,19 +28,20 @@ test("reset uses the latest entry at 100% and resumes following layout changes",
   expect(entryView({ width: 320, entry: 110, previous: centered })).toMatchObject({ x: 50, y: 0, scale: 1 })
 })
 
-test("recenter aligns the scaled workflow with the visible canvas after a pan", () => {
+test("start and end symbols land at the visible center without changing zoom after a pan", () => {
   for (const scale of [0.2, 0.8, 1.25, 4]) {
     const view = panView({ view: { ...initial, scale }, dx: 2300, dy: -810 })
     const canvas = { left: 21, top: 180, right: 411, bottom: 815 }
-    const graph = {
-      left: canvas.left + view.x, top: canvas.top + 14 + view.y,
-      width: 870.5 * scale, height: 912.75 * scale,
+    for (const { x, y, diameter } of [{ x: 93, y: 18.75, diameter: 15 }, { x: 521.25, y: 872, diameter: 23 }]) {
+      const left = canvas.left + x * scale
+      const top = canvas.top + 14 + y * scale
+      const symbol = { left: left + view.x, top: top + view.y, width: diameter * scale, height: diameter * scale }
+      const next = centerOnSymbol({ view, canvas, symbol, visible: { ...canvas, right: 395, bottom: 570 } })
+      expect(next.scale).toBe(scale)
+      expect(left + next.x + symbol.width / 2).toBeCloseTo(208)
+      expect(top + next.y + symbol.height / 2).toBeCloseTo(375)
+      expect(entryView({ width: 390, entry: 42, previous: next })).toEqual(next)
     }
-    const next = recenterView({ view, canvas, graph, visible: { ...canvas, right: 395, bottom: 570 } })
-    expect(next.scale).toBe(scale)
-    expect(canvas.left + next.x + graph.width / 2).toBeCloseTo(208)
-    expect(canvas.top + 14 + next.y + graph.height / 2).toBeCloseTo(375)
-    expect(entryView({ width: 390, entry: 42, previous: next })).toEqual(next)
   }
 })
 

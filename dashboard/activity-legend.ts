@@ -1,4 +1,5 @@
 import type { ActivityStep } from "../src/activity"
+import type { ActivityOptions } from "./activity"
 import { crossingPaths } from "./activity-crossings"
 import { mergeGeometry } from "./activity-graph"
 import { icon, type SymbolName } from "./activity-icons"
@@ -68,7 +69,7 @@ export function diagramFrame(host: HTMLElement) {
   }
 }
 
-export function activityLegend() {
+export function activityLegend(overlay?: { signal: AbortSignal; getVisibleRange: ActivityOptions["getVisibleRange"] }) {
   const toolbar = element("div", "toolbar")
   const title = element("strong")
   const toggle = element("button", "key-toggle", "Key")
@@ -79,9 +80,40 @@ export function activityLegend() {
   key.setAttribute("aria-label", "Diagram key")
   toggle.setAttribute("aria-expanded", "false")
   toggle.setAttribute("aria-controls", key.id)
-  toggle.onclick = () => {
-    key.hidden = !key.hidden
-    toggle.setAttribute("aria-expanded", String(!key.hidden))
+  function sizeOverlay() {
+    if (!overlay?.getVisibleRange || key.hidden) return
+    // The native page may show only the top of this WebView. Scroll the key within that slice.
+    key.style.removeProperty("--key-room")
+    void overlay.getVisibleRange(innerHeight).catch(() => null).then(range => {
+      if (!range || key.hidden || overlay.signal.aborted) return
+      const room = range.bottom - key.getBoundingClientRect().top
+      key.style.setProperty("--key-room", Math.max(0, room) + "px")
+    })
+  }
+  function show(open: boolean) {
+    key.hidden = !open
+    toggle.setAttribute("aria-expanded", String(open))
+    if (open) sizeOverlay()
+  }
+  toggle.onclick = () => show(key.hidden)
+  if (overlay) {
+    const { signal } = overlay
+    key.tabIndex = 0
+    window.addEventListener("resize", sizeOverlay, { signal })
+    const dismissOutside = (event: Event) => {
+      if (key.hidden) return
+      const path = event.composedPath()
+      if (!path.includes(key) && !path.includes(toggle)) show(false)
+    }
+    document.addEventListener("pointerdown", dismissOutside, { capture: true, signal })
+    document.addEventListener("focusin", dismissOutside, { signal })
+    document.addEventListener("keydown", event => {
+      if (key.hidden || event.key !== "Escape") return
+      // Close the overlay before the enclosing fullscreen dialog.
+      event.preventDefault()
+      show(false)
+      toggle.focus({ preventScroll: true })
+    }, { signal })
   }
   toolbar.append(title, toggle)
   const item = (symbol: HTMLElement, detail: Detail) => {
@@ -99,11 +131,11 @@ export function activityLegend() {
   item(crossingIcon(), { title: "Crossing", description: "A semicircle shows where two paths cross without joining." })
   for (const [name, detail] of Object.entries(operations)) item(icon(name as SymbolName), detail)
   key.append(
-    element("p", "", "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos appear in order of preference. A green dot marks the active model for new tasks."),
+    element("p", "", "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos run down the left in preference order. A green dot marks the active model for new tasks. Select the stack to see its connectors and remaining subscriptions."),
     element("p", "", "In progress shows tasks waiting on paths and running in steps, regardless of when they started. Select a count to inspect the tasks."),
     element("p", "", "Finished includes only tasks that finished the workflow in the selected period. Counts and percentages show how many reached each queue, step or end. Statistics include work on those tasks before the period began."),
   )
-  return { toolbar, title, toggle, key }
+  return { toolbar, title, toggle, key, close: () => show(false) }
 }
 
 export function mountActivityLegend({ element: container, dark }: { element: HTMLElement; dark?: boolean }) {

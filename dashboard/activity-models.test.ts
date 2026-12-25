@@ -32,6 +32,7 @@ test.each([
 test("each declared slot has its own connector, position and allowance for new tasks", () => {
   const runtime = { modelGroups: { writing: { active: 1, choices } } }
   const badges = stepModelReadouts({ step, workflow, runtime })
+  expect(badges.map(badge => badge.group)).toEqual(["Drafting", "Drafting", "Drafting"])
   expect(badges.map(({ symbol, active }) => ({ symbol, active }))).toEqual([
     { symbol: "anthropic", active: false }, { symbol: "anthropic", active: true }, { symbol: "openai", active: false },
   ])
@@ -51,7 +52,7 @@ test("a decision group uses its declaration, including the first position and un
   const badges = stepModelReadouts({ step: decision, workflow, runtime })
   expect(badges).toHaveLength(1)
   expect(badges[0]).toMatchObject({
-    active: true, symbol: "typesafe", detail: { title: "Jev", description: "Judge\nreview · 1 of 1\nActive for new tasks\nSubscription windows unsupported" },
+    group: "review", active: true, symbol: "typesafe", detail: { title: "Jev", description: "Judge\nreview · 1 of 1\nActive for new tasks\nSubscription windows unsupported" },
   })
 })
 

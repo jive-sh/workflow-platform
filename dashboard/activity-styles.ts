@@ -24,6 +24,11 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .key-toggle { gap:5px; padding:9px 10px }
 .key-toggle[aria-expanded=true] { color:var(--accent); background:#322b48 }
 .key-toggle[aria-expanded=true] svg { transform:rotate(180deg) }
+.diagram-heading { position:relative; flex:none }
+.diagram-heading #key {
+  position:absolute; z-index:5; inset:100% 0 auto; max-height:min(380px,45dvh,var(--key-room,100dvh)); overflow:auto;
+  overscroll-behavior:contain; box-shadow:0 8px 18px #0003
+}
 #key:not([hidden]) { display:grid; grid-template-columns:1fr 1fr; gap:15px 24px; background:#191925; padding:19px 24px 16px; border-bottom:1px solid #373548 }
 .key-item { display:flex; gap:11px; align-items:flex-start }
 .key-item .glyph { font-size:18px }
@@ -35,6 +40,22 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 #hint span { display:block; color:#c1bfd4; margin-top:2px }
 #hint::after { content:""; width:9px; height:9px; position:absolute; left:var(--pointer); bottom:-6px; transform:translateX(-50%) rotate(45deg); border:1px solid #56516b; border-width:0 1px 1px 0; background:inherit }
 #hint.below::after { bottom:auto; top:-6px; transform:translateX(-50%) rotate(225deg) }
+#hint:has(table) {
+  width:450px; max-width:calc(100% - 24px); overflow:auto; overscroll-behavior:contain;
+  padding:10px 12px; overflow-wrap:anywhere; font-variant-numeric:tabular-nums
+}
+#hint.pinned:has(table) { pointer-events:auto }
+#hint:has(table)::after { display:none }
+#hint:has(table) strong { font-size:14px }
+#hint table { table-layout:fixed; width:100%; margin-top:6px; border-collapse:collapse; text-align:left }
+#hint :is(th,td) { padding:6px 6px 6px 0; vertical-align:top; font-weight:400 }
+#hint thead th { color:var(--muted); font-weight:550; vertical-align:bottom }
+#hint th:last-child, #hint td:last-child { width:40%; padding-right:0; white-space:pre-line }
+#hint tbody tr { border-top:1px solid var(--border) }
+#hint tbody tr[aria-current] th { color:var(--running-highlight); font-weight:600 }
+#hint tbody tr[aria-current] th::before {
+  content:""; display:inline-block; width:6px; height:6px; border-radius:50%; margin:0 5px 2px 0; background:currentColor
+}
 .canvas {
   --dot: #49465966;
   background:
@@ -49,24 +70,24 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .badge { display:grid; place-items:center; position:relative; width:31px; height:31px; font-size:17px; border-radius:10px; border:var(--line) solid var(--outline); background:linear-gradient(130deg,#383050,#2c2743); box-shadow:0 3px 7px #09051238 }
 .badge::before { content:""; position:absolute; inset:-2px }
 .trigger { width:25px; height:25px; font-size:15px; border-radius:8px; background:linear-gradient(130deg,#322b48,#252237) }
-.badges { left:-13px; top:-17px; z-index:1; max-width:50%; flex-wrap:wrap; align-items:center }
+.badges { left:-13px; top:-17px; z-index:1; flex-direction:column; align-items:center }
 .badges .kind { width:32px; height:32px; border-radius:9px }
-.model { width:30px; height:30px; border-radius:50%; font-size:20px; background:#202031 }
+.model-stack { display:flex; flex-direction:column; align-items:center; gap:3px; width:32px; padding-block:2px; border-radius:15px }
+.model-stack[aria-describedby] { background:var(--panel); box-shadow:0 0 0 2px var(--accent) }
+.model { width:26px; height:26px; border-radius:50%; font-size:17px; background:#202031 }
+.model + .model { width:20px; height:20px; font-size:13px }
 .model .glyph { color:#e6deff }
-.model [data-symbol=anthropic] { color:#fc966b; font-size:24px }
-.model [data-symbol=typesafe] { font-size:24px }
+.model [data-symbol=anthropic] { color:#fc966b }
+.model :is([data-symbol=anthropic],[data-symbol=typesafe]) { font-size:1.2em }
 .model[data-active=true]::after {
   content:""; position:absolute; top:-1px; right:-2px; width:8px; height:8px;
   border-radius:50%; background:var(--running-highlight); box-shadow:0 0 0 1.5px var(--panel); pointer-events:none
 }
-.model:focus-visible { outline-color:var(--accent); outline-offset:1px }
-.editor:has(.model[aria-describedby]) #hint span { white-space:pre-line }
-.badge:is(:hover,:focus-visible,[aria-describedby]), .comment:is(:hover,:focus-visible) {
+.model-stack:focus-visible { outline-color:var(--accent); outline-offset:1px }
+.badge:not(.model):is(:hover,:focus-visible,[aria-describedby]), .comment:is(:hover,:focus-visible), .model-stack[aria-describedby] .model {
   --outline:var(--accent); background:#3b3454
 }
 .kind:is(:hover,:focus-visible,[aria-describedby]) { --outline:#d0bbff; background:#483b67 }
-.model[data-icon=anthropic]:is(:hover,:focus-visible,[aria-describedby]) { --outline:#ffad80; background:#502e28 }
-.model[data-icon=typesafe]:is(:hover,:focus-visible,[aria-describedby]) { --outline:#ff9fdf; background:#562746 }
 .copy {
   width:100%; text-align:left; padding:15px 14px 11px 25px; border-radius:var(--radius);
   display:grid; align-content:center; gap:3px; min-width:0; overflow-wrap:anywhere
@@ -186,17 +207,15 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .flow { position:relative }
 .viewport-controls { display:flex; flex-wrap:wrap; gap:6px; margin-left:auto; max-width:100% }
 .viewport-controls button:focus-visible { outline-color:var(--accent) }
-.toolbar .recenter {
-  display:flex; align-items:center; justify-content:center; gap:6px; padding:0 11px; min-height:40px;
-  border:1px solid var(--border); border-radius:9px; background:var(--panel); color:var(--ink)
-}
-.light .recenter:hover { background:#eae3ff; color:#452888 }
+.next-start::before, .next-end::before { content:""; width:15px; height:15px; background:currentColor; border-radius:50% }
+.next-end::before { width:11px; height:11px; outline:1.5px solid currentColor; outline-offset:4px }
+.light :is(.next-start,.next-end):hover { background:#eae3ff; color:#452888 }
 .zoom button { min-width:32px; height:32px; font-size:18px }
 .zoom button:nth-child(2) { min-width:46px; font-size:12px; font-variant-numeric:tabular-nums }
-.zoom button:disabled { opacity:.45; cursor:default }
+.viewport-controls button:disabled { opacity:.45; cursor:default }
 .toolbar { flex-wrap:wrap }
 .toolbar strong { flex:1; min-width:90px }
-.toolbar :is(.expand,.exit-fullscreen) {
+.toolbar :is(.next-start,.next-end,.expand,.exit-fullscreen) {
   display:grid; place-items:center; flex:none; width:40px; height:40px;
   border:1px solid var(--border); border-radius:9px; background:var(--panel); color:var(--ink)
 }
@@ -212,7 +231,6 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .fullscreen .toolbar { position:relative; flex:none; min-height:57px; padding:8px 60px 8px 12px }
 .fullscreen .toolbar strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .fullscreen .exit-fullscreen { position:absolute; top:8px; right:10px }
-.fullscreen #key { flex:none; max-height:40%; overflow:auto; overscroll-behavior:contain }
 .fullscreen :is(.context,.settings,.workflow-summary,.model-panels,#definition) { display:none }
 /* Embedded diagrams may have an inline height limit supplied by the host. */
 .fullscreen .canvas { flex:1; min-height:0; max-height:none !important }
@@ -308,22 +326,25 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
   .toolbar:has(.expand) { gap:6px }
   .viewport-controls { gap:4px }
   .zoom button { min-width:28px }
-  .toolbar .recenter { padding-inline:8px; font-size:12px }
   .settings [data-control=metric] { width:100% }
   .settings button { padding:0 5px }
   .branch .effect { display:grid; grid-template-columns:14px 1fr; row-gap:1px }
   .branch .target { grid-column:1/-1 }
   .branch .measurement { margin-left:0 }
   .branch .step-count { font-size:10px }
-  .branch .model { width:28px; height:28px }
 }
 @container (max-width:365px) {
+  .fullscreen .toolbar { padding-inline:6px 52px }
+  .fullscreen .key-toggle { padding-inline:4px; gap:2px }
+  .fullscreen .viewport-controls { gap:2px }
   .settings { padding-inline:7px }
   .settings button { font-size:11px; padding-inline:4px }
   .effects { margin-inline:12px }
   .copy { padding-left:13px; padding-top:20px }
 }
 @media (pointer:coarse) { .trigger { width:29px; height:29px } }
+.activity:has(.model-stack) :is(.effects,.question,.mark) { margin-left:25px }
+.activity:has(.model-stack) .copy { padding-left:25px }
 @media (prefers-reduced-motion:reduce) { .editor * { transition:none } }
 
 .light {
@@ -341,10 +362,8 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .light .model [data-symbol=anthropic] { color:#b13e13 }
 .light :is(.measurement,.wait) { color:#225984 }
 .light :is(.effect,.segmented button,.key-toggle):hover,.light [aria-pressed=true]:not(.copy) { background:#eae3ff; color:#452888; border-color:#9877e0; box-shadow:none }
-.light :is(.badge,.comment):is(:hover,:focus-visible,[aria-describedby]) { background:#eae3ff; color:#452888 }
+.light :is(.badge:not(.model),.comment):is(:hover,:focus-visible,[aria-describedby]), .light .model-stack[aria-describedby] .model { background:#eae3ff; color:#452888 }
 .light .kind:is(:hover,:focus-visible,[aria-describedby]) { --outline:var(--accent) }
-.light .model[data-icon=anthropic]:is(:hover,:focus-visible,[aria-describedby]) { --outline:#bb4a1a; background:#ffede4 }
-.light .model[data-icon=typesafe]:is(:hover,:focus-visible,[aria-describedby]) { --outline:#ba2585; background:#ffe8f7 }
 .light .start,.light .end::after { background:#312655 }
 .traced .end::after, .end.traced::after { background:var(--accent) }
 .light .merge-icon { --routing-fill:#eeeafa }
