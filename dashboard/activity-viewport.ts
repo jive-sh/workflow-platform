@@ -192,13 +192,13 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
     event.target.setPointerCapture(event.pointerId)
     if (pointers.size === 2) dragged = true
   }, { signal })
-  canvas.addEventListener("pointermove", event => {
+  function move(event: PointerEvent) {
     const last = pointers.get(event.pointerId)
-    if (!last) return
+    if (!last || (event.clientX === last.x && event.clientY === last.y)) return
     if (!dragged && Math.hypot(event.clientX - last.x, event.clientY - last.y) < 5) return
     dragged = true
     canvas.classList.add("dragging")
-    canvas.setPointerCapture(event.pointerId)
+    if (event.type === "pointermove") canvas.setPointerCapture(event.pointerId)
     const before = gesture()
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
     const after = gesture()
@@ -206,9 +206,12 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
       const ratio = before.distance && after.distance ? after.distance / before.distance : 1
       zoom({ requested: view.scale * ratio, from: before.point, to: after.point })
     } else pan({ dx: event.clientX - last.x, dy: event.clientY - last.y })
-  }, { signal })
+  }
+  canvas.addEventListener("pointermove", move, { signal })
   function release(event: PointerEvent) {
     if (event.type === "lostpointercapture" && canvas.hasPointerCapture(event.pointerId)) return
+    // Android can coalesce several moves into the lift. Finish the pan before resolving a possible click.
+    if (event.type === "pointerup") move(event)
     pointers.delete(event.pointerId)
     if (!pointers.size) canvas.classList.remove("dragging")
   }
