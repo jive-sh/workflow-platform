@@ -95,7 +95,7 @@ export function activityLegend(overlay?: { signal: AbortSignal; getVisibleRange:
     toggle.setAttribute("aria-expanded", String(open))
     if (open) sizeOverlay()
   }
-  toggle.onclick = () => show(key.hidden)
+  toggle.onclick = () => show(Boolean(key.hidden))
   if (overlay) {
     const { signal } = overlay
     key.tabIndex = 0
