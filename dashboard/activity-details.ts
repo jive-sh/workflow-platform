@@ -60,6 +60,7 @@ export function activityDetails({ editor, signal, viewport }: {
     active = placement = undefined
     pinned = false
     hint.hidden = true
+    hint.style.removeProperty("max-width")
     hint.classList.remove("pinned")
     hint.replaceChildren()
     return true
@@ -68,7 +69,9 @@ export function activityDetails({ editor, signal, viewport }: {
   function place() {
     if (!active) return
     const target = viewport.region(active.getBoundingClientRect())
-    const size = { width: hint.offsetWidth, height: hint.offsetHeight }
+    // offsetWidth rounds to whole pixels, which would shift the triangle off its element.
+    const { width, height } = viewport.region(hint.getBoundingClientRect())
+    const size = { width, height }
     placement ??= placeTooltip({ target, size, view: viewport.region(), side: tooltips.get(active)!.side })
     const { x, y, pointer } = positionTooltip({ target, size, placement })
     hint.dataset["side"] = placement.side
@@ -87,6 +90,8 @@ export function activityDetails({ editor, signal, viewport }: {
     hint.dataset["side"] = side
     hint.replaceChildren(element("strong", "", title), content())
     hint.hidden = false
+    // The limit follows the canvas. Keep the one it opened with, so entering fullscreen never widens it off the screen.
+    hint.style.maxWidth = getComputedStyle(hint).maxWidth
     place()
   }
 
