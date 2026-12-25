@@ -1,5 +1,5 @@
 import type { Effect } from "effect"
-import { displayLabel } from "../src/activity-models"
+import { displayLabel, validReset } from "../src/activity-models"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { generativeResourceNames, type BoundResource, type GraphStep, type WorkflowGraph } from "../src/graph"
 import { acceptsModel } from "../src/model-selection"
@@ -30,12 +30,15 @@ export function* modelCapabilities(input: {
       return [...own, ...classifiers]
     })
     const reported = yield* input.options.modelOffers(workflow)
-    for (const { resource, model, connector, available, windows } of reported) {
+    for (const { resource, model, connector, available, windows, plan } of reported) {
       if (!displayLabel(connector) || !choices.some(choice => choice.resource === resource && choice.model === model)) continue
       offers.push({
         workflow: workflow.name, resource, model, connector, available,
         ...(windows === undefined ? {} : { windows: windows?.filter(row => displayLabel(row.window))
-          .map(({ window, remainingPercent }) => ({ window, remainingPercent })) ?? null }),
+          .map(({ window, remainingPercent, resetsAt }) => ({
+            window, remainingPercent, ...(validReset(resetsAt) ? { resetsAt } : {}),
+          })) ?? null }),
+        ...(plan && displayLabel(plan) ? { plan } : {}),
       })
     }
   }

@@ -30,14 +30,18 @@ export interface ActivityOptions extends ActivityData {
   readonly panGroup?: DiagramPanGroup
   /** For a WebView in a scrolling page, return the visible part of its height in CSS pixels. */
   readonly getVisibleRange?: (viewportHeight: number) => Promise<{ readonly top: number; readonly bottom: number } | null>
-  /** Let a native host expand and restore the WebView that contains this diagram. */
+  /** Start in fullscreen, for a diagram that replaces one the reader had expanded. */
+  readonly fullscreen?: boolean
+  /** The host's own element, shown over the diagram in fullscreen and hidden otherwise. Its children position themselves. */
+  readonly overlay?: HTMLElement
+  /** Let a host follow the reader in and out of fullscreen. Destroying the diagram does not call it. */
   readonly onFullscreenChange?: (expanded: boolean) => Promise<void>
 }
 
 export interface ActivityView {
   readonly scroller: HTMLElement
-  /** A host Back action can dismiss the expanded diagram. */
-  exitFullscreen(): void
+  /** Close what is open over the diagram: the task list, else the key, else the tooltip. For a host's Back action. */
+  dismiss(): void
   setCommentCounts(counts: ReadonlyMap<string, number>): void
   /** Replace the definition and its snapshot together, keeping the reader's controls. */
   update(data: ActivityData): void
@@ -45,8 +49,8 @@ export interface ActivityView {
 }
 
 /** Mount one independent activity diagram in a dedicated container. */
-export const mountActivity = ({ element, panGroup, getVisibleRange, onFullscreenChange, ...data }: ActivityOptions): ActivityView => {
+export const mountActivity = ({ element, panGroup, getVisibleRange, fullscreen, overlay, onFullscreenChange, ...data }: ActivityOptions): ActivityView => {
   const host = document.createElement("div")
   element.replaceChildren(host)
-  return renderActivity({ host, data, panGroup, getVisibleRange, onFullscreenChange })
+  return renderActivity({ host, data, panGroup, getVisibleRange, fullscreen, overlay, onFullscreenChange })
 }

@@ -122,9 +122,9 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         target.tabIndex = 0
         target.setAttribute("role", "button")
         target.onkeydown = event => {
-          if (event.target === target && (event.key === "Enter" || event.key === " ")) {
+          if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
             event.preventDefault()
-            target.click()
+            if (event.target instanceof HTMLElement) event.target.click()
           }
         }
       }

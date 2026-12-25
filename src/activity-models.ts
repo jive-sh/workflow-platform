@@ -1,4 +1,6 @@
-import type { ActivityHistory, ActivityModel, ActivityModelGroup, ActivityModelWindow, ActivityRuntimeModelGroup } from "./activity"
+import type {
+  ActivityHistory, ActivityModel, ActivityModelGroup, ActivityModelWindow, ActivityRuntimeModelGroup, ActivitySubscription,
+} from "./activity"
 import type { WorkflowGraph } from "./graph"
 import type { ModelChoice } from "./model-groups"
 
@@ -8,6 +10,10 @@ export interface ActivityModelBinding {
   readonly connector: string
   readonly available: boolean
   readonly windows?: readonly ActivityModelWindow[] | null
+  /** The public plan name, when the provider gives one. */
+  readonly plan?: string
+  /** Private. Resources on the same account share their readings. Defaults to the declared resource. Never published. */
+  readonly account?: string
 }
 
 type ResolveModel = (choice: ModelChoice) => ActivityModelBinding | undefined
@@ -51,13 +57,20 @@ export const declaredModelGroups = ({ graph, models }: {
 const displayWindows = (windows: ActivityModel["windows"]): readonly ActivityModelWindow[] | null => {
   if (!windows) return null
   if (!windows.length) return []
-  const readings = windows.filter(({ window }) => displayLabel(window)).map(({ window, remainingPercent }) => ({
+  const readings = windows.filter(({ window }) => displayLabel(window)).map(({ window, remainingPercent, resetsAt }) => ({
     window,
     remainingPercent: remainingPercent !== null && Number.isFinite(remainingPercent)
       && remainingPercent >= 0 && remainingPercent <= 100 ? remainingPercent : null,
+    ...(validReset(resetsAt) ? { resetsAt } : {}),
   }))
   return readings.length ? readings : null
 }
+
+export const validReset = (resetsAt: number | null | undefined): resetsAt is number =>
+  typeof resetsAt === "number" && Number.isFinite(resetsAt) && resetsAt > 0
+
+const displaySubscription = ({ id, plan }: { id: number; plan: string | undefined }): ActivitySubscription =>
+  ({ id, ...(plan && displayLabel(plan) ? { plan } : {}) })
 
 /** Project one authorized report. Reuse the connector reading across groups and models on the same resource. */
 export const activityModelGroups = ({ graph, resolve }: {
@@ -65,7 +78,7 @@ export const activityModelGroups = ({ graph, resolve }: {
   readonly resolve: ResolveModel
 }): Readonly<Record<string, ActivityRuntimeModelGroup>> => {
   const bindings = new Map<string, ActivityModelBinding | undefined>()
-  const allowances = new Map<string, readonly ActivityModelWindow[] | null>()
+  const subscriptions = new Map<string, Pick<ActivityModel, "subscription" | "windows">>()
   const lookup: ResolveModel = choice => {
     if (!Object.hasOwn(graph.resources ?? {}, choice.resource)) return undefined
     const key = JSON.stringify([choice.resource, choice.model])
@@ -79,11 +92,13 @@ export const activityModelGroups = ({ graph, resolve }: {
     const active = firstAvailableModel({ group, resolve: lookup })?.index ?? null
     const choices = group.choices.map(choice => {
       const binding = lookup(choice)
-      if (binding && !allowances.has(choice.resource)) allowances.set(choice.resource, displayWindows(binding.windows))
-      return {
-        ...displayModel(choice.model, binding),
-        windows: binding ? allowances.get(choice.resource) ?? null : null,
-      }
+      if (!binding) return { ...displayModel(choice.model), windows: null }
+      const account = JSON.stringify(binding.account === undefined ? { resource: choice.resource } : { account: binding.account })
+      if (!subscriptions.has(account)) subscriptions.set(account, {
+        subscription: displaySubscription({ id: subscriptions.size, plan: binding.plan }),
+        windows: displayWindows(binding.windows),
+      })
+      return { ...displayModel(choice.model, binding), ...subscriptions.get(account) }
     })
     return [id, { active, choices }]
   }))
@@ -98,7 +113,12 @@ export const runtimeModelGroups = ({ workflow, modelGroups }: ActivityHistory) =
     if (report.choices.some((model, index) => model.name !== declaration.choices[index]?.name)) continue
     const choices = report.choices.map(model => ({
       ...displayModel(model.name, model),
-      windows: model.connector && displayLabel(model.connector) ? displayWindows(model.windows) : null,
+      ...(model.connector && displayLabel(model.connector) ? {
+        windows: displayWindows(model.windows),
+        ...(model.subscription && Number.isInteger(model.subscription.id) ? {
+          subscription: displaySubscription({ id: model.subscription.id, plan: model.subscription.plan }),
+        } : {}),
+      } : { windows: null }),
     }))
     const { active } = report
     if (active !== null && (!Number.isInteger(active) || !choices[active]?.connector)) continue

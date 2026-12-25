@@ -90,6 +90,8 @@ const decodeBudgets = Schema.decodeUnknownEffect(WorkflowBudgets)
 export interface WorkerModelOffer extends SelectedModel {
   readonly available: boolean
   readonly windows?: readonly ActivityModelWindow[] | null
+  /** The public plan name, when the provider gives one. */
+  readonly plan?: string
 }
 
 export interface TakeInput {

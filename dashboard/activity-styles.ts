@@ -35,27 +35,27 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .key-item strong { display:block; font-size:13px; font-weight:600; margin-bottom:2px }
 .key-item span, #key p { color:var(--muted); font-size:12px }
 #key p { margin:0; padding-top:12px; border-top:1px solid #343345; grid-column:1/-1 }
-#hint { position:absolute; z-index:4; width:max-content; max-width:min(240px,calc(100% - 24px)); padding:10px 13px; border-radius:10px; border:1px solid #56516b; background:#292738; box-shadow:0 5px 20px #0005; pointer-events:none; font-size:12px; line-height:1.45 }
+#hint { position:absolute; z-index:4; width:max-content; max-width:min(240px,calc(100cqw - 24px)); padding:10px 13px; border-radius:10px; border:1px solid #56516b; background:#292738; box-shadow:0 5px 20px #0005; pointer-events:none; font-size:12px; line-height:1.45 }
 #hint strong { font-weight:600 }
 #hint span { display:block; color:#c1bfd4; margin-top:2px }
 #hint::after { content:""; width:9px; height:9px; position:absolute; left:var(--pointer); bottom:-6px; transform:translateX(-50%) rotate(45deg); border:1px solid #56516b; border-width:0 1px 1px 0; background:inherit }
-#hint.below::after { bottom:auto; top:-6px; transform:translateX(-50%) rotate(225deg) }
+#hint.pinned { pointer-events:auto }
+#hint[data-side=below]::after { bottom:auto; top:-6px; transform:translateX(-50%) rotate(225deg) }
+#hint[data-side=left]::after { left:auto; right:-6px; bottom:auto; top:var(--pointer); transform:translateY(-50%) rotate(-45deg) }
+/* Leave the element it points at beside it on a phone. */
+#hint[data-side=left] { max-width:min(450px,calc(100cqw - 64px)) }
 #hint:has(table) {
-  width:450px; max-width:calc(100% - 24px); overflow:auto; overscroll-behavior:contain;
   padding:10px 12px; overflow-wrap:anywhere; font-variant-numeric:tabular-nums
 }
-#hint.pinned:has(table) { pointer-events:auto }
-#hint:has(table)::after { display:none }
 #hint:has(table) strong { font-size:14px }
-#hint table { table-layout:fixed; width:100%; margin-top:6px; border-collapse:collapse; text-align:left }
-#hint :is(th,td) { padding:6px 6px 6px 0; vertical-align:top; font-weight:400 }
-#hint thead th { color:var(--muted); font-weight:550; vertical-align:bottom }
-#hint th:last-child, #hint td:last-child { width:40%; padding-right:0; white-space:pre-line }
-#hint tbody tr { border-top:1px solid var(--border) }
-#hint tbody tr[aria-current] th { color:var(--running-highlight); font-weight:600 }
-#hint tbody tr[aria-current] th::before {
-  content:""; display:inline-block; width:6px; height:6px; border-radius:50%; margin:0 5px 2px 0; background:currentColor
-}
+#hint table { margin-top:6px; border-collapse:collapse; text-align:left }
+#hint :is(th,td) { padding:3px 12px 3px 0; vertical-align:top; font-weight:400; white-space:nowrap; overflow-wrap:break-word }
+#hint :is(th,td):last-child { padding-right:0 }
+#hint thead th { color:var(--muted); font-weight:550; padding-bottom:5px; border-bottom:1px solid var(--border) }
+#hint tbody th { font-weight:600 }
+#hint tbody :is(th,[colspan],td:nth-last-child(3)) { white-space:normal }
+#hint tbody tr:first-child > * { padding-top:12px }
+#hint thead + tbody tr:first-child > * { padding-top:7px }
 .canvas {
   --dot: #49465966;
   background:
@@ -70,7 +70,8 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .badge { display:grid; place-items:center; position:relative; width:31px; height:31px; font-size:17px; border-radius:10px; border:var(--line) solid var(--outline); background:linear-gradient(130deg,#383050,#2c2743); box-shadow:0 3px 7px #09051238 }
 .badge::before { content:""; position:absolute; inset:-2px }
 .trigger { width:25px; height:25px; font-size:15px; border-radius:8px; background:linear-gradient(130deg,#322b48,#252237) }
-.badges { left:-13px; top:-17px; z-index:1; flex-direction:column; align-items:center }
+/* Half of each 32px control sits outside the box, whose outline is 1px outside the padding edge. */
+.badges { left:-17px; top:-17px; z-index:1; flex-direction:column; align-items:center }
 .badges .kind { width:32px; height:32px; border-radius:9px }
 .model-stack { display:flex; flex-direction:column; align-items:center; gap:3px; width:32px; padding-block:2px; border-radius:15px }
 .model-stack[aria-describedby] { background:var(--panel); box-shadow:0 0 0 2px var(--accent) }
@@ -277,7 +278,7 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .annotation { display:flex; align-items:center; justify-content:center; gap:5px; flex-wrap:wrap; font-size:11px; margin-block:3px }
 .comment { background:var(--panel); border:var(--line) solid var(--outline); padding:3px 7px; border-radius:9px; color:var(--accent) }
 .activity > .comment {
-  position:absolute; left:-13px; bottom:-1px; transform:translateY(50%); z-index:1;
+  position:absolute; left:-17px; bottom:-1px; transform:translateY(50%); z-index:1;
   display:flex; align-items:center; justify-content:center; gap:2px; padding:0 4px;
   width:max-content; min-width:32px; height:32px;
   font-size:11px; font-weight:600; line-height:1.1; font-variant-numeric:tabular-nums
@@ -317,11 +318,11 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
   .branch .copy { padding:23px 10px 8px }
   .branch .name { font-size:13px }
   .branch .description { font-size:12px }
-  .branch { --badge-right:-5px }
   .branch .step-count { padding-inline:5px }
   .count .wait { flex-basis:100%; border:none; padding-left:0 }
 }
 @container (max-width:540px) {
+  #hint :is(th,td):not(:last-child) { padding-right:8px }
   .fullscreen .toolbar strong { display:none }
   .toolbar:has(.expand) { gap:6px }
   .viewport-controls { gap:4px }
@@ -343,6 +344,8 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
   .copy { padding-left:13px; padding-top:20px }
 }
 @media (pointer:coarse) { .trigger { width:29px; height:29px } }
+/* Keep a neighboring branch's icons clear of this count. */
+.branch { --badge-right:-3px }
 .activity:has(.model-stack) :is(.effects,.question,.mark) { margin-left:25px }
 .activity:has(.model-stack) .copy { padding-left:25px }
 @media (prefers-reduced-motion:reduce) { .editor * { transition:none } }

@@ -718,12 +718,13 @@ describe("a step using prioritized inference resources", () => {
       secondary: { ...binding, connection: "worker", instance: "writer" },
       classify: { provider: "classifier", type: "classifier", connection: "worker", instance: "jev" },
     }
-    const exhausted = { ...modelChoice, resource: "primary", connector: "First", available: false, windows: [{ window: "week", remainingPercent: 0 }] }
+    const exhausted = { ...modelChoice, resource: "primary", connector: "First", available: false, plan: "Claude Max",
+      windows: [{ window: "week", remainingPercent: 0, resetsAt: 1_800_000_000_000 }, { window: "5-hour", remainingPercent: 40 }] }
     const available = { ...modelChoice, available: true }
     const classify = { resource: "classify", connector: "Reviewer", model: "jev", available: true }
     const { platform, local, calls } = await execute({ modelChoice, resources }, function* () {
       return [
-        { ...exhausted, privatePath: "/private/account" }, available, classify,
+        { ...exhausted, privatePath: "/private/account" }, { ...available, plan: "person@example.org" }, classify,
         { ...available, resource: "another" }, { ...available, connector: "/private/account" },
       ]
     })

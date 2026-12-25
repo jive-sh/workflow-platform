@@ -1,10 +1,13 @@
 import type { ActivityOptions } from "./activity"
-import { centerOnSymbol, entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, zoomView, type Point } from "./activity-transform"
+import { tooltipMargin, type Box } from "./activity-tooltip"
+import { centerOnSymbol, entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, revealBox, zoomView, type Point } from "./activity-transform"
 import { element } from "./activity-legend"
 import { linkDiagramPanning } from "./linked-panning"
 
-export function activityViewport({ canvas, signal, dismiss, group, getVisibleRange }: {
-  canvas: HTMLElement; signal: AbortSignal; dismiss: () => void
+type Visible = Pick<DOMRectReadOnly, "top" | "bottom" | "left" | "right">
+
+export function activityViewport({ canvas, signal, group, getVisibleRange }: {
+  canvas: HTMLElement; signal: AbortSignal
   group: ActivityOptions["panGroup"]; getVisibleRange: ActivityOptions["getVisibleRange"]
 }) {
   const stage = element("div", "stage")
@@ -60,7 +63,6 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
 
   function apply(next: typeof view) {
     revision++
-    dismiss()
     const { x, y, scale } = next
     const grid = gridOrigin({ x, y: y + stageTop, scale })
     stage.style.transform = "translate(" + x + "px," + y + "px) scale(" + scale + ")"
@@ -79,22 +81,42 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
     link.locally(() => apply(entryView({ width: canvas.clientWidth, entry })))
   }
 
+  /** Keep the reader's view. Only one that has never moved follows the start to its new position. */
   function show(flow: HTMLElement) {
-    // Measure the new layout at its natural size, before it inherits the current transform.
     const bounds = flow.getBoundingClientRect()
+    // A layout updated in place already has the current zoom. A new one is still at its natural size.
+    const scale = bounds.width / flow.offsetWidth || 1
     const dot = flow.querySelector(".start")?.getBoundingClientRect()
     for (const { button, selector } of destinations) button.disabled = !flow.querySelector(selector)
-    entry = dot ? dot.left + dot.width / 2 - bounds.left : bounds.width / 2
-    stage.replaceChildren(flow)
+    entry = (dot ? dot.left + dot.width / 2 - bounds.left : bounds.width / 2) / scale
+    if (flow.parentElement !== stage) {
+      stage.querySelector(":scope > .flow")?.remove()
+      stage.prepend(flow)
+    }
     flow.classList.remove("measuring")
     if (stage.parentElement !== canvas) canvas.replaceChildren(stage)
     stageTop = stage.offsetTop
-    link.locally(() => apply(entryView({ width: canvas.clientWidth, entry, previous: view })))
+    const next = entryView({ width: canvas.clientWidth, entry, previous: view })
+    if (next.x !== view.x || next.y !== view.y || !stage.style.transform) link.locally(() => apply(next))
+  }
+
+  /** Where a box on screen, or the part of the canvas in view, sits in the diagram's own coordinates. */
+  function region(box?: Pick<DOMRectReadOnly, "left" | "top" | "width" | "height">): Box {
+    const origin = stage.getBoundingClientRect()
+    if (!box) {
+      const { left, top, right, bottom } = canvas.getBoundingClientRect()
+      const start = { left: Math.max(0, left), top: Math.max(0, top) }
+      box = { ...start, width: Math.min(innerWidth, right) - start.left, height: Math.min(innerHeight, bottom) - start.top }
+    }
+    return {
+      x: (box.left - origin.left) / view.scale, y: (box.top - origin.top) / view.scale,
+      width: box.width / view.scale, height: box.height / view.scale,
+    }
   }
 
   function clear() {
     for (const { button } of destinations) button.disabled = true
-    stage.replaceChildren()
+    stage.querySelector(":scope > .flow")?.remove()
     canvas.replaceChildren()
     entry = 0
     start()
@@ -116,26 +138,29 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
   plus.onclick = zoomIn
   out.onclick = zoomOut
   reset.onclick = start
-  function centerSymbol(symbol: Element) {
+  /** Move once the visible part of the canvas is known, unless the reader moves first. */
+  function moveTo(target: Element, viewFor: (boxes: { canvas: DOMRect; target: DOMRect; visible: Visible }) => typeof view) {
     const request = ++revision
-    const center = (visible: Pick<DOMRectReadOnly, "top" | "bottom" | "left" | "right">) => {
-      if (signal.aborted || request !== revision || !symbol.isConnected) return
-      const next = centerOnSymbol({ view, canvas: canvas.getBoundingClientRect(), symbol: symbol.getBoundingClientRect(), visible })
-      link.locally(() => apply(next))
+    const settle = (visible: Visible) => {
+      if (signal.aborted || request !== revision || !target.isConnected) return
+      const next = viewFor({ canvas: canvas.getBoundingClientRect(), target: target.getBoundingClientRect(), visible })
+      if (next !== view) link.locally(() => apply(next))
     }
     if (getVisibleRange) {
       void getVisibleRange(window.innerHeight).catch(() => null).then(range => {
-        center(range ? { ...range, left: 0, right: window.innerWidth } : canvas.getBoundingClientRect())
+        settle(range ? { ...range, left: 0, right: window.innerWidth } : canvas.getBoundingClientRect())
       })
       return
     }
     // The page may clip the canvas inside a nested scroll container.
     const observer = new IntersectionObserver(entries => {
       observer.disconnect()
-      center(entries[0]!.intersectionRect)
+      settle(entries[0]!.intersectionRect)
     })
     observer.observe(canvas)
   }
+  const reveal = (target: Element) =>
+    moveTo(target, ({ target: box, ...boxes }) => box.width ? revealBox({ view, box, margin: tooltipMargin, ...boxes }) : view)
   for (const destination of destinations) {
     destination.button.onclick = () => {
       // The stage contains only the displayed layout, in workflow order. A merge shares one end symbol.
@@ -143,7 +168,7 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
       if (!symbols.length) return
       const index = destination.next % symbols.length
       destination.next = index + 1
-      centerSymbol(symbols[index]!)
+      moveTo(symbols[index]!, ({ target, ...boxes }) => centerOnSymbol({ view, symbol: target, ...boxes }))
     }
   }
   canvas.addEventListener("wheel", event => {
@@ -238,5 +263,5 @@ export function activityViewport({ canvas, signal, dismiss, group, getVisibleRan
     event.preventDefault()
     event.stopImmediatePropagation()
   }, { capture: true, signal })
-  return { controls, show, clear }
+  return { controls, stage, region, reveal, show, clear }
 }

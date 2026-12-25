@@ -109,7 +109,7 @@ export function activityLegend(overlay?: { signal: AbortSignal; getVisibleRange:
     document.addEventListener("focusin", dismissOutside, { signal })
     document.addEventListener("keydown", event => {
       if (key.hidden || event.key !== "Escape") return
-      // Close the overlay before the enclosing fullscreen dialog.
+      // One Escape closes one thing.
       event.preventDefault()
       show(false)
       toggle.focus({ preventScroll: true })

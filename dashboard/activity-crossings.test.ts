@@ -181,11 +181,12 @@ test("all destinations, including terminal circles, receive plain paths at their
         }
       },
     },
-    prepend() {},
+    prepend() {}, querySelector: () => null,
   })
   drawLines({
     canvas: new EventTarget() as HTMLElement, flow, boxes: new Map(), layout: { id: "diagram", edges },
     graph: { connections, nodes: new Map(), routes: connections.map(link => [link]) }, selection: routeSelection(),
+    signal: new AbortController().signal,
   })
   expect(tags).toEqual(["svg", ...connections.map(() => "path")])
   for (const [i, values] of attributes.slice(1).entries()) {

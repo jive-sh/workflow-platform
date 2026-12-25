@@ -26,7 +26,8 @@ to convert a registered graph and [`activityRuntime(history, { metrics: "finishe
 to summarize task history for the diagram. The one-argument call keeps statistics by step completion time
 for other consumers. Without `finishedThrough`, the diagram still shows live counts but marks the affected
 Finished counts and metrics as unavailable.
-Each update to the same workflow replaces the snapshot and keeps the reader’s filters, zoom and position on the canvas.
+Each update to the same workflow changes the readings on the cards already shown. It keeps the reader’s filters, zoom,
+position, highlighted path and focus. An open tooltip or task list stays open with the new readings.
 Omitting the snapshot clears the measurements.
 
 Drag the canvas in any direction, even past the edges of the diagram. Scroll or pinch to zoom from 20% to 400%
@@ -37,15 +38,24 @@ With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and `Ho
 If a native page scrolls around a WebView, pass `getVisibleRange` to `mountActivity` so the buttons center
 their targets in the part of the WebView that the page shows.
 
+Hover over an icon to preview its tooltip, or select the icon to keep the tooltip open. It belongs to the diagram, so it pans
+and zooms with its icon. If part of it opens out of view, the canvas moves just far enough to show it. Select the icon again,
+tap elsewhere or press `Escape` to close it.
+
 Select **Key** to open a scrollable legend over the diagram. The canvas stays in place.
 Select **Key** again, tap outside it or press `Escape` to close the legend.
 
 Select **Expand workflow** to fill the screen with the canvas. Your zoom and highlighted path stay in place.
-Select **Exit fullscreen** at the top right or press `Escape` to return to the page. The diagram also leaves
-fullscreen when it opens comments or another view in the host page.
+Select **Exit fullscreen** at the top right to return to the page. Nothing else leaves fullscreen. `Escape` closes
+the key, tooltip or task list that is open.
+
+In fullscreen the browser hides the rest of the page. To show comments or other controls over the diagram, put them in
+an element of your own and pass it to `mountActivity` as `overlay`. It appears only in fullscreen, and its children
+set their own position, such as `position: fixed`. If you replace an expanded diagram with another one, pass
+`fullscreen: true` to start the new one expanded.
 
 For a native app, pass `onFullscreenChange` to `mountActivity` to resize the same WebView when the diagram
-opens or closes fullscreen. Call `view.exitFullscreen()` to handle the device’s Back button.
+opens or closes fullscreen. Call `view.dismiss()` from the device’s Back button to close what is open over the diagram.
 
 To link two diagrams, pass the same `panGroup: new Set()` instance to both calls to `mountActivity`. Panning
 moves both diagrams by the same distance on screen. Zoom, start and end navigation, and reset affect only the current diagram.
@@ -86,9 +96,11 @@ Call `destroy()` on each view when removing it.
 
 ### Model groups and step assignments
 
-The model icons run down the left side of each task, first choice at the top and smaller fallback icons
-below. A green dot marks the active choice. Hover over, focus or tap the stack to highlight the group
-and see a table of its models, connectors and remaining subscriptions. Tap again or press **Escape** to close it.
+The model icons run down the left edge of each task, which passes through the center of each one. The first choice
+is at the top, with smaller fallback icons below. A green dot marks the active choice. Hover over, focus or tap the
+stack to highlight the group and open its tooltip to the left. A table names each subscription once, then lists its usage
+windows, the percentage used and the time until each window resets. Models on the same subscription share its rows.
+A limit on one model includes the model’s name, such as **1 week Fable**. Tap again or press **Escape** to close it.
 
 When the workflow declares [model groups](../src/activity.ts), two read-only sections appear below the diagram.
 **Model groups** lists each model and connector in priority order. **Active** marks the choice for new tasks.
@@ -96,7 +108,12 @@ When the workflow declares [model groups](../src/activity.ts), two read-only sec
 These choices stay current even in **Finished**. Inspect a run to see which model it used.
 
 Pass the authorized group readings in `runtime.modelGroups` when calling `view.update`.
-Each subscription window shows the percentage remaining. **0%** means exhausted, **Unavailable** means the
+Give each binding its public `plan`, such as **Claude Max**, and each window its `resetsAt` in Unix milliseconds
+when the provider supplies them. Without a plan, the tooltip shows the connector’s name. Two accounts on the same plan
+show both names. The tooltip shows **Unknown** for a missing reading or reset time. After a reset time passes, it shows
+**Passed** and the use becomes **Unknown** until the next report.
+
+Below the diagram, each subscription window shows the percentage remaining. **0%** means exhausted, **Unavailable** means the
 reading is missing and **Subscription windows unsupported** means the connector does not report windows.
 **No eligible model** means no choice can take new tasks. **Active model unknown** means the current choice
 was not reported.

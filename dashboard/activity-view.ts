@@ -7,6 +7,7 @@ import { activityLegend, diagramFrame, element } from "./activity-legend"
 import { drawLines, routeSelection } from "./activity-lines"
 import { modelPanelsHtml } from "./activity-model-panels"
 import { periods, statisticLabel, statistics, type Filters } from "./activity-readings"
+import { reconcile, reconcileChildren } from "./activity-reconcile"
 import { activityViewport } from "./activity-viewport"
 
 type Control = Pick<HTMLElement, "hidden">
@@ -19,9 +20,10 @@ export function showActivityControls(
   settings.hidden = units.hidden = mode !== "finished"
 }
 
-export function renderActivity({ host, data: initial, panGroup, getVisibleRange, onFullscreenChange }: {
+export function renderActivity({ host, data: initial, panGroup, getVisibleRange, fullscreen, overlay, onFullscreenChange }: {
   host: HTMLElement; data: ActivityData
   panGroup: ActivityOptions["panGroup"]; getVisibleRange: ActivityOptions["getVisibleRange"]
+  fullscreen: ActivityOptions["fullscreen"]; overlay: ActivityOptions["overlay"]
   onFullscreenChange: ActivityOptions["onFullscreenChange"]
 }): ActivityView {
   let data = initial
@@ -47,14 +49,36 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
   const source = element("pre")
   definition.append(element("summary", "", "View definition"), source)
   editor.append(heading, context, settings, summary, canvas, modelPanels, definition)
-  const details = activityDetails({ editor, signal, getVisibleRange })
-  const viewport = activityViewport({ canvas, signal, dismiss: details.dismiss, group: panGroup, getVisibleRange })
+  const viewport = activityViewport({ canvas, signal, group: panGroup, getVisibleRange })
+  const details = activityDetails({ editor, signal, viewport })
   legend.toolbar.insertBefore(viewport.controls, legend.toggle)
-  const exitFullscreen = activityFullscreen({ host, editor, toolbar: legend.toolbar, signal, onFullscreenChange })
+  activityFullscreen({ host, editor, toolbar: legend.toolbar, signal, fullscreen, overlay, onFullscreenChange })
   const selection = routeSelection()
   let selected = ""
   let sequence = 0
   let width = 0
+  /** The diagram on screen. Later readings update these elements in place. */
+  let shown: { flow: HTMLElement; boxes: Map<string, HTMLElement>; layout: string; lines: AbortController } | undefined
+
+  /** Move new content onto the cards already shown, keeping each one's position, trace and open tooltip. */
+  function updateBoxes({ flow, boxes }: { flow: HTMLElement; boxes: Map<string, HTMLElement> }, next: Map<string, HTMLElement>) {
+    for (const [id, box] of boxes) if (!next.has(id)) { box.remove(); boxes.delete(id) }
+    for (const [id, box] of next) {
+      const current = boxes.get(id)
+      if (!current) {
+        boxes.set(id, box)
+        flow.append(box)
+        continue
+      }
+      box.style.left = current.style.left
+      box.style.top = current.style.top
+      reconcile({ current, next: box, adopt(from, to) {
+        to.classList.toggle("traced", from.classList.contains("traced"))
+        if (!to.classList.length) to.removeAttribute("class")
+        details.adopt(from, to)
+      } })
+    }
+  }
 
   function select(selection: ActivitySelection) {
     selected = selected === selection.key ? "" : selection.key
@@ -62,15 +86,17 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
       node.querySelector(".copy")?.setAttribute("aria-pressed", String(node.dataset["key"] === selected))
     }
     const open = data.onSelect ?? data.onComment
-    if (open) {
-      exitFullscreen()
-      open(selection)
-    }
+    open?.(selection)
+  }
+
+  function updateSummary(...content: HTMLElement[]) {
+    const next = element("div")
+    next.append(...content)
+    reconcileChildren({ current: summary, next, adopt: details.adopt })
   }
 
   function draw() {
     if (signal.aborted) return
-    details.dismiss()
     const generation = ++sequence
     const { workflow, runtime } = data
     const { hours, metric, mode } = filters
@@ -82,13 +108,13 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
     source.textContent = JSON.stringify(workflow, null, 2)
     showActivityControls({ context, settings, units }, runtime ? mode : undefined)
     if (!runtime) {
-      summary.replaceChildren(element("span", "missing", "Task counts and metrics unavailable"))
+      updateSummary(element("span", "missing", "Task counts and metrics unavailable"))
     } else if (mode === "now") {
       const totals = element("div", "totals")
       for (const status of ["queued", "running"] as const) {
         totals.append(details.count({ label: workflow.title, data: runtime.workflow, status, asOf: runtime.asOf }, "workflow-count"))
       }
-      summary.replaceChildren(element("strong", "", "Whole workflow"), totals)
+      updateSummary(element("strong", "", "Whole workflow"), totals)
     } else {
       units.textContent = {
         time: "Step time on cards · Waiting time on arrows",
@@ -97,7 +123,7 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
       }[metric]
       const window = runtime.workflow.windows[hours]
       const totals = element("div", "totals", window?.completed == null ? "Finished unavailable" : window.completed + " finished")
-      summary.replaceChildren(element("strong", "", "Whole workflow · " + periods[hours]), totals, reading(filters, window))
+      updateSummary(element("strong", "", "Whole workflow · " + periods[hours]), totals, reading(filters, window))
     }
     width = canvas.clientWidth
     if (!width) return
@@ -108,14 +134,8 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
     const graph = activityGraph(workflow)
     const { nodes, connections } = graph
     const boxes = new Map<string, HTMLElement>()
-    // Comments open outside the diagram, where the modal would hide them.
-    const { onComment } = data
-    const cardData = onComment ? { ...data, onComment: (item: ActivitySelection) => {
-      exitFullscreen()
-      onComment(item)
-    } } : data
     for (const [id, shape] of nodes) {
-      const box = activityCard(shape, { data: cardData, filters, details, selected, select })
+      const box = activityCard(shape, { data, filters, details, selected, select })
       boxes.set(id, box)
       flow.append(box)
     }
@@ -156,20 +176,46 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
     for (const { card, path } of outlines) {
       card.insertAdjacentHTML("afterbegin", `<svg class="task-outline" aria-hidden="true"><path d="${path}"/></svg>`)
     }
+    const geometry = JSON.stringify({ measured, connections })
+    if (shown?.layout === geometry) {
+      updateBoxes(shown, boxes)
+      flow.remove()
+      details.refresh()
+      return
+    }
     void layoutActivity({ boxes: measured, connections }).then(layout => {
       if (signal.aborted || generation !== sequence) return
-      flow.style.width = layout.width + "px"
-      flow.style.height = layout.height + "px"
+      shown?.lines.abort()
+      const lines = new AbortController()
+      if (shown) {
+        updateBoxes(shown, boxes)
+        shown.flow.style.cssText = flow.style.cssText
+        flow.remove()
+        shown = { ...shown, layout: geometry, lines }
+      } else shown = { flow, boxes, layout: geometry, lines }
+      const current = shown
+      current.flow.style.width = layout.width + "px"
+      current.flow.style.height = layout.height + "px"
       for (const positioned of layout.children ?? []) {
-        const box = boxes.get(positioned.id)!
+        const box = current.boxes.get(positioned.id)!
         box.style.left = positioned.x + "px"
         box.style.top = positioned.y + "px"
       }
-      drawLines({ canvas, flow, boxes, layout, graph, selection })
-      viewport.show(flow)
+      drawLines({ canvas, flow: current.flow, boxes: current.boxes, layout, graph, selection, signal: lines.signal })
+      viewport.show(current.flow)
+      details.refresh()
     }).catch(() => {
-      if (!signal.aborted && generation === sequence) canvas.replaceChildren(element("p", "empty", "Diagram unavailable"))
+      if (signal.aborted || generation !== sequence) return
+      clearDiagram()
+      canvas.replaceChildren(element("p", "empty", "Diagram unavailable"))
     })
+  }
+
+  function clearDiagram() {
+    details.dismiss()
+    details.clearTasks()
+    shown?.lines.abort()
+    shown = undefined
   }
 
   function controls<Key extends keyof Filters>(key: Key, title: string, choices: readonly Filters[Key][], label: (choice: Filters[Key]) => string) {
@@ -205,19 +251,23 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
   draw()
   return {
     scroller: canvas,
-    exitFullscreen,
+    dismiss() {
+      if (editor.querySelector("#tasks[open]")) details.clearTasks()
+      else if (legend.key.hidden) details.dismiss()
+      else legend.close()
+    },
     update(next) {
-      details.clearTasks()
-      const current = canvas.querySelector<HTMLElement>(".flow")
-      if (current) current.inert = true
       if (next.workflow.id !== data.workflow.id) {
+        clearDiagram()
         viewport.clear()
         selection.select([])
         selected = ""
       }
       const { runtime: _previous, ...options } = data
       data = { ...options, ...next }
-      modelPanels.innerHTML = modelPanelsHtml(data)
+      const panels = element("div")
+      panels.innerHTML = modelPanelsHtml(data)
+      reconcileChildren({ current: modelPanels, next: panels })
       draw()
     },
     setCommentCounts(commentCounts) {

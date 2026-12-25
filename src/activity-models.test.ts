@@ -90,6 +90,35 @@ test("missing, invalid and unsupported readings remain distinct and private path
     ["writing"]?.choices[0]?.windows).toBeNull()
 })
 
+test("plan names and reset times are published, with accounts numbered instead of named", () => {
+  const resetsAt = 1_800_000_000_000
+  const plan = { ...ready, plan: "Claude Max", windows: [{ window: "weekly", remainingPercent: 12.5, resetsAt }] }
+  const shared = activityModelGroups({ graph, resolve: () => ({ ...plan, account: "private-account" }) })
+  const reading = { icon: "anthropic", connector: "Team B", windows: plan.windows, subscription: { id: 0, plan: "Claude Max" } }
+  expect(shared["writing"]?.choices).toEqual([{ ...reading, name: primary.model }, { ...reading, name: spare.model }])
+  const separate = activityModelGroups({ graph, resolve: () => plan })
+  expect(separate["writing"]?.choices.map(choice => choice.subscription?.id)).toEqual([0, 1])
+  expect(separate["revising"]?.choices.map(choice => choice.subscription?.id)).toEqual([1, 1])
+  const history: ActivityHistory = { workflow: activityOfGraph(graph), asOf: 10, queued: [], running: [], completions: [], attempts: [] }
+  expect(activityRuntime({ ...history, modelGroups: shared }).modelGroups).toEqual(shared)
+  expect(JSON.stringify([shared, separate])).not.toMatch(/private|account/)
+})
+
+test("an unsafe plan name, an invalid reset time and an unbound choice publish nothing extra", () => {
+  const windows = [NaN, Infinity, -1, 0].map((resetsAt, index) => ({ window: String(index), remainingPercent: 50, resetsAt }))
+  const groups = activityModelGroups({ graph, resolve: ({ resource }) => resource === primary.resource
+    ? { ...ready, windows, plan: "person@example.org" } : undefined })
+  expect(groups["writing"]?.choices).toEqual([
+    { name: primary.model, icon: "anthropic", connector: "Team B", subscription: { id: 0 },
+      windows: windows.map(({ window, remainingPercent }) => ({ window, remainingPercent })) },
+    { name: spare.model, icon: "", windows: null },
+  ])
+  const { subscription: _, ...older } = groups["writing"]!.choices[0]!
+  const history: ActivityHistory = { workflow: activityOfGraph(graph), asOf: 10, queued: [], running: [], completions: [], attempts: [] }
+  const report = { writing: { active: 0, choices: [older, groups["writing"]!.choices[1]!] } }
+  expect(activityRuntime({ ...history, modelGroups: report }).modelGroups).toEqual(report)
+})
+
 test("undeclared resources and inherited bindings cannot supply a connector or become active", () => {
   const incomplete = { ...graph, resources: { privateSpare: generation } }
   const groups = activityModelGroups({ graph: incomplete, resolve: () => ready })

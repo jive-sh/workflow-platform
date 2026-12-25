@@ -1,6 +1,7 @@
 import type { ActivityModel, ActivityRuntime, ActivityRuntimeModelGroup, ActivityStep, ActivityWorkflow } from "../src/activity"
 import type { SymbolName } from "./activity-icons"
 import type { Detail } from "./activity-legend"
+import { usageNote, windowUsage } from "./activity-usage-table"
 
 interface ModelData {
   workflow: Pick<ActivityWorkflow, "modelGroups">
@@ -28,6 +29,12 @@ export function resolveModelGroup({ id, workflow, runtime }: ModelData & { id: s
     active: active === null || (Number.isInteger(active) && active >= 0 && active < choices.length) ? active : undefined,
   }
 }
+
+const usageText = (model: ActivityModel, now: number) => usageNote(model) ?? model.windows!.map(reading => {
+  const { window, used, resets } = windowUsage(reading, now)
+  return window + " · " + (used === "Unknown" ? "Use unknown" : used + " used")
+    + " · " + (resets === "Unknown" ? "Reset time unknown" : resets === "Passed" ? "Reset time passed" : "Resets in " + resets)
+}).join("\n")
 
 export function allowanceText({ windows }: ActivityModel) {
   if (!windows) return "Subscription unavailable"
@@ -61,9 +68,10 @@ interface ModelPreferences {
   group: string
   choices: readonly ActivityModel[]
   active: ActivityRuntimeModelGroup["active"] | undefined
+  now?: number
 }
 
-export function modelReadouts({ group, choices, active }: ModelPreferences): ModelReadout[] {
+export function modelReadouts({ group, choices, active, now = Date.now() }: ModelPreferences): ModelReadout[] {
   return choices.map((model, index) => {
     const status = active === undefined ? "Active choice unknown"
       : active === null ? "No eligible model for new tasks"
@@ -72,19 +80,20 @@ export function modelReadouts({ group, choices, active }: ModelPreferences): Mod
       model.connector || "Connector unavailable",
       group + " · " + (index + 1) + " of " + choices.length,
       status,
-      allowanceText(model),
+      ...(model.connector && model.subscription?.plan ? [model.subscription.plan] : []),
+      usageText(model, now),
     ].join("\n")
     return { group, model, symbol: modelProvider(model).symbol, active: active === index, detail: { title: model.name, description } }
   })
 }
 
-export function stepModelReadouts({ step, workflow, runtime }: ModelData & { step: ActivityStep }): ModelReadout[] {
+export function stepModelReadouts({ step, workflow, runtime, now }: ModelData & { step: ActivityStep; now?: number }): ModelReadout[] {
   if (step.kind !== "agent" && step.kind !== "decision") return []
   const id = step.modelGroup
   const group = id && resolveModelGroup({ id, workflow, runtime })
   if (group) {
     if (group.kind !== step.kind) return []
-    return modelReadouts({ group: group.title, choices: group.choices, active: group.active })
+    return modelReadouts({ group: group.title, choices: group.choices, active: group.active, ...(now === undefined ? {} : { now }) })
   }
   // Older snapshots supply only the provider and configured priority, with no live routing.
   if (!id && step.models?.every(model => !model.connector && model.windows === undefined)) {

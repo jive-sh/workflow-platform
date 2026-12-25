@@ -37,13 +37,13 @@ test("each declared slot has its own connector, position and allowance for new t
     { symbol: "anthropic", active: false }, { symbol: "anthropic", active: true }, { symbol: "openai", active: false },
   ])
   expect(badges[0]!.detail).toEqual({
-    title: opus.name, description: "Personal\nDrafting · 1 of 3\nNot selected for new tasks\n5h · 0% remaining",
+    title: opus.name, description: "Personal\nDrafting · 1 of 3\nNot selected for new tasks\n5 hr · 100% used · Reset time unknown",
   })
   expect(badges[1]!.detail).toEqual({
-    title: opus.name, description: "Studio\nDrafting · 2 of 3\nActive for new tasks\n5h · 7.5% remaining\n7d · Unavailable",
+    title: opus.name, description: "Studio\nDrafting · 2 of 3\nActive for new tasks\n5 hr · 92.5% used · Reset time unknown\n1 week · Use unknown · Reset time unknown",
   })
   expect(badges[2]!.detail.description).toContain("Team\nDrafting · 3 of 3")
-  expect(badges[2]!.detail.description).toContain("Subscription unavailable")
+  expect(badges[2]!.detail.description).toContain("Usage unavailable")
 })
 
 test("a decision group uses its declaration, including the first position and unsupported subscriptions", () => {
@@ -52,7 +52,7 @@ test("a decision group uses its declaration, including the first position and un
   const badges = stepModelReadouts({ step: decision, workflow, runtime })
   expect(badges).toHaveLength(1)
   expect(badges[0]).toMatchObject({
-    group: "review", active: true, symbol: "typesafe", detail: { title: "Jev", description: "Judge\nreview · 1 of 1\nActive for new tasks\nSubscription windows unsupported" },
+    group: "review", active: true, symbol: "typesafe", detail: { title: "Jev", description: "Judge\nreview · 1 of 1\nActive for new tasks\nNo usage windows" },
   })
 })
 
@@ -80,7 +80,20 @@ test("accessible labels identify the exact choice without using private metadata
   const runtime = { modelGroups: { writing: { choices: [unbound, ...choices.slice(1)], active: 1 } } }
   const labels = stepModelReadouts({ workflow, runtime, step }).map(badge => badgeLabel(badge.detail))
   expect(labels[0]).toBe("claude-opus-4-6. Connector unavailable. Drafting · 1 of 3. Not selected for new tasks. Subscription unavailable")
-  expect(labels[1]).toBe("claude-opus-4-6. Studio. Drafting · 2 of 3. Active for new tasks. 5h · 7.5% remaining. 7d · Unavailable")
+  expect(labels[1]).toBe("claude-opus-4-6. Studio. Drafting · 2 of 3. Active for new tasks. 5 hr · 92.5% used · Reset time unknown. 1 week · Use unknown · Reset time unknown")
+})
+
+test("the accessible label reads the plan, use and time left that the table shows", () => {
+  const now = Date.UTC(2026, 11, 25)
+  const hour = 3_600_000
+  const windows = [
+    { window: "5-hour", remainingPercent: 28, resetsAt: now + 1.5 * hour }, { window: "weekly Fable", remainingPercent: 12, resetsAt: now },
+  ]
+  const live = [{ ...choices[0]!, subscription: { id: 0, plan: "Claude Max" }, windows }, ...choices.slice(1)]
+  const runtime = { modelGroups: { writing: { choices: live, active: 0 } } }
+  const [first] = stepModelReadouts({ workflow, runtime, step, now }).map(badge => badgeLabel(badge.detail))
+  expect(first).toBe("claude-opus-4-6. Personal. Drafting · 1 of 3. Active for new tasks. Claude Max. "
+    + "5 hr · 72% used · Resets in 1h 30m. 1 week Fable · Use unknown · Reset time passed")
 })
 
 test("a reordered pair of the same model cannot inherit the other connector's reading", () => {
@@ -88,5 +101,5 @@ test("a reordered pair of the same model cannot inherit the other connector's re
   const runtime = { modelGroups: { writing: { choices: [choices[1]!, choices[0]!, choices[2]!], active: 1 } } }
   const badges = stepModelReadouts({ workflow: { modelGroups: { writing } }, runtime, step })
   expect(badges.map(badge => badge.model.connector)).toEqual(["Personal", "Studio", "Team"])
-  expect(badges.some(badge => badge.active || badge.detail.description.includes("% remaining"))).toBe(false)
+  expect(badges.some(badge => badge.active || badge.detail.description.includes("% used"))).toBe(false)
 })

@@ -98,9 +98,11 @@ interface DiagramLines {
   layout: Awaited<ReturnType<typeof layoutActivity>>
   graph: ReturnType<typeof activityGraph>
   selection: ReturnType<typeof routeSelection>
+  /** Aborted when a new layout redraws the lines over the same cards. */
+  signal: AbortSignal
 }
 
-export function drawLines({ canvas, flow, boxes, layout, graph, selection }: DiagramLines) {
+export function drawLines({ canvas, flow, boxes, layout, graph, selection, signal }: DiagramLines) {
   const { connections, routes, nodes } = graph
   const svg = <K extends keyof SVGElementTagNameMap>(tag: K) => flow.ownerDocument.createElementNS("http://www.w3.org/2000/svg", tag)
   const wires = svg("svg")
@@ -121,6 +123,7 @@ export function drawLines({ canvas, flow, boxes, layout, graph, selection }: Dia
     wires.append(path)
     return { link, points, path }
   })
+  flow.querySelector(":scope > .wires")?.remove()
   flow.prepend(wires)
 
   const index = traceRoutes(routes)
@@ -176,8 +179,8 @@ export function drawLines({ canvas, flow, boxes, layout, graph, selection }: Dia
   flow.addEventListener("focusin", event => {
     focused = event.target instanceof Element && event.target.matches(":focus-visible") ? routesOf(event.target) : []
     restore()
-  })
-  flow.addEventListener("focusout", () => { focused = []; restore() })
+  }, { signal })
+  flow.addEventListener("focusout", () => { focused = []; restore() }, { signal })
   flow.onpointerleave = restore
   flow.onpointermove = event => {
     if (event.pointerType === "touch" || event.buttons || !(event.target instanceof Element)) return

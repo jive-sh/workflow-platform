@@ -28,20 +28,41 @@ export function panView({ view, dx, dy }: { view: View; dx: number; dy: number }
 
 type Bounds = Pick<DOMRectReadOnly, "top" | "right" | "bottom" | "left">
 
-export function centerOnSymbol({ view, canvas, symbol, visible }: {
-  view: View; canvas: Bounds; symbol: Pick<DOMRectReadOnly, "top" | "left" | "width" | "height">; visible: Bounds
-}): View {
+function visibleCanvas({ canvas, visible }: { canvas: Bounds; visible: Bounds }): Bounds {
   const left = Math.max(canvas.left, visible.left)
   const right = Math.min(canvas.right, visible.right)
   const top = Math.max(canvas.top, visible.top)
   const bottom = Math.min(canvas.bottom, visible.bottom)
   // A keyboard user may activate the toolbar while the entire canvas is off screen.
-  const target = right > left && bottom > top ? { left, right, top, bottom } : canvas
+  return right > left && bottom > top ? { left, right, top, bottom } : canvas
+}
+
+export function centerOnSymbol({ view, canvas, symbol, visible }: {
+  view: View; canvas: Bounds; symbol: Pick<DOMRectReadOnly, "top" | "left" | "width" | "height">; visible: Bounds
+}): View {
+  const target = visibleCanvas({ canvas, visible })
   return panView({
     view,
     dx: (target.left + target.right - symbol.width) / 2 - symbol.left,
     dy: (target.top + target.bottom - symbol.height) / 2 - symbol.top,
   })
+}
+
+/** The smallest pan that shows a box. One too large to fit fills the view from its nearest edge. */
+export function revealBox({ view, canvas, box, visible, margin }: {
+  view: View; canvas: Bounds; box: Bounds; visible: Bounds; margin: number
+}): View {
+  const target = visibleCanvas({ canvas, visible })
+  const move = ({ start, end, from, to }: { start: number; end: number; from: number; to: number }) => {
+    const before = from + margin - start
+    const after = to - margin - end
+    const fits = end - start <= to - from - 2 * margin
+    if (fits) return before > 0 ? before : Math.min(0, after)
+    return before < 0 ? before : Math.max(0, after)
+  }
+  const dx = move({ start: box.left, end: box.right, from: target.left, to: target.right })
+  const dy = move({ start: box.top, end: box.bottom, from: target.top, to: target.bottom })
+  return dx || dy ? panView({ view, dx, dy }) : view
 }
 
 /** Map the graph point under the cursor (or old pinch midpoint) to the new midpoint. */

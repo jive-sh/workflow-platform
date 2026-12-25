@@ -30,12 +30,24 @@ export interface ActivityModel {
   readonly connector?: string
   /** Authorized snapshots only. Null means unavailable, [] means unsupported. */
   readonly windows?: readonly ActivityModelWindow[] | null
+  /** Authorized snapshots only. Omitted by older reports and when no connector is bound. */
+  readonly subscription?: ActivitySubscription
+}
+
+/** Choices in one report share an ID only when they use the same subscription. */
+export interface ActivitySubscription {
+  /** A position in this report, never an account, resource or connection ID. */
+  readonly id: number
+  /** The public plan name, such as Claude Max. Omitted when the provider does not say. */
+  readonly plan?: string
 }
 
 export interface ActivityModelWindow {
   readonly window: string
   /** Remaining percentage points. Zero is a reading, null is an unknown reading. */
   readonly remainingPercent: number | null
+  /** When the window starts over, in Unix milliseconds. Omitted when the provider does not say. */
+  readonly resetsAt?: number
 }
 
 export interface ActivityModelGroup {

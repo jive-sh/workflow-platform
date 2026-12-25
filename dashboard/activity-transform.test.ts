@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { centerOnSymbol, entryView, gridOrigin, gridSpacing, panView, zoomView } from "./activity-transform"
+import { centerOnSymbol, entryView, gridOrigin, gridSpacing, panView, revealBox, zoomView } from "./activity-transform"
 
 const initial = entryView({ width: 390, entry: 510.25 })
 
@@ -43,6 +43,23 @@ test("start and end symbols land at the visible center without changing zoom aft
       expect(entryView({ width: 390, entry: 42, previous: next })).toEqual(next)
     }
   }
+})
+
+test("a tooltip outside the view is revealed by the smallest pan at the same zoom", () => {
+  const view = { ...initial, scale: 1.25 }
+  const canvas = { left: 0, top: 100, right: 390, bottom: 700 }
+  const reveal = (box: { left: number; top: number; right: number; bottom: number }) => {
+    const next = revealBox({ view, canvas, box, visible: { ...canvas, bottom: 500 }, margin: 8 })
+    expect(next.scale).toBe(view.scale)
+    return { dx: next.x - view.x, dy: next.y - view.y }
+  }
+  const inside = { left: 8, top: 108, right: 208, bottom: 188 }
+  expect(revealBox({ view, canvas, box: inside, visible: canvas, margin: 8 })).toBe(view)
+  expect(reveal({ ...inside, left: -192, right: 8 })).toEqual({ dx: 200, dy: 0 })
+  expect(reveal({ left: 300, top: 450, right: 400, bottom: 530 })).toEqual({ dx: -18, dy: -38 })
+  // A panel zoomed past the view already fills it, or stops at its nearest edge.
+  expect(reveal({ ...inside, left: -50, right: 600 })).toEqual({ dx: 0, dy: 0 })
+  expect(reveal({ ...inside, left: 60, right: 700 })).toEqual({ dx: -52, dy: 0 })
 })
 
 test("panning far beyond the graph in both directions preserves fractional pixels", () => {
