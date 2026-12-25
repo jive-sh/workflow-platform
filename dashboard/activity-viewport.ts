@@ -100,6 +100,24 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
     if (next.x !== view.x || next.y !== view.y || !stage.style.transform) link.locally(() => apply(next))
   }
 
+  /** Change the layout around an element, which stays where it is on the canvas. */
+  function hold({ target, change }: { target: Element | undefined; change: () => void }) {
+    const place = (element: Element) => {
+      const box = element.getBoundingClientRect()
+      const frame = canvas.getBoundingClientRect()
+      return { x: box.left - frame.left, y: box.top - frame.top }
+    }
+    const before = target && place(target)
+    change()
+    if (!target?.isConnected || !before) return
+    const after = place(target)
+    if (Math.hypot(before.x - after.x, before.y - after.y) < 0.5) return
+    const current = revision
+    link.locally(() => apply(panView({ view, dx: before.x - after.x, dy: before.y - after.y })))
+    // A pan that is about to reveal the tooltip still applies.
+    revision = current
+  }
+
   /** Where a box on screen, or the part of the canvas in view, sits in the diagram's own coordinates. */
   function region(box?: Pick<DOMRectReadOnly, "left" | "top" | "width" | "height">): Box {
     const origin = stage.getBoundingClientRect()
@@ -263,5 +281,5 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
     event.preventDefault()
     event.stopImmediatePropagation()
   }, { capture: true, signal })
-  return { controls, stage, region, reveal, show, clear }
+  return { controls, stage, region, reveal, show, hold, clear }
 }

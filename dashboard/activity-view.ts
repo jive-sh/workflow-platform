@@ -185,24 +185,28 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange,
     }
     void layoutActivity({ boxes: measured, connections }).then(layout => {
       if (signal.aborted || generation !== sequence) return
-      shown?.lines.abort()
-      const lines = new AbortController()
-      if (shown) {
-        updateBoxes(shown, boxes)
-        shown.flow.style.cssText = flow.style.cssText
-        flow.remove()
-        shown = { ...shown, layout: geometry, lines }
-      } else shown = { flow, boxes, layout: geometry, lines }
-      const current = shown
-      current.flow.style.width = layout.width + "px"
-      current.flow.style.height = layout.height + "px"
-      for (const positioned of layout.children ?? []) {
-        const box = current.boxes.get(positioned.id)!
-        box.style.left = positioned.x + "px"
-        box.style.top = positioned.y + "px"
+      const showLayout = () => {
+        shown?.lines.abort()
+        const lines = new AbortController()
+        if (shown) {
+          updateBoxes(shown, boxes)
+          shown.flow.style.cssText = flow.style.cssText
+          flow.remove()
+          shown = { ...shown, layout: geometry, lines }
+        } else shown = { flow, boxes, layout: geometry, lines }
+        const current = shown
+        current.flow.style.width = layout.width + "px"
+        current.flow.style.height = layout.height + "px"
+        for (const positioned of layout.children ?? []) {
+          const box = current.boxes.get(positioned.id)!
+          box.style.left = positioned.x + "px"
+          box.style.top = positioned.y + "px"
+        }
+        drawLines({ canvas, flow: current.flow, boxes: current.boxes, layout, graph, selection, signal: lines.signal })
+        viewport.show(current.flow)
       }
-      drawLines({ canvas, flow: current.flow, boxes: current.boxes, layout, graph, selection, signal: lines.signal })
-      viewport.show(current.flow)
+      // A wider canvas spreads the lanes. Keep an open tooltip in place while they move.
+      viewport.hold({ target: details.openedBy(), change: showLayout })
       details.refresh()
     }).catch(() => {
       if (signal.aborted || generation !== sequence) return

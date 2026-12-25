@@ -249,5 +249,7 @@ export function activityDetails({ editor, signal, viewport }: {
     const inside = (selector: string) => path.some(node => node instanceof Element && node.matches(selector))
     if (!path.includes(active!) && !path.includes(hint) && !inside(".toolbar")) dismiss()
   }, { signal })
-  return { badge, modelStack, count, dismiss, clearTasks, adopt, refresh }
+  /** The element whose tooltip the reader opened. */
+  const openedBy = () => pinned ? active : undefined
+  return { badge, modelStack, count, dismiss, clearTasks, adopt, refresh, openedBy }
 }
