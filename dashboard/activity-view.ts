@@ -1,6 +1,7 @@
 import type { ActivityData, ActivityOptions, ActivitySelection, ActivityView } from "./activity"
 import { activityCard, reading, taskOutline } from "./activity-card"
 import { activityDetails } from "./activity-details"
+import { activityFullscreen } from "./activity-fullscreen"
 import { activityGraph, layoutActivity } from "./activity-graph"
 import { activityLegend, diagramFrame, element } from "./activity-legend"
 import { drawLines, routeSelection } from "./activity-lines"
@@ -18,9 +19,10 @@ export function showActivityControls(
   settings.hidden = units.hidden = mode !== "finished"
 }
 
-export function renderActivity({ host, data: initial, panGroup, getVisibleRange }: {
+export function renderActivity({ host, data: initial, panGroup, getVisibleRange, onFullscreenChange }: {
   host: HTMLElement; data: ActivityData
   panGroup: ActivityOptions["panGroup"]; getVisibleRange: ActivityOptions["getVisibleRange"]
+  onFullscreenChange: ActivityOptions["onFullscreenChange"]
 }): ActivityView {
   let data = initial
   const filters: Filters = { metric: "time", stat: "p90", hours: 24, mode: "now" }
@@ -46,6 +48,7 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange 
   const details = activityDetails({ editor, signal })
   const viewport = activityViewport({ canvas, signal, dismiss: details.dismiss, group: panGroup, getVisibleRange })
   legend.toolbar.insertBefore(viewport.controls, legend.toggle)
+  const exitFullscreen = activityFullscreen({ host, editor, toolbar: legend.toolbar, signal, onFullscreenChange })
   const selection = routeSelection()
   let selected = ""
   let sequence = 0
@@ -57,7 +60,10 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange 
       node.querySelector(".copy")?.setAttribute("aria-pressed", String(node.dataset["key"] === selected))
     }
     const open = data.onSelect ?? data.onComment
-    open?.(selection)
+    if (open) {
+      exitFullscreen()
+      open(selection)
+    }
   }
 
   function draw() {
@@ -100,8 +106,14 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange 
     const graph = activityGraph(workflow)
     const { nodes, connections } = graph
     const boxes = new Map<string, HTMLElement>()
+    // Comments open outside the diagram, where the modal would hide them.
+    const { onComment } = data
+    const cardData = onComment ? { ...data, onComment: (item: ActivitySelection) => {
+      exitFullscreen()
+      onComment(item)
+    } } : data
     for (const [id, shape] of nodes) {
-      const box = activityCard(shape, { data, filters, details, selected, select })
+      const box = activityCard(shape, { data: cardData, filters, details, selected, select })
       boxes.set(id, box)
       flow.append(box)
     }
@@ -187,6 +199,7 @@ export function renderActivity({ host, data: initial, panGroup, getVisibleRange 
   draw()
   return {
     scroller: canvas,
+    exitFullscreen,
     update(next) {
       details.clearTasks()
       const current = canvas.querySelector<HTMLElement>(".flow")

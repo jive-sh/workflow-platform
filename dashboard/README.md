@@ -36,6 +36,13 @@ With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and `Ho
 If a native page scrolls around a WebView, pass `getVisibleRange` to `mountActivity` so **Recenter** can
 account for the part of the WebView that the page clips.
 
+Select **Expand workflow** to fill the screen with the canvas. Your zoom and highlighted path stay in place.
+Select **Exit fullscreen** at the top right or press `Escape` to return to the page. The diagram also leaves
+fullscreen when it opens comments or another view in the host page.
+
+For a native app, pass `onFullscreenChange` to `mountActivity` to resize the same WebView when the diagram
+opens or closes fullscreen. Call `view.exitFullscreen()` to handle the device’s Back button.
+
 To link two diagrams, pass the same `panGroup: new Set()` instance to both calls to `mountActivity`. Panning
 moves both diagrams by the same distance on screen. Zoom, **Recenter** and reset affect only the current diagram.
 

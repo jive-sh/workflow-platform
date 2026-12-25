@@ -196,6 +196,26 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .zoom button:disabled { opacity:.45; cursor:default }
 .toolbar { flex-wrap:wrap }
 .toolbar strong { flex:1; min-width:90px }
+.toolbar :is(.expand,.exit-fullscreen) {
+  display:grid; place-items:center; flex:none; width:40px; height:40px;
+  border:1px solid var(--border); border-radius:9px; background:var(--panel); color:var(--ink)
+}
+.toolbar .expand { margin-left:auto }
+.fullscreen {
+  position:fixed; inset:0; margin:0; padding:0; border:0; width:100%; max-width:none;
+  height:100%; height:100dvh; max-height:none; overflow:hidden; overscroll-behavior:contain
+}
+.fullscreen .editor {
+  display:flex; flex-direction:column; width:100%; height:100%; border:0; border-radius:0;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)
+}
+.fullscreen .toolbar { position:relative; flex:none; min-height:57px; padding:8px 60px 8px 12px }
+.fullscreen .toolbar strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.fullscreen .exit-fullscreen { position:absolute; top:8px; right:10px }
+.fullscreen #key { flex:none; max-height:40%; overflow:auto; overscroll-behavior:contain }
+.fullscreen :is(.context,.settings,.workflow-summary,.model-panels,#definition) { display:none }
+/* Embedded diagrams may have an inline height limit supplied by the host. */
+.fullscreen .canvas { flex:1; min-height:0; max-height:none !important }
 .flow.measuring { position:absolute; visibility:hidden; pointer-events:none; top:0; left:0 }
 .flow > * { position:absolute }
 .flow > .placed, .flow > .final { width:max-content }
@@ -284,6 +304,8 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
   .count .wait { flex-basis:100%; border:none; padding-left:0 }
 }
 @container (max-width:540px) {
+  .fullscreen .toolbar strong { display:none }
+  .toolbar:has(.expand) { gap:6px }
   .viewport-controls { gap:4px }
   .zoom button { min-width:28px }
   .toolbar .recenter { padding-inline:8px; font-size:12px }
