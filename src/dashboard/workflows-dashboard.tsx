@@ -33,6 +33,7 @@ import { LimitControl, LimitLines, RetentionLines, RunsLines, type LimitName, ty
 
 export type { LimitName, SetLimit, SetSetting };
 import { runsGoingWords } from './run-doing-words';
+import { browserTimer, pageVisibilityOf, pollWhileVisible } from './poll-while-visible';
 
 /** What the page is given at each poll, all of it read at the request: every workflow, and where runs are now. */
 export interface WorkflowsPageData {
@@ -96,28 +97,27 @@ export interface WorkflowsDashboardProps {
   readonly hrefOf: (path: ReadonlyArray<string>) => string;
 }
 
-/** Polls a JSON route one request at a time, the next asked for when this one has answered. */
+/** Polls a JSON route one request at a time, the next asked for when this one has answered, and none while the page is hidden (`poll-while-visible.ts`). */
 export const usePolledJson = <A,>(url: string | null, everyMs: number): { readonly data: A | null; readonly error: string | null } => {
   const [data, setData] = useState<A | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     // No address, nothing to read: a part of the page the project gives no route for.
     if (url === null) return;
-    let alive = true;
-    let next: ReturnType<typeof setTimeout> | undefined;
-    const tick = async () => {
-      try {
+    return pollWhileVisible<A>({
+      read: async () => {
         const r = await fetch(url, { cache: 'no-store' });
         if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
-        const body = (await r.json()) as A;
-        if (alive) { setData(body); setError(null); }
-      } catch (e) {
-        if (alive) setError(e instanceof Error ? e.message : String(e));
-      }
-      if (alive) next = setTimeout(() => void tick(), everyMs);
-    };
-    void tick();
-    return () => { alive = false; clearTimeout(next); };
+        return (await r.json()) as A;
+      },
+      everyMs,
+      page: pageVisibilityOf(document),
+      timer: browserTimer,
+      onRead: (answer) => {
+        if ('data' in answer) { setData(answer.data); setError(null); }
+        else setError(answer.error);
+      },
+    });
   }, [url, everyMs]);
   return { data, error };
 };

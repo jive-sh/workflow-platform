@@ -302,6 +302,10 @@ On every level it draws the spending limit where the project reads its week (`vi
 `src/dashboard/spending-limit-control.tsx`): what it is set to with − and + (`setSpendingLimit`), the week's reading
 against it and whether it withholds every agent, and why the reading is stale where it is, each in words.
 
+`usePolledJson` reads its route at once and again each interval after an answer, one read at a time, and reads nothing
+while the page is hidden; shown again, it reads at once. The open workflow's figures (`figuresUrl`) and step times
+(`timesUrl`) are read the same way (`src/dashboard/poll-while-visible.ts`).
+
 ```tsx
 import { usePolledJson, WorkflowsDashboard, type WorkflowsPageData } from '@jive-sh/workflow-platform/dashboard';
 
@@ -317,6 +321,14 @@ release exports the main entry only, so a host names the dashboard's two files b
 `@jive-sh/workflow-platform/dashboard/dashboard.css` to `.../src/dashboard/dashboard.css`, in the bundler and in
 `tsconfig.json`'s `paths`. It has no React of its own: add the package to `transpilePackages`, and alias `react` and `elkjs/lib/elk.bundled.js` to the
 app's copies (`aoe2-in-browser/decomp-dashboard/next.config.ts` does this).
+
+## A hidden page reads nothing (0.7.1, 2026-12-25)
+
+The dashboard's reads (`usePolledJson`, and the open workflow's figures and step times) stop while the page is hidden, as
+the Page Visibility API reports it, and read at once when it is shown again, then every interval as before. A read already
+asked for when the page is hidden still answers and is shown. A browser tab left open in the background had read a
+workflow's figures every 15 seconds all day: about 16,300 requests a day from one laptop to the Skill Sync service,
+against its Cloudflare allowance of 100,000. A visible page reads as it did. Nothing a host passes changes.
 
 ## 0.7.0 (2026-11-28): workflows made of workflows, agent claims, inherited settings
 
