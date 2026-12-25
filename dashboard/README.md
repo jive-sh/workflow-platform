@@ -30,18 +30,22 @@ Each update to the same workflow replaces the snapshot and keeps the reader’s 
 Omitting the snapshot clears the measurements.
 
 Drag the canvas in any direction, even past the edges of the diagram. Scroll or pinch to zoom from 20% to 400%
-around the pointer or the midpoint between your fingers. Select **Recenter** or the zoom percentage to return
-to the start at 100% zoom. With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and
-`Home` or `0` to reset.
+around the pointer or the midpoint between your fingers. Select **Recenter** to center the workflow in the
+visible part of the canvas at your current zoom. Select the zoom percentage to return to the start at 100%.
+With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and `Home` or `0` to reset.
+If a native page scrolls around a WebView, pass `getVisibleRange` to `mountActivity` so **Recenter** can
+account for the part of the WebView that the page clips.
 
 To link two diagrams, pass the same `panGroup: new Set()` instance to both calls to `mountActivity`. Panning
-moves both diagrams by the same distance on screen. Zoom and reset affect only the current diagram.
+moves both diagrams by the same distance on screen. Zoom, **Recenter** and reset affect only the current diagram.
 
 Each label on the lower edge of a task names an outcome. Follow its point to the queue with the same name
 or to an end state. The card widens to fit every outcome, and long labels wrap. Select a label on the card
 or its path to inspect the same route. Workflow inputs have their own names, such as **Manual trigger**.
 
-Hover over a line or focus its label to trace a route. A semicircle marks paths that cross without connecting.
+Hover over a line or focus its label to trace a route. Click or tap the line or its label to keep the route
+highlighted. Select another path to move the highlight, or tap empty space on the canvas to clear it.
+A semicircle marks paths that cross without connecting.
 Where several paths lead to the same task or end, each enters a separate peak on a merge. A task follows
 any one of those paths and continues from the bottom point without waiting for the others.
 

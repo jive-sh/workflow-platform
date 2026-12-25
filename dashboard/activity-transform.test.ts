@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { entryView, gridOrigin, gridSpacing, panView, zoomView } from "./activity-transform"
+import { entryView, gridOrigin, gridSpacing, panView, recenterView, zoomView } from "./activity-transform"
 
 const initial = entryView({ width: 390, entry: 510.25 })
 
@@ -17,7 +17,7 @@ test("redraws follow the start until a pan on either axis or a zoom", () => {
   expect(entryView(layout)).toMatchObject({ x: 145, y: 0, scale: 1 })
 })
 
-test("recentering uses the latest entry at 100% and resumes following layout changes", () => {
+test("reset uses the latest entry at 100% and resumes following layout changes", () => {
   const panned = panView({ view: initial, dx: -10_000, dy: 10_000 })
   const zoomed = zoomView({ view: panned, requested: 2, from: { x: 80, y: 120 } })
   const snapshot = { width: 320, entry: 580.5 }
@@ -26,6 +26,22 @@ test("recentering uses the latest entry at 100% and resumes following layout cha
   const centered = entryView(snapshot)
   expect(centered).toMatchObject({ x: -420.5, y: 0, scale: 1 })
   expect(entryView({ width: 320, entry: 110, previous: centered })).toMatchObject({ x: 50, y: 0, scale: 1 })
+})
+
+test("recenter aligns the scaled workflow with the visible canvas after a pan", () => {
+  for (const scale of [0.2, 0.8, 1.25, 4]) {
+    const view = panView({ view: { ...initial, scale }, dx: 2300, dy: -810 })
+    const canvas = { left: 21, top: 180, right: 411, bottom: 815 }
+    const graph = {
+      left: canvas.left + view.x, top: canvas.top + 14 + view.y,
+      width: 870.5 * scale, height: 912.75 * scale,
+    }
+    const next = recenterView({ view, canvas, graph, visible: { ...canvas, right: 395, bottom: 570 } })
+    expect(next.scale).toBe(scale)
+    expect(canvas.left + next.x + graph.width / 2).toBeCloseTo(208)
+    expect(canvas.top + 14 + next.y + graph.height / 2).toBeCloseTo(375)
+    expect(entryView({ width: 390, entry: 42, previous: next })).toEqual(next)
+  }
 })
 
 test("panning far beyond the graph in both directions preserves fractional pixels", () => {

@@ -28,6 +28,8 @@ export interface ActivityOptions extends ActivityData {
   readonly element: HTMLElement
   /** Share manual pans between comparisons. Zoom and layout stay local. */
   readonly panGroup?: DiagramPanGroup
+  /** For a WebView in a scrolling page, return the visible part of its height in CSS pixels. */
+  readonly getVisibleRange?: (viewportHeight: number) => Promise<{ readonly top: number; readonly bottom: number } | null>
 }
 
 export interface ActivityView {
@@ -39,8 +41,8 @@ export interface ActivityView {
 }
 
 /** Mount one independent activity diagram in a dedicated container. */
-export const mountActivity = ({ element, panGroup, ...data }: ActivityOptions): ActivityView => {
+export const mountActivity = ({ element, panGroup, getVisibleRange, ...data }: ActivityOptions): ActivityView => {
   const host = document.createElement("div")
   element.replaceChildren(host)
-  return renderActivity({ host, data }, panGroup)
+  return renderActivity({ host, data, panGroup, getVisibleRange })
 }

@@ -56,6 +56,20 @@ export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connect
 export const routesToHighlight = (matches: Connection[][], active: Connection[][]) =>
   active.length === 1 && matches.includes(active[0]!) ? active : matches
 
+/** Layout rebuilds every connection. An implicit Finished route has no queue, only its source step. */
+export function routeSelection() {
+  const key = (route: Connection[]) => {
+    const first = route[0]!
+    return first.to.startsWith("line:") ? first.to : first.from
+  }
+  let keys = new Set<string>()
+  const select = (paths: Connection[][]) => {
+    keys = new Set(paths.map(key))
+    return paths
+  }
+  return { select, restore: (routes: Connection[][]) => select(routes.filter(route => keys.has(key(route)))) }
+}
+
 /** Index whole routes once, including both ends of a retry without duplicating a self-loop. */
 export function traceRoutes(routes: Connection[][]) {
   const index = new Map<string, Connection[][]>()
@@ -77,8 +91,17 @@ export function traceRoutes(routes: Connection[][]) {
   }
 }
 
-export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
-  layout: Awaited<ReturnType<typeof layoutActivity>>, { connections, routes, nodes }: ReturnType<typeof activityGraph>) {
+interface DiagramLines {
+  canvas: HTMLElement
+  flow: HTMLElement
+  boxes: Map<string, HTMLElement>
+  layout: Awaited<ReturnType<typeof layoutActivity>>
+  graph: ReturnType<typeof activityGraph>
+  selection: ReturnType<typeof routeSelection>
+}
+
+export function drawLines({ canvas, flow, boxes, layout, graph, selection }: DiagramLines) {
+  const { connections, routes, nodes } = graph
   const svg = <K extends keyof SVGElementTagNameMap>(tag: K) => flow.ownerDocument.createElementNS("http://www.w3.org/2000/svg", tag)
   const wires = svg("svg")
   wires.setAttribute("class", "wires")
@@ -112,6 +135,7 @@ export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
   }
   let active: Connection[][] = []
   let focused: Connection[][] = []
+  let pinned = selection.restore(routes)
   function trace(next: Connection[][]) {
     if (next.length === active.length && next.every((route, i) => active[i] === route)) return
     active = next
@@ -130,23 +154,37 @@ export function drawLines(flow: HTMLElement, boxes: Map<string, HTMLElement>,
     const match = label && targets.get(label)
     return match && !match.task ? match.paths : []
   }
+  function hit(event: MouseEvent) {
+    if (!(event.target instanceof Element)) return []
+    if (event.target !== flow) return routesOf(event.target)
+    const bounds = flow.getBoundingClientRect()
+    const scale = bounds.width / layout.width!
+    const point = { x: (event.clientX - bounds.left) / scale, y: (event.clientY - bounds.top) / scale }
+    return routesAt(lines, routes, point, scale, active)
+  }
+  const restore = () => trace(focused.length ? focused : pinned)
+  restore()
+  // The viewport suppresses clicks after a drag or pinch before they reach this handler.
+  canvas.onclick = event => {
+    const target = event.target
+    if (!(target instanceof Element) || target.closest("button:not(.outcome)")) return
+    const background = target === canvas || target === flow.parentElement || target === flow
+    if (!background && !target.closest(".outcome, [data-edge], .merge, .line-handle, .final")) return
+    pinned = selection.select(routesToHighlight(hit(event), active))
+    trace(pinned)
+  }
   flow.addEventListener("focusin", event => {
     focused = event.target instanceof Element && event.target.matches(":focus-visible") ? routesOf(event.target) : []
-    trace(focused)
+    restore()
   })
-  flow.addEventListener("focusout", () => { focused = []; trace([]) })
-  flow.onpointerleave = () => trace(focused)
+  flow.addEventListener("focusout", () => { focused = []; restore() })
+  flow.onpointerleave = restore
   flow.onpointermove = event => {
     if (event.pointerType === "touch" || event.buttons || !(event.target instanceof Element)) return
-    if (event.target.closest(".badge, .comment")) return trace([])
+    if (event.target.closest(".badge, .comment")) return trace(pinned)
     if (event.target.closest(".traced > .activity") && !event.target.closest(".outcome")) return
-    let matches = routesOf(event.target)
-    if (event.target === flow) {
-      const bounds = flow.getBoundingClientRect()
-      const scale = bounds.width / layout.width!
-      const point = { x: (event.clientX - bounds.left) / scale, y: (event.clientY - bounds.top) / scale }
-      matches = routesAt(lines, routes, point, scale, active)
-    }
-    trace(matches.length ? routesToHighlight(matches, active) : focused)
+    const matches = hit(event)
+    if (matches.length) trace(routesToHighlight(matches, active))
+    else restore()
   }
 }

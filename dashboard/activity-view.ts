@@ -1,13 +1,12 @@
-import type { ActivityData, ActivitySelection, ActivityView } from "./activity"
+import type { ActivityData, ActivityOptions, ActivitySelection, ActivityView } from "./activity"
 import { activityCard, reading, taskOutline } from "./activity-card"
 import { activityDetails } from "./activity-details"
 import { activityGraph, layoutActivity } from "./activity-graph"
 import { activityLegend, diagramFrame, element } from "./activity-legend"
-import { drawLines } from "./activity-lines"
+import { drawLines, routeSelection } from "./activity-lines"
 import { modelPanelsHtml } from "./activity-model-panels"
 import { periods, statisticLabel, statistics, type Filters } from "./activity-readings"
 import { activityViewport } from "./activity-viewport"
-import type { DiagramPanGroup } from "./linked-panning"
 
 type Control = Pick<HTMLElement, "hidden">
 
@@ -19,7 +18,10 @@ export function showActivityControls(
   settings.hidden = units.hidden = mode !== "finished"
 }
 
-export function renderActivity({ host, data: initial }: { host: HTMLElement; data: ActivityData }, panGroup?: DiagramPanGroup): ActivityView {
+export function renderActivity({ host, data: initial, panGroup, getVisibleRange }: {
+  host: HTMLElement; data: ActivityData
+  panGroup: ActivityOptions["panGroup"]; getVisibleRange: ActivityOptions["getVisibleRange"]
+}): ActivityView {
   let data = initial
   const filters: Filters = { metric: "time", stat: "p90", hours: 24, mode: "now" }
   const lifecycle = new AbortController()
@@ -42,8 +44,9 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
   definition.append(element("summary", "", "View definition"), source)
   editor.append(legend.toolbar, legend.key, context, settings, summary, canvas, modelPanels, definition)
   const details = activityDetails({ editor, signal })
-  const viewport = activityViewport(canvas, signal, details.dismiss, panGroup)
+  const viewport = activityViewport({ canvas, signal, dismiss: details.dismiss, group: panGroup, getVisibleRange })
   legend.toolbar.insertBefore(viewport.controls, legend.toggle)
+  const selection = routeSelection()
   let selected = ""
   let sequence = 0
   let width = 0
@@ -144,7 +147,7 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
         box.style.left = positioned.x + "px"
         box.style.top = positioned.y + "px"
       }
-      drawLines(flow, boxes, layout, graph)
+      drawLines({ canvas, flow, boxes, layout, graph, selection })
       viewport.show(flow)
     }).catch(() => {
       if (!signal.aborted && generation === sequence) canvas.replaceChildren(element("p", "empty", "Diagram unavailable"))
@@ -190,6 +193,7 @@ export function renderActivity({ host, data: initial }: { host: HTMLElement; dat
       if (current) current.inert = true
       if (next.workflow.id !== data.workflow.id) {
         viewport.clear()
+        selection.select([])
         selected = ""
       }
       const { runtime: _previous, ...options } = data

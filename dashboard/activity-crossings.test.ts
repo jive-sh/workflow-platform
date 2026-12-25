@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { crossingPaths } from "./activity-crossings"
-import { drawLines, routesAt } from "./activity-lines"
+import { drawLines, routeSelection, routesAt } from "./activity-lines"
 
 const vertical = (x: number) => ({ points: [{ x, y: 0 }, { x, y: 80 }] })
 const horizontal = (y: number) => ({ points: [{ x: 0, y }, { x: 80, y }] })
@@ -183,7 +183,10 @@ test("all destinations, including terminal circles, receive plain paths at their
     },
     prepend() {},
   })
-  drawLines(flow, new Map(), { id: "diagram", edges }, { connections, nodes: new Map(), routes: connections.map(link => [link]) })
+  drawLines({
+    canvas: new EventTarget() as HTMLElement, flow, boxes: new Map(), layout: { id: "diagram", edges },
+    graph: { connections, nodes: new Map(), routes: connections.map(link => [link]) }, selection: routeSelection(),
+  })
   expect(tags).toEqual(["svg", ...connections.map(() => "path")])
   for (const [i, values] of attributes.slice(1).entries()) {
     expect(values["marker-end"]).toBeUndefined()

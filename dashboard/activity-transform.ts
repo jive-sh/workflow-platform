@@ -26,6 +26,24 @@ export function panView({ view, dx, dy }: { view: View; dx: number; dy: number }
   return { x: view.x + dx, y: view.y + dy, scale: view.scale, followStart: false }
 }
 
+type Bounds = Pick<DOMRectReadOnly, "top" | "right" | "bottom" | "left">
+
+export function recenterView({ view, canvas, graph, visible }: {
+  view: View; canvas: Bounds; graph: Pick<DOMRectReadOnly, "top" | "left" | "width" | "height">; visible: Bounds
+}): View {
+  const left = Math.max(canvas.left, visible.left)
+  const right = Math.min(canvas.right, visible.right)
+  const top = Math.max(canvas.top, visible.top)
+  const bottom = Math.min(canvas.bottom, visible.bottom)
+  // A keyboard user may activate the toolbar while the entire canvas is off screen.
+  const target = right > left && bottom > top ? { left, right, top, bottom } : canvas
+  return panView({
+    view,
+    dx: (target.left + target.right - graph.width) / 2 - graph.left,
+    dy: (target.top + target.bottom - graph.height) / 2 - graph.top,
+  })
+}
+
 /** Map the graph point under the cursor (or old pinch midpoint) to the new midpoint. */
 export function zoomView({ view, requested, from, to = from }: {
   view: View; requested: number; from: Point; to?: Point

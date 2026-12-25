@@ -1,8 +1,12 @@
-import { entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, zoomView, type Point } from "./activity-transform"
+import type { ActivityOptions } from "./activity"
+import { entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, recenterView, zoomView, type Point } from "./activity-transform"
 import { element } from "./activity-legend"
-import { linkDiagramPanning, type DiagramPanGroup } from "./linked-panning"
+import { linkDiagramPanning } from "./linked-panning"
 
-export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismiss: () => void, group?: DiagramPanGroup) {
+export function activityViewport({ canvas, signal, dismiss, group, getVisibleRange }: {
+  canvas: HTMLElement; signal: AbortSignal; dismiss: () => void
+  group: ActivityOptions["panGroup"]; getVisibleRange: ActivityOptions["getVisibleRange"]
+}) {
   const stage = element("div", "stage")
   const controls = element("div", "viewport-controls")
   const zoomControls = element("div", "segmented zoom")
@@ -17,17 +21,18 @@ export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismi
   plus.setAttribute("aria-label", "Zoom in")
   zoomControls.append(out, reset, plus)
   const recenter = element("button", "recenter", "Recenter")
-  recenter.setAttribute("aria-description", "Return to the start at 100% zoom.")
+  recenter.setAttribute("aria-description", "Center the workflow at the current zoom.")
   recenter.insertAdjacentHTML("afterbegin", `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
     <circle cx="10" cy="10" r="6.5"/><circle cx="10" cy="10" r="2"/><path d="M10 1v4M10 15v4M1 10h4M15 10h4"/>
   </svg>`)
   controls.append(zoomControls, recenter)
   canvas.tabIndex = 0
   canvas.style.setProperty("--tile", gridSpacing + "px")
-  canvas.setAttribute("aria-description", "Drag or use arrow keys to pan. Scroll or pinch to zoom. Select Recenter or press Home or 0 to return to the start at 100% zoom.")
+  canvas.setAttribute("aria-description", "Drag or use arrow keys to pan. Scroll or pinch to zoom. Select Recenter to center the workflow at the current zoom. Press Home or 0 to return to the start at 100% zoom.")
   let entry = 0
   let stageTop = 0
   let view = entryView({ width: 0, entry })
+  let revision = 0
   let notify = () => {}
   showScale(view.scale)
 
@@ -51,6 +56,7 @@ export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismi
   }
 
   function apply(next: typeof view) {
+    revision++
     dismiss()
     const { x, y, scale } = next
     const grid = gridOrigin({ x, y: y + stageTop, scale })
@@ -104,7 +110,27 @@ export function activityViewport(canvas: HTMLElement, signal: AbortSignal, dismi
   plus.onclick = zoomIn
   out.onclick = zoomOut
   reset.onclick = start
-  recenter.onclick = start
+  recenter.onclick = () => {
+    if (!stage.isConnected) return
+    const request = ++revision
+    const center = (visible: Pick<DOMRectReadOnly, "top" | "bottom" | "left" | "right">) => {
+      if (signal.aborted || request !== revision || !stage.isConnected) return
+      const next = recenterView({ view, canvas: canvas.getBoundingClientRect(), graph: stage.getBoundingClientRect(), visible })
+      link.locally(() => apply(next))
+    }
+    if (getVisibleRange) {
+      void getVisibleRange(window.innerHeight).catch(() => null).then(range => {
+        center(range ? { ...range, left: 0, right: window.innerWidth } : canvas.getBoundingClientRect())
+      })
+      return
+    }
+    // The page may clip the canvas inside a nested scroll container.
+    const observer = new IntersectionObserver(entries => {
+      observer.disconnect()
+      center(entries[0]!.intersectionRect)
+    })
+    observer.observe(canvas)
+  }
   canvas.addEventListener("wheel", event => {
     if (!stage.isConnected || (!event.deltaY && !event.deltaX)) return
     event.preventDefault()

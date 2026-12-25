@@ -1,6 +1,26 @@
 import { expect, test } from "bun:test"
 import { activityGraph } from "./activity-graph"
-import { routesAt, routesToHighlight, traceRoutes } from "./activity-lines"
+import { routeSelection, routesAt, routesToHighlight, traceRoutes } from "./activity-lines"
+
+test("a selected path follows its queue across redraws and forgets removed branches", () => {
+  const graph = (ids: string[]) => activityGraph({
+    id: "review", title: "Review", inputs: [],
+    steps: [{ id: "check", title: "Check", description: "", kind: "code" }],
+    ends: [{ id: "done", title: "Done" }],
+    edges: ids.map(id => ({ id, from: "check", to: "done", guard: "Complete" })),
+  })
+  const selection = routeSelection()
+  const initial = graph(["a>b", "a:b"])
+  const next = graph(["a:b", "a>b"])
+  selection.select([initial.routes[0]!])
+  expect(selection.restore(next.routes)[0]).toBe(next.routes[1]!)
+  selection.select(next.routes)
+  const single = graph(["a:b"])
+  expect(selection.restore(single.routes)).toEqual(single.routes)
+  expect(selection.restore(initial.routes)).toEqual([initial.routes[1]!])
+  selection.select([])
+  expect(selection.restore(next.routes)).toEqual([])
+})
 
 test("neighboring outcomes with the same text and destination trace only their own queue", () => {
   const { routes } = activityGraph({
@@ -54,4 +74,7 @@ test("each implicit Finished outcome selects its own exit even when two leaves s
   expect(index.at("node:one")).toEqual([...index.at("line:entry"), ...one])
   expect(index.at("finished")).toEqual([...one, ...two])
   expect(routesToHighlight(index.at("stop"), one)).toEqual(one)
+  const selection = routeSelection()
+  selection.select(one)
+  expect(selection.restore(structuredClone(routes))).toEqual(one)
 })
