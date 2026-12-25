@@ -222,10 +222,11 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
     event.preventDefault()
   }, { signal })
 
-  // A clipped canvas cannot scroll a newly focused button into view. Reveal it before its tooltip opens.
+  // A clipped canvas cannot scroll a newly focused button into view. Reveal it for a keyboard, before its tooltip opens.
+  // A tap also focuses what it touches, and moving that away would lose the tap.
   canvas.addEventListener("focus", event => {
     const target = event.target
-    if (!(target instanceof HTMLElement) || !stage.contains(target) || pointers.size) return
+    if (!(target instanceof HTMLElement) || !stage.contains(target) || !target.matches(":focus-visible")) return
     const box = target.getBoundingClientRect()
     const bounds = canvas.getBoundingClientRect()
     const dx = box.left < bounds.left || box.right > bounds.right ? (bounds.left + bounds.right - box.left - box.right) / 2 : 0
