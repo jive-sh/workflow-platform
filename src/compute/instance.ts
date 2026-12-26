@@ -23,3 +23,6 @@ export const validComputeInstance = (type: string, instance: string): boolean =>
   if (type === "filesystem") return Option.isSome(parseComputeFilesystemId(instance));
   return false;
 };
+
+/** DigitalOcean identifies each physical share by UUID, including after name reuse. */
+export const validDigitalOceanShareId = (value: string): boolean => value.length === 36 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);

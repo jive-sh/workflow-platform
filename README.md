@@ -703,6 +703,28 @@ The organization keeps the limit and its readings and holds agent steps back in 
 (`jive-abstract-organization` 0.15.0). A step already running when the limit is reached runs to its end. What a
 reading measures, and what records it, is not built yet: [MIGRATION.md](MIGRATION.md) P14 says what is open.
 
+## Organization workflow host modules
+
+An organization's Convex deployment can build its workflow dashboard views, proposals, spending-limit and pause state,
+and resource/model binding layers directly on `@jive-sh/workflow-platform` without any circular dependency on
+`jive-abstract-organization`:
+
+- **Installation & overview:** `installWorkflows`, `refuseWorkflowListsThatDiffer`, `installedByName`,
+  `installedWorkflowsOf`, `readInstalledOverview`, `WORKFLOW_FUNCTIONS_MODULE`.
+- **Admission & spending-limit storage:** `workflowAdmissionTables`, `workflowsPaused`, `writeWorkflowPause`,
+  `spendingLimitTables`, `spendingReadArgs`, `readSpendingLimit`, `setSpendingLimit`, `recordSpendingReading`.
+- **Member views & owner controls:** `workflowViewFunctions` (`WORKFLOW_VIEW_DEFAULTS`) exposes `list`, `workflow`,
+  `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`, `workflowPause`, `spendingLimit`, and
+  owner-only `setWorkflowPause`, `setRunLimit`, `setBudgets`, and `setSpendingLimit`, decoupled from organization
+  authentication via `authorizePerson: AuthorizeWorkflowPerson`.
+- **Workflow proposals:** `proposalTables` (`workflowProposals`) and `proposalFunctions` (`list`, `get`, and internal
+  deployment-only `put` and `remove`), decoupled via `authorizePerson`.
+- **Resource declarations, bindings, models & bound calls:** `resourceTables` (sharing `computePreparation` with
+  `computeLauncherTables`, plus `modelRunClaims`, `workerModelReports`, `resourceBindings`), `WorkflowDeclarations`,
+  `OrganizationResources`, `OrganizationModels`, `StepRunUses`, `findNewest`, `permittedOffers`, `deviceResources`,
+  `groupsOf`, `boundCallResolver`, `findBoundArguments`, `canonicalBindingId`, `isSafeBoundId`, and
+  `validDigitalOceanShareId`.
+
 ## Developing it
 
 `bun run typecheck` checks `src`, `component` and `worker` (`tsconfig.json`), and `dashboard` with the DOM
