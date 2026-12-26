@@ -1,5 +1,7 @@
 import { defineMachine, defineMachines } from "@convex-dev/state-machines"
-import type { Doc, Id } from "./_generated/dataModel"
+import { Option } from "effect"
+import type { ReviewSettings } from "../src/graph"
+import type { Id } from "./_generated/dataModel"
 import type { MutationCtx } from "./_generated/server"
 import schema from "./schema"
 
@@ -22,11 +24,11 @@ const review = defineMachine(schema, {
     revision: {}, approval: {}, rejection: {}, failure: {},
   },
 }, {
-  callers: { engine: async ({ db }, { row }) => (await db.get(row.run))?.status === "running" },
+  callers: { engine: async ({ db }, { row }) => Option.exists(Option.fromNullOr(await db.get(row.run)), (run) => run.status === "running") },
 })
 defineMachines(schema, [review])
 
-export type Review = NonNullable<Doc<"workflows">["review"]>
+export type Review = ReviewSettings
 
 export async function decide(ctx: MutationCtx, run: Id<"stepRuns">, rules: Review, outcome: string) {
   const event = outcome === rules.revision ? "revise" : outcome === rules.approval ? "approve"
@@ -38,6 +40,6 @@ export async function decide(ctx: MutationCtx, run: Id<"stepRuns">, rules: Revie
 }
 
 export async function deleteReview(ctx: MutationCtx, run: Id<"stepRuns">) {
-  const attempt = await ctx.db.query("reviews").withIndex("by_run", q => q.eq("run", run)).unique()
-  if (attempt !== null) await ctx.db.delete(attempt._id)
+  const maybeAttempt = Option.fromNullOr(await ctx.db.query("reviews").withIndex("by_run", q => q.eq("run", run)).unique())
+  if (Option.isSome(maybeAttempt)) await ctx.db.delete(maybeAttempt.value._id)
 }

@@ -1,6 +1,7 @@
-import { v } from "convex/values"
+import { type ObjectType, v } from "convex/values"
 import { Option } from "effect"
 import { modelChoiceValidator } from "../src/model-selection"
+import { optionalField } from "../src/optional-field"
 import { outsideFailureValidator, skippedOtherValidator, stepMeasurementsValidator, taskFileValidator, taskNoteValidator } from "../src/graph"
 import { internal } from "./_generated/api"
 import { internalMutation, mutation, query } from "./_generated/server"
@@ -8,6 +9,10 @@ import * as Engine from "./engine"
 import { runEngine } from "./runEngine"
 
 const offeredStep = { workflow: v.string(), step: v.string(), drainOnly: v.optional(v.boolean()) }
+const isTrue = (maybeFlag: Option.Option<boolean>): boolean => Option.contains(maybeFlag, true)
+const offeredStepOf = (offered: ObjectType<typeof offeredStep>) => ({
+  workflow: offered.workflow, step: offered.step, drainOnly: isTrue(Option.fromUndefinedOr(offered.drainOnly)),
+})
 
 /** Takes the task that has waited longest in front of any of the given steps whose workflow budget has room, or null. */
 export const take = mutation({
@@ -28,8 +33,11 @@ export const take = mutation({
     }),
   ),
   handler: async (ctx, args) => {
-    const maybeTaken = await runEngine(ctx, Engine.take(args))
-    return Option.getOrNull(maybeTaken)
+    const steps = args.steps.map((step) => ({ ...offeredStepOf(step), maybeModelChoice: Option.fromUndefinedOr(step.modelChoice) }))
+    const maybeTaken = await runEngine(ctx, Engine.take({ worker: args.worker, steps, leaseMs: args.leaseMs }))
+    if (Option.isNone(maybeTaken)) return
+    const { maybeModelChoice, maybeLastFingerprint, ...taken } = maybeTaken.value
+    return { ...taken, ...optionalField("modelChoice", maybeModelChoice), ...optionalField("lastFingerprint", maybeLastFingerprint) }
   },
 })
 
@@ -56,15 +64,14 @@ export const complete = mutation({
         run: args.run,
         workflow: args.workflow,
         endState: args.endState,
-        fields: Option.fromNullishOr(args.fields),
-        files: Option.fromNullishOr(args.files),
-        measurements: Option.fromNullishOr(args.measurements),
-        note: Option.fromNullishOr(args.note),
-        listed: Option.fromNullishOr(args.listed),
-        skippedOthers: args.skippedOthers ?? [],
+        maybeFields: Option.fromNullishOr(args.fields),
+        maybeFiles: Option.fromUndefinedOr(args.files),
+        maybeMeasurements: Option.fromUndefinedOr(args.measurements),
+        maybeNote: Option.fromUndefinedOr(args.note),
+        maybeListed: Option.fromUndefinedOr(args.listed),
+        skippedOthers: Option.getOrElse(Option.fromUndefinedOr(args.skippedOthers), () => []),
       }),
     )
-    return null
   },
 })
 
@@ -75,9 +82,8 @@ export const fail = mutation({
   handler: async (ctx, args) => {
     await runEngine(
       ctx,
-      Engine.fail({ run: args.run, error: args.error, measurements: Option.fromNullishOr(args.measurements), outside: Option.fromNullishOr(args.outside) }),
+      Engine.fail({ run: args.run, error: args.error, maybeMeasurements: Option.fromUndefinedOr(args.measurements), maybeOutside: Option.fromUndefinedOr(args.outside) }),
     )
-    return null
   },
 })
 
@@ -86,7 +92,6 @@ export const heartbeat = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.heartbeat(args))
-    return null
   },
 })
 
@@ -94,13 +99,12 @@ export const heartbeat = mutation({
 export const releaseRetries = internalMutation({
   args: { workflow: v.string() },
   returns: v.null(),
-  handler: async (ctx, { workflow }): Promise<null> => {
+  handler: async (ctx, { workflow }): Promise<void> => {
     if (await runEngine(ctx, Engine.releaseRetries(workflow))) {
       await ctx.scheduler.runAfter(0, internal.worker.releaseRetries, { workflow })
     } else {
       await ctx.scheduler.runAfter(0, internal.workflows.advance, { workflow })
     }
-    return null
   },
 })
 
@@ -109,7 +113,6 @@ export const expireLease = internalMutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.expireLease(args))
-    return null
   },
 })
 
@@ -117,7 +120,11 @@ export const expireLease = internalMutation({
 export const oldestTakeable = mutation({
   args: { steps: v.array(v.object(offeredStep)) },
   returns: v.union(v.null(), v.number()),
-  handler: async (ctx, args) => Option.getOrNull(await runEngine(ctx, Engine.oldestTakeable(args))),
+  handler: async (ctx, args) => {
+    const maybeEnteredAt = await runEngine(ctx, Engine.oldestTakeable({ steps: args.steps.map(offeredStepOf) }))
+    if (Option.isNone(maybeEnteredAt)) return
+    return maybeEnteredAt.value
+  },
 })
 
 /** Which step a run is of, its task, and whether it is still running; the workforce reads it to check the step's access. */
@@ -127,16 +134,21 @@ export const runOf = query({
     workflow: v.string(), step: v.string(), task: v.id("tasks"), status: v.string(), modelChoice: v.optional(modelChoiceValidator),
   })),
   handler: async (ctx, args) => {
-    const id = ctx.db.normalizeId("stepRuns", args.run)
-    const run = id === null ? null : await ctx.db.get(id)
-    if (run === null) return null
+    const maybeId = Option.fromNullOr(ctx.db.normalizeId("stepRuns", args.run))
+    const maybeRun = Option.isNone(maybeId) ? Option.none() : Option.fromNullOr(await ctx.db.get(maybeId.value))
+    if (Option.isNone(maybeRun)) return
+    const run = maybeRun.value
+    const maybeModelChoice = Option.fromUndefinedOr(run.modelChoice)
     // A delayed scheduler must not extend the window in which a worker can use the account.
-    const leased = run.status === "running" && run.modelChoice !== undefined
-    const lease = leased ? await ctx.db.query("leases").withIndex("by_run", q => q.eq("run", run._id)).unique() : null
+    const leased = run.status === "running" && Option.isSome(maybeModelChoice)
+    const holdsLease = !leased || Option.exists(
+      Option.fromNullOr(await ctx.db.query("leases").withIndex("by_run", q => q.eq("run", run._id)).unique()),
+      (lease) => lease.expiresAt > Date.now(),
+    )
     return {
       workflow: run.workflow, step: run.step, task: run.task,
-      status: leased && (!lease || lease.expiresAt <= Date.now()) ? "expired" : run.status,
-      ...(run.modelChoice && { modelChoice: run.modelChoice }),
+      status: holdsLease ? run.status : "expired",
+      ...optionalField("modelChoice", maybeModelChoice),
     }
   },
 })
@@ -151,5 +163,15 @@ export const machineDemand = mutation({
     available: v.array(v.object({ resource: v.string(), most: v.optional(v.number()), steps: v.array(v.string()) })),
   },
   returns: v.object({ start: v.array(v.string()), drain: v.array(v.string()), more: v.boolean() }),
-  handler: (ctx, args) => runEngine(ctx, Engine.machineDemand(args)),
+  handler: (ctx, args) =>
+    runEngine(ctx, Engine.machineDemand({
+      workflow: args.workflow,
+      refreshOnly: isTrue(Option.fromUndefinedOr(args.refreshOnly)),
+      maybeConfirm: Option.fromUndefinedOr(args.confirm),
+      live: args.live.map((row) => ({
+        worker: row.worker, resource: row.resource, maybeStep: Option.fromUndefinedOr(row.step),
+        draining: isTrue(Option.fromUndefinedOr(row.draining)), proposed: isTrue(Option.fromUndefinedOr(row.proposed)),
+      })),
+      available: args.available.map((row) => ({ resource: row.resource, maybeMost: Option.fromUndefinedOr(row.most), steps: row.steps })),
+    })),
 })

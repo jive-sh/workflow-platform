@@ -32,7 +32,7 @@ const recordingStore = () => {
 }
 
 const fire = (store: IWorkflowStore, generation: number) =>
-  Effect.runPromise(pipe(Effect.gen(() => timerFired({ workflow: workflow.name, event: "timer.15.minute", generation })), Effect.provideService(WorkflowStore, store)))
+  Effect.runPromise(pipe(Effect.gen(() => timerFired({ workflow: workflow.name, event: "timer.15.minute", maybeGeneration: Option.some(generation) })), Effect.provideService(WorkflowStore, store)))
 
 test("a tick schedules its next tick and its turn, and does none of the turn's work itself", async () => {
   const { calls, store } = recordingStore()
@@ -78,7 +78,7 @@ const turnStore = (input: { readonly workflow: ReturnType<typeof checking>; read
 }
 
 const turn = (store: IWorkflowStore) =>
-  Effect.runPromise(pipe(Effect.gen(() => timerTurn({ workflow: "recheck", event: "timer.15.minute", generation: 7 })), Effect.provideService(WorkflowStore, store)))
+  Effect.runPromise(pipe(Effect.gen(() => timerTurn({ workflow: "recheck", event: "timer.15.minute", maybeGeneration: Option.some(7) })), Effect.provideService(WorkflowStore, store)))
 
 test("a turn its step's budget can take asks the workforce whether to start it", async () => {
   const { calls, store } = turnStore({ workflow: checking({ cpu: 2 }), running: 1 })

@@ -1,4 +1,4 @@
-import type { Effect } from "effect"
+import { type Effect, Option } from "effect"
 import { displayLabel, validReset } from "../src/activity-models"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { generativeResourceNames, type BoundResource, type GraphStep, type WorkflowGraph } from "../src/graph"
@@ -63,7 +63,7 @@ export function selectedModel(input: {
 }): BoundModel | "unselected" | "refused" {
   const { workflow: { graph }, step, taken, offers } = input
   const choice = taken.modelChoice
-  if (!acceptsModel({ graph, step, choice })) return "refused"
+  if (!acceptsModel({ graph, step, maybeChoice: Option.fromUndefinedOr(choice) })) return "refused"
   const resource = choice?.resource ?? taken.modelResource
   if (!choice) {
     const candidates = generativeResourceNames(graph, step)

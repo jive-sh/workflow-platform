@@ -54,12 +54,12 @@ const storeOf = () => {
       if (name === "getFlow") return () => Effect.succeed(Option.some(state.flow))
       if (name === "flowsOfTask") return () => Effect.succeed([state.flow])
       if (name === "finishStepRun")
-        return (input: { readonly endState: Option.Option<string> }) => Effect.sync(() => void state.runEndStates.push(Option.getOrElse(input.endState, () => "none")))
+        return (input: { readonly maybeEndState: Option.Option<string> }) => Effect.sync(() => void state.runEndStates.push(Option.getOrElse(input.maybeEndState, () => "none")))
       if (name === "insertTaskNote") return (input: { readonly note: string }) => Effect.sync(() => void state.notes.push(input.note))
       if (name === "moveFlow")
-        return (input: { readonly place: string; readonly travelled?: Travelled }) =>
+        return (input: { readonly place: string; readonly maybeTravelled: Option.Option<Travelled> }) =>
           Effect.sync(() => {
-            state.flow = { ...state.flow, place: input.place, ...(input.travelled === undefined ? {} : { travelled: input.travelled }) }
+            state.flow = { ...state.flow, place: input.place, travelled: Option.getOrElse(input.maybeTravelled, () => state.flow.travelled) }
             return state.flow
           })
       if (name === "setTaskData") return (input: { readonly fields: Record<string, unknown> }) => Effect.sync(() => void (state.task = { ...state.task, fields: input.fields }))
@@ -81,11 +81,11 @@ const verifyEnds = async (input: { readonly store: IWorkflowStore; readonly stat
       run: "run1" as never,
       workflow: "draft",
       endState: "passes it",
-      fields: Option.none(),
-      files: Option.none(),
-      measurements: Option.none(),
-      note: Option.none(),
-      listed: Option.none(),
+      maybeFields: Option.none(),
+      maybeFiles: Option.none(),
+      maybeMeasurements: Option.none(),
+      maybeNote: Option.none(),
+      maybeListed: Option.none(),
       skippedOthers: [],
     }),
   )
@@ -106,7 +106,7 @@ test("a change event resuming the flow from the giveUp's end state starts its co
   const { state, store } = storeOf()
   for (let round = 0; round < 3; round++) await verifyEnds({ state, store })
   expect(state.flow.place).toBe("end:revision cap reached")
-  await run(store, () => setTaskFields({ task: "task1" as never, fields: { inputs: "b" }, files: Option.none() }))
+  await run(store, () => setTaskFields({ task: "task1" as never, fields: { inputs: "b" }, maybeFiles: Option.none() }))
   expect(state.flow.travelled).toEqual([])
   expect(await verifyEnds({ state, store })).toBe(`line:${lineIdOf({ from: { step: "verify", endState: "passes it" }, to: { step: "write" } })}`)
 })

@@ -36,10 +36,10 @@ export const create = mutation({
       ctx,
       Engine.createTask({
         workflow: args.workflow,
-        event: Option.fromNullishOr(args.event),
+        maybeEvent: Option.fromUndefinedOr(args.event),
         fields: args.fields,
-        files: args.files ?? [],
-        parent: Option.fromNullishOr(args.parent),
+        files: Option.getOrElse(Option.fromUndefinedOr(args.files), () => []),
+        maybeParent: Option.fromUndefinedOr(args.parent),
       }),
     ),
 })
@@ -49,8 +49,7 @@ export const setFields = mutation({
   args: { task: v.id("tasks"), fields: v.any(), files: v.optional(v.array(taskFileValidator)) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.setTaskFields({ task: args.task, fields: args.fields, files: Option.fromNullishOr(args.files) }))
-    return null
+    await runEngine(ctx, Engine.setTaskFields({ task: args.task, fields: args.fields, maybeFiles: Option.fromUndefinedOr(args.files) }))
   },
 })
 
@@ -180,7 +179,6 @@ export const recordSubWorkflowTask = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.recordSubWorkflowTask(args))
-    return null
   },
 })
 
@@ -190,7 +188,6 @@ export const subWorkflowTaskEnded = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.subWorkflowTaskEnded(args))
-    return null
   },
 })
 
@@ -202,8 +199,7 @@ export const requeue = mutation({
   args: { task: v.id("tasks"), event: v.string(), fields: v.optional(v.any()), note: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.requeue({ task: args.task, event: args.event, fields: Option.fromNullishOr(args.fields), note: args.note }))
-    return null
+    await runEngine(ctx, Engine.requeue({ task: args.task, event: args.event, maybeFields: Option.fromNullishOr(args.fields), note: args.note }))
   },
 })
 
@@ -302,13 +298,17 @@ export const writeOther = mutation({
   },
   returns: v.union(v.null(), v.string()),
   handler: async (ctx, args) => {
-    const task = ctx.db.normalizeId("tasks", args.task)
-    if (task === null) return "there is no such task"
-    const skipped = await runEngine(
+    const maybeTask = Option.fromNullOr(ctx.db.normalizeId("tasks", args.task))
+    if (Option.isNone(maybeTask)) return "there is no such task"
+    const maybeSkipped = await runEngine(
       ctx,
-      Engine.writeOther({ task, fields: Option.fromNullishOr(args.fields), files: Option.fromNullishOr(args.files), note: args.note, by: args.by, requeue: Option.fromNullishOr(args.requeue?.event) }),
+      Engine.writeOther({
+        task: maybeTask.value, maybeFields: Option.fromNullishOr(args.fields), maybeFiles: Option.fromUndefinedOr(args.files), note: args.note, by: args.by,
+        maybeRequeue: Option.map(Option.fromUndefinedOr(args.requeue), ({ event }) => event),
+      }),
     )
-    return Option.getOrNull(skipped)
+    if (Option.isNone(maybeSkipped)) return
+    return maybeSkipped.value
   },
 })
 
@@ -320,7 +320,7 @@ export const moveToFront = mutation({
   args: { workflow: v.string(), tasks: v.array(v.string()), note: v.string() },
   returns: v.object({ moved: v.array(v.string()), notWaiting: v.array(v.string()) }),
   handler: async (ctx, args) => {
-    const tasks = args.tasks.map((id) => ({ id, task: Option.fromNullishOr(ctx.db.normalizeId("tasks", id)) }))
+    const tasks = args.tasks.map((id) => ({ id, maybeTask: Option.fromNullOr(ctx.db.normalizeId("tasks", id)) }))
     const result = await runEngine(ctx, Engine.moveToFront({ workflow: args.workflow, tasks, note: args.note }))
     return { moved: [...result.moved], notWaiting: [...result.notWaiting] }
   },
@@ -332,7 +332,6 @@ export const continueSubWorkflowEntries = internalMutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.continueSubWorkflowEntries(args))
-    return null
   },
 })
 
@@ -341,8 +340,8 @@ export const continueListSync = internalMutation({
   args: { workflow: v.string(), event: v.string(), step: v.string(), task: v.id("tasks"), listed: v.array(v.any()), from: v.number(), afterKey: v.optional(v.string()) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.continueListSync(args))
-    return null
+    const { afterKey, ...position } = args
+    await runEngine(ctx, Engine.continueListSync({ ...position, maybeAfterKey: Option.fromUndefinedOr(afterKey) }))
   },
 })
 
