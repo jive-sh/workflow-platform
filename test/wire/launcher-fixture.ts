@@ -1,0 +1,360 @@
+import { jest, setSystemTime, spyOn } from "bun:test";
+import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric } from "convex/server";
+import { v } from "convex/values";
+import { convexTest } from "convex-test";
+import { Array as Arr, Effect, Option, Order, Predicate, Record, Schema, Struct } from "effect";
+import type { ComponentApi } from "../../component/_generated/component";
+import schema from "../../component/schema";
+import { AgentRunner } from "../../src/definition/agent-runner";
+import * as TaskSchema from "../../src/definition/task-schema";
+import * as Workflow from "../../src/definition/workflow";
+import { type ComputeLauncherInput, type Requirement, type WorkerCapability } from "../../src/compute/bindings";
+import { activateComputeScheduler, computeLauncherFunctions } from "../../src/compute/launcher";
+import { computeLauncherTables, computeTakeAllowed, type Launch } from "../../src/compute/tables";
+import { journal, jsonNull, modulePaths, START, thisVersion } from "./backend";
+
+/**
+ * An organization that starts machines: its launcher module and tables beside one installed workflow, and a compute connector
+ * that does what a scenario tells it. Each call is written down with the launcher's rows and jobs it changed, and with what
+ * the connector was asked.
+ */
+
+export const POOL = "pool";
+const MOUNT = "compute";
+const WORKFLOW = "reports";
+
+const machine = {
+  image: "worker:1",
+  command: ["bun", "run-worker.ts"],
+  cpus: 2,
+  memoryGib: 4,
+  timeoutSeconds: 600,
+  network: { kind: "addresses", addresses: ["192.0.2.1"], ports: [443] },
+  filesystems: [
+    { filesystem: "data", path: "/data" },
+    { filesystem: "data", path: "/read", readOnly: true },
+  ],
+} as const;
+const run = function* () {
+  return yield* Effect.succeed({ endState: "done" as const });
+};
+/** A workflow with a step on a machine, one with a module of its own, a writer that may use two models, and one without a machine. */
+const reports = Workflow.make({
+  name: WORKFLOW,
+  task: TaskSchema.make({ fields: Schema.Struct({}) }),
+  endStates: ["finished"],
+  budgets: { agents: 1, cpu: 3 },
+  resources: {
+    machines: { provider: "compute", type: "worker", permissions: ["run"] },
+    spare: { provider: "compute", type: "worker", permissions: ["run"] },
+    data: { provider: "compute", type: "filesystem", permissions: ["mount"] },
+    writer: { provider: "agentic", type: "generative-inference", permissions: ["generate"] },
+    second: { provider: "agentic", type: "generative-inference", permissions: ["generate"] },
+  },
+  modelGroups: {
+    writers: {
+      kind: "agent",
+      choices: [
+        { resource: "writer", model: "w" },
+        { resource: "second", model: "s" },
+      ],
+    },
+  },
+  events: { arrive: { kind: "task" }, send: { kind: "request" }, ask: { kind: "request" }, other: { kind: "request" } },
+  steps: (step) => ({
+    render: step.code({ machine: { ...machine, most: 2 }, access: { resources: ["machines", "data"] }, endStates: ["done"], run }),
+    publish: step.code({ machine: { ...machine, module: "custom/workflows", filesystems: [] }, access: { resources: ["spare"] }, endStates: ["done"], run }),
+    write: step.agent({
+      modelGroup: "writers",
+      machine: { ...machine, filesystems: [] },
+      access: { services: [AgentRunner], resources: ["spare", "writer", "second"] },
+      endStates: ["done"],
+      run,
+    }),
+    byHand: step.code({ access: { resources: ["machines"] }, endStates: ["done"], run }),
+  }),
+  lines: [
+    { from: { event: "arrive" }, to: { step: "render" } },
+    { from: { event: "send" }, to: { step: "publish" } },
+    { from: { event: "ask" }, to: { step: "write" } },
+    { from: { event: "other" }, to: { step: "byHand" } },
+    { from: { step: "render", endState: "done" }, to: { end: "finished" } },
+    { from: { step: "publish", endState: "done" }, to: { end: "finished" } },
+    { from: { step: "write", endState: "done" }, to: { end: "finished" } },
+    { from: { step: "byHand", endState: "done" }, to: { end: "finished" } },
+  ],
+});
+/** The same workflow as a package built before model groups made it: its writer lists the models it may use, in order. */
+const legacy = {
+  ...reports,
+  graph: { ...Struct.omit(reports.graph, ["modelGroups"]), steps: reports.graph.steps.map((step) => Struct.omit(step, ["modelGroup"])) },
+};
+
+const bound = (name: string, provider: string, type: string, connection: string, instance: string): Requirement => ({
+  name,
+  status: "bound",
+  binding: { connection, provider, type, instance },
+});
+/** What the organization bound, by resource. */
+const BINDINGS: Readonly<Record<string, Requirement>> = {
+  machines: bound("machines", "compute", "worker", `${MOUNT}:main`, POOL),
+  spare: bound("spare", "compute", "worker", `${MOUNT}:main`, POOL),
+  data: bound("data", "compute", "filesystem", `${MOUNT}:main`, `${POOL}/data`),
+  writer: bound("writer", "agentic", "generative-inference", "models:one", "w"),
+  second: bound("second", "agentic", "generative-inference", "models:two", "s"),
+};
+
+/** What a scenario sets: the organization's bindings and answers, and what the connector says. */
+export interface Control {
+  bindings: Readonly<Record<string, Requirement>>;
+  permitted: boolean;
+  organization: string;
+  holder: string;
+  holdsAgents: boolean;
+  models: ReadonlyArray<string>;
+  issuer: Option.Option<string>;
+  signingKey: Option.Option<string>;
+  whileSigning: () => void;
+  /** What the connector answers, by operation; an Error is thrown. */
+  answers: Readonly<Record<"createBound" | "getBound" | "removeBound", unknown>>;
+}
+export interface FixtureOptions {
+  readonly groups: "groups" | "legacy";
+  readonly scope: Option.Option<string>;
+  /** Whether the organization answers `modelChoiceAvailable`, as those from 4.0.0 on do. */
+  readonly answersChoices: boolean;
+  readonly registered: boolean;
+}
+export const FIXTURE: FixtureOptions = { groups: "groups", scope: Option.some(POOL), answersChoices: true, registered: true };
+
+export const found = (state: string, exitCode: unknown = jsonNull) => ({ status: "found", resource: { state, exitCode, output: "the output" } });
+
+const mutation = (name: string) => makeFunctionReference<"mutation", Record<string, unknown>, unknown>(name);
+const query = (name: string) => makeFunctionReference<"query", Record<string, unknown>, unknown>(name);
+const action = (name: string) => makeFunctionReference<"action", Record<string, unknown>, unknown>(name);
+
+export const launching = async ({ groups, scope: maybeScope, answersChoices, registered }: FixtureOptions) => {
+  // What a call schedules waits for `settle`, so no job runs beside the calls of a scenario.
+  jest.useFakeTimers();
+  setSystemTime(new Date(START));
+  let now = START;
+  let names = 0;
+  // A worker's name and a wake's generation are random; here they count up.
+  spyOn(crypto, "randomUUID").mockImplementation(() => {
+    names += 1;
+    return `${String(names).padStart(8, "0")}-0000-4000-8000-000000000000`;
+  });
+  process.env["CONVEX_CLOUD_URL"] = "https://organization.example";
+  const definition = groups === "groups" ? reports : legacy;
+  const components: Record<string, object> = componentsGeneric();
+  const control: Control = {
+    bindings: BINDINGS,
+    permitted: true,
+    organization: "org",
+    holder: "installed-reports",
+    holdsAgents: false,
+    models: ["writer", "second"],
+    issuer: Option.some(URL_OF_ORGANIZATION),
+    signingKey: Option.some("a-key"),
+    whileSigning: () => {},
+    answers: { createBound: { status: "ready" }, getBound: found("running"), removeBound: { status: "removed" } },
+  };
+  const asked: Array<unknown> = [];
+  const requirementsFor = async () => {
+    if (Record.size(control.bindings) === 0) throw new Error("the installation isn't active");
+    return Object.values(control.bindings);
+  };
+  const input: ComputeLauncherInput = {
+    organization: "org",
+    module: "launcher",
+    mount: MOUNT,
+    workerModule: "workers",
+    ...Option.match(maybeScope, { onNone: () => ({}), onSome: (workerScopedPool) => ({ workerScopedPool }) }),
+    workflows: [definition],
+    components,
+    resources: {
+      requirementsFor,
+      firstAvailableModel: async (_ctx, _workflow, resources, bindings) => {
+        asked.push({ firstAvailableModel: resources, bound: Object.keys(bindings) });
+        const maybeName = Option.fromUndefinedOr(resources.find((name) => control.models.includes(name)));
+        return Option.getOrNull(
+          Option.map(
+            Option.flatMap(maybeName, (name) => Record.get(bindings, name)),
+            (binding) => ({ binding }),
+          ),
+        );
+      },
+      ...(answersChoices
+        ? {
+            modelChoiceAvailable: async (_ctx, _workflow, group, bindings) => {
+              asked.push({ modelChoiceAvailable: group, bound: Object.keys(bindings) });
+              return group.choices.some(({ resource }) => control.models.includes(resource));
+            },
+          }
+        : {}),
+      workerCapability: async (_ctx, request) => {
+        asked.push({ workerCapability: request });
+        const connector = components[MOUNT];
+        if (!control.permitted || !isConnector(connector)) return Option.getOrNull(Option.none());
+        return { caller: { organization: control.organization, holder: control.holder }, workers: connector.workers };
+      },
+    },
+    readSpendingLimit: async () => ({ holds: control.holdsAgents }),
+    organizationIssuer: () => Option.getOrUndefined(control.issuer),
+    signingKey: () => Option.getOrUndefined(control.signingKey),
+    signWorkerToken: async (claims) => {
+      asked.push({ signed: claims });
+      control.whileSigning();
+      return "a-token";
+    },
+  };
+  const launcher = computeLauncherFunctions(input);
+  const connected = (operation: keyof Control["answers"]) =>
+    actionGeneric({
+      args: v.any(),
+      handler: (_ctx, args: unknown) => {
+        asked.push({ [operation]: args });
+        const answer = control.answers[operation];
+        if (answer instanceof Error) throw answer;
+        const { id, worker, spec } = Schema.decodeUnknownSync(Asked)(args);
+        const name = Option.getOrElse(
+          Option.orElse(worker, () => Option.map(spec, (one) => `${id}/${one.name}`)),
+          () => "",
+        );
+        const { resource, ...rest } = Schema.decodeUnknownSync(Answer)(answer);
+        return { ...rest, resource: { id: name, pool: id, ...resource } };
+      },
+    });
+  const backend = convexTest(defineSchema(computeLauncherTables), {
+    "./_generated/api.ts": async () => ({}),
+    "./launcher.ts": async () => launcher,
+    "./organization.ts": async () => ({
+      activate: mutationGeneric({ args: {}, handler: (ctx) => activateComputeScheduler(ctx, { module: "launcher" }) }),
+    }),
+  });
+  backend.registerComponent(WORKFLOW, schema, Object.fromEntries(modulePaths().map((path) => [`./${path}`, () => thisVersion(path)])));
+  backend.registerComponent(MOUNT, defineSchema({}), {
+    "./_generated/api.ts": async () => ({}),
+    "./workers.ts": async () => ({ createBound: connected("createBound"), getBound: connected("getBound"), removeBound: connected("removeBound") }),
+  });
+  const component = components[WORKFLOW];
+  if (!isInstalled(component)) throw new Error("the workflow isn't installed");
+  if (registered) await backend.mutation(component.workflows.register, { graph: definition.graph, package: { name: "reports", version: "1.0.0" } });
+
+  const { entries, note } = journal(async () => {
+    const rows = await backend.run(async ({ db }) => [
+      ...(await db.query("computeLaunches").collect()),
+      ...(await db.query("computeSchedules").collect()),
+      // Whether a job has begun when it is looked at depends on the machine, so only that it was scheduled counts.
+      ...(await db.system.query("_scheduled_functions").collect()).map((job) => Struct.omit(job, ["state", "completedTime"])),
+    ]);
+    return new Map(rows.map((row) => [row._id, JSON.stringify(row)]));
+  });
+  /** Writes down a call, and what the organization and the connector were asked during it. */
+  const noted = async (step: string, call: () => Promise<unknown>, order = (requests: ReadonlyArray<unknown>) => requests) => {
+    asked.length = 0;
+    const reply = await note(step, call);
+    if (asked.length > 0) await note(`${step}: it asked`, async () => order([...asked]));
+    return reply;
+  };
+  // Machines scheduled together run side by side, so what they ask comes in no order of its own.
+  const settle = () =>
+    noted(
+      "what was scheduled runs",
+      () =>
+        backend.finishAllScheduledFunctions(() => {
+          jest.advanceTimersByTime(1);
+          setSystemTime(new Date(now));
+        }),
+      (requests) => Arr.sortWith(requests, (request) => JSON.stringify(request), Order.String),
+    );
+  return {
+    entries,
+    control,
+    note: noted,
+    settle,
+    now: () => now,
+    pass: (ms: number) => {
+      now += ms;
+      setSystemTime(new Date(now));
+    },
+    rows: () => backend.run(async ({ db }) => await db.query("computeLaunches").collect()),
+    /** The launcher's own functions, as Convex runs them. */
+    reserve: () => noted("launch, and nothing runs yet", () => backend.action(action("launcher:launch"), {})),
+    launch: async (resume: object = {}) => {
+      await noted("launch", () => backend.action(action("launcher:launch"), { ...resume }));
+      await settle();
+    },
+    wake: (generation: string) => noted("wake", () => backend.mutation(mutation("launcher:wake"), { generation })),
+    activate: () => noted("activate", () => backend.mutation(mutation("organization:activate"), {})),
+    launched: (args: object) => noted(`launched ${JSON.stringify(args)}`, () => backend.query(query("launcher:launched"), { ...args })),
+    claim: (args: object) => noted(`claim ${JSON.stringify(args)}`, () => backend.mutation(mutation("launcher:claim"), { workflow: WORKFLOW, ...args })),
+    worker: (args: object) => noted(`worker ${JSON.stringify(args)}`, () => backend.action(action("launcher:worker"), { ...args })),
+    settleRow: (args: object) => noted(`settle ${JSON.stringify(args)}`, () => backend.mutation(mutation("launcher:settle"), { ...args })),
+    /** Changes one machine's row, as `change` gives it. */
+    change: (worker: string, change: (row: Launch) => object) =>
+      noted("its row is changed", () =>
+        backend.run(async ({ db }) => {
+          const maybeRow = Arr.findFirst(await db.query("computeLaunches").collect(), (row) => row.worker === worker);
+          if (Option.isSome(maybeRow)) await db.replace(maybeRow.value._id, { ...maybeRow.value, ...change(maybeRow.value) });
+        }),
+      ),
+    /** Writes a row as another version, or another installation, left it. */
+    leave: (row: object) =>
+      noted("a row is there", () =>
+        backend.run(async ({ db }) => {
+          await db.insert("computeLaunches", { ...LAUNCH, startedAt: now, deadline: now + 600_000, ...row });
+        }),
+      ),
+    enqueue: (event: string) => backend.mutation(component.tasks.create, { workflow: WORKFLOW, event, fields: {} }),
+    /** Whether a machine's worker may take a step, and the task it is given. */
+    take: (device: string, step: string, workflow = WORKFLOW) =>
+      noted(`${device} takes ${workflow}.${step}`, () =>
+        backend.run(async (ctx) => {
+          const steps = [{ workflow, step }];
+          const allowed = await computeTakeAllowed({
+            db: ctx.db,
+            device,
+            steps,
+            ...Option.match(maybeScope, { onNone: () => ({}), onSome: (workerScopedPool) => ({ workerScopedPool }) }),
+            definition,
+            registered: await ctx.runQuery(component.workflows.get, { workflow: WORKFLOW }),
+            requirements: await requirementsFor(),
+          });
+          if (!allowed) return "refused";
+          return await ctx.runMutation(component.worker.take, { worker: device, steps, leaseMs: 60_000 });
+        }),
+      ),
+    complete: (taken: unknown) => backend.mutation(component.worker.complete, { ...Schema.decodeUnknownSync(Taken)(taken), endState: "done" }),
+    definition,
+    pause: (paused: boolean) => backend.mutation(component.workflows.setPaused, { workflow: WORKFLOW, paused }),
+  };
+};
+export type Launching = Awaited<ReturnType<typeof launching>>;
+
+const URL_OF_ORGANIZATION = "https://organization-site.example";
+const Asked = Schema.Struct({
+  id: Schema.String,
+  worker: Schema.OptionFromOptionalKey(Schema.String),
+  spec: Schema.OptionFromOptionalKey(Schema.Struct({ name: Schema.String })),
+});
+/** What a connector answers, with a machine's state where the scenario gives none. */
+const Answer = Schema.StructWithRest(
+  Schema.Struct({
+    status: Schema.String,
+    resource: Schema.Record(Schema.String, Schema.Unknown).pipe(Schema.withDecodingDefaultKey(Effect.succeed({ state: "starting" }))),
+  }),
+  [Schema.Record(Schema.String, Schema.Unknown)],
+);
+const Taken = Schema.Struct({ run: Schema.String, workflow: Schema.String });
+const LAUNCH = {
+  worker: `${POOL}/left`,
+  connection: "main",
+  holder: "installed-reports",
+  workflow: WORKFLOW,
+  resource: "machines",
+  state: "running",
+} as const;
+/** A reference to a component answers every name it is asked for, so there is nothing in it to check. */
+const isInstalled = (value: unknown): value is ComponentApi => Predicate.isNotNullish(value);
+const isConnector = (value: unknown): value is Pick<WorkerCapability, "workers"> => Predicate.isNotNullish(value);

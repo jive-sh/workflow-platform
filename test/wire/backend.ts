@@ -67,6 +67,28 @@ export const at = (reply: unknown, ...path: ReadonlyArray<string>): string => {
   return value;
 };
 
+/**
+ * Writes down calls: what each answered or threw, and every document that was written or deleted since the call before, as
+ * `readDocuments` finds them by id.
+ */
+export const journal = (readDocuments: () => Promise<ReadonlyMap<string, string>>) => {
+  const entries: Array<Entry> = [];
+  let before: ReadonlyMap<string, string> = new Map<string, string>();
+  const note = async (step: string, run: () => Promise<unknown>): Promise<unknown> => {
+    const answer = await run().then(
+      (reply) => ({ reply }),
+      (error: unknown) => refusal(error),
+    );
+    const after = await readDocuments();
+    const written = [...after].filter(([id, text]) => !Option.contains(Option.fromUndefinedOr(before.get(id)), text)).map(([, text]) => parse(text));
+    const deleted = [...before.keys()].filter((id) => !after.has(id));
+    before = after;
+    entries.push({ step, value: sent({ ...answer, ...(written.length > 0 ? { written } : {}), ...(deleted.length > 0 ? { deleted } : {}) }) });
+    return "reply" in answer ? answer.reply : answer;
+  };
+  return { entries, note };
+};
+
 type Arguments = Readonly<Record<string, unknown>>;
 const mutationNamed = (name: string) => makeFunctionReference<"mutation", Record<string, unknown>, unknown>(name);
 const queryNamed = (name: string) => makeFunctionReference<"query", Record<string, unknown>, unknown>(name);
@@ -127,9 +149,6 @@ export function recorded(load: LoadModule) {
     ...Object.fromEntries(modulePaths().map((path) => [`/convex/${path}`, () => load(path)])),
     "/convex/workforce.ts": async () => workforce(refusedTurns),
   });
-  const entries: Array<Entry> = [];
-  let before = new Map<string, string>();
-
   const readTables = async () => {
     const documents = await backend.run(async ({ db }) => {
       const found: Array<{ readonly id: string; readonly text: string }> = [];
@@ -141,19 +160,7 @@ export function recorded(load: LoadModule) {
     });
     return new Map(documents.map(({ id, text }) => [id, text]));
   };
-
-  const note = async (step: string, run: () => Promise<unknown>): Promise<unknown> => {
-    const answer = await run().then(
-      (reply) => ({ reply }),
-      (error: unknown) => refusal(error),
-    );
-    const after = await readTables();
-    const written = [...after].filter(([id, text]) => !Option.contains(Option.fromUndefinedOr(before.get(id)), text)).map(([, text]) => parse(text));
-    const deleted = [...before.keys()].filter((id) => !after.has(id));
-    before = after;
-    entries.push({ step, value: sent({ ...answer, ...(written.length > 0 ? { written } : {}), ...(deleted.length > 0 ? { deleted } : {}) }) });
-    return "reply" in answer ? answer.reply : answer;
-  };
+  const { entries, note } = journal(readTables);
 
   /** Runs what was scheduled to run at once, and what that schedules in turn. */
   const settle = () => note("what was scheduled runs", () => backend.finishAllScheduledFunctions(() => {}));
