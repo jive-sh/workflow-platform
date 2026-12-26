@@ -3,6 +3,7 @@ import { expect, test } from "bun:test"
 import { defineSchema, defineTable } from "convex/server"
 import { v } from "convex/values"
 import { defineTestApp } from "convex-test"
+import { workflowHolder } from "jive-abstract-organization/app/compute/launcher-tables.js"
 import { workerFunctions } from "jive-abstract-organization/app/worker-access/functions.js"
 import { taskMigration } from "../src/migration"
 import schema from "../component/schema"
@@ -14,7 +15,7 @@ const modules = Object.fromEntries(
 )
 const app = defineTestApp({
   schema: defineSchema({
-    computeLaunches: defineTable({ worker: v.string(), state: v.string(), deadline: v.number() }).index("by_worker", ["worker"]),
+    computeLaunches: defineTable({ worker: v.string(), workflow: v.string(), holder: v.string(), state: v.string(), deadline: v.number() }).index("by_worker", ["worker"]),
   }),
   components: { review: { register: (t, name) => t.registerComponent(name, schema, modules) } },
 })
@@ -50,7 +51,7 @@ test("a live compute identity can call workers.take for its workflow but cannot 
     })
     const attempt = (name) => worker.mutation(deployment.api.workers.take, { steps: [{ workflow: name, step: "check" }], leaseMs: 60000 })
     await expect(attempt(workflow)).rejects.toThrow("token")
-    await t.run((ctx) => ctx.db.insert("computeLaunches", { worker: "one", state: "running", deadline: Date.now() + 60000 }))
+    await t.run((ctx) => ctx.db.insert("computeLaunches", { worker: "one", workflow, holder: workflowHolder(workflow), state: "running", deadline: Date.now() + 60000 }))
     expect(await attempt(workflow)).toBeNull()
     await expect(attempt("other")).rejects.toThrow("token")
     const input = { workflow, sourceId: "1", fields: {}, startedBy: "arrive", at: { end: "done" }, enteredAt: 10, notes: [] }
