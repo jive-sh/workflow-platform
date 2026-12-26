@@ -8,11 +8,11 @@
   "scripts": {
     "jive:cicd:get-config": "jive-library cicd get-config",
     "jive:cicd:build": "jive-library cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.check.json && tsc --noEmit -p tsconfig.dashboard.json && bun test src worker dashboard component",
+    "jive:cicd:audit": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p dashboard/tsconfig.json && bun test src worker dashboard component",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
     "jive:cicd:deploy": "jive-library cicd deploy",
-    "typecheck": "tsc --noEmit -p tsconfig.check.json && tsc --noEmit -p tsconfig.dashboard.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p dashboard/tsconfig.json",
     "test": "bun test src worker dashboard component"
   },
   "jive": {
@@ -61,7 +61,7 @@
     "convex-test": "0.0.76",
     "effect": "4.1.7",
     "elkjs": "0.12.2",
-    "jive-abstract-library": "0.16.0",
+    "jive-abstract-library": "0.19.1",
     "jive-abstract-organization": "0.33.3",
     "typescript": "5.9.3"
   },

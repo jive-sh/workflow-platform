@@ -1,1 +1,1 @@
-{ "extends": "jive-abstract-library/tsconfig.json" }
+{ "extends": "jive-abstract-library/tsconfig.json", "include": ["src", "component", "worker"] }

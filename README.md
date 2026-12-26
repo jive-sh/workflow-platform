@@ -549,7 +549,7 @@ reading measures, and what records it, is not built yet: [MIGRATION.md](MIGRATIO
 
 ## Developing it
 
-`bun run typecheck` checks `src`, `component` and `worker` (`tsconfig.check.json`), and `dashboard` with the DOM
-(`tsconfig.dashboard.json`); `tsconfig.json` is the library abstract's one line, which its build uses for `src`.
+`bun run typecheck` checks `src`, `component` and `worker` (`tsconfig.json`), and `dashboard` with the DOM
+(`dashboard/tsconfig.json`). The build emits only `src`.
 `bun run test` runs the unit tests of `src`, `worker` and `dashboard`. The end-to-end tests run in an organization
 package against a local anonymous Convex deployment.
