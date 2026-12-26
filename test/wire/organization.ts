@@ -4,7 +4,7 @@ import { Option, Predicate, Record, Schema } from "effect";
 import { ConvexWorkflowPlatformClient, WORKER_FUNCTION_DEFAULTS } from "../../worker";
 import { answerFetch } from "../fetch";
 import { type Entry } from "./backend";
-import { jsonNull } from "../../src/testing/nulls";
+import { jsonNull } from "../nulls";
 
 /** What an organization's server answers to a call of one function; what it throws is the call's error. */
 export type Answers = Readonly<Record<string, (args: unknown) => unknown>>;

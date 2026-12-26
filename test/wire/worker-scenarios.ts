@@ -11,7 +11,7 @@ import { workOnce, type WorkResult, workUntilIdle, WORKER_DEFAULTS } from "../..
 import { type Entry } from "./backend";
 import { type Answers, bareClient, type Organization, organization, TOKEN, URL_OF_ROUTES, wholeClient } from "./organization";
 import { choosing, choosingWithoutGroups, computing, working } from "./worker-workflows";
-import { jsonNull } from "../../src/testing/nulls";
+import { jsonNull } from "../nulls";
 
 /**
  * Everything a worker sends an organization and gives a step, one scenario per kind of step. worker-transcript.json holds

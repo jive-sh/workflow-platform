@@ -1,0 +1,5 @@
+{
+  // The views' tests need the views' options. This checks dashboard/ too.
+  "extends": "../../dashboard/tsconfig.json",
+  "include": [".", "../../dashboard"]
+}

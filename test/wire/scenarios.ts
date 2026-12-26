@@ -1,7 +1,7 @@
 import { Schema } from "effect";
 import { type GraphLine, type GraphStep, lineIdOf, type LineEnd, type LineStart, type SubWorkflow, type WorkflowGraph } from "../../src/graph";
 import { at, DAY, hooks, MINUTE, type Recorded, SECOND, timerHooks } from "./backend";
-import { jsonNull } from "../../src/testing/nulls";
+import { jsonNull } from "../nulls";
 
 /**
  * One run of every kind the component knows. Each scenario plays calls an organization or a worker makes, in an order that

@@ -12,8 +12,9 @@ import { activateComputeScheduler, computeLauncherFunctions } from "../../src/co
 import { computeLauncherTables, computeTakeAllowed, type Launch, type LauncherModel } from "../../src/compute/tables";
 import { optionalField } from "../../src/optional-field";
 import { connectorOf, workflowOf } from "../components";
-import { journal, modulePaths, START, thisVersion } from "./backend";
-import { jsonNull } from "../../src/testing/nulls";
+import { modulePaths } from "../component/modules";
+import { journal, START, thisVersion } from "./backend";
+import { jsonNull } from "../nulls";
 
 /**
  * An organization that starts machines: its launcher module and tables beside one installed workflow, and a compute connector

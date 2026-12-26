@@ -3,8 +3,8 @@ import { makeFunctionReference, mutationGeneric } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Array as Arr, Option, Predicate, Schema, Struct } from "effect";
-import { join } from "node:path";
 import schema from "../../component/schema";
+import { loadModule, modulePaths } from "../component/modules";
 
 /** One call of a scenario: which function, what it answered, and every document it wrote, changed or deleted. */
 export interface Entry {
@@ -18,15 +18,9 @@ export const SECOND = 1000;
 export const MINUTE = 60 * SECOND;
 export const DAY = 24 * 60 * MINUTE;
 
-const COMPONENT = join(import.meta.dir, "../../component");
-
 /** Loads a module of the component by its path. A test of two versions passes a loader that picks one per call. */
 export type LoadModule = (path: string) => Promise<unknown>;
-export const thisVersion: LoadModule = (path) => import(join(COMPONENT, path));
-
-/** The component's module files, as Convex finds them. */
-export const modulePaths = (): ReadonlyArray<string> =>
-  [...new Bun.Glob("**/*.ts").scanSync(COMPONENT)].filter((path) => !path.endsWith(".test.ts") && !path.endsWith("tsconfig.json")).sort();
+export const thisVersion: LoadModule = loadModule;
 
 const tables = [
   "workflows",

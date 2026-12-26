@@ -3,7 +3,7 @@ import { boundMachines } from "../../src/compute/bindings";
 import type { Launch } from "../../src/compute/tables";
 import { type Entry, MINUTE, SECOND } from "./backend";
 import { FIXTURE, type FixtureOptions, found, type Launching, launching, POOL } from "./launcher-fixture";
-import { jsonNull } from "../../src/testing/nulls";
+import { jsonNull } from "../nulls";
 
 /**
  * A machine's life as the launcher records it, from the turn that reserves it to the receipt it leaves, and each point where

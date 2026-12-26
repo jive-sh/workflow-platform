@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { compileErrorsOf } from "./compile";
-import { nth } from "../src/testing/present";
+import { nth } from "./present";
 
 /** What the types of this folder refuse: a mistake here never reaches a worker. What is refused when it runs too has a test of its own. */
 const PREAMBLE = `

@@ -1,7 +1,32 @@
 {
-  // The workflow views are browser code: the library's strict options, with the DOM, which src, component and worker
-  // don't get.
-  "extends": "../tsconfig.json",
-  "compilerOptions": { "lib": ["ESNext", "DOM"] },
+  // The workflow views are browser code: the library's strict options, with the DOM, which src, component and worker don't get.
+  // This file is published with the folder, so it extends nothing: a consumer has neither this package's tsconfig.json nor the
+  // library's. test/dashboard/tsconfig.test.ts holds it to the library's options.
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM"],
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleDetection": "force",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["bun"],
+    "preserveSymlinks": true,
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedSideEffectImports": true,
+    "allowUnreachableCode": false,
+    "allowUnusedLabels": false
+  },
   "include": ["."]
 }
