@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { Option } from "effect"
 import { alongLine } from "./activity-crossings"
 import { activityGraph } from "./activity-graph"
-import { routeSelection, routesAt, routesToHighlight, traceRoutes } from "./activity-lines"
+import { drawLines, routeSelection, routesAt, routesToHighlight, traceRoutes } from "./activity-lines"
 
 test("a selected path follows its queue across redraws and forgets removed branches", () => {
   const graph = (ids: string[]) => activityGraph({
@@ -57,6 +57,57 @@ test("neighboring outcomes with the same text and destination trace only their o
   for (const scale of [0.2, 1, 4]) {
     expect(routesAt(wires, routes, { x: 0, y: 12 }, scale, shared)).toEqual(first)
     expect(routesAt(wires, routes, { x: 20, y: 12 }, scale, first)).toEqual(second)
+  }
+})
+
+/** As much of the page as drawing lines and pressing on them needs. */
+class PageElement extends EventTarget {
+  parentElement: PageElement | null = null
+  onclick = (_event: { readonly target: PageElement }) => {}
+  readonly ownerDocument = { createElementNS: () => ({ dataset: {}, classList: { toggle() {} }, append() {}, setAttribute() {} }) }
+  closest() { return null }
+  matches() { return false }
+  querySelector() { return null }
+  prepend() {}
+  getBoundingClientRect() { return { left: 0, top: 0, width: 100 } }
+}
+
+test("a press on a page whose diagram is gone, or was never placed, traces nothing and raises no error", () => {
+  const page = globalThis as { Element?: unknown }
+  const before = page.Element
+  page.Element = PageElement
+  try {
+    const link = { from: "node:a", to: "line:b" }
+    const edges = [{ id: "path:0", sources: [link.from], targets: [link.to], sections: [{ id: "s", startPoint: { x: 50, y: 0 }, endPoint: { x: 50, y: 50 } }] }]
+    const drawn = (layout: { readonly width?: number }) => {
+      const [canvas, stage, flow, text] = [new PageElement(), new PageElement(), new PageElement(), new PageElement()] as const
+      flow.parentElement = stage
+      const selection = routeSelection()
+      const selected: number[] = []
+      const select: typeof selection.select = (routes) => { selected.push(routes.length); return selection.select(routes) }
+      drawLines({
+        canvas: canvas as unknown as HTMLElement, flow: flow as unknown as HTMLElement, boxes: new Map(), layout: { id: "diagram", edges, ...layout },
+        graph: { connections: [link], nodes: new Map(), routes: [[link]] }, selection: { ...selection, select }, signal: new AbortController().signal,
+      })
+      const press = (target: PageElement) => canvas.onclick({ target, clientX: 50, clientY: 20 } as { readonly target: PageElement })
+      return { canvas, stage, flow, text, press, selected }
+    }
+    const placed = drawn({ width: 100 })
+    placed.press(placed.flow)
+    placed.press(placed.stage)
+    placed.press(placed.text)
+    // The line under the pointer is kept, a press beside the diagram lets it go, and one on anything else changes nothing.
+    expect(placed.selected).toEqual([1, 0])
+    // When a layout fails, the text "Diagram unavailable" takes the diagram's place, and the canvas still listens.
+    placed.flow.parentElement = null
+    placed.press(placed.text)
+    placed.press(placed.canvas)
+    expect(placed.selected).toEqual([1, 0, 0])
+    const unplaced = drawn({})
+    unplaced.press(unplaced.flow)
+    expect(unplaced.selected).toEqual([0])
+  } finally {
+    page.Element = before
   }
 })
 

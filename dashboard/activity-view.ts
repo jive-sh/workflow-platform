@@ -220,8 +220,8 @@ export function renderActivity({ host, data: initial, panGroup, maybeVisibleRang
           },
         })
         maybeShown = Option.some(current)
-        // ELK leaves these out only of a graph it hasn't placed.
-        const pixels = (maybeLength: Option.Option<number>) => Option.getOrThrow(maybeLength) + "px"
+        // ELK leaves these out only of a graph it hasn't placed. An empty length leaves an element where the page puts it.
+        const pixels = (maybeLength: Option.Option<number>) => Option.match(maybeLength, { onNone: () => "", onSome: (length) => length + "px" })
         current.flow.style.width = pixels(Option.fromUndefinedOr(layout.width))
         current.flow.style.height = pixels(Option.fromUndefinedOr(layout.height))
         for (const positioned of Option.getOrElse(Option.fromUndefinedOr(layout.children), () => [])) {

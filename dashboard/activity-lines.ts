@@ -162,10 +162,16 @@ export function drawLines({ canvas, flow, boxes, layout, graph, selection, signa
   /** The routes under the pointer, on an element of the diagram. */
   function hit(event: MouseEvent, target: Element) {
     if (target !== flow) return routesOf(target)
-    const bounds = flow.getBoundingClientRect()
-    const scale = bounds.width / Option.getOrThrow(Option.fromUndefinedOr(layout.width))
-    const point = { x: (event.clientX - bounds.left) / scale, y: (event.clientY - bounds.top) / scale }
-    return routesAt(lines, routes, point, scale, active)
+    // A layout without a width places no line, so none is under the pointer.
+    return Option.match(Option.fromUndefinedOr(layout.width), {
+      onNone: () => [],
+      onSome: (width) => {
+        const bounds = flow.getBoundingClientRect()
+        const scale = bounds.width / width
+        const point = { x: (event.clientX - bounds.left) / scale, y: (event.clientY - bounds.top) / scale }
+        return routesAt(lines, routes, point, scale, active)
+      },
+    })
   }
   const restore = () => trace(focused.length ? focused : pinned)
   restore()
@@ -174,8 +180,7 @@ export function drawLines({ canvas, flow, boxes, layout, graph, selection, signa
     const maybeTarget = Option.filter(targetOf(event), (one) => !isWithin(one, "button:not(.outcome)"))
     if (Option.isNone(maybeTarget)) return
     const target = maybeTarget.value
-    // A diagram taken off the page has no parent, and its canvas can still be clicked.
-    const background = target === canvas || target === flow || isSame(Option.fromNullOr(flow.parentElement), target)
+    const background = target === canvas || isSame(Option.fromNullOr(flow.parentElement), target) || target === flow
     if (!background && !isWithin(target, ".outcome, [data-edge], .merge, .line-handle, .final")) return
     pinned = selection.select(routesToHighlight(hit(event, target), active))
     trace(pinned)
