@@ -48,4 +48,6 @@ export * from "./workflows/resource-uses";
 export * from "./workflows/resources";
 export * from "./workflows/spending-limit";
 export * from "./workflows/view";
+export * from "./worker-access/index";
+export * from "./comments/index";
 export { taskMigration, type MigrationOwner, type TaskSnapshot } from "./migration";

@@ -719,6 +719,18 @@ and resource/model binding layers directly on `@jive-sh/workflow-platform` witho
   authentication via `authorizePerson: AuthorizeWorkflowPerson`.
 - **Workflow proposals:** `proposalTables` (`workflowProposals`) and `proposalFunctions` (`list`, `get`, and internal
   deployment-only `put` and `remove`), decoupled via `authorizePerson`.
+- **Worker access & token issuance (`src/worker-access`):** `workerTables` (`workerRuns`, `workerFiles`,
+  `feedbackItems`), `workerFunctions`, `workerHttp`, `WORKER_ACCESS_DEFAULTS`, `workerChecks`, `workerOf`,
+  `WORKER_ISSUER`, `WORKER_PURPOSES`, `organizationAudience`, `organizationAccessAudience`,
+  `ORGANIZATION_WORKER_JWKS_PATH`, `organizationWorkerAudience`, `organizationWorkerJwks`, `ownIssuerOfServer`,
+  `WORKER_SIGNING_KEY_VARIABLE`, `newWorkerSigningKey`, `findSigningKey`, `workerJwksOf`, `computeDevice`,
+  `signWorkerToken`, `signOrganizationWorkerJwt`, `managedWorkerIssuer`, `MANAGED_ISSUER_DEFAULTS`,
+  `deviceWorkerAuthority`, `managedWorkerTokenHttp`, `readsOfStep`, `servicesOfStep`, `findRegisteredVersion`,
+  and request/size/lease limit helpers.
+- **Workflow comments (`src/comments`):** `commentTables` (`workflowComments`, `workflowCommentReactions`),
+  `workflowVersionValidator`, `commentAuthorValidator`, `reactorValidator`, `WORKFLOW_COMMENTS_SERVICE`,
+  `COMMENT_TASK_EVENT`, and `workflowCommentFunctions` (`list`, `add`, `react`, `edit`, `commentGet`, `commentReact`,
+  `commentReply`, `commentEdit`), decoupled from organization authentication via `authorizePerson: AuthorizeWorkflowAccount`.
 - **Resource declarations, bindings, models & bound calls:** `resourceTables` (sharing `computePreparation` with
   `computeLauncherTables`, plus `modelRunClaims`, `workerModelReports`, `resourceBindings`), `WorkflowDeclarations`,
   `OrganizationResources`, `OrganizationModels`, `StepRunUses`, `findNewest`, `permittedOffers`, `deviceResources`,

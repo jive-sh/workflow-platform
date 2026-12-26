@@ -33,5 +33,6 @@ export interface WorkflowComponentApi {
   };
   readonly worker: {
     readonly runOf: FunctionReference<"query", "internal", { run: string }, Infer<typeof Wire.workerRunOfResult>>;
+    readonly take: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerTakeArgs>, Infer<typeof Wire.workerTakeResult>>;
   };
 }

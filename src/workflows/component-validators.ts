@@ -9,6 +9,7 @@ import {
   stepSpendValidator,
   stepUsedValidator,
   taskFileValidator,
+  taskNoteValidator,
   workflowPackageValidator,
 } from "../graph";
 import { modelChoiceValidator } from "../model-selection";
@@ -149,3 +150,32 @@ export const workerRunOfResult = v.union(
     modelChoice: v.optional(modelChoiceValidator),
   }),
 );
+
+export const workerTakeArgs = v.object({
+  worker: v.string(),
+  steps: v.array(
+    v.object({
+      workflow: v.string(),
+      step: v.string(),
+      drainOnly: v.optional(v.boolean()),
+      modelChoice: v.optional(modelChoiceValidator),
+    }),
+  ),
+  leaseMs: v.number(),
+});
+
+export const workerTakenTask = v.object({
+  run: v.string(),
+  workflow: v.string(),
+  step: v.string(),
+  task: v.object({
+    id: v.string(),
+    fields: v.any(),
+    files: v.array(taskFileValidator),
+    notes: v.array(taskNoteValidator),
+  }),
+  lastFingerprint: v.optional(v.string()),
+  modelChoice: v.optional(modelChoiceValidator),
+});
+
+export const workerTakeResult = v.union(v.null(), workerTakenTask);
