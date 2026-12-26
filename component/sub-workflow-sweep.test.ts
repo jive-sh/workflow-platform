@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { Effect, Option, pipe } from "effect"
 import { sweepSubWorkflowSteps } from "./engine"
 import { type IWorkflowStore, WorkflowStore } from "./store"
+import { kept, storeOfAnswers } from "../test/store"
 
 const NOW = Date.parse("2026-11-30T05:00:00Z")
 const MINUTE = 60_000
@@ -17,22 +18,23 @@ const workflow = {
 }
 const task = { _id: "task1", fields: { functions: [{ address: "0x401000" }, { address: "0x402000" }, { address: "0x403000" }] }, files: [] }
 
-type Row = { readonly entryIndex: number; readonly task?: string; readonly _creationTime: number }
+type Row = { readonly entryIndex: number; readonly _creationTime: number } | { readonly entryIndex: number; readonly task: string; readonly _creationTime: number }
 
 /** A store holding one flow in the step since `enteredAt`, with `rows`; it records what the sweep schedules. */
 const storeWith = (input: { readonly enteredAt: number; readonly rows: ReadonlyArray<Row> }) => {
   const scheduled: Array<{ readonly name: string; readonly args: unknown }> = []
   const flow = { _id: "flow1", task: "task1", place: "step:matchEach", enteredAt: input.enteredAt }
-  const store = new Proxy({} as IWorkflowStore, {
-    get: (_target, name) => {
-      if (name === "now") return NOW
-      if (name === "getWorkflow") return () => Effect.succeed(Option.some(workflow))
-      if (name === "flowsAt") return () => Effect.succeed([flow])
-      if (name === "getTask") return () => Effect.succeed(Option.some(task))
-      if (name === "subWorkflowTasksOf") return () => Effect.succeed(input.rows.map((row) => ({ flow: "flow1", workflow: "matchAFunction", ...row })))
-      if (name === "scheduleHook" || name === "scheduleSubWorkflowEntries") return (args: unknown) => Effect.sync(() => void scheduled.push({ name: String(name), args }))
-      // The sweep only schedules: it never makes, records or ends a task itself.
-      return () => Effect.die(new Error(`the sweep called ${String(name)}`))
+  const store = storeOfAnswers({
+    // The sweep only schedules: it never makes, records or ends a task itself.
+    refusal: "the sweep called",
+    answers: {
+      now: NOW,
+      getWorkflow: () => Effect.succeed(Option.some(workflow)),
+      flowsAt: () => Effect.succeed([flow]),
+      getTask: () => Effect.succeed(Option.some(task)),
+      subWorkflowTasksOf: () => Effect.succeed(input.rows.map((row) => ({ flow: "flow1", workflow: "matchAFunction", ...row }))),
+      scheduleHook: kept((args: unknown) => scheduled.push({ name: "scheduleHook", args })),
+      scheduleSubWorkflowEntries: kept((args: unknown) => scheduled.push({ name: "scheduleSubWorkflowEntries", args })),
     },
   })
   return { scheduled, store }

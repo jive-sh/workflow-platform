@@ -3,7 +3,7 @@ import { Option } from "effect"
 import { linePanel, stepPanel, type StepRun } from "./panel"
 
 const now = Date.UTC(2026, 10, 28, 23, 0)
-const run = (input: Partial<StepRun>): StepRun => ({
+const run: StepRun = {
   taskName: "FUN_0045C350",
   call: 1,
   endedAt: now - 90_000,
@@ -14,8 +14,7 @@ const run = (input: Partial<StepRun>): StepRun => ({
   maybeTokens: Option.some(55_064),
   maybeCostUsd: Option.some(0.07),
   transcripts: [{ name: "transcript.jsonl", maybeHref: Option.some("/files/abc/transcript.jsonl") }],
-  ...input,
-})
+}
 
 describe("a step's panel", () => {
   const panel = (runs: ReadonlyArray<StepRun>) =>
@@ -43,7 +42,7 @@ describe("a step's panel", () => {
   })
 
   test("lists each finished run with its end state, agent, tokens, cost and a link to its transcript", () => {
-    const html = panel([run({})])
+    const html = panel([run])
     expect(html).toContain("FUN_0045C350, try 1")
     expect(html).toContain("1 min 30 s ago")
     expect(html).toContain('ended "found something new"; agent: claude-opus; 55,064 tokens, $0.07')
@@ -51,10 +50,10 @@ describe("a step's panel", () => {
   })
 
   test("says why a run failed, when a code step spends nothing, and when a transcript can't be opened from the page", () => {
-    const html = panel([run({
+    const html = panel([{ ...run,
       maybeError: Option.some("lease expired"), maybeEndState: Option.none(), maybeAgent: Option.none(), maybeTokens: Option.none(), maybeCostUsd: Option.none(),
       transcripts: [{ name: "transcript.jsonl", maybeHref: Option.none() }],
-    })])
+    }])
     expect(html).toContain("failed: lease expired; agent: not recorded; no agent, so no tokens or cost")
     expect(html).toContain("Transcript (transcript.jsonl): not reachable from this page")
     expect(html).not.toContain("<a ")

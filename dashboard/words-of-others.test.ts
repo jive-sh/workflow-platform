@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { Option } from "effect";
+import { Array as Arr, Option } from "effect";
 import type { ActivityModel, ActivityWorkflow } from "../src/activity";
 import type { WorkflowGraph } from "../src/graph";
 import { activityGraph } from "./activity-graph";
 import { subscriptionUsage, usageTableHtml } from "./activity-usage-table";
 import { accessWords, figuresOf, graphDifferences, linePanel, pieHtml, stepPanel, topSlices, type StepRun } from "./index";
+import { nulls } from "../src/testing/nulls";
+import { nth } from "../src/testing/present";
 
 const now = Date.UTC(2026, 10, 28);
 /** What only runs when a page takes it for HTML. */
@@ -128,13 +130,11 @@ const graph: WorkflowGraph = {
   ],
   lines: [{ id: "again", from: { step: "send", endState: "done" }, to: { step: "child" }, limit: { times: 2, giveUp: "done" } }],
 };
-const [child, send] = graph.steps;
-const [again] = graph.lines;
 
 test("a setting that is gone, new or another one is said in words", () => {
-  const { workflow: _workflow, ...alone } = child!;
-  const { retries: _retries, access: _access, ...once } = send!;
-  const { limit: _limit, ...endless } = again!;
+  const { workflow: _workflow, ...alone } = nth(graph.steps, 0);
+  const { retries: _retries, access: _access, ...once } = nth(graph.steps, 1);
+  const { limit: _limit, ...endless } = nth(graph.lines, 0);
   const without = { ...graph, steps: [alone, once], lines: [endless] };
   const changes = (current: WorkflowGraph, proposed: WorkflowGraph) =>
     Array.from(graphDifferences({ current, proposed }), ([key, difference]) => [key, difference.status === "changed" ? difference.changes : difference.status]);
@@ -148,7 +148,7 @@ test("a setting that is gone, new or another one is said in words", () => {
     ["step:send", ['A failed run is tried up to 3 times, then it ends "tooOften".', "What its code may use changes."]],
     ["line:again", ['It may be travelled at most 2 times, then "done".']],
   ]);
-  const other = { ...graph, steps: [{ ...child!, workflow: { name: "checkIt" } }, send!] };
+  const other = { ...graph, steps: [{ ...nth(graph.steps, 0), workflow: { name: "checkIt" } }, nth(graph.steps, 1)] };
   expect(changes(graph, other)).toEqual([["step:child", ["It runs the Check it workflow instead of Draft it."]]]);
   expect(changes(graph, structuredClone(graph))).toEqual([]);
 });
@@ -170,8 +170,8 @@ test("a blocked step keeps its figure, and is blocked without one", () => {
 });
 
 test("a workforce's own words for a service win over the platform's", () => {
-  const step = { ...send!, access: { services: ["Tasks", "FileStore", "Own"] } };
-  expect(accessWords(step, { Tasks: "its queue" })[0]).toBe("Can use: its queue, files, Own.");
+  const step = { ...nth(graph.steps, 1), access: { services: ["Tasks", "FileStore", "Own"] } };
+  expect(Arr.get(accessWords(step, { Tasks: "its queue" }), 0)).toEqual(Option.some("Can use: its queue, files, Own."));
 });
 
 test("a model with no connector shows no account's readings, and two connectors with one reading stay two", () => {
@@ -184,7 +184,7 @@ test("a model with no connector shows no account's readings, and two connectors 
   expect(html).not.toContain("60%");
   expect(count(usageTableHtml({ now, choices: [model("Main"), model("Second"), model("Main")] }), "<tbody>")).toBe(2);
   const unknown: ActivityModel = { name: "writer", icon: "", connector: "Main" };
-  expect(count(usageTableHtml({ now, choices: [model("Main"), unknown, { ...unknown, windows: null }] }), "<tbody>")).toBe(2);
+  expect(count(usageTableHtml({ now, choices: [model("Main"), unknown, { ...unknown, ...nulls("windows") }] }), "<tbody>")).toBe(2);
 });
 
 test("a line's label is its guard, else where it leads, else its id, and a line to nowhere is refused", () => {
@@ -203,7 +203,7 @@ test("a line's label is its guard, else where it leads, else its id, and a line 
     ],
   };
   const { nodes } = activityGraph(workflow);
-  expect(["guarded", "empty", "untitled"].map((id) => nodes.get(`line:${id}`))).toMatchObject([{ label: "Yes" }, { label: "A" }, { label: "untitled" }]);
+  expect(["guarded", "empty", "untitled"].map((id) => Option.getOrThrow(Option.fromUndefinedOr(nodes.get(`line:${id}`))))).toMatchObject([{ label: "Yes" }, { label: "A" }, { label: "untitled" }]);
   const nowhere = { ...workflow, edges: [{ id: "lost", from: "a", to: "gone" }] };
   expect(() => activityGraph(nowhere)).toThrow("Unknown endpoint for lost");
 });

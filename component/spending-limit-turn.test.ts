@@ -7,6 +7,7 @@ import { findEntryStep, lineIdOf, type WorkflowGraph } from "../src/graph";
 import { judgeSpending, spendingHoldReason } from "../src/spending-limit";
 import { api } from "./_generated/api";
 import schema from "./schema";
+import { itemOf } from "../src/testing/present";
 
 const modules = Object.fromEntries(
   [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)].filter((path) => !path.endsWith(".test.ts")).map((path) => [`./${path}`, () => import(`./${path}`)]),
@@ -79,7 +80,7 @@ test("a timer's turn that would start an agent is refused over the spending limi
   const { started, skipped } = await turnsAt(10);
   expect(started).toBe(1);
   expect(Object.keys(skipped)).toEqual(["draft"]);
-  expect(skipped["draft"]).toContain("10");
+  expect(itemOf(skipped, "draft")).toContain("10");
 });
 
 test("below the limit both start", async () => {

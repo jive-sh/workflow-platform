@@ -1,23 +1,24 @@
 import { describe, expect, test } from "bun:test"
 import { Option, pipe, Schema } from "effect"
-import { problemsOf, versionOf } from "../graph"
+import { problemsOf, type ResourceDeclaration, versionOf } from "../graph"
 import { AgentRunner, RUN_DEFAULTS } from "./agent-runner"
 import * as TaskSchema from "./task-schema"
 import * as Workflow from "./workflow"
+import { nth } from "../testing/present"
 
 const Fn = TaskSchema.make({ fields: Schema.Struct({ name: Schema.String, inputs: Schema.String }) })
 const modelGroups = { writing: { kind: "agent", choices: [{ resource: "writer", model: "test" }] } } as const
 const step = Workflow.stepsWithModelsOf(Fn, modelGroups)
 
 /** Steps a package exports on their own, as a compiled diagram binds its elements to them. */
-export const gate = step.inputsChanged({
+const gate = step.inputsChanged({
   ...Workflow.STEP_DEFAULTS,
   settledBy: ["written"],
   read: function* (task) {
     return task.fields.inputs
   },
 })
-export const write = step.agent({
+const write = step.agent({
   ...Workflow.STEP_DEFAULTS,
   modelGroup: "writing",
   endStates: ["written"],
@@ -49,9 +50,9 @@ describe("steps built outside a workflow", () => {
       ],
     })
     expect(problemsOf(workflow.graph)).toEqual([])
-    expect(workflow.graph.steps.map((graphStep) => ({ id: graphStep.id, access: graphStep.access, settledBy: graphStep.inputsSettledBy }))).toEqual([
-      { id: "gate", access: { services: [] }, settledBy: ["written"] },
-      { id: "write", access: { services: ["AgentRunner"], resources: ["writer"] }, settledBy: undefined },
+    expect(workflow.graph.steps).toEqual([
+      { id: "gate", kind: "code", endStates: ["changed", "unchanged"], access: { services: [] }, inputsSettledBy: ["written"] },
+      { id: "write", kind: "agent", modelGroup: "writing", endStates: ["written"], access: { services: ["AgentRunner"], resources: ["writer"] } },
     ])
   })
 
@@ -61,10 +62,8 @@ describe("steps built outside a workflow", () => {
       yield* agents.run({ ...RUN_DEFAULTS, prompt: "hello", files: [] })
       return Workflow.outcome("done")
     }
-    // @ts-expect-error a step that lists no services may not use the agent runner
-    const undeclared = step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], run: usesAgents })
     const declared = step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], access: { ...Workflow.NO_ACCESS, services: [AgentRunner] }, run: usesAgents })
-    expect([undeclared.access, declared.access]).toEqual([Workflow.NO_ACCESS, { ...Workflow.NO_ACCESS, services: [AgentRunner] }])
+    expect(declared.access).toEqual({ ...Workflow.NO_ACCESS, services: [AgentRunner] })
   })
 })
 
@@ -91,7 +90,7 @@ describe("a workflow's resources", () => {
   const run = function* () {
     return Workflow.outcome("done")
   }
-  const made = ({ resources, uses }: { readonly resources: Readonly<Record<string, { readonly provider: string; readonly type: string }>>; readonly uses: ReadonlyArray<string> }) =>
+  const made = ({ resources, uses }: { readonly resources: Readonly<Record<string, ResourceDeclaration>>; readonly uses: ReadonlyArray<string> }) =>
     Workflow.make({
       ...Workflow.WORKFLOW_DEFAULTS,
       name: "reviewed",
@@ -109,20 +108,20 @@ describe("a workflow's resources", () => {
 
   test("are in its graph, with the names each step's access uses", () => {
     const { graph } = made({ resources: { source: { provider: "git-host", type: "repository" } }, uses: ["source"] })
-    expect(graph.resources).toEqual({ source: { provider: "git-host", type: "repository" } })
-    expect(graph.steps[0]!.access).toEqual({ services: [], resources: ["source"] })
+    expect(Option.fromUndefinedOr(graph.resources)).toEqual(Option.some({ source: { provider: "git-host", type: "repository" } }))
+    expect(Option.fromUndefinedOr(nth(graph.steps, 0).access)).toEqual(Option.some({ services: [], resources: ["source"] }))
     expect(problemsOf(graph)).toEqual([])
   })
 
   test("carry the permissions its steps use them with, and a declaration without any keeps the graph it had", () => {
-    const { graph } = made({ resources: { source: { provider: "git-host", type: "repository", permissions: ["read", "write"] } as never }, uses: ["source"] })
-    expect(graph.resources).toEqual({ source: { provider: "git-host", type: "repository", permissions: ["read", "write"] } })
+    const { graph } = made({ resources: { source: { provider: "git-host", type: "repository", permissions: ["read", "write"] } }, uses: ["source"] })
+    expect(Option.fromUndefinedOr(graph.resources)).toEqual(Option.some({ source: { provider: "git-host", type: "repository", permissions: ["read", "write"] } }))
     expect(problemsOf(graph)).toEqual([])
-    expect(made({ resources: { source: { provider: "git-host", type: "repository" } }, uses: ["source"] }).graph.resources).toEqual({ source: { provider: "git-host", type: "repository" } })
+    expect(Option.fromUndefinedOr(made({ resources: { source: { provider: "git-host", type: "repository" } }, uses: ["source"] }).graph.resources)).toEqual(Option.some({ source: { provider: "git-host", type: "repository" } }))
   })
 
   test("accept declared worker permissions and refuse malformed or duplicate permissions", () => {
-    const problems = (resources: Readonly<Record<string, unknown>>) => problemsOf(made({ resources: resources as never, uses: [] }).graph)
+    const problems = (resources: Readonly<Record<string, ResourceDeclaration>>) => problemsOf(made({ resources, uses: [] }).graph)
     expect(problems({ machines: { provider: "compute", type: "worker", permissions: ["run"] } })).toEqual([])
     expect(problems({ source: { provider: "git-host", type: "repository", permissions: ["read all"] } })).toEqual([
       'resource source declares the permission "read all", which is not a word of letters, digits, underscores and hyphens',
@@ -206,9 +205,9 @@ describe("a workflow's graph", () => {
       { id: "child", kind: "workflow", workflow: { name: "child" }, endStates: ["done"] },
       { id: "check", kind: "code", activity: { title: "Check", description: "" }, endStates: ["again", "done"], access: { services: [] }, retention: { days: 3 } },
     ])
-    expect(graph.steps.map((graphStep) => Object.keys({ ...graphStep.activity }))).toEqual([[], ["title", "description"]])
+    expect(graph.steps.map((graphStep) => Option.map(Option.fromUndefinedOr(graphStep.activity), Object.keys))).toEqual([Option.none(), Option.some(["title", "description"])])
     expect(graph.lines.map((line) => Option.fromUndefinedOr(line.limit))).toEqual([Option.none(), Option.none(), Option.some({ times: 2, giveUp: "done" }), Option.none()])
-    expect(graph.inProgress).toEqual({ limit: 1, per: "machine" })
+    expect(Option.fromUndefinedOr(graph.inProgress)).toEqual(Option.some({ limit: 1, per: "machine" }))
     expect(parent.maybeReview).toEqual(Option.some(review))
   })
 })

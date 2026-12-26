@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import { convexTest } from "convex-test"
 import { api } from "./_generated/api"
 import schema from "./schema"
 import { lineIdOf, noSpend, nothingUsed, type WorkflowGraph } from "../src/graph"
+import { nth } from "../src/testing/present"
 
 const modules = Object.fromEntries(
   [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)]
@@ -21,7 +23,7 @@ const graph: WorkflowGraph = {
   ] as const).map(line => ({ ...line, id: lineIdOf(line) })),
   budgets: { agents: 0, cpu: 1 },
 }
-const line = graph.lines[0]!.id
+const line = nth(graph.lines, 0).id
 const files = [{ name: "checkpoint", ref: "ref" }]
 async function fixture() {
   const t = convexTest(schema, modules)
@@ -40,11 +42,11 @@ async function fixture() {
 
 test("the queue read preserves order and file references without returning prior runs or notes", async () => {
   const { t, pending, add } = await fixture()
-  expect(await pending()).toEqual([])
+  expect(Option.fromNullOr(await pending())).toEqual(Option.some([]))
   await add(2)
   const ids = await t.run(async ctx => {
     const rows = await ctx.db.query("flows").collect()
-    const flow = rows[0]!
+    const flow = nth(rows, 0)
     for (let call = 1; call <= 100; call++) {
       await ctx.db.insert("stepRuns", {
         workflow, step: "verify", flow: flow._id, task: flow.task, startedAt: call, endedAt: call + 1,
@@ -55,23 +57,23 @@ test("the queue read preserves order and file references without returning prior
     }
     return rows.map(row => row.task)
   })
-  expect(await pending()).toEqual(ids.map((task, i) => ({
+  expect(Option.fromNullOr(await pending())).toEqual(Option.some(ids.map((task, i) => ({
     task, line, fields: { i, payload: "" }, files, startedBy: "request", enteredAt: i,
-  })))
-  expect(await pending([line, line])).toBeNull()
-  expect(await pending(["unknown"])).toBeNull()
-  expect(await pending([graph.lines[1]!.id])).toBeNull()
+  }))))
+  expect(Option.fromNullOr(await pending([line, line]))).toEqual(Option.none())
+  expect(Option.fromNullOr(await pending(["unknown"]))).toEqual(Option.none())
+  expect(Option.fromNullOr(await pending([nth(graph.lines, 1).id]))).toEqual(Option.none())
   await add(1, "", "other")
-  expect(await pending()).toBeNull()
+  expect(Option.fromNullOr(await pending())).toEqual(Option.none())
 })
 
 test("an oversized upgrade read returns no partial queue", async () => {
   const { add, pending } = await fixture()
   await add(256)
-  expect(await pending()).toHaveLength(256)
+  expect(Option.getOrThrow(Option.fromNullOr(await pending()))).toHaveLength(256)
   await add(1)
-  expect(await pending()).toBeNull()
+  expect(Option.fromNullOr(await pending())).toEqual(Option.none())
   const large = await fixture()
   await large.add(9, "x".repeat(500_000))
-  expect(await large.pending()).toBeNull()
+  expect(Option.fromNullOr(await large.pending())).toEqual(Option.none())
 })

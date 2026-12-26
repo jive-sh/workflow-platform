@@ -8,9 +8,12 @@ import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
 import { OutsideServiceUnavailable } from "../src/definition/outside-service"
 import { noSpend, type OutsideFailure, problemsOf, type TaskFile } from "../src/graph"
+import { nulls } from "../src/testing/nulls"
+import { findWorkflow } from "./compute-worker"
 import { QuietOrganization, takenFrom } from "./fakes"
 import { type FailInput, type FindTasksInput, type IResourceCalls, PlatformCallFailed, type TakenStep, type TakeInput, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { admittedSteps, workOnce, type WorkerOptions, WORKER_DEFAULTS } from "./worker"
+import { nth } from "../src/testing/present"
 
 const counted = Workflow.make({
   ...Workflow.WORKFLOW_DEFAULTS,
@@ -120,9 +123,10 @@ describe("a step of version 4", () => {
   const packaged = { ...counted, package: Option.some({ name: "@example/counted", version: "1.2.3" }) }
   const failureOf = async (runnableSteps: Readonly<Record<string, object>>) => {
     const platform = new FakePlatform({ complete: true, fail: true })
+    // As a machine finds it in the package's module, whose types nobody has seen.
+    const workflow = Option.getOrThrow(findWorkflow({ exports: { counted: { ...packaged, runnableSteps } }, workflow: "counted" }))
     const result = await Effect.runPromise(pipe(
-      // @ts-expect-error a package built with version 4 gives its workflow's steps the shape they had there
-      Effect.gen(() => workOnce<ReadonlyArray<typeof counted>>({ ...WORKER_DEFAULTS, worker: "w", workflows: [{ ...packaged, runnableSteps }], leaseMs: 60_000 })),
+      Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [workflow], leaseMs: 60_000 })),
       Effect.provideService(WorkflowPlatformClient, platform),
       Effect.provideService(FileStore, new UnusedFileStore()),
     ))
@@ -146,17 +150,16 @@ describe("a step of version 4", () => {
 
   test("is refused in a workflow this version makes, saying the same", () => {
     const count = { kind: "code", endStates: ["done"], access: { services: [] }, run: function* () { return { endState: "done" } } }
-    const make = () => Workflow.make({
+    const make = () => Reflect.apply(Workflow.make, Workflow, [{
       ...Workflow.WORKFLOW_DEFAULTS,
       name: "mixed",
       task: counted.task,
       endStates: ["done"],
       budgets: { agents: 0, cpu: 1 },
       events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
-      // @ts-expect-error a step made by version 4
       steps: () => ({ count }),
       lines: [],
-    })
+    }])
     expect(make).toThrow("step count of mixed was built with version 4 of @jive-sh/workflow-platform, which this version can't run: rebuild the package it comes from with")
   })
 })
@@ -233,7 +236,7 @@ describe("asking take only where a budget can admit", () => {
 
   test("an agent step is kept by the agents' budget, and an unregistered workflow keeps its steps", () => {
     const steps = [{ workflow: "counted", step: "count" }, { workflow: "other", step: "think" }]
-    expect(admittedSteps({ steps, workflows: [counted], maybeBudgets: Option.some([{ workflow: "counted", budgets: { agents: 1, cpu: 0 } }, { workflow: "other", budgets: null }]) })).toEqual([{ workflow: "other", step: "think" }])
+    expect(admittedSteps({ steps, workflows: [counted], maybeBudgets: Option.some([{ workflow: "counted", budgets: { agents: 1, cpu: 0 } }, { workflow: "other", ...nulls("budgets") }]) })).toEqual([{ workflow: "other", step: "think" }])
   })
 })
 
@@ -250,9 +253,10 @@ describe("what a step may use", () => {
     yield* agents.run({ ...RUN_DEFAULTS, prompt: "hello", files: [] })
     return Workflow.outcome("done")
   }
+  const asksForNothing = function* () { return Workflow.outcome("done") }
   const agentRunner = { maybeForResource: Option.none(), *run() { return yield* Effect.fail(new AgentRunFailed({ cause: "no agents in this test" })) } }
 
-  test("a step's run may require only the services its access lists", () => {
+  test("a step's services and its group's models are in the graph", () => {
     const declared = Workflow.make({
       ...Workflow.WORKFLOW_DEFAULTS,
       name: "declared",
@@ -263,10 +267,8 @@ describe("what a step may use", () => {
       events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
       steps: (step) => ({
         think: step.agent({ ...Workflow.STEP_DEFAULTS, modelGroup: "drafting", endStates: ["done"], access: { ...Workflow.NO_ACCESS, services: [AgentRunner] }, run: asksForAgents }),
-        // @ts-expect-error the step lists no services, so its run may not use the agent runner
-        guess: step.agent({ ...Workflow.STEP_DEFAULTS, modelGroup: "drafting", endStates: ["done"], run: asksForAgents }),
-        // @ts-expect-error the step lists the file store, not the agent runner
-        write: step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], access: { ...Workflow.NO_ACCESS, services: [FileStore] }, run: asksForAgents }),
+        guess: step.agent({ ...Workflow.STEP_DEFAULTS, modelGroup: "drafting", endStates: ["done"], run: asksForNothing }),
+        write: step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], access: { ...Workflow.NO_ACCESS, services: [FileStore] }, run: asksForNothing }),
       }),
       lines: [
         { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "think" } },
@@ -275,10 +277,10 @@ describe("what a step may use", () => {
         { ...Workflow.LINE_DEFAULTS, from: { step: "write", endState: "done" }, to: { end: "done" } },
       ],
     })
-    expect(declared.graph.steps.map((step) => ({ step: step.id, access: step.access }))).toEqual([
-      { step: "think", access: { services: ["AgentRunner"], resources: ["primary"] } },
-      { step: "guess", access: { services: [], resources: ["primary"] } },
-      { step: "write", access: { services: ["FileStore"] } },
+    expect(declared.graph.steps).toEqual([
+      { id: "think", kind: "agent", modelGroup: "drafting", endStates: ["done"], access: { services: ["AgentRunner"], resources: ["primary"] } },
+      { id: "guess", kind: "agent", modelGroup: "drafting", endStates: ["done"], access: { services: [], resources: ["primary"] } },
+      { id: "write", kind: "code", endStates: ["done"], access: { services: ["FileStore"] } },
     ])
   })
 
@@ -329,10 +331,10 @@ describe("what a step may use", () => {
       ],
     })
     const platform = new FakePlatform({ complete: true, fail: true })
+    const found = Option.getOrThrow(findWorkflow({ exports: { thinking }, workflow: "thinking" }))
     const exit = await Effect.runPromiseExit(
-      // @ts-expect-error the worker is not given the agent runner its workflow's step lists, which is what this test checks
       pipe(
-        Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [thinking], leaseMs: 60_000 })),
+        Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [found], leaseMs: 60_000 })),
         Effect.provideService(WorkflowPlatformClient, platform),
         Effect.provideService(FileStore, new UnusedFileStore()),
       ),
@@ -355,13 +357,13 @@ describe("what a step may use", () => {
       ),
     )
     expect(platform.calls).toEqual(["fail"])
-    expect(platform.failures[0]).toContain("AgentRunner")
-    expect(platform.failures[0]).not.toContain("no agents in this test")
+    expect(nth(platform.failures, 0)).toContain("AgentRunner")
+    expect(platform.failures.join()).not.toContain("no agents in this test")
   })
 })
 
 describe("timer turns", () => {
-  const ticking = (fields: TaskSchema.TaskSchema<any>) =>
+  const ticking = (fields: TaskSchema.TaskSchema<TaskSchema.FieldsSchema>) =>
     Workflow.make({
       ...Workflow.WORKFLOW_DEFAULTS,
       name: "ticking",
@@ -388,8 +390,8 @@ describe("timer turns", () => {
   })
 
   /** A workflow whose items arrive by a task event with a required `item`, and whose timer names its turn's `item`. */
-  const itemsAndTicks = (turnFields: Workflow.TurnFields<any>) => {
-    const Item = TaskSchema.make({ fields: Schema.Struct({ item: Schema.String, n: Schema.Number.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))) }) })
+  const itemsAndTicks = (turnFields: Workflow.TurnFields<never>) => {
+    const Item: TaskSchema.TaskSchema<Schema.Codec<Readonly<Record<string, unknown>>>> = TaskSchema.make({ fields: Schema.Struct({ item: Schema.String, n: Schema.Number.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))) }) })
     return {
       Item,
       workflow: Workflow.make({
@@ -415,7 +417,7 @@ describe("timer turns", () => {
       events: { tick: { ...Workflow.EVENT_DEFAULTS, kind: "timer", everyMs: 1000 } },
       steps: (step) => ({ count: step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], run: function* () { return Workflow.outcome("done") } }) }),
       lines: [{ ...Workflow.LINE_DEFAULTS, from: { event: "tick" }, to: { step: "count" } }, { ...Workflow.LINE_DEFAULTS, from: { step: "count", endState: "done" }, to: { end: "done" } }] })
-    expect(described.graph.description).toBe("Counts once a second.")
+    expect(Option.fromUndefinedOr(described.graph.description)).toEqual(Option.some("Counts once a second."))
     expect(problemsOf(described.graph)).toEqual([])
     expect("description" in ticking(Count).graph).toBe(false)
   })
@@ -493,7 +495,7 @@ describe("heartbeats in their own thread", () => {
         // Holds the worker's thread for four leases, as decomp's synchronous database scans held it (2026-11-29).
         run: function* () {
           const until = Date.now() + 1_200
-          while (Date.now() < until) {}
+          for (let now = Date.now(); now < until; now = Date.now());
           return Workflow.outcome("done")
         },
       }),
@@ -516,8 +518,8 @@ describe("heartbeats in their own thread", () => {
 
   test("a step holding the worker's thread past its lease keeps the lease: heartbeats arrive meanwhile", async () => {
     const deployment = new Worker(new URL("./fake-deployment-thread.ts", import.meta.url).href)
-    const message = <A>() => new Promise<A>((resolve) => (deployment.onmessage = (event) => resolve(event.data as A)))
-    const { url } = await message<{ readonly url: string }>()
+    const message = () => new Promise<unknown>((resolve) => (deployment.onmessage = (event: MessageEvent<unknown>) => resolve(event.data)))
+    const { url } = Schema.decodeUnknownSync(Schema.Struct({ url: Schema.String }))(await message())
     const result = await Effect.runPromise(
       pipe(
         Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [holding], leaseMs: 300 })),
@@ -525,15 +527,16 @@ describe("heartbeats in their own thread", () => {
         Effect.provideService(FileStore, new UnusedFileStore()),
       ),
     )
-    const times = message<{ readonly arrived: ReadonlyArray<{ readonly path: string; readonly at: number }> }>()
+    const times = message()
     deployment.postMessage("times")
-    const beats = (await times).arrived.filter((a) => a.path === "workforce:heartbeat").map((a) => a.at)
+    const Times = Schema.Struct({ arrived: Schema.Array(Schema.Struct({ path: Schema.String, at: Schema.Number })) })
+    const beats = Schema.decodeUnknownSync(Times)(await times).arrived.filter((a) => a.path === "workforce:heartbeat").map((a) => a.at)
     deployment.terminate()
     expect(result).toEqual({ _tag: "Ran", taken, outcome: "completed" })
     // While the step held the thread for 1.2 s, a heartbeat came every third of the 300 ms lease: never a gap the lease
     // didn't cover.
     expect(beats.length).toBeGreaterThanOrEqual(8)
-    const gaps = beats.slice(1).map((at, i) => at - beats[i]!)
+    const gaps = beats.slice(1).map((at, i) => at - nth(beats, i))
     expect(Math.max(...gaps)).toBeLessThan(300)
   })
 })
@@ -610,10 +613,11 @@ describe("a worker narrowed to some steps", () => {
   })
   const workOn = (steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>) => {
     const platform = new FakePlatform({ complete: true, fail: true })
+    // As a machine finds it: the compiler can't say that the worker holds no agent runner, which the step `think` lists.
+    const workflow = Option.getOrThrow(findWorkflow({ exports: { split }, workflow: "counted" }))
     return Effect.runPromiseExit(
-      // @ts-expect-error the worker holds no agent runner, which only a step it may not take lists
       pipe(
-        Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [split], maybeSteps: Option.some(steps), leaseMs: 60_000 })),
+        Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [workflow], maybeSteps: Option.some(steps), leaseMs: 60_000 })),
         Effect.provideService(WorkflowPlatformClient, platform),
         Effect.provideService(FileStore, new UnusedFileStore()),
       ),
@@ -785,7 +789,7 @@ describe("a step using prioritized inference resources", () => {
   test("every inference request in a run uses the selected installed resource", async () => {
     const { calls, platform } = await execute({ modelChoice })
     expect(platform.calls).toEqual(["complete"])
-    expect(platform.requests[0]?.modelGroups).toBe(true)
+    expect(Option.fromUndefinedOr(nth(platform.requests, 0).modelGroups)).toEqual(Option.some(true))
     expect(calls).toEqual(["draft", "revise"].map((prompt) => ({
       run: taken.run, resource: "secondary", module: "inference", function: "generate", args: { id: binding.instance, prompt, model: "writer" },
     })))
@@ -804,7 +808,7 @@ describe("a step using prioritized inference resources", () => {
       const { calls, platform } = await execute(selection)
       expect(calls).toEqual([])
       expect(platform.failures).toHaveLength(1)
-      expect(platform.failures[0]).toContain("bound inference resource")
+      expect(nth(platform.failures, 0)).toContain("bound inference resource")
     }
   })
 
@@ -823,7 +827,7 @@ describe("a step using prioritized inference resources", () => {
         { ...available, resource: "another" }, { ...available, connector: "/private/account" },
       ]
     }))
-    expect(platform.requests[0]?.modelOffers).toEqual([exhausted, available, classify].map(offer => ({ ...offer, workflow: "counted" })))
+    expect(Option.fromUndefinedOr(nth(platform.requests, 0).modelOffers)).toEqual(Option.some([exhausted, available, classify].map(offer => ({ ...offer, workflow: "counted" }))))
     expect(platform.calls).toEqual(["complete"])
     expect(local).toEqual(["secondary/writer", "secondary/writer"])
     expect(calls).toEqual([])
@@ -882,7 +886,7 @@ test("a decision can invoke only the chosen classifier, and a different bound mo
       Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [workflow], leaseMs: 60_000 })),
       Effect.provideService(WorkflowPlatformClient, platform), Effect.provideService(FileStore, new UnusedFileStore()),
     ))
-    expect(platform.requests[0]?.modelGroups).toBe(true)
+    expect(Option.fromUndefinedOr(nth(platform.requests, 0).modelGroups)).toEqual(Option.some(true))
     expect(platform.calls).toEqual([instance === "jev" ? "complete" : "fail"])
   }
   expect(seen).toEqual([{ choice, bindings: ["spare"] }])

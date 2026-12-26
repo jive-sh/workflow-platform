@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { Option } from "effect"
+import { nulls } from "./testing/nulls"
 import { isValidSpendingLimit, judgeSpending, spendingHoldReason } from "./spending-limit"
 
 const limit = (value: number) => Option.some({ limit: value, setAt: 1 })
 const reading = (used: number) => Option.some({ used, readAt: 2 })
-const failed = Option.some({ error: "the usage endpoint answered 500", at: 3 })
+const maybeFailed = Option.some({ error: "the usage endpoint answered 500", at: 3 })
 
 describe("judgeSpending", () => {
   test.each([
@@ -21,16 +22,16 @@ describe("judgeSpending", () => {
   })
 
   test("holds nothing before the first good reading, even with a read failed", () => {
-    expect(judgeSpending({ limit: limit(0), reading: Option.none(), failedSince: failed })).toEqual({
+    expect(judgeSpending({ limit: limit(0), reading: Option.none(), failedSince: maybeFailed })).toEqual({
       limit: { limit: 0, setAt: 1 },
-      reading: null,
+      ...nulls("reading"),
       failedSince: { error: "the usage endpoint answered 500", at: 3 },
       holds: false,
     })
   })
 
   test("a read failed after a reading at the limit keeps the hold", () => {
-    expect(judgeSpending({ limit: limit(95), reading: reading(96), failedSince: failed }).holds).toBe(true)
+    expect(judgeSpending({ limit: limit(95), reading: reading(96), failedSince: maybeFailed }).holds).toBe(true)
   })
 })
 

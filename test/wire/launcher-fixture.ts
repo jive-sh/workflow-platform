@@ -1,18 +1,19 @@
 import { jest, setSystemTime, spyOn } from "bun:test";
-import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric } from "convex/server";
+import { actionGeneric, componentsGeneric, defineSchema, type GenericMutationCtx, makeFunctionReference, mutationGeneric } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
-import { Array as Arr, Effect, Option, Order, Predicate, Record, Schema, Struct } from "effect";
-import type { ComponentApi } from "../../component/_generated/component";
+import { Array as Arr, Effect, Option, Order, Record, Schema, Struct } from "effect";
 import schema from "../../component/schema";
 import { AgentRunner } from "../../src/definition/agent-runner";
 import * as TaskSchema from "../../src/definition/task-schema";
 import * as Workflow from "../../src/definition/workflow";
-import { type ComputeLauncherInput, type Requirement, type WorkerCapability } from "../../src/compute/bindings";
+import { type ComputeLauncherInput, type Requirement } from "../../src/compute/bindings";
 import { activateComputeScheduler, computeLauncherFunctions } from "../../src/compute/launcher";
-import { computeLauncherTables, computeTakeAllowed, type Launch } from "../../src/compute/tables";
+import { computeLauncherTables, computeTakeAllowed, type Launch, type LauncherModel } from "../../src/compute/tables";
 import { optionalField } from "../../src/optional-field";
-import { journal, jsonNull, modulePaths, START, thisVersion } from "./backend";
+import { connectorOf, workflowOf } from "../components";
+import { journal, modulePaths, START, thisVersion } from "./backend";
+import { jsonNull } from "../../src/testing/nulls";
 
 /**
  * An organization that starts machines: its launcher module and tables beside one installed workflow, and a compute connector
@@ -210,8 +211,8 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
       },
       findWorkerCapability: async (_ctx, request) => {
         asked.push({ workerCapability: request });
-        const connector = components[MOUNT];
-        if (!control.permitted || !isConnector(connector)) return Option.none();
+        if (!control.permitted) return Option.none();
+        const connector = connectorOf(components, MOUNT);
         return Option.some({ caller: { organization: control.organization, holder: control.holder }, workers: connector.workers });
       },
     },
@@ -245,7 +246,7 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
     "./_generated/api.ts": async () => ({}),
     "./launcher.ts": async () => launcher,
     "./organization.ts": async () => ({
-      activate: mutationGeneric({ args: {}, handler: (ctx) => activateComputeScheduler(ctx, { module: "launcher" }) }),
+      activate: mutationGeneric({ args: {}, handler: (ctx: GenericMutationCtx<LauncherModel>) => activateComputeScheduler(ctx, { module: "launcher" }) }),
     }),
   });
   backend.registerComponent(WORKFLOW, schema, Object.fromEntries(modulePaths().map((path) => [`./${path}`, () => thisVersion(path)])));
@@ -253,8 +254,7 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
     "./_generated/api.ts": async () => ({}),
     "./workers.ts": async () => ({ createBound: connected("createBound"), getBound: connected("getBound"), removeBound: connected("removeBound") }),
   });
-  const component = components[WORKFLOW];
-  if (!isInstalled(component)) throw new Error("the workflow isn't installed");
+  const component = workflowOf(components, WORKFLOW);
   if (registered) await backend.mutation(component.workflows.register, { graph: definition.graph, package: { name: "reports", version: "1.0.0" } });
 
   const { entries, note } = journal(async () => {
@@ -338,7 +338,8 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
             requirements: await requirementsFor(),
           });
           if (!allowed) return "refused";
-          return await ctx.runMutation(component.worker.take, { worker: device, steps, leaseMs: 60_000 });
+          const maybeTaken = Option.fromNullOr(await ctx.runMutation(component.worker.take, { worker: device, steps, leaseMs: 60_000 }));
+          return Option.match(maybeTaken, { onNone: () => jsonNull, onSome: (taken): unknown => taken });
         }),
       ),
     complete: (taken: unknown) => backend.mutation(component.worker.complete, { ...Schema.decodeUnknownSync(Taken)(taken), endState: "done" }),
@@ -371,6 +372,3 @@ const LAUNCH = {
   resource: "machines",
   state: "running",
 } as const;
-/** A reference to a component answers every name it is asked for, so there is nothing in it to check. */
-const isInstalled = (value: unknown): value is ComponentApi => Predicate.isNotNullish(value);
-const isConnector = (value: unknown): value is Pick<WorkerCapability, "workers"> => Predicate.isNotNullish(value);

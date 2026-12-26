@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
+import { Array as Arr, Option } from "effect"
 import type { GraphStep } from "../src/graph"
 import { accessWords, dollars, duration, tokenWords, workflowWords } from "./words"
+import { nth } from "../src/testing/present"
 
 describe("figures in words", () => {
   test("tokens read in millions, thousands or as they are", () => {
@@ -46,7 +48,7 @@ describe("a step's access in words", () => {
   })
 
   test("a service nobody named is shown by its key, and a step with no access says it can use nothing", () => {
-    expect(accessWords(agent)[0]).toBe("Can use: agents, DecompRecords.")
+    expect(Arr.get(accessWords(agent), 0)).toEqual(Option.some("Can use: agents, DecompRecords."))
     expect(accessWords({ id: "alreadyLearned", kind: "code", endStates: ["not learned yet"], access: { services: [] } })).toEqual([
       "Can use: nothing.",
       "Can read tasks of: nothing.",
@@ -55,7 +57,7 @@ describe("a step's access in words", () => {
   })
 
   test("a sub-workflow step points at its workflow's steps, and an undeclared step says so", () => {
-    expect(accessWords({ id: "decompile", kind: "workflow", endStates: ["matched"], workflow: { name: "decompile" } })[0]).toContain("inside the Decompile workflow")
+    expect(nth(accessWords({ id: "decompile", kind: "workflow", endStates: ["matched"], workflow: { name: "decompile" } }), 0)).toContain("inside the Decompile workflow")
     expect(accessWords({ id: "old", kind: "code", endStates: ["done"] })).toEqual(["Access: not declared."])
   })
 })

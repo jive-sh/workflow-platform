@@ -64,7 +64,8 @@ const fixture = Workflow.make({
       endStates: ["compiled"],
       access: { ...Workflow.NO_ACCESS, resources: ["compileMachines", "inputs"], services: [Resources] },
       run: function* (task) {
-        const fetched = (yield* (yield* Resources).call({ resource: "inputs", module: "objects", function: "get", args: { id: "msvc6/cl.exe" } })) as { readonly status: string; readonly bytes: string }
+        const answer = yield* (yield* Resources).call({ resource: "inputs", module: "objects", function: "get", args: { id: "msvc6/cl.exe" } })
+        const fetched = yield* Schema.decodeUnknownEffect(Schema.Struct({ status: Schema.String, bytes: Schema.String }))(answer)
         if (fetched.status !== "found") return yield* Effect.fail(new Error(`the compiler could not be read: ${fetched.status}`))
         const digest = yield* compileOnThisMachine({ compiler: fetched.bytes, source: task.fields.source })
         return pipe(Workflow.outcome("compiled"), Workflow.withFields({ digest }))
@@ -90,7 +91,7 @@ const fixture = Workflow.make({
 /** Hands out `tasks` in turn, then nothing; records every take, completion, failure and resource call. */
 class FakeOrganization extends QuietOrganization {
   readonly takes: Array<ReadonlyArray<{ readonly workflow: string; readonly step: string }>> = []
-  readonly completions: Array<{ readonly endState: string; readonly fields: unknown }> = []
+  readonly completions: Array<{ readonly endState: string; readonly maybeFields: Option.Option<unknown> }> = []
   readonly failures: Array<string> = []
   readonly resourceCallsMade: Array<unknown> = []
   constructor(
@@ -102,7 +103,7 @@ class FakeOrganization extends QuietOrganization {
     return Option.fromUndefinedOr(this.tasks.shift())
   }
   override *complete(input: CompleteInput) {
-    this.completions.push({ endState: input.endState, fields: input.fields })
+    this.completions.push({ endState: input.endState, maybeFields: Option.fromUndefinedOr(input.fields) })
   }
   override *fail(input: { readonly error: string }) {
     this.failures.push(input.error)
@@ -155,8 +156,8 @@ describe("a compute worker on a machine of one compute resource", () => {
     expect(await work(organization)).toEqual(Exit.succeed(2))
     expect(organization.takes.every((steps) => JSON.stringify(steps) === JSON.stringify([{ workflow: "computeServicesFixture", step: "compile" }]))).toBe(true)
     expect(organization.completions).toEqual([
-      { endState: "compiled", fields: { source: "int a;", digest: sha256("cl.exe 12.00.8168\nint a;") } },
-      { endState: "compiled", fields: { source: "int b;", digest: sha256("cl.exe 12.00.8168\nint b;") } },
+      { endState: "compiled", maybeFields: Option.some({ source: "int a;", digest: sha256("cl.exe 12.00.8168\nint a;") }) },
+      { endState: "compiled", maybeFields: Option.some({ source: "int b;", digest: sha256("cl.exe 12.00.8168\nint b;") }) },
     ])
     expect(organization.resourceCallsMade).toEqual(
       ["run-1", "run-2"].map((run) => ({ run, resource: "inputs", module: "objects", function: "get", args: { id: "msvc6/cl.exe" } })),

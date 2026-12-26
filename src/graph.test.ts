@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Option } from "effect"
 import { computeResourcesOf, lineIdOf, lineOutOfStep, problemsOf, type Travelled, type WorkflowGraph } from "./graph"
+import { nth } from "./testing/present"
 
 const line = (from: WorkflowGraph["lines"][number]["from"], to: WorkflowGraph["lines"][number]["to"]) => ({ id: lineIdOf({ from, to }), from, to })
 
@@ -54,7 +55,7 @@ describe("problemsOf", () => {
       problem: "step check syncs arrive, which is not a list event of the workflow",
     },
   ]
-  const check = valid.steps[0]!
+  const check = nth(valid.steps, 0)
   const declaring = { ...valid, resources: { source: { provider: "git-host", type: "repository" } } }
   cases.push(
     {
@@ -102,7 +103,7 @@ describe("problemsOf", () => {
 })
 
 describe("computeResourcesOf", () => {
-  const check = valid.steps[0]!
+  const check = nth(valid.steps, 0)
   test("names each compute worker resource with the code and agent steps that use it, and no other resource", () => {
     const graph: WorkflowGraph = {
       ...valid,
@@ -133,7 +134,7 @@ describe("a limit on a line out of a step's end state", () => {
       line({ step: "check", endState: "gave up" }, { end: "rejected" }),
     ],
   }
-  const back = limited.lines[2]!
+  const back = nth(limited.lines, 2)
   const withLimit = (limit: NonNullable<WorkflowGraph["lines"][number]["limit"]>, at = 2): WorkflowGraph => ({
     ...limited,
     lines: limited.lines.map((one, index) => (index === at ? { ...one, limit } : one)),
@@ -152,7 +153,7 @@ describe("a limit on a line out of a step's end state", () => {
       graph: withLimit({ times: 1, giveUp: "ok" }, 3),
       problem: `line ${back.id} gives up through gave up, whose own line has a limit`,
     },
-    { name: "a limit on a line out of an event", graph: withLimit({ times: 1, giveUp: "gave up" }, 0), problem: `line ${limited.lines[0]!.id} has a limit, which only a line out of a step's end state has` },
+    { name: "a limit on a line out of an event", graph: withLimit({ times: 1, giveUp: "gave up" }, 0), problem: `line ${nth(limited.lines, 0).id} has a limit, which only a line out of a step's end state has` },
   ])("finds $name", ({ graph, problem }) => {
     expect(problemsOf(graph)).toContain(problem)
   })
@@ -163,7 +164,7 @@ describe("a limit on a line out of a step's end state", () => {
     expect(leave([{ line: back.id, times: 1 }]).travelled).toEqual([{ line: back.id, times: 2 }])
     expect(leave([{ line: back.id, times: 2 }])).toEqual({
       endState: "gave up",
-      line: limited.lines[3]!,
+      line: nth(limited.lines, 3),
       travelled: [{ line: back.id, times: 2 }],
       limitReached: Option.some(back),
     })

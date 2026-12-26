@@ -23,8 +23,8 @@ test("a priced call does not erase the earlier missing provider charge", async (
     yield* runner.run({ ...RUN_DEFAULTS, prompt: "priced", files: [] })
     return yield* meter.measurements({ files: [], reported: NOTHING_USED, maybeFingerprint: Option.none() })
   }))
-  expect(result.usage).toEqual([...usage])
-  expect(result.usageIncomplete).toBe(true)
+  expect(Option.fromUndefinedOr(result.usage)).toEqual(Option.some([...usage]))
+  expect(Option.fromUndefinedOr(result.usageIncomplete)).toEqual(Option.some(true))
 })
 
 /** A build whose whole-program builds compile three functions, and whose unit compiles always compile. */

@@ -1,25 +1,23 @@
-import { afterEach, expect, test } from "bun:test"
+import { expect, onTestFinished, test } from "bun:test"
+import { Option } from "effect"
 import { makeFunctionReference } from "convex/server"
+import { answerFetch } from "../test/fetch"
 import { adminClient } from "./admin-client"
 
-const realFetch = globalThis.fetch
-afterEach(() => {
-  globalThis.fetch = realFetch
-})
-
 test("every query, mutation and action an admin client sends carries the admin key as Convex reads it", async () => {
-  const seen: Array<{ readonly path: string; readonly authorization: string | null }> = []
-  globalThis.fetch = (async (request: string | URL | Request, init?: RequestInit) => {
-    seen.push({ path: new URL(String(request)).pathname, authorization: new Headers(init?.headers).get("Authorization") })
-    return new Response(JSON.stringify({ status: "success", value: null, logLines: [] }), { headers: { "content-type": "application/json" } })
-  }) as typeof globalThis.fetch
+  const seen: Array<{ readonly path: string; readonly maybeAuthorization: Option.Option<string> }> = []
+  const fetching = answerFetch(async (request) => {
+    seen.push({ path: new URL(request.url).pathname, maybeAuthorization: Option.fromNullOr(request.headers.get("Authorization")) })
+    return new Response('{"status":"success","value":null,"logLines":[]}', { headers: { "content-type": "application/json" } })
+  })
+  onTestFinished(() => { fetching.mockRestore() })
   const client = adminClient({ url: "http://127.0.0.1:3250", adminKey: "test-admin-key" })
   await client.query(makeFunctionReference<"query">("workforce:counts"), {})
   await client.mutation(makeFunctionReference<"mutation">("workforce:heartbeat"), {})
   await client.action(makeFunctionReference<"action">("workforce:register"), {})
   expect(seen).toEqual([
-    { path: "/api/query", authorization: "Convex test-admin-key" },
-    { path: "/api/mutation", authorization: "Convex test-admin-key" },
-    { path: "/api/action", authorization: "Convex test-admin-key" },
+    { path: "/api/query", maybeAuthorization: Option.some("Convex test-admin-key") },
+    { path: "/api/mutation", maybeAuthorization: Option.some("Convex test-admin-key") },
+    { path: "/api/action", maybeAuthorization: Option.some("Convex test-admin-key") },
   ])
 })

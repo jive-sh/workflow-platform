@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test"
 import { Option } from "effect"
 import { lineIdOf, type GraphLine, type WorkflowGraph } from "../src/graph"
 import { type Difference, findDifferenceMark, graphDifferences } from "./compare"
+import { nth } from "../src/testing/present"
 
-const line = (from: GraphLine["from"], to: GraphLine["to"], limit?: GraphLine["limit"]): GraphLine => ({ id: lineIdOf({ from, to }), from, to, ...(limit === undefined ? {} : { limit }) })
+const line = (from: GraphLine["from"], to: GraphLine["to"]): GraphLine => ({ id: lineIdOf({ from, to }), from, to })
 
 /**
  * Review drafts an item, then a judge decides: a winner is installed, a loser is drafted again at most twice, and an
@@ -30,7 +31,7 @@ const reviewGraph: WorkflowGraph = {
     line({ step: "draftChange", endState: "drafted" }, { step: "judge" }),
     line({ step: "draftChange", endState: "failed" }, { end: "failed" }),
     line({ step: "judge", endState: "wins" }, { step: "install" }),
-    line({ step: "judge", endState: "loses" }, { step: "draftChange" }, { times: 2, giveUp: "gave up" }),
+    { ...line({ step: "judge", endState: "loses" }, { step: "draftChange" }), limit: { times: 2, giveUp: "gave up" } },
     line({ step: "judge", endState: "gave up" }, { end: "gave up" }),
     line({ step: "install", endState: "installed" }, { end: "installed" }),
   ],
@@ -42,10 +43,10 @@ describe("graphDifferences", () => {
     ...reviewGraph,
     endStates: [...reviewGraph.endStates, "case invalid"],
     steps: [
-      reviewGraph.steps[0]!,
+      nth(reviewGraph.steps, 0),
       { id: "verifyCase", kind: "code", endStates: ["valid", "invalid"], access: { services: [] } },
-      reviewGraph.steps[1]!,
-      { ...reviewGraph.steps[2]!, endStates: ["installed", "failed"] },
+      nth(reviewGraph.steps, 1),
+      { ...nth(reviewGraph.steps, 2), endStates: ["installed", "failed"] },
     ],
     lines: [
       ...reviewGraph.lines.filter((each) => each.id !== "step.draftChange.drafted>step.judge"),
@@ -58,13 +59,13 @@ describe("graphDifferences", () => {
 
   test("finds what a proposal adds, removes and changes, each change in words", () => {
     const differences = graphDifferences({ current: reviewGraph, proposed })
-    expect(differences.get("step:verifyCase")).toEqual({ status: "added" })
-    expect(differences.get("decision:verifyCase")).toEqual({ status: "added" })
-    expect(differences.get("end:case invalid")).toEqual({ status: "added" })
-    expect(differences.get("line:step.draftChange.drafted>step.judge")).toEqual({ status: "removed" })
-    expect(differences.get("step:install")).toEqual({ status: "changed", changes: ['New end states: "failed".'] })
+    expect(Option.fromUndefinedOr(differences.get("step:verifyCase"))).toEqual(Option.some({ status: "added" }))
+    expect(Option.fromUndefinedOr(differences.get("decision:verifyCase"))).toEqual(Option.some({ status: "added" }))
+    expect(Option.fromUndefinedOr(differences.get("end:case invalid"))).toEqual(Option.some({ status: "added" }))
+    expect(Option.fromUndefinedOr(differences.get("line:step.draftChange.drafted>step.judge"))).toEqual(Option.some({ status: "removed" }))
+    expect(Option.fromUndefinedOr(differences.get("step:install"))).toEqual(Option.some({ status: "changed", changes: ['New end states: "failed".'] }))
     // Install now has two end states, so it gets a decision.
-    expect(differences.get("decision:install")).toEqual({ status: "added" })
+    expect(Option.fromUndefinedOr(differences.get("decision:install"))).toEqual(Option.some({ status: "added" }))
     expect(differences.has("step:judge")).toBe(false)
   })
 

@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test"
+import { Array as Arr, Option } from "effect"
 import { alongLine, crossingPaths } from "./activity-crossings"
 import { drawLines, routeSelection, routesAt } from "./activity-lines"
+import { jsonNull } from "../src/testing/nulls"
+import { standIn } from "../test/stand-in"
+import { itemOf, nth } from "../src/testing/present"
 
 const vertical = (x: number) => ({ points: [{ x, y: 0 }, { x, y: 80 }] })
 const horizontal = (y: number) => ({ points: [{ x: 0, y }, { x: 80, y }] })
@@ -40,26 +44,26 @@ test("a crowded grid spreads both rows and columns without moving the ports", ()
   const paths = crossingPaths(sections)
   const reversed = crossingPaths(sections.toReversed().map(({ points }) => ({ points: points.toReversed() }))).toReversed()
   for (const [index, { points, d }] of paths.entries()) {
-    expect(points[0]).toEqual(alongLine(sections[index]!.points[0]!))
-    expect(points.at(-1)).toEqual(alongLine(sections[index]!.points.at(-1)!))
-    expect(reversed[index]!.points.toReversed().map(({ x, y }) => ({ x, y })))
+    expect(Arr.get(points, 0)).toEqual(Option.some(alongLine(nth(nth(sections, index).points, 0))))
+    expect(Arr.last(points)).toEqual(Option.some(alongLine(Option.getOrThrow(Arr.last(nth(sections, index).points)))))
+    expect(nth(reversed, index).points.toReversed().map(({ x, y }) => ({ x, y })))
       .toEqual(points.map(({ x, y }) => ({ x, y })))
     for (const [i, point] of points.entries()) {
       if (!i) continue
-      const previous = points[i - 1]!
+      const previous = nth(points, i - 1)
       expect(point.x === previous.x || point.y === previous.y).toBe(true)
       if (point.via === "arc") expect(point.y - previous.y).toBe(10)
       if (point.via === "gap") expect(point.x - previous.x).toBe(6)
     }
     if (index % 2 === 0) {
-      expect(d.match(/A5 5 0 0 1 /g)).toHaveLength(2)
-      expect(reversed[index]!.d.match(/A5 5 0 0 0 /g)).toHaveLength(2)
+      expect(Option.getOrThrow(Option.fromNullOr(d.match(/A5 5 0 0 1 /g)))).toHaveLength(2)
+      expect(Option.getOrThrow(Option.fromNullOr(nth(reversed, index).d.match(/A5 5 0 0 0 /g)))).toHaveLength(2)
       const arcs = points.filter(point => point.via === "arc")
-      expect(arcs[1]!.y - arcs[0]!.y).toBeGreaterThan(10)
+      expect(nth(arcs, 1).y - nth(arcs, 0).y).toBeGreaterThan(10)
     } else {
       const gaps = points.filter(point => point.via === "gap")
       expect(gaps).toHaveLength(2)
-      expect(gaps[1]!.x - gaps[0]!.x).toBeGreaterThan(10)
+      expect(nth(gaps, 1).x - nth(gaps, 0).x).toBeGreaterThan(10)
     }
   }
 })
@@ -70,7 +74,7 @@ const routes = [[down], [across]]
 
 test("hit testing follows the visible bend or continues a trace straight through from either side", () => {
   const paths = crossingPaths([vertical(20), horizontal(40)])
-  const wires = [{ link: down, ...paths[0]! }, { link: across, ...paths[1]! }]
+  const wires = [{ link: down, ...nth(paths, 0) }, { link: across, ...nth(paths, 1) }]
   for (const scale of [0.2, 1, 4]) {
     for (const lines of [wires, wires.toReversed()]) {
       const apex = { x: 25, y: 40 }
@@ -94,8 +98,8 @@ test("an independent path crossing a shared stem gets one gap and preserves both
   const fork = { from: "a", to: "e" }
   const branch = { points: [{ x: 20, y: 0 }, { x: 20, y: 40 }, { x: 20, y: 60 }, { x: 60, y: 60 }] }
   const paths = crossingPaths([vertical(20), branch, horizontal(40)])
-  const lines = [down, fork, across].map((link, index) => ({ link, ...paths[index]! }))
-  expect(paths[2]!.d).toBe("M0 40 L22 40 M28 40 L80 40")
+  const lines = [down, fork, across].map((link, index) => ({ link, ...nth(paths, index) }))
+  expect(nth(paths, 2).d).toBe("M0 40 L22 40 M28 40 L80 40")
   const choices = [[down], [fork], [across]]
   const shared = routesAt(lines, choices, { x: 25, y: 40 }, 4, [])
   expect(shared).toEqual([[down], [fork]])
@@ -112,18 +116,18 @@ test("a crossing next to a port and a bend stays traceable on the rerouted lines
   ]
   for (const input of [sections, sections.map(({ points }) => ({ points: points.toReversed() }))]) {
     const paths = crossingPaths(input)
-    const wires = [down, across].map((link, i) => ({ link, ...paths[i]! }))
+    const wires = [down, across].map((link, i) => ({ link, ...nth(paths, i) }))
     for (const [i, { points }] of wires.entries()) {
-      expect(points[0]).toEqual(alongLine(input[i]!.points[0]!))
-      expect(points.at(-1)).toEqual(alongLine(input[i]!.points.at(-1)!))
+      expect(Arr.get(points, 0)).toEqual(Option.some(alongLine(nth(nth(input, i).points, 0))))
+      expect(Arr.last(points)).toEqual(Option.some(alongLine(Option.getOrThrow(Arr.last(nth(input, i).points)))))
     }
-    expect(wires[1]!.points).toContainEqual(alongLine(bend))
-    const arc = wires[0]!.points.findIndex(point => point.via === "arc")
-    const gap = wires[1]!.points.findIndex(point => point.via === "gap")
-    const a = wires[0]!.points[arc - 1]!
-    const b = wires[0]!.points[arc]!
-    const left = wires[1]!.points[gap - 1]!
-    const right = wires[1]!.points[gap]!
+    expect(nth(wires, 1).points).toContainEqual(alongLine(bend))
+    const arc = nth(wires, 0).points.findIndex(point => point.via === "arc")
+    const gap = nth(wires, 1).points.findIndex(point => point.via === "gap")
+    const a = nth(nth(wires, 0).points, arc - 1)
+    const b = nth(nth(wires, 0).points, arc)
+    const left = nth(nth(wires, 1).points, gap - 1)
+    const right = nth(nth(wires, 1).points, gap)
     expect(Math.abs(a.y - b.y)).toBe(10)
     expect(Math.min(a.y, b.y)).toBeGreaterThan(39)
     expect(Math.max(left.x, right.x)).toBeLessThan(bend.x)
@@ -142,19 +146,19 @@ test("a crossing next to a port and a bend stays traceable on the rerouted lines
 test("a short span turns outside the crossing and keeps the same geometry on a shared return", () => {
   const short = [{ x: 20, y: 38 }, { x: 20, y: 42 }]
   const paths = crossingPaths([{ points: short }, { points: short.toReversed() }, horizontal(40)])
-  const { points } = paths[0]!
+  const { points } = nth(paths, 0)
   const arc = points.findIndex(point => point.via === "arc")
-  const start = points[arc - 1]!
-  const end = points[arc]!
+  const start = nth(points, arc - 1)
+  const end = nth(points, arc)
   expect(start.x).not.toBe(20)
   expect(end.y - start.y).toBe(10)
-  expect(points[arc - 2]!.y).toBeLessThan(start.y)
-  expect(points[arc + 1]!.y).toBeGreaterThan(end.y)
-  expect(points[0]).toEqual(alongLine(short[0]!))
-  expect(points.at(-1)).toEqual(alongLine(short[1]!))
-  expect(paths[1]!.points.toReversed().map(({ x, y }) => ({ x, y })))
+  expect(nth(points, arc - 2).y).toBeLessThan(start.y)
+  expect(nth(points, arc + 1).y).toBeGreaterThan(end.y)
+  expect(Arr.get(points, 0)).toEqual(Option.some(alongLine(nth(short, 0))))
+  expect(Arr.last(points)).toEqual(Option.some(alongLine(nth(short, 1))))
+  expect(nth(paths, 1).points.toReversed().map(({ x, y }) => ({ x, y })))
     .toEqual(points.map(({ x, y }) => ({ x, y })))
-  expect(paths[2]!.points.filter(point => point.via === "gap")).toEqual([
+  expect(nth(paths, 2).points.filter(point => point.via === "gap")).toEqual([
     { x: start.x + 8, y: 40, via: "gap" },
   ])
 })
@@ -168,7 +172,7 @@ test("all destinations, including terminal circles, receive plain paths at their
   }))
   const tags: string[] = []
   const attributes: Record<string, string>[] = []
-  const flow = Object.assign(new EventTarget() as HTMLElement, {
+  const flow = Object.assign(standIn<HTMLElement>(new EventTarget()), {
     ownerDocument: {
       createElementNS(_ns: string, tag: string) {
         tags.push(tag)
@@ -181,16 +185,16 @@ test("all destinations, including terminal circles, receive plain paths at their
         }
       },
     },
-    prepend() {}, querySelector: () => null,
+    prepend() {}, querySelector: () => jsonNull,
   })
   drawLines({
-    canvas: new EventTarget() as HTMLElement, flow, boxes: new Map(), layout: { id: "diagram", edges },
+    canvas: standIn<HTMLElement>(new EventTarget()), flow, boxes: new Map(), layout: { id: "diagram", edges },
     graph: { connections, nodes: new Map(), routes: connections.map(link => [link]) }, selection: routeSelection(),
     signal: new AbortController().signal,
   })
   expect(tags).toEqual(["svg", ...connections.map(() => "path")])
   for (const [i, values] of attributes.slice(1).entries()) {
-    expect(values["marker-end"]).toBeUndefined()
-    expect(values["d"]).toBe(`M${i * 20} 0 L${i * 20} 40`)
+    expect(Option.fromUndefinedOr(values["marker-end"])).toEqual(Option.none())
+    expect(itemOf(values, "d")).toBe(`M${i * 20} 0 L${i * 20} 40`)
   }
 })

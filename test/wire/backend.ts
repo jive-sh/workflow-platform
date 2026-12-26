@@ -47,9 +47,6 @@ const parse = Schema.decodeSync(json);
 /** What a value is once it has been through JSON, as Convex sends it: a field without a value is left out. */
 const sent = (value: unknown): unknown => parse(JSON.stringify(value));
 
-/** JSON's null, for an argument that takes one. */
-export const jsonNull: unknown = parse("null");
-
 /** The first line of an error, without the stack that names this machine's files, and the data a ConvexError carries. */
 const refusal = (error: unknown) => ({
   thrown: Arr.takeWhile(String(error).split("\n"), (_line, index) => index === 0),

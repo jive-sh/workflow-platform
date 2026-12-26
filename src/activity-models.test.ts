@@ -5,6 +5,8 @@ import { activityModelGroups, activityOfGraph, MODEL_BINDING_DEFAULTS, selectMod
 import { activityRuntime, finishedActivityRuntime } from "./activity-runtime"
 import type { WorkflowGraph } from "./graph"
 import type { ModelChoice } from "./model-groups"
+import { nulls } from "./testing/nulls"
+import { itemOf, nth } from "./testing/present"
 
 const generation = { provider: "agentic", type: "generative-inference" }
 const primary = { resource: "privatePrimary", model: "same-model" }
@@ -30,7 +32,7 @@ const graph: WorkflowGraph = {
 const exhausted = {
   ...MODEL_BINDING_DEFAULTS, icon: "anthropic", connector: "Team A", available: false, credential: "secret",
   maybeWindows: Option.some([{ window: "5-hour", remainingPercent: 0, account: "/private/account" },
-    { window: "weekly", remainingPercent: null }]),
+    { window: "weekly", ...nulls("remainingPercent") }]),
 }
 const weekly = { window: "weekly", remainingPercent: 12.5 }
 const ready = { ...MODEL_BINDING_DEFAULTS, icon: "anthropic", connector: "Team B", available: true, maybeWindows: Option.some([weekly]) }
@@ -42,46 +44,46 @@ const resolve = ({ resource }: ModelChoice) => Option.fromUndefinedOr(bindings.g
 
 test("the definition keeps every preference and assignment without exposing bindings or balances", () => {
   const publicView = activityOfGraph(graph)
-  expect(publicView.modelGroups?.["writing"]).toEqual({
+  expect(itemOf(Option.getOrThrow(Option.fromUndefinedOr(publicView.modelGroups)), "writing")).toEqual({
     kind: "agent", title: "Writing", choices: [{ name: primary.model, icon: "" }, { name: spare.model, icon: "" }],
   })
-  expect(publicView.steps[0]).toMatchObject({ modelGroup: "writing", models: publicView.modelGroups!["writing"]!.choices })
-  expect(publicView.steps[1]).toMatchObject({ modelGroup: "checks", models: [{ kind: "classification", icon: "", name: "Jev" }] })
+  expect(nth(publicView.steps, 0)).toMatchObject({ modelGroup: "writing", models: itemOf(Option.getOrThrow(Option.fromUndefinedOr(publicView.modelGroups)), "writing").choices })
+  expect(nth(publicView.steps, 1)).toMatchObject({ modelGroup: "checks", models: [{ kind: "classification", icon: "", name: "Jev" }] })
   expect(JSON.stringify(publicView)).not.toContain("private")
   const accounts = {
     privatePrimary: { icon: "anthropic", connector: "Team A", credential: "secret", available: false, windows: [], name: "account default" },
     privateSpare: { icon: "anthropic", connector: "Team B", available: true, windows: [weekly], name: "account default" },
   }
   const member = activityOfGraph(graph, accounts)
-  expect(member.steps[0]?.models).toEqual([
+  expect(Option.fromUndefinedOr(nth(member.steps, 0).models)).toEqual(Option.some([
     { name: primary.model, icon: "anthropic", connector: "Team A" },
     { name: spare.model, icon: "anthropic", connector: "Team B" },
-  ])
+  ]))
   expect(JSON.stringify(member)).not.toMatch(/secret|private|windows|available/)
 })
 
 test("claim and snapshot agree on the first available connector, including recovery and no eligible choice", () => {
   const groups = activityModelGroups({ graph, resolve })
   expect(selectModel({ group: writing, resolve })).toEqual(Option.some({ ...spare, connector: "Team B", index: 1 }))
-  expect(groups["writing"]?.active).toBe(1)
-  expect(groups["checks"]?.active).toBe(0)
-  expect(groups["writing"]?.choices[0]?.windows).toEqual([
-    { window: "5-hour", remainingPercent: 0 }, { window: "weekly", remainingPercent: null },
-  ])
-  expect(groups["checks"]?.choices[0]?.windows).toEqual([])
-  expect(groups["revising"]?.choices.map(choice => choice.windows)).toEqual([[weekly], [weekly]])
+  expect(Option.fromNullOr(itemOf(groups, "writing").active)).toEqual(Option.some(1))
+  expect(Option.fromNullOr(itemOf(groups, "checks").active)).toEqual(Option.some(0))
+  expect(Option.fromNullishOr(nth(itemOf(groups, "writing").choices, 0).windows)).toEqual(Option.some([
+    { window: "5-hour", remainingPercent: 0 }, { window: "weekly", ...nulls("remainingPercent") },
+  ]))
+  expect(Option.fromNullishOr(nth(itemOf(groups, "checks").choices, 0).windows)).toEqual(Option.some([]))
+  expect(itemOf(groups, "revising").choices).toMatchObject([{ windows: [weekly] }, { windows: [weekly] }])
   expect(JSON.stringify(groups)).not.toMatch(/secret|private|resource|available/)
   const recovered = () => Option.some(ready)
-  expect(activityModelGroups({ graph, resolve: recovered })["writing"]?.active).toBe(0)
+  expect(Option.fromNullOr(itemOf(activityModelGroups({ graph, resolve: recovered }), "writing").active)).toEqual(Option.some(0))
   // A connector's name goes to the page, so one that holds a path is no name, and its choice isn't taken.
   for (const connector of ["/private/account", "C:\\private", "someone@private", "two\nlines", " "]) {
     expect(selectModel({ group: writing, resolve: () => Option.some({ ...ready, connector }) })).toEqual(Option.none())
   }
   const unavailable = () => Option.none()
   expect(selectModel({ group: writing, resolve: unavailable })).toEqual(Option.none())
-  expect(activityModelGroups({ graph, resolve: unavailable })["writing"]).toEqual({
-    active: null, choices: [{ name: primary.model, icon: "", windows: null }, { name: spare.model, icon: "", windows: null }],
-  })
+  expect(Option.fromUndefinedOr(activityModelGroups({ graph, resolve: unavailable })["writing"])).toEqual(Option.some({
+    ...nulls("active"), choices: [{ name: primary.model, icon: "", ...nulls("windows") }, { name: spare.model, icon: "", ...nulls("windows") }],
+  }))
 })
 
 test("missing, invalid and unsupported readings remain distinct and private paths are omitted", () => {
@@ -89,10 +91,12 @@ test("missing, invalid and unsupported readings remain distinct and private path
   const groups = activityModelGroups({ graph, resolve: ({ resource }) => Option.some(resource === primary.resource
     ? { ...ready, maybeWindows: Option.some(windows) }
     : { ...ready, connector: "/private/account" }) })
-  expect(groups["writing"]?.choices[0]?.windows?.map(entry => entry.remainingPercent)).toEqual([null, null, null, null])
-  expect(groups["writing"]?.choices[1]).toEqual({ name: spare.model, icon: "", windows: null })
-  expect(activityModelGroups({ graph, resolve: () => Option.some({ ...MODEL_BINDING_DEFAULTS, icon: "a", connector: "Team", available: true }) })
-    ["writing"]?.choices[0]?.windows).toBeNull()
+  expect(itemOf(groups, "writing").choices).toEqual([
+    { name: primary.model, icon: "anthropic", connector: "Team B", subscription: { id: 0 }, windows: windows.map(({ window }) => ({ window, ...nulls("remainingPercent") })) },
+    { name: spare.model, icon: "", ...nulls("windows") },
+  ])
+  const unread = activityModelGroups({ graph, resolve: () => Option.some({ ...MODEL_BINDING_DEFAULTS, icon: "a", connector: "Team", available: true }) })
+  expect(itemOf(unread, "writing").choices).toMatchObject([nulls("windows"), nulls("windows")])
 })
 
 test("plan names and reset times are published, with accounts numbered instead of named", () => {
@@ -101,12 +105,12 @@ test("plan names and reset times are published, with accounts numbered instead o
   const plan = { ...ready, maybePlan: Option.some("Claude Max"), maybeWindows: Option.some(windows) }
   const shared = activityModelGroups({ graph, resolve: () => Option.some({ ...plan, maybeAccount: Option.some("private-account") }) })
   const reading = { icon: "anthropic", connector: "Team B", windows, subscription: { id: 0, plan: "Claude Max" } }
-  expect(shared["writing"]?.choices).toEqual([{ ...reading, name: primary.model }, { ...reading, name: spare.model }])
+  expect(itemOf(shared, "writing").choices).toEqual([{ ...reading, name: primary.model }, { ...reading, name: spare.model }])
   const separate = activityModelGroups({ graph, resolve: () => Option.some(plan) })
-  expect(separate["writing"]?.choices.map(choice => choice.subscription?.id)).toEqual([0, 1])
-  expect(separate["revising"]?.choices.map(choice => choice.subscription?.id)).toEqual([1, 1])
+  expect(itemOf(separate, "writing").choices).toMatchObject([{ subscription: { id: 0 } }, { subscription: { id: 1 } }])
+  expect(itemOf(separate, "revising").choices).toMatchObject([{ subscription: { id: 1 } }, { subscription: { id: 1 } }])
   const history: ActivityHistory = { workflow: activityOfGraph(graph), asOf: 10, queued: [], running: [], completions: [], attempts: [] }
-  expect(activityRuntime({ ...history, modelGroups: shared }).modelGroups).toEqual(shared)
+  expect(Option.fromUndefinedOr(activityRuntime({ ...history, modelGroups: shared }).modelGroups)).toEqual(Option.some(shared))
   expect(JSON.stringify([shared, separate])).not.toMatch(/private|account/)
 })
 
@@ -114,26 +118,27 @@ test("an unsafe plan name, an invalid reset time and an unbound choice publish n
   const windows = [NaN, Infinity, -1, 0].map((resetsAt, index) => ({ window: String(index), remainingPercent: 50, resetsAt }))
   const groups = activityModelGroups({ graph, resolve: ({ resource }) => resource === primary.resource
     ? Option.some({ ...ready, maybeWindows: Option.some(windows), maybePlan: Option.some("person@example.org") }) : Option.none() })
-  expect(groups["writing"]?.choices).toEqual([
+  expect(itemOf(groups, "writing").choices).toEqual([
     { name: primary.model, icon: "anthropic", connector: "Team B", subscription: { id: 0 },
       windows: windows.map(({ window, remainingPercent }) => ({ window, remainingPercent })) },
-    { name: spare.model, icon: "", windows: null },
+    { name: spare.model, icon: "", ...nulls("windows") },
   ])
-  const { subscription: _, ...older } = groups["writing"]!.choices[0]!
+  const { subscription: _, ...older } = nth(itemOf(groups, "writing").choices, 0)
   const history: ActivityHistory = { workflow: activityOfGraph(graph), asOf: 10, queued: [], running: [], completions: [], attempts: [] }
-  const report = { writing: { active: 0, choices: [older, groups["writing"]!.choices[1]!] } }
-  expect(activityRuntime({ ...history, modelGroups: report }).modelGroups).toEqual(report)
+  const report = { writing: { active: 0, choices: [older, nth(itemOf(groups, "writing").choices, 1)] } }
+  expect(Option.fromUndefinedOr(activityRuntime({ ...history, modelGroups: report }).modelGroups)).toEqual(Option.some(report))
 })
 
 test("undeclared resources and inherited bindings cannot supply a connector or become active", () => {
   const incomplete = { ...graph, resources: { privateSpare: generation } }
   const groups = activityModelGroups({ graph: incomplete, resolve: () => Option.some(ready) })
-  expect(groups["writing"]?.active).toBe(1)
-  expect(groups["writing"]?.choices[0]).toEqual({ name: primary.model, icon: "", windows: null })
+  expect(Option.fromNullOr(itemOf(groups, "writing").active)).toEqual(Option.some(1))
+  expect(nth(itemOf(groups, "writing").choices, 0)).toEqual({ name: primary.model, icon: "", ...nulls("windows") })
   const models = { privatePrimary: { icon: "anthropic", connector: "Team B", name: primary.model } }
   Object.setPrototypeOf(models, { privateSpare: { icon: "anthropic", connector: "Team B", name: spare.model } })
-  expect(activityOfGraph(incomplete, models)
-    .steps[0]?.models?.map(model => model.connector)).toEqual([undefined, undefined])
+  const shown = Option.getOrThrow(Option.fromUndefinedOr(nth(activityOfGraph(incomplete, models).steps, 0).models))
+  expect(shown).toHaveLength(2)
+  for (const model of shown) expect(model).not.toHaveProperty("connector")
 })
 
 test("a legacy graph and report omit group data, including extra fields on classifier descriptions", () => {
@@ -141,10 +146,10 @@ test("a legacy graph and report omit group data, including extra fields on class
   delete legacy.modelGroups
   for (const step of legacy.steps) delete step.modelGroup
   const classifier = { kind: "classification" as const, name: "Jev", icon: "typesafe", token: "secret" }
-  legacy.steps[1]!.activity!.classifiers = [classifier]
+  Option.getOrThrow(Option.fromUndefinedOr(nth(legacy.steps, 1).activity)).classifiers = [classifier]
   const workflow = activityOfGraph(legacy)
   expect(workflow).not.toHaveProperty("modelGroups")
-  expect(workflow.steps[1]?.models).toEqual([{ kind: "classification", name: "Jev", icon: "typesafe" }])
+  expect(Option.fromUndefinedOr(nth(workflow.steps, 1).models)).toEqual(Option.some([{ kind: "classification", name: "Jev", icon: "typesafe" }]))
   expect(activityRuntime({ workflow, asOf: 10, queued: [], running: [], attempts: [], completions: [] }))
     .not.toHaveProperty("modelGroups")
 })
@@ -157,16 +162,16 @@ test("authorized snapshots carry the same display data in both metric modes, ind
   }
   expect(activityRuntime(history)).not.toHaveProperty("modelGroups")
   const modelGroups = activityModelGroups({ graph, resolve })
-  const extra = { ...modelGroups["writing"]!, token: "secret", choices: modelGroups["writing"]!.choices.map(
+  const extra = { ...itemOf(modelGroups, "writing"), token: "secret", choices: itemOf(modelGroups, "writing").choices.map(
     choice => ({ ...choice, resource: "private" }),
   ) }
   const snapshot = activityRuntime({ ...history, modelGroups: { ...modelGroups, writing: extra } })
-  expect(snapshot.modelGroups).toEqual(modelGroups)
-  expect(finishedActivityRuntime({ ...history, modelGroups }, { localCounts: "available" }).modelGroups).toEqual(modelGroups)
-  expect(snapshot.steps["write"]?.windows[1].usage?.[0]?.model).toBe("old")
-  expect(JSON.stringify(snapshot.modelGroups)).not.toMatch(/secret|private|old/)
+  expect(Option.fromUndefinedOr(snapshot.modelGroups)).toEqual(Option.some(modelGroups))
+  expect(Option.fromUndefinedOr(finishedActivityRuntime({ ...history, modelGroups }, { localCounts: "available" }).modelGroups)).toEqual(Option.some(modelGroups))
+  expect(nth(Option.getOrThrow(Option.fromNullOr(itemOf(snapshot.steps, "write").windows[1].usage)), 0).model).toBe("old")
+  expect(JSON.stringify(Option.getOrThrow(Option.fromUndefinedOr(snapshot.modelGroups)))).not.toMatch(/secret|private|old/)
   const stale = { ...extra, choices: extra.choices.slice(1) }
-  expect(activityRuntime({ ...history, modelGroups: {
-    writing: stale, private: extra, revising: { ...modelGroups["revising"]!, active: 2 },
-  } }).modelGroups).toEqual({})
+  expect(Option.fromUndefinedOr(activityRuntime({ ...history, modelGroups: {
+    writing: stale, private: extra, revising: { ...itemOf(modelGroups, "revising"), active: 2 },
+  } }).modelGroups)).toEqual(Option.some({}))
 })

@@ -2,15 +2,17 @@ import { expect, test } from "bun:test"
 import { Option } from "effect"
 import type { ActivityWorkflow } from "../src/activity"
 import { modelPanelsHtml } from "./activity-model-panels"
+import { nulls } from "../src/testing/nulls"
 
 const model = { name: "exact-model-v2", icon: "anthropic" }
 const classifier = { name: "Jev", icon: "typesafe" }
+const declared: NonNullable<ActivityWorkflow["modelGroups"]> = {
+  writing: { title: "Drafting", kind: "agent", choices: [model, model] },
+  checks: { title: "Classification", kind: "decision", choices: [classifier] },
+}
 const workflow: ActivityWorkflow = {
   id: "example", title: "Example", inputs: [], edges: [],
-  modelGroups: {
-    writing: { title: "Drafting", kind: "agent", choices: [model, model] },
-    checks: { title: "Classification", kind: "decision", choices: [classifier] },
-  },
+  modelGroups: declared,
   steps: [
     { id: "privateStep", title: "Write", description: "", kind: "agent", modelGroup: "writing" },
     { id: "save", title: "Save", description: "", kind: "code" },
@@ -18,7 +20,7 @@ const workflow: ActivityWorkflow = {
   ],
 }
 const first = { ...model, connector: "Team A", windows: [
-  { window: "5h", remainingPercent: 0 }, { window: "7d", remainingPercent: null },
+  { window: "5h", remainingPercent: 0 }, { window: "7d", ...nulls("remainingPercent") },
 ] }
 const second = { ...model, connector: "Team B", windows: [{ window: "5h", remainingPercent: 65.5 }] }
 const runtime = { modelGroups: {
@@ -33,11 +35,11 @@ test("iconless choices keep a provider symbol per slot and on the active assignm
   const writing = { kind: "agent", choices: [opus, opus] } as const
   const definition = { ...workflow, modelGroups: { writing } }
   const declared = modelPanelsHtml({ workflow: definition, maybeRuntime: Option.none() })
-  expect(declared.match(/data-symbol="anthropic"/g)).toHaveLength(2)
+  expect(Option.getOrThrow(Option.fromNullOr(declared.match(/data-symbol="anthropic"/g)))).toHaveLength(2)
   expect(declared).not.toContain("aria-current")
   const choices = [{ ...opus, connector: "Team A" }, { ...opus, connector: "Team B" }]
   const html = modelPanelsHtml({ workflow: definition, maybeRuntime: Option.some({ modelGroups: { writing: { choices, active: 1 } } }) })
-  expect(html.match(/data-symbol="anthropic"/g)).toHaveLength(3)
+  expect(Option.getOrThrow(Option.fromNullOr(html.match(/data-symbol="anthropic"/g)))).toHaveLength(3)
   expect(visibleText(html)).toContain("Write Agentic writing claude-opus-5-5 Team B")
 })
 
@@ -51,7 +53,7 @@ test("preferences keep both connectors and the assigned steps show only the acti
   expect(groups).toContain('data-symbol="anthropic"')
   expect(groups).toContain('data-symbol="typesafe"')
   expect(groups).toContain("Subscription windows unsupported")
-  expect(groups.match(/aria-current="true"/g)).toHaveLength(2)
+  expect(Option.getOrThrow(Option.fromNullOr(groups.match(/aria-current="true"/g)))).toHaveLength(2)
   expect(steps).toContain("Write Agentic Drafting exact-model-v2 Team B Check Decision Classification Jev Review")
   expect(steps).not.toMatch(/Team A|Save/)
   expect(html).not.toMatch(/privateStep|writing|checks/)
@@ -60,7 +62,7 @@ test("preferences keep both connectors and the assigned steps show only the acti
 test("two groups sharing a connector show the same reading even with different priorities", () => {
   const revising = { kind: "agent", title: "Revising", choices: [model] } as const
   const html = modelPanelsHtml({
-    workflow: { ...workflow, modelGroups: { ...workflow.modelGroups, revising } },
+    workflow: { ...workflow, modelGroups: { ...declared, revising } },
     maybeRuntime: Option.some({ modelGroups: { ...runtime.modelGroups, revising: { active: 0, choices: [second] } } }),
   })
   const groups = visibleText(html)
@@ -70,7 +72,7 @@ test("two groups sharing a connector show the same reading even with different p
 
 test("missing routing, no eligible choice and missing allowances have separate labels", () => {
   const html = modelPanelsHtml({ workflow, maybeRuntime: Option.some({ modelGroups: {
-    writing: { active: null, choices: [first, { ...second, windows: null }] },
+    writing: { ...nulls("active"), choices: [first, { ...second, ...nulls("windows") }] },
   } }) })
   expect(html).toContain("Subscription unavailable")
   expect(html).not.toContain("aria-current")
@@ -85,9 +87,9 @@ test("read-only regions expose headings and ordered choices without controls or 
   const html = modelPanelsHtml({ workflow, maybeRuntime: Option.some({ modelGroups: {
     writing: { active: 0, choices: [choice, second] },
   } }) })
-  expect(html.match(/<section aria-labelledby=/g)).toHaveLength(2)
-  expect(html.match(/<h2 /g)).toHaveLength(2)
-  expect(html.match(/<ol /g)).toHaveLength(2)
+  expect(Option.getOrThrow(Option.fromNullOr(html.match(/<section aria-labelledby=/g)))).toHaveLength(2)
+  expect(Option.getOrThrow(Option.fromNullOr(html.match(/<h2 /g)))).toHaveLength(2)
+  expect(Option.getOrThrow(Option.fromNullOr(html.match(/<ol /g)))).toHaveLength(2)
   expect(html).toContain("Team &lt;A&gt;")
   expect(html).not.toMatch(/private|<A>|<(input|button|select|textarea|a)\b|tabindex|contenteditable/i)
 })
@@ -95,7 +97,7 @@ test("read-only regions expose headings and ordered choices without controls or 
 test("a step isn't assigned a group of the other kind", () => {
   const steps = workflow.steps.map(step => step.kind === "agent" ? { ...step, modelGroup: "checks" } : step)
   const html = modelPanelsHtml({ workflow: { ...workflow, steps }, maybeRuntime: Option.some(runtime) })
-  expect(html.match(/<li class="step-assignment">/g)).toHaveLength(1)
+  expect(Option.getOrThrow(Option.fromNullOr(html.match(/<li class="step-assignment">/g)))).toHaveLength(1)
   expect(visibleText(html.slice(html.indexOf("Step assignments")))).not.toContain("Write")
 })
 

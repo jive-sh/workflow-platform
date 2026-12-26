@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test"
-import { Option } from "effect"
+import { Array as Arr, Option } from "effect"
 import type { ActivitySelection } from "./activity"
 import { findCommentControl, taskIntake, taskOutline } from "./activity-card"
 import { layoutActivity } from "./activity-graph"
+import { nth } from "../src/testing/present"
 
 test.each([
   { name: "narrow branch", width: 132, height: 256 },
@@ -13,10 +14,10 @@ test.each([
     boxes: [{ id: "line:input", width: 90, height: 30, exits: [] }, { id: "node:task", width, height: height + taskIntake, exits: [] }],
     connections: [{ from: "line:input", to: "node:task" }],
   })
-  const task = layout.children!.find(box => box.id === "node:task")!
-  const end = layout.edges![0]!.sections![0]!.endPoint
-  const x = end.x - task.x!
-  const y = end.y - task.y! - taskIntake
+  const task = Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.children)), box => box.id === "node:task"))
+  const end = nth(Option.getOrThrow(Option.fromUndefinedOr(nth(Option.getOrThrow(Option.fromUndefinedOr(layout.edges)), 0).sections)), 0).endPoint
+  const x = end.x - Option.getOrThrow(Option.fromUndefinedOr(task.x))
+  const y = end.y - Option.getOrThrow(Option.fromUndefinedOr(task.y)) - taskIntake
   expect({ x, y }).toEqual({ x: width / 2, y: -8 })
   const outline = taskOutline({ width, height })
   expect(outline).toContain(`H${x - 8} L${x} ${y} L${x + 8} 0 H`)

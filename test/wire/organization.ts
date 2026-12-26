@@ -1,9 +1,10 @@
-import { spyOn } from "bun:test";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { Option, Predicate, Record, Schema } from "effect";
 import { ConvexWorkflowPlatformClient, WORKER_FUNCTION_DEFAULTS } from "../../worker";
-import { type Entry, jsonNull } from "./backend";
+import { answerFetch } from "../fetch";
+import { type Entry } from "./backend";
+import { jsonNull } from "../../src/testing/nulls";
 
 /** What an organization's server answers to a call of one function; what it throws is the call's error. */
 export type Answers = Readonly<Record<string, (args: unknown) => unknown>>;
@@ -67,16 +68,7 @@ export const organization = (answers: Answers) => {
     });
     return Response.json(reply);
   };
-  // The Convex client and Effect's both name an address, never a request made before.
-  const send = (...given: Parameters<typeof fetch>) =>
-    answer(
-      Option.match(Option.fromUndefinedOr(given[1]), {
-        onNone: () => new Request(String(given[0])),
-        onSome: (options) => new Request(String(given[0]), options),
-      }),
-    );
-  const fetched = Object.assign(send, { preconnect: globalThis.fetch.preconnect });
-  const spy = spyOn(globalThis, "fetch").mockImplementation(fetched);
+  const spy = answerFetch(answer);
   return { entries, note, close: () => spy.mockRestore() };
 };
 export type Organization = ReturnType<typeof organization>;

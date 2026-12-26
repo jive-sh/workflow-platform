@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
+import { Array as Arr, Option } from "effect"
 import { alongLine } from "./activity-crossings"
 import { activityGraph, layoutActivity } from "./activity-graph"
 import { routesAt } from "./activity-lines"
+import { nth } from "../src/testing/present"
 
 for (const outputs of [1, 2, 3, 4, 5, 6, 8, 16]) {
   test(`each of ${outputs} answers leaves its own tip and enters its measured label before a shared end`, async () => {
@@ -16,12 +18,12 @@ for (const outputs of [1, 2, 3, 4, 5, 6, 8, 16]) {
       ends: [{ id: "closed", title: "Closed" }], edges,
     })
     expect(nodes.has("decision:review")).toBe(false)
-    expect(nodes.get("node:review")).toMatchObject({
+    expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("node:review")))).toMatchObject({
       kind: "step", outcomes: edges.map(({ id, guard }) => ({ id, label: guard })),
     })
     // The first outcome wraps in a wide badge; subsequent badges have shorter names.
     const exits = edges.map((_, index) => index === 0 ? 108.5 : 204.5 + (index - 1) * 66)
-    const width = exits.at(-1)! + (outputs === 1 ? 74 : 40)
+    const width = Option.getOrThrow(Arr.last(exits)) + (outputs === 1 ? 74 : 40)
     const boxes = Array.from(nodes.keys(), id => {
       if (id === "node:review") return { id, width, height: 159.5, exits }
       if (id === "merge:closed") return { id, width: 16 * outputs, height: 24, exits: [] }
@@ -29,29 +31,29 @@ for (const outputs of [1, 2, 3, 4, 5, 6, 8, 16]) {
       return { id, width: 78, height: 24, exits: [] }
     })
     const layout = await layoutActivity({ boxes, connections })
-    const task = layout.children!.find(box => box.id === "node:review")!
-    const wires = layout.edges!.flatMap(edge => {
-      const link = connections[Number(edge.id.slice("path:".length))]!
+    const task = Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.children)), box => box.id === "node:review"))
+    const wires = Option.getOrThrow(Option.fromUndefinedOr(layout.edges)).flatMap(edge => {
+      const link = nth(connections, Number(edge.id.slice("path:".length)))
       if (link.from !== task.id) return []
-      const section = edge.sections![0]!
-      return { link, points: [section.startPoint, ...section.bendPoints ?? [], section.endPoint].map(alongLine) }
+      const section = nth(Option.getOrThrow(Option.fromUndefinedOr(edge.sections)), 0)
+      return { link, points: [section.startPoint, ...Option.getOrElse(Option.fromUndefinedOr(section.bendPoints), () => []), section.endPoint].map(alongLine) }
     })
     expect(wires).toHaveLength(outputs)
     for (const [index, edge] of edges.entries()) {
       const id = "line:" + edge.id
-      expect(nodes.get(id)).toMatchObject({ label: edge.guard, terminal: true, unique: outputs === 1 })
-      const label = layout.children!.find(box => box.id === id)!
-      const wire = wires.find(line => line.link.to === id)!
-      const start = wire.points[0]!
-      expect(start.x).toBeCloseTo(task.x! + exits[index]!)
-      expect(start.y).toBeCloseTo(task.y! + task.height!)
-      expect(wire.points[1]!.x).toBeCloseTo(start.x)
-      expect(wire.points[1]!.y).toBeGreaterThan(start.y)
-      expect(wire.points.at(-1)!.x).toBeCloseTo(label.x! + label.width! / 2)
-      expect(wire.points.at(-1)!.y).toBeCloseTo(label.y!)
-      expect(wire.points.at(-2)!.x).toBeCloseTo(wire.points.at(-1)!.x)
-      expect(wire.points.at(-2)!.y).toBeLessThan(label.y!)
-      expect(routesAt(wires, routes, start, 1, [])).toEqual([routes[index]!])
+      expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get(id)))).toMatchObject({ label: edge.guard, terminal: true, unique: outputs === 1 })
+      const label = Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.children)), box => box.id === id))
+      const wire = Option.getOrThrow(Arr.findFirst(wires, line => line.link.to === id))
+      const start = nth(wire.points, 0)
+      expect(start.x).toBeCloseTo(Option.getOrThrow(Option.fromUndefinedOr(task.x)) + nth(exits, index))
+      expect(start.y).toBeCloseTo(Option.getOrThrow(Option.fromUndefinedOr(task.y)) + Option.getOrThrow(Option.fromUndefinedOr(task.height)))
+      expect(nth(wire.points, 1).x).toBeCloseTo(start.x)
+      expect(nth(wire.points, 1).y).toBeGreaterThan(start.y)
+      expect(Option.getOrThrow(Arr.last(wire.points)).x).toBeCloseTo(Option.getOrThrow(Option.fromUndefinedOr(label.x)) + Option.getOrThrow(Option.fromUndefinedOr(label.width)) / 2)
+      expect(Option.getOrThrow(Arr.last(wire.points)).y).toBeCloseTo(Option.getOrThrow(Option.fromUndefinedOr(label.y)))
+      expect(Option.getOrThrow(Option.fromUndefinedOr(wire.points.at(-2))).x).toBeCloseTo(Option.getOrThrow(Arr.last(wire.points)).x)
+      expect(Option.getOrThrow(Option.fromUndefinedOr(wire.points.at(-2))).y).toBeLessThan(Option.getOrThrow(Option.fromUndefinedOr(label.y)))
+      expect(routesAt(wires, routes, start, 1, [])).toEqual([nth(routes, index)])
     }
   })
 }
@@ -67,11 +69,11 @@ test("a failure route gets a tip alongside repeated destinations and unlabelled 
       { id: "error", from: "review", to: "failed", guard: "failed" },
     ],
   })
-  expect(nodes.get("node:review")).toMatchObject({ outcomes: [
+  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("node:review")))).toMatchObject({ outcomes: [
     { id: "approved", label: "Approved" }, { id: "skipped", label: "Done" }, { id: "error", label: "failed" },
   ] })
-  expect(nodes.get("line:skipped")).toMatchObject({ label: "Done" })
-  expect(nodes.get("line:error")).toMatchObject({ label: "failed" })
+  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("line:skipped")))).toMatchObject({ label: "Done" })
+  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("line:error")))).toMatchObject({ label: "failed" })
   expect(connections.filter(link => link.from === "node:review").map(link => link.to))
     .toEqual(["line:approved", "line:skipped", "line:error"])
 })
@@ -93,10 +95,10 @@ test("input labels prefer the declared title and describe older snapshots by tri
       { id: "named", from: "named", to: "receive", guard: "Review request" },
     ],
   })
-  expect(nodes.get("line:direct")).toMatchObject({ label: "Manual trigger" })
-  expect(nodes.get("line:timer")).toMatchObject({ label: "Every hour" })
-  expect(nodes.get("line:chat")).toMatchObject({ label: "On slack message" })
-  expect(nodes.get("line:named")).toMatchObject({ label: "Review request" })
+  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("line:direct")))).toMatchObject({ label: "Manual trigger" })
+  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("line:timer")))).toMatchObject({ label: "Every hour" })
+  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("line:chat")))).toMatchObject({ label: "On slack message" })
+  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("line:named")))).toMatchObject({ label: "Review request" })
 })
 
 test("a legacy step's implicit finish leaves from its bottom label", async () => {
@@ -110,7 +112,7 @@ test("a legacy step's implicit finish leaves from its bottom label", async () =>
     { id: "stop", width: 23, height: 23, exits: [] },
   ]
   const layout = await layoutActivity({ boxes, connections })
-  const task = layout.children!.find(box => box.id === "node:single")!
-  const finish = layout.edges!.find(edge => edge.targets.includes("in:finished"))!.sections![0]!
-  expect(finish.startPoint).toEqual({ x: task.x! + 250, y: task.y! + 140 })
+  const task = Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.children)), box => box.id === "node:single"))
+  const finish = nth(Option.getOrThrow(Option.fromUndefinedOr(Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.edges)), edge => edge.targets.includes("in:finished"))).sections)), 0)
+  expect(finish.startPoint).toEqual({ x: Option.getOrThrow(Option.fromUndefinedOr(task.x)) + 250, y: Option.getOrThrow(Option.fromUndefinedOr(task.y)) + 140 })
 })

@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test"
-import { Schema, Option } from "effect"
+import { Array as Arr, Option, Schema } from "effect"
 import { jev } from "./activity"
 import { activityOfGraph } from "./activity-graph"
 import { AgentRunner } from "./definition/agent-runner"
 import * as TaskSchema from "./definition/task-schema"
 import * as Workflow from "./definition/workflow"
 import { problemsOf } from "./graph"
+import { nth } from "./testing/present"
 
 test("the executable definition keeps package-defined inputs, effects, guards, IDs and model order", () => {
   const generation = { provider: "agentic", type: "generative-inference" }
@@ -33,14 +34,14 @@ test("the executable definition keeps package-defined inputs, effects, guards, I
   })
   const primary = { icon: "a", name: "First", credential: "secret" }
   const activity = activityOfGraph(graph, { primary, spare: { icon: "b", name: "Second" } })
-  expect(activity.inputs[0]).toEqual({ id: "event:draft", originalId: "draft", name: "event", resource: "chess.match", eventTypes: ["castled"] })
-  expect(activity.steps[0]?.models).toEqual([{ icon: "a", name: "First" }, { icon: "b", name: "Second" }])
-  expect(activity.steps[0]?.effects?.[0]).toEqual({ op: "action", resource: "chess.match", name: "annotate" })
-  expect(activity.edges[1]).toMatchObject({ from: "draft", to: "end:draft", guard: "Yes" })
-  const step = graph.steps[0]!
+  expect(Arr.get(activity.inputs, 0)).toEqual(Option.some({ id: "event:draft", originalId: "draft", name: "event", resource: "chess.match", eventTypes: ["castled"] }))
+  expect(Option.fromUndefinedOr(nth(activity.steps, 0).models)).toEqual(Option.some([{ icon: "a", name: "First" }, { icon: "b", name: "Second" }]))
+  expect(nth(Option.getOrThrow(Option.fromUndefinedOr(nth(activity.steps, 0).effects)), 0)).toEqual({ op: "action", resource: "chess.match", name: "annotate" })
+  expect(nth(activity.edges, 1)).toMatchObject({ from: "draft", to: "end:draft", guard: "Yes" })
+  const step = nth(graph.steps, 0)
   step.activity = { title: "Judge", description: "Check the text", kind: "decision" }
   expect(problemsOf(graph)).toContain("decision step draft cannot use generative inference")
-  expect(activityOfGraph(graph, { primary }).steps[0]?.models).toEqual([])
+  expect(Option.fromUndefinedOr(nth(activityOfGraph(graph, { primary }).steps, 0).models)).toEqual(Option.some([]))
   step.activity.classifiers = [jev]
-  expect(activityOfGraph(graph).steps[0]?.models).toEqual([jev])
+  expect(Option.fromUndefinedOr(nth(activityOfGraph(graph).steps, 0).models)).toEqual(Option.some([jev]))
 })

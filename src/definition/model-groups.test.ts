@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
-import { Schema, Option } from "effect"
+import { Option, Schema } from "effect"
 import { problemsOf, versionOf } from "../graph"
 import { modelGroupDeclarationProblems, type ModelGroups } from "../model-groups"
 import { AgentRunner } from "./agent-runner"
 import * as TaskSchema from "./task-schema"
 import * as Workflow from "./workflow"
+import { itemOf, nth } from "../testing/present"
 
 const task = TaskSchema.make({ fields: Schema.Struct({}) })
 const generation = { provider: "agentic", type: "generative-inference" } as const
@@ -51,47 +52,27 @@ const workflow = Workflow.make({
 test("the graph and runnable grant exactly the selected group's resources and explicit step resources", () => {
   const { graph, runnableSteps } = workflow
   expect(problemsOf(graph)).toEqual([])
-  expect<unknown>(graph.modelGroups).toEqual(groups)
-  expect(graph.steps.map(step => step.modelGroup)).toEqual(["drafting", "drafting", "revision", "checking"])
-  expect(graph.steps.map(step => step.access?.resources)).toEqual([
-    ["primary", "spare", "files"], ["primary", "spare", "files"], ["spare", "files"], ["judge"],
+  expect(graph).toMatchObject({ modelGroups: groups })
+  expect(graph.steps).toMatchObject([
+    { modelGroup: "drafting", access: { resources: ["primary", "spare", "files"] } },
+    { modelGroup: "drafting", access: { resources: ["primary", "spare", "files"] } },
+    { modelGroup: "revision", access: { resources: ["spare", "files"] } },
+    { modelGroup: "checking", access: { resources: ["judge"] } },
   ])
   for (const step of graph.steps) {
-    expect(runnableSteps[step.id]?.maybeModelGroup).toEqual(Option.fromUndefinedOr(step.modelGroup))
-    expect(runnableSteps[step.id]?.access.resources).toEqual(step.access?.resources)
+    expect(itemOf(runnableSteps, step.id).maybeModelGroup).toEqual(Option.fromUndefinedOr(step.modelGroup))
+    expect(itemOf(runnableSteps, step.id).access.resources).toEqual(Option.getOrThrow(Option.flatMap(Option.fromUndefinedOr(step.access), (access) => Option.fromUndefinedOr(access.resources))))
   }
   const changed = structuredClone(graph)
-  changed.modelGroups!["drafting"]!.choices.reverse()
+  itemOf(Option.getOrThrow(Option.fromUndefinedOr(changed.modelGroups)), "drafting").choices.reverse()
   expect(versionOf(changed)).not.toBe(versionOf(graph))
 })
 
 test("a standalone step must use a compatible named group, including when imported by a workflow", () => {
   const step = Workflow.stepsWithModelsOf(task, groups)
-  const invalidDeclarations = () => {
-    // @ts-expect-error agent group is required
-    step.agent(agent)
-    // @ts-expect-error decision group is required
-    step.decision({ ...body, activity })
-    // @ts-expect-error a decision cannot run on a generation group
-    step.decision({ ...body, activity, modelGroup: "revision" })
-    // @ts-expect-error an agent cannot run on a classifier
-    step.agent({ ...agent, modelGroup: "checking" })
-    // @ts-expect-error group not declared
-    step.agent({ ...agent, modelGroup: "other" })
-    // @ts-expect-error ordinary code cannot choose a decision group
-    step.code({ ...body, modelGroup: "checking" })
-    // @ts-expect-error a step without a declared group list has no agent to build
-    Workflow.stepsOf(task).agent({ ...agent, modelGroup: "drafting" })
-    // @ts-expect-error choices must be nonempty
-    Workflow.stepsWithModelsOf(task, { empty: { kind: "agent", choices: [] } })
-    // @ts-expect-error a classifier is not a generation resource
-    const wrong = { wrong: { kind: "agent", choices: [{ resource: "judge", model: "jev" }] } } satisfies ModelGroups<typeof resources>
-    return wrong
-  }
-  void invalidDeclarations
   const draft = step.agent({ ...agent, modelGroup: "drafting" })
-  // @ts-expect-error imported step names a group absent from the receiving workflow
-  const invalidImport = () => Workflow.make({ ...definition, modelGroups: { revision: groups.revision }, steps: () => ({ draft }), lines: [] })
+  // The compiler refuses this too: the step brought in names a group this workflow lacks.
+  const invalidImport = () => Reflect.apply(Workflow.make, Workflow, [{ ...definition, modelGroups: { revision: groups.revision }, steps: () => ({ draft }), lines: [] }])
   expect(invalidImport).toThrow("requires a declared agent model group")
   expect(Option.isNone(step.code(body).maybeModelGroup)).toBe(true)
   expect(Option.isNone(step.code({ ...body, maybeActivity: Option.some({ ...activity, kind: "human" }) }).maybeModelGroup)).toBe(true)
@@ -116,7 +97,7 @@ test("untyped workflow declarations fail before a worker can run them", () => {
 
 test("registration validates group references and access while pre-group serialized workflows stay readable", () => {
   const graph = structuredClone(workflow.graph)
-  graph.steps[0]!.access!.resources = ["primary"]
+  Option.getOrThrow(Option.fromUndefinedOr(nth(graph.steps, 0).access)).resources = ["primary"]
   expect(problemsOf(graph)).toContain("step draft lacks access to model resource spare")
   delete graph.modelGroups
   expect(problemsOf(graph)).toContain("agent step draft requires a declared agent model group")

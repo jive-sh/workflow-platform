@@ -5,6 +5,7 @@ import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
 import { WorkflowComments } from "../src/definition/workflow-comments"
 import type { TaskFile } from "../src/graph"
+import { nulls } from "../src/testing/nulls"
 import { QuietOrganization, takenFrom } from "./fakes"
 import type { CompleteInput, ICommentCalls } from "./platform-client"
 import { WorkflowPlatformClient } from "./platform-client"
@@ -40,7 +41,7 @@ const answering = Workflow.make({
 const taken = takenFrom({ run: "run-7", workflow: "answering", step: "reply", task: { id: "task-1", fields: { comment: "c1" }, files: [], notes: [] } })
 
 const conversation = {
-  place: { workflow: "skillRefinement", version: { kind: "current" }, element: "step:judge", link: "https://jive.sh/c1", graph: null },
+  place: { workflow: "skillRefinement", version: { kind: "current" }, element: "step:judge", link: "https://jive.sh/c1", ...nulls("graph") },
   conversation: "c1",
   comment: { id: "c1", author: { kind: "person", account: "a1" }, text: "why?", createdAt: 1, reactions: [] },
   comments: [{ id: "c1", author: { kind: "person", account: "a1" }, text: "why?", createdAt: 1, reactions: [] }],
@@ -108,7 +109,7 @@ describe("a step that uses WorkflowComments", () => {
       { call: "react", input: { run: "run-7", comment: "c1", agent: "clanker", emoji: "👀", on: true } },
       { call: "reply", input: { run: "run-7", conversation: "c1", agent: "clanker", text: "🤖: hello", key: "reply:c1" } },
     ])
-    expect(platform.completed.map(({ fields }) => fields)).toEqual([{ comment: "c1", replied: "c2" }])
+    expect(platform.completed.map((completed) => Option.fromUndefinedOr(completed.fields))).toEqual([Option.some({ comment: "c1", replied: "c2" })])
   })
 
   test("is refused by a worker whose organization's server has no comment functions", async () => {

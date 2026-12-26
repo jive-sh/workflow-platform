@@ -76,18 +76,22 @@ const fakeOrganizationSite = () => {
     hostname: "127.0.0.1",
     async fetch(request) {
       const url = new URL(request.url)
-      if (url.pathname !== "/worker/files" || request.headers.get("authorization") !== "Bearer the-token") return new Response(null, { status: 401 })
-      const run = url.searchParams.get("run") ?? ""
+      const isWorker = Option.contains(Option.fromNullOr(request.headers.get("authorization")), "Bearer the-token")
+      if (url.pathname !== "/worker/files" || !isWorker) return new Response("", { status: 401 })
+      const named = (name: string) => Option.getOrElse(Option.fromNullOr(url.searchParams.get(name)), () => "")
       if (request.method === "POST") {
-        const ref = `${run}/${url.searchParams.get("name")}`
-        kept.set(ref, new Uint8Array(await request.arrayBuffer()))
-        return Response.json({ name: url.searchParams.get("name"), ref })
+        const file = { name: named("name"), ref: `${named("run")}/${named("name")}` }
+        kept.set(file.ref, new Uint8Array(await request.arrayBuffer()))
+        return Response.json(file)
       }
-      const bytes = kept.get(url.searchParams.get("ref") ?? "")
-      return bytes === undefined || !(url.searchParams.get("ref") ?? "").startsWith(`${run}/`) ? new Response(null, { status: 404 }) : new Response(bytes)
+      const maybeRef = Option.liftPredicate(named("ref"), (ref) => ref.startsWith(`${named("run")}/`))
+      return Option.match(Option.flatMap(maybeRef, (ref) => Option.fromUndefinedOr(kept.get(ref))), {
+        onNone: () => new Response("", { status: 404 }),
+        onSome: (bytes) => new Response(bytes),
+      })
     },
   })
-  return { site: `http://127.0.0.1:${server.port}`, kept, stop: () => server.stop(true) }
+  return { site: server.url.origin, kept, stop: () => server.stop(true) }
 }
 
 const work = (input: { readonly platform: FakePlatform; readonly environment: ComputeWorkerEnvironment; readonly exports: Record<string, unknown> }) =>
@@ -111,7 +115,7 @@ describe("a compute worker", () => {
       expect(exit).toEqual(Exit.succeed(2))
       expect(platform.takes.every((steps) => JSON.stringify(steps) === JSON.stringify([{ workflow: "checked", step: "onMachine" }]))).toBe(true)
       expect(platform.notes).toEqual([Option.some("stored run-1/result.txt"), Option.some("stored run-2/result.txt")])
-      expect(new TextDecoder().decode(site.kept.get("run-2/result.txt"))).toBe("n=2")
+      expect(new TextDecoder().decode(Option.getOrThrow(Option.fromUndefinedOr(site.kept.get("run-2/result.txt"))))).toBe("n=2")
     } finally {
       site.stop()
     }

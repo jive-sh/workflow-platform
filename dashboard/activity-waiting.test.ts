@@ -3,6 +3,7 @@ import { Option } from "effect"
 import type { ActivityMeasurements } from "../src/activity"
 import { findTaskCount, taskCountText, timing } from "./activity-readings"
 import { showActivityControls } from "./activity-view"
+import { nulls } from "../src/testing/nulls"
 
 const wait = { total: 9_120_000, average: 2_280_000, p50: 0, p90: 9_120_000, p99: 9_120_000 }
 
@@ -20,15 +21,15 @@ test("only Finished exposes metric and time controls, and a definition alone hid
 })
 
 test("In progress uses live totals even when the task list is partial or history is missing", () => {
-  const unavailable = { count: null, completed: null, time: null, wait: null, cpu: null, usage: null }
+  const unavailable = nulls("count", "completed", "time", "wait", "cpu", "usage")
   const data: ActivityMeasurements = {
     queued: [{ id: "retry", title: "Retry", since: 0 }], queuedCount: 51, running: [],
     windows: { 1: unavailable, 24: unavailable, 168: unavailable },
   }
   expect(findTaskCount({ maybeData: Option.some(data), status: "queued" })).toEqual(Option.some(51))
   expect(findTaskCount({ maybeData: Option.some(data), status: "running" })).toEqual(Option.some(0))
-  expect(findTaskCount({ maybeData: Option.some({ ...data, running: null }), status: "running" })).toEqual(Option.none())
-  expect(findTaskCount({ maybeData: Option.some({ ...data, running: null, runningCount: 61 }), status: "running" })).toEqual(Option.some(61))
+  expect(findTaskCount({ maybeData: Option.some({ ...data, ...nulls("running") }), status: "running" })).toEqual(Option.none())
+  expect(findTaskCount({ maybeData: Option.some({ ...data, ...nulls("running"), runningCount: 61 }), status: "running" })).toEqual(Option.some(61))
 })
 
 test("In progress labels waiting tasks and Finished labels wait times by statistic", () => {

@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import { convexTest } from "convex-test"
 import { lineIdOf, type WorkflowGraph } from "../src/graph"
 import { api, internal } from "./_generated/api"
 import schema from "./schema"
+import { itemOf, nth } from "../src/testing/present"
 
 const modules = Object.fromEntries(
   [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)].filter((path) => !path.endsWith(".test.ts"))
@@ -30,19 +32,19 @@ test("stop preserves waiting tasks, skips timers, and lets an in-flight step fin
   const take = { worker: "test", steps: [{ workflow, step: "check" }], leaseMs: 60_000 }
   await mutation(api.workflows.register, { graph })
   await mutation(api.tasks.create, { workflow, fields: { name: "running" } })
-  const running = (await mutation(api.worker.take, take))!
+  const running = Option.getOrThrow(Option.fromNullOr(await mutation(api.worker.take, take)))
   await mutation(api.workflows.setPaused, { workflow, paused: true })
   await mutation(api.tasks.create, { workflow, fields: { name: "queued" } })
-  const generation = await backend.run(async (ctx) => (await ctx.db.query("workflows").first())!.timerGeneration)
+  const generation = await backend.run(async (ctx) => Option.getOrThrow(Option.fromNullOr(await ctx.db.query("workflows").first())).timerGeneration)
   await mutation(internal.events.timerTurn, { workflow, event: "tick", generation })
-  expect(await mutation(api.worker.take, take)).toBeNull()
+  expect(Option.fromNullOr(await mutation(api.worker.take, take))).toEqual(Option.none())
   await mutation(api.worker.complete, { workflow, run: running.run, endState: "done" })
   expect(await query(api.events.skippedTimerTurns, { workflow })).toEqual([
     { event: "tick", reason: "new work is stopped by the organization", skipped: 1, at: expect.any(Number) },
   ])
   expect(await backend.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(2)
   await mutation(api.workflows.setPaused, { workflow, paused: false })
-  expect((await mutation(api.worker.take, take))?.task.fields).toEqual({ name: "queued" })
+  expect(Option.getOrThrow(Option.fromNullOr(await mutation(api.worker.take, take))).task.fields).toEqual({ name: "queued" })
   expect((await query(api.workflows.counts, { workflow })).budgets.cpu.limit).toBe(2)
 })
 
@@ -60,11 +62,11 @@ test("a paused registration queues a sub-workflow step until the resume wake", a
     lines: flows.map((line) => ({ ...line, id: lineIdOf(line) })),
   } })
   await mutation(api.tasks.create, { workflow, fields: { entries: [] } })
-  expect((await query(api.workflows.counts, { workflow })).ends[0]?.tasks).toBe(0)
+  expect(nth((await query(api.workflows.counts, { workflow })).ends, 0).tasks).toBe(0)
   await mutation(api.workflows.setPaused, { workflow, paused: false })
   await backend.finishAllScheduledFunctions(() => {})
-  expect((await query(api.workflows.counts, { workflow })).ends[0]?.tasks).toBe(1)
-  const runtime = await query(api.steps.activityRuntime, { workflow, asOf: Date.now() })
-  expect(runtime.steps["delegate"]!.windows[1].finishedThrough).toBe(1)
-  expect(runtime.edges[lineIdOf(flows[0])]!.windows[1].finishedThrough).toBe(1)
+  expect(nth((await query(api.workflows.counts, { workflow })).ends, 0).tasks).toBe(1)
+  const runtime = await query(api.steps.activityRuntime, { workflow, asOf: Date.now() + 1000 })
+  expect(Option.fromNullishOr(itemOf(runtime.steps, "delegate").windows[1].finishedThrough)).toEqual(Option.some(1))
+  expect(Option.fromNullishOr(itemOf(runtime.edges, lineIdOf(flows[0])).windows[1].finishedThrough)).toEqual(Option.some(1))
 })

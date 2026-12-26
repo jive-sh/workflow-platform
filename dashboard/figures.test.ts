@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import type { WorkflowGraph } from "../src/graph"
 import { Option } from "effect"
 import { figuresOf, type FiguresInput, type StepStatsResult, findWaits } from "./figures"
+import { itemOf } from "../src/testing/present"
 
 /** A workflow shaped like Match a function: a sub-workflow step with an agent inside, an agent step and a code step. */
 const graph: WorkflowGraph = {
@@ -37,9 +38,9 @@ const innerGraphs = new Map([
 ])
 const names: Readonly<Record<string, string>> = { decompile: "Decompile", learnFromBlocked: "Learn from blocked", build: "Build" }
 
-const stats = (input: { readonly tokens: number; readonly costUsd: number; readonly wallSeconds: number; readonly median: number; readonly calls?: number; readonly running?: number }): StepStatsResult => ({
-  calls: input.calls ?? 10,
-  running: input.running ?? 0,
+const stats = (input: { readonly tokens: number; readonly costUsd: number; readonly wallSeconds: number; readonly median: number }): StepStatsResult => ({
+  calls: 10,
+  running: 0,
   endStates: [],
   spend: { fresh: input.tokens - 100, cacheWrite: 0, cacheRead: 0, output: 100, costUsd: input.costUsd },
   wallSeconds: input.wallSeconds,
@@ -68,7 +69,7 @@ const base: FiguresInput = {
     ["build", stats({ tokens: 0, costUsd: 0, wallSeconds: 300, median: 20 })],
   ]),
   waits: new Map([["decompile", { median: 7_000, longest: 34_000 }]]),
-  stepName: (step) => names[step] ?? step,
+  stepName: (step) => Option.getOrElse(Option.fromUndefinedOr(names[step]), () => step),
   dark: true,
 }
 
@@ -86,23 +87,23 @@ describe("the figures of each metric", () => {
   test("a step waiting for model capacity shows Blocked on each metric until it can run again", () => {
     const counts = { ...base.counts, steps: [{ step: "learnFromBlocked", tasks: 0, blockedReason: "All models are busy." }] }
     for (const metric of ["tasks", "time", "tokens", "cost"] as const) {
-      expect(figuresOf({ ...base, counts, metric }).badges.steps["learnFromBlocked"]).toStartWith("Blocked")
-      expect(figuresOf({ ...base, metric }).badges.steps["learnFromBlocked"]).not.toContain("Blocked")
+      expect(itemOf(figuresOf({ ...base, counts, metric }).badges.steps, "learnFromBlocked")).toStartWith("Blocked")
+      expect(itemOf(figuresOf({ ...base, metric }).badges.steps, "learnFromBlocked")).not.toContain("Blocked")
     }
   })
 
   test("time: the median per task on each step that finished a run, and how long its queue has waited", () => {
     const { badges, pie } = figuresOf({ ...base, metric: "time" })
-    expect(badges.steps["decompile"]).toBe("median 2 min")
-    expect(badges.steps["learnFromBlocked"]).toBe("median 8 s")
+    expect(Option.fromUndefinedOr(badges.steps["decompile"])).toEqual(Option.some("median 2 min"))
+    expect(Option.fromUndefinedOr(badges.steps["learnFromBlocked"])).toEqual(Option.some("median 8 s"))
     expect(badges.queues).toEqual({ decompile: "waited median 7 s, longest 34 s" })
     expect(pie).toContain("Time spent in each step")
   })
 
   test("time: a step whose every run is still going has no median yet", () => {
     const running = new Map(base.stats)
-    running.set("build", stats({ tokens: 0, costUsd: 0, wallSeconds: 0, median: 0, calls: 2, running: 2 }))
-    expect(figuresOf({ ...base, metric: "time", stats: running }).badges.steps["build"]).toBeUndefined()
+    running.set("build", { ...stats({ tokens: 0, costUsd: 0, wallSeconds: 0, median: 0 }), calls: 2, running: 2 })
+    expect(Option.fromUndefinedOr(figuresOf({ ...base, metric: "time", stats: running }).badges.steps["build"])).toEqual(Option.none())
   })
 
   test("tokens and cost: only agent steps and sub-workflows with agents inside, and never a queue", () => {

@@ -4,6 +4,9 @@ import { ConvexClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
 import type { WorkflowGraph } from "../src/graph"
 import { graphDifferences, INSPECTION_DEFAULTS, mountWorkflowInspection, type WorkforceQueries } from "./index"
+import { jsonNull, nulls } from "../src/testing/nulls"
+import { standIn } from "../test/stand-in"
+import { nth } from "../src/testing/present"
 
 const graph: WorkflowGraph = {
   name: "review",
@@ -37,13 +40,13 @@ const queries: WorkforceQueries = {
 // Only the inspection hosts are present. No document, canvas, layout engine or network is needed.
 const elementsOf = () => {
   const close = new EventTarget()
-  const host = () => Object.assign(new EventTarget() as HTMLElement, {
+  const host = () => Object.assign(standIn<HTMLElement>(new EventTarget()), {
     classList: { add() {}, toggle() {}, remove() {} },
     innerHTML: "", hidden: false,
     querySelector: () => close,
   })
   const pie = Object.assign(host(), { closest: () => ({ getAttribute: () => "review" }) })
-  const picker = Object.assign(new EventTarget() as HTMLSelectElement, { value: "", innerHTML: "", hidden: false })
+  const picker = Object.assign(standIn<HTMLSelectElement>(new EventTarget()), { value: "", innerHTML: "", hidden: false })
   return { panel: host(), picker, pie, close }
 }
 
@@ -78,6 +81,7 @@ const stats = {
 }
 const run = { task: "first", call: 2, endedAt: 100, endState: "done", agent: "editor",
   modelChoice: { resource: "private-routing-key", model: "Writer <2>", connector: "Research & Editing" }, spend: stats.spend, transcripts: [{ name: "log", ref: "ref" }] }
+const { endedAt: _endedAt, ...unfinished } = run
 const page = { page: [{ task: "first", fields: { title: "First" }, enteredAt: 10, note: "Check this", run: { worker: "worker", call: 2 } }], isDone: true, continueCursor: "" }
 const counts = (tasks: number) => ({
   steps: [{ step: "review", tasks, modelPriority: ["installed"], blockedReason: "No capacity" }],
@@ -87,13 +91,13 @@ const counts = (tasks: number) => ({
 const liveInspection = (definition = graph) => {
   const client = new ConvexClient("https://test.convex.cloud", { disabled: true })
   const stop = mock(() => {})
-  const updates = spyOn(client, "onUpdate").mockReturnValue(Object.assign(stop, {
-    unsubscribe: stop, getCurrentValue: () => undefined, getQueryLogs: () => undefined,
-  }))
+  // Nobody asks the subscription for what it holds: the page keeps what it was told.
+  const unasked = () => { throw new Error("the page asked its subscription") }
+  const updates = spyOn(client, "onUpdate").mockReturnValue(Object.assign(stop, { unsubscribe: stop, getCurrentValue: unasked, getQueryLogs: unasked }))
   const read = mock(async (ref: WorkforceQueries[keyof WorkforceQueries]): Promise<unknown> => {
     if (ref === queries.tasksAt) return page
     if (ref === queries.stepStats) return stats
-    if (ref === queries.stepRuns) return { ...page, page: [{ ...run, endedAt: undefined }, run] }
+    if (ref === queries.stepRuns) return { ...page, page: [unfinished, run] }
     if (ref === queries.task) return { fields: { title: "Finished" } }
     if (ref === queries.workflow) return { graph, version: "1" }
     if (ref === queries.counts) return counts(2)
@@ -106,10 +110,10 @@ const liveInspection = (definition = graph) => {
     findTaskName: fields => Option.some(String(fields["title"])), findFileHref: file => Option.some("/files/" + file.ref),
     serviceWords: { Reports: "reports" },
   })
-  const [ref, args, update, fail] = updates.mock.calls[0]!
+  const [ref, args, update, ...told] = nth(updates.mock.calls, 0)
   expect(ref).toBe(queries.counts)
   expect(args).toEqual({ workflow: definition.name })
-  return { ...elements, ...inspection, read, update, fail, stop }
+  return { ...elements, ...inspection, read, update, fail: Option.getOrThrow(Option.fromUndefinedOr(nth(told, 0))), stop }
 }
 
 test("selections before counts, live refresh, all-time stats, transcripts, close and pie selection", async () => {
@@ -125,7 +129,7 @@ test("selections before counts, live refresh, all-time stats, transcripts, close
   }
   expect(view.panel.innerHTML).toContain("Writer &lt;2&gt; via Research &amp; Editing")
   expect(view.panel.innerHTML).not.toContain("private-routing-key")
-  expect(view.panel.innerHTML.match(/Finished, try 2/g)).toHaveLength(1)
+  expect(Option.getOrThrow(Option.fromNullOr(view.panel.innerHTML.match(/Finished, try 2/g)))).toHaveLength(1)
   view.update(counts(4))
   await Bun.sleep(0)
   expect(view.panel.innerHTML).toContain("4 tasks in this step")
@@ -154,7 +158,7 @@ test("a newer selection wins and disposal prevents reads and late writes to reus
   view.select(line)
   await Bun.sleep(0)
   expect(view.read).toHaveBeenCalledWith(queries.tasksAt, {
-    workflow: graph.name, place: { line: "step.review:again>review" }, paginationOpts: { numItems: 20, cursor: null },
+    workflow: graph.name, place: { line: "step.review:again>review" }, paginationOpts: { numItems: 20, ...nulls("cursor") },
   })
   expect(view.panel.innerHTML).toContain("1 task waiting")
   pending.resolve(page)
@@ -201,7 +205,7 @@ test("a selection is read once the counts are there, and what fails is said as t
 test("a slice that stands for no step opens nothing", async () => {
   const view = liveInspection()
   view.update(counts(1))
-  for (const slice of [{ closest: () => null }, { closest: () => ({ getAttribute: () => null }) }, { closest: () => ({ getAttribute: () => "" }) }]) {
+  for (const slice of [{ closest: () => jsonNull }, { closest: () => ({ getAttribute: () => jsonNull }) }, { closest: () => ({ getAttribute: () => "" }) }]) {
     Object.assign(view.pie, slice)
     view.pie.dispatchEvent(new Event("click"))
     await Bun.sleep(0)
@@ -213,11 +217,11 @@ test("a slice that stands for no step opens nothing", async () => {
 test("a code step in a group shows its group's models, no cost, and the id of a task that is gone", async () => {
   const grouped = {
     ...graph, modelGroups: { judges: { kind: "decision" as const, choices: [{ resource: "model", model: "Judge" }] } },
-    steps: [{ ...graph.steps[0]!, kind: "code" as const, modelGroup: "judges" }],
+    steps: [{ ...nth(graph.steps, 0), kind: "code" as const, modelGroup: "judges" }],
   }
   const view = liveInspection(grouped)
-  const answer = view.read.getMockImplementation()!
-  view.read.mockImplementation(async (ref) => ref === queries.task ? null : answer(ref))
+  const answer = Option.getOrThrow(Option.fromUndefinedOr(view.read.getMockImplementation()))
+  view.read.mockImplementation(async (ref) => ref === queries.task ? jsonNull : answer(ref))
   view.update(counts(1))
   view.select(step)
   await Bun.sleep(0)
@@ -230,8 +234,8 @@ test("a code step in a group shows its group's models, no cost, and the id of a 
 
 test("a step whose workflow isn't registered says so", async () => {
   const view = liveInspection({ ...graph, steps: [{ id: "review", endStates: ["done"], kind: "workflow", workflow: { name: "gone" } }] })
-  const answer = view.read.getMockImplementation()!
-  view.read.mockImplementation(async (ref) => ref === queries.workflow ? null : answer(ref))
+  const answer = Option.getOrThrow(Option.fromUndefinedOr(view.read.getMockImplementation()))
+  view.read.mockImplementation(async (ref) => ref === queries.workflow ? jsonNull : answer(ref))
   view.update(counts(1))
   view.select(step)
   await Bun.sleep(0)
@@ -256,8 +260,8 @@ test("child inspection uses the child workflow for agent runs and the parent for
   expect(view.panel.innerHTML).toContain("1 waiting on its lines, 2 being worked on")
   expect(view.panel.innerHTML).toContain("Finished, try 2")
   expect(view.read).toHaveBeenCalledWith(queries.stepStats, { workflow: "parent", step: "review", since: 0 })
-  expect(view.read).toHaveBeenCalledWith(queries.stepRuns, { workflow: "review", step: "review", paginationOpts: { numItems: 18, cursor: null } })
-  view.fail?.(new Error("<unavailable>"))
+  expect(view.read).toHaveBeenCalledWith(queries.stepRuns, { workflow: "review", step: "review", paginationOpts: { numItems: 18, ...nulls("cursor") } })
+  view.fail(new Error("<unavailable>"))
   expect(view.pie.innerHTML).toContain("&lt;unavailable&gt;")
   expect(view.panel.hidden).toBe(true)
   view.destroy()

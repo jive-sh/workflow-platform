@@ -1,11 +1,14 @@
 import { expect, setSystemTime, test } from "bun:test"
+import { Option } from "effect"
 import { defineSchema } from "convex/server"
 import { convexTest, defineTestApp, type ComponentRegistration } from "convex-test"
 import { lineIdOf, noSpend, nothingUsed, type WorkflowGraph } from "../src/graph"
 import { taskMigration } from "../src/migration"
 import type { ComponentApi } from "./_generated/component"
 import schema from "./schema"
+import { nulls } from "../src/testing/nulls"
 import { api } from "./_generated/api"
+import { itemOf, nth } from "../src/testing/present"
 
 const modules = Object.fromEntries(
   [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)]
@@ -56,9 +59,9 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
     events: [...graph.events, { id: "tick", kind: "timer", everyMs: 900_000, fields: {} }],
     steps: [...graph.steps, { id: "requeueDue", kind: "code", endStates: ["ok"] }],
     endStates: ["done", "checked"],
-    lines: [graph.lines[0]!, { ...tick, id: timer }, { ...checked, id: lineIdOf(checked) }, { ...done, id: lineIdOf(done) }],
+    lines: [nth(graph.lines, 0), { ...tick, id: timer }, { ...checked, id: lineIdOf(checked) }, { ...done, id: lineIdOf(done) }],
   }, paused: true })
-  const edge = graph.lines[0]!.id
+  const edge = nth(graph.lines, 0).id
   const now = Date.now()
   const endedAt = now + 30_000
   // 1,045 timer calls across 950 tasks, 2,117 other calls across 1,230 tasks.
@@ -91,20 +94,20 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
     await ctx.db.insert("flows", { workflow, task, startedBy: "tick", place: "line:" + timer, enteredAt: now })
   })
   const result = await t.query(api.steps.activityRuntime, { workflow, asOf: endedAt })
-  expect(result.edges[edge]!.queued).toHaveLength(3)
-  expect(result.edges[timer]!.queued).toHaveLength(1)
-  expect(result.steps["check"]!.running).toEqual([])
+  expect(Option.getOrThrow(Option.fromNullOr(itemOf(result.edges, edge).queued))).toHaveLength(3)
+  expect(Option.getOrThrow(Option.fromNullOr(itemOf(result.edges, timer).queued))).toHaveLength(1)
+  expect(Option.fromNullOr(itemOf(result.steps, "check").running)).toEqual(Option.some([]))
   for (const hours of [1, 24, 168] as const) {
     expect(result.workflow.windows[hours]).toMatchObject({ count: total + 4, completed: total })
-    expect(result.ends!["checked"]!.windows[hours].completed).toBe(1230)
-    expect(result.ends!["done"]!.windows[hours].completed).toBe(950)
-    expect(result.ends!["done"]!.windows[hours].time?.total).toBeGreaterThan(0)
-    expect(result.steps["check"]!.windows[hours].completed).toBe(1230)
-    expect(result.steps["requeueDue"]!.windows[hours].completed).toBe(950)
-    expect(result.edges[edge]!.windows[hours].count).toBe(1233)
-    expect(result.edges[timer]!.windows[hours].count).toBe(951)
-    expect(result.steps["check"]!.windows[hours].finishedThrough).toBe(1230)
-    expect(result.edges[timer]!.windows[hours].finishedThrough).toBe(950)
+    expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "checked").windows[hours].completed)).toEqual(Option.some(1230))
+    expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "done").windows[hours].completed)).toEqual(Option.some(950))
+    expect(Option.getOrThrow(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "done").windows[hours].time)).total).toBeGreaterThan(0)
+    expect(Option.fromNullOr(itemOf(result.steps, "check").windows[hours].completed)).toEqual(Option.some(1230))
+    expect(Option.fromNullOr(itemOf(result.steps, "requeueDue").windows[hours].completed)).toEqual(Option.some(950))
+    expect(Option.fromNullOr(itemOf(result.edges, edge).windows[hours].count)).toEqual(Option.some(1233))
+    expect(Option.fromNullOr(itemOf(result.edges, timer).windows[hours].count)).toEqual(Option.some(951))
+    expect(Option.fromNullishOr(itemOf(result.steps, "check").windows[hours].finishedThrough)).toEqual(Option.some(1230))
+    expect(Option.fromNullishOr(itemOf(result.edges, timer).windows[hours].finishedThrough)).toEqual(Option.some(950))
   }
   // The attempt payload budget cannot invalidate complete flow measurements.
   await t.run(async (ctx) => {
@@ -113,21 +116,21 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
     }
   })
   const limited = await t.query(api.steps.activityRuntime, { workflow, asOf: endedAt })
-  expect(limited.edges[edge]!.queued).toHaveLength(3)
-  expect(limited.edges[timer]!.queued).toHaveLength(1)
-  expect(limited.ends!["checked"]!.windows[168].completed).toBe(1230)
-  expect(limited.workflow.windows[168].completed).toBe(total)
-  expect(limited.steps["check"]!.windows[168].completed).toBeNull()
-  expect(limited.steps["check"]!.windows[168].finishedThrough).toBeNull()
-  expect(limited.edges[edge]!.windows[168].finishedThrough).toBeNull()
-  expect(limited.workflow.windows[168].wait).toBeNull()
+  expect(Option.getOrThrow(Option.fromNullOr(itemOf(limited.edges, edge).queued))).toHaveLength(3)
+  expect(Option.getOrThrow(Option.fromNullOr(itemOf(limited.edges, timer).queued))).toHaveLength(1)
+  expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(limited.ends)), "checked").windows[168].completed)).toEqual(Option.some(1230))
+  expect(Option.getOrThrow(Option.fromNullOr(limited.workflow.windows[168].completed))).toBe(total)
+  expect(Option.fromNullOr(itemOf(limited.steps, "check").windows[168].completed)).toEqual(Option.none())
+  expect(Option.fromNullishOr(itemOf(limited.steps, "check").windows[168].finishedThrough)).toEqual(Option.none())
+  expect(Option.fromNullishOr(itemOf(limited.edges, edge).windows[168].finishedThrough)).toEqual(Option.none())
+  expect(Option.fromNullOr(limited.workflow.windows[168].wait)).toEqual(Option.none())
 })
 
 test("Finished keeps 836 finished histories when 7,260 attempts exceed the shared byte budget", async () => {
   const t = convexTest(schema, modules)
   const next = { from: { step: "check", endState: "draft" }, to: { step: "draft" } }
   const terminal = { from: { step: "draft", endState: "ok" }, to: { end: "done" } }
-  const input = graph.lines[0]!.id
+  const input = nth(graph.lines, 0).id
   const downstream = lineIdOf(next)
   await t.mutation(api.workflows.register, { graph: {
     ...graph,
@@ -174,22 +177,21 @@ test("Finished keeps 836 finished histories when 7,260 attempts exceed the share
     })
   }
   const result = await t.query(api.steps.activityRuntime, { workflow, asOf })
-  expect(result.workflow.queuedCount).toBe(89)
-  expect(result.workflow.running).toEqual([])
-  expect(result.edges[input]!.queued).toHaveLength(2)
-  expect(result.edges[downstream]!.queuedCount).toBe(87)
+  expect(Option.fromUndefinedOr(result.workflow.queuedCount)).toEqual(Option.some(89))
+  expect(Option.fromNullOr(result.workflow.running)).toEqual(Option.some([]))
+  expect(Option.getOrThrow(Option.fromNullOr(itemOf(result.edges, input).queued))).toHaveLength(2)
+  expect(Option.fromUndefinedOr(itemOf(result.edges, downstream).queuedCount)).toEqual(Option.some(87))
   for (const [hours, count, retries] of [[1, 0, 0], [24, 9, 9], [168, 836, 16]] as const) {
-    expect(result.workflow.windows[hours].completed).toBe(count)
-    expect(result.ends!["done"]!.windows[hours].completed).toBe(count)
-    for (const place of [result.steps["check"]!, result.edges[input]!]) {
+    expect(Option.getOrThrow(Option.fromNullOr(result.workflow.windows[hours].completed))).toBe(count)
+    expect(Option.getOrThrow(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "done").windows[hours].completed))).toBe(count)
+    for (const place of [itemOf(result.steps, "check"), itemOf(result.edges, input)]) {
       expect(place.windows[hours]).toMatchObject({
-        count: null, completed: null, finishedThrough: count,
-        cpu: count ? { average: 1000 * (count + retries) / count } : null,
-        time: count ? { average: (90 * count + 100 * retries) / count } : null,
+        ...nulls("count", "completed"), finishedThrough: count,
+        ...(count ? { cpu: { average: 1000 * (count + retries) / count }, time: { average: (90 * count + 100 * retries) / count } } : nulls("cpu", "time")),
       })
     }
-    for (const place of [result.steps["draft"]!, result.edges[downstream]!]) {
-      expect(place.windows[hours]).toMatchObject({ finishedThrough: 0, time: null, cpu: null })
+    for (const place of [itemOf(result.steps, "draft"), itemOf(result.edges, downstream)]) {
+      expect(place.windows[hours]).toMatchObject({ finishedThrough: 0, ...nulls("time", "cpu") })
     }
   }
 }, 30_000)
@@ -197,7 +199,7 @@ test("Finished keeps 836 finished histories when 7,260 attempts exceed the share
 test("a partial retry history invalidates only windows containing that finish", async () => {
   const t = convexTest(schema, modules)
   await t.mutation(api.workflows.register, { graph, paused: true })
-  const asOf = Date.now(), edge = graph.lines[0]!.id
+  const asOf = Date.now(), edge = nth(graph.lines, 0).id
   await t.run(async ctx => {
     for (const age of [25, 2]) {
       const end = asOf - age * 3_600_000
@@ -218,18 +220,18 @@ test("a partial retry history invalidates only windows containing that finish", 
     }
   })
   const result = await t.query(api.steps.activityRuntime, { workflow, asOf })
-  for (const place of [result.steps["check"]!, result.edges[edge]!]) {
-    expect(place.windows[1]).toMatchObject({ finishedThrough: 0, time: null })
+  for (const place of [itemOf(result.steps, "check"), itemOf(result.edges, edge)]) {
+    expect(place.windows[1]).toMatchObject({ finishedThrough: 0, ...nulls("time") })
     expect(place.windows[24]).toMatchObject({ finishedThrough: 1, time: { average: 5 } })
-    expect(place.windows[168]).toMatchObject({ finishedThrough: null, time: null, wait: null })
+    expect(place.windows[168]).toMatchObject(nulls("finishedThrough", "time", "wait"))
   }
-  expect(result.workflow.windows[168]).toMatchObject({ completed: 2, wait: null, time: { average: 100 } })
+  expect(result.workflow.windows[168]).toMatchObject({ completed: 2, ...nulls("wait"), time: { average: 100 } })
 })
 
 test("Finished averages metered runs in each Convex window in milliseconds, dollars and subscription points", async () => {
   const t = convexTest(schema, modules)
   await t.mutation(api.workflows.register, { graph, paused: true })
-  const edge = graph.lines[0]!.id
+  const edge = nth(graph.lines, 0).id
   const hour = 3_600_000
   const asOf = Date.now()
   await t.run(async (ctx) => {
@@ -263,12 +265,12 @@ test("Finished averages metered runs in each Convex window in milliseconds, doll
     { hours: 24, count: 2, time: 4, wait: 1.5, cpu: 187.5, usd: 0.125, points: 0.25 },
     { hours: 168, count: 3, time: 36, wait: 5, cpu: 625, usd: 0.75, points: 1.5 },
   ] as const) {
-    for (const place of [runtime.workflow, runtime.ends!["done"]!]) {
+    for (const place of [runtime.workflow, itemOf(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends)), "done")]) {
       expect(place.windows[hours]).toMatchObject({ completed: count, time: { average: time + wait } })
     }
-    expect(runtime.steps["check"]!.windows[hours]).toMatchObject({ finishedThrough: count, time: { average: time } })
-    expect(runtime.edges[edge]!.windows[hours]).toMatchObject({ finishedThrough: count, wait: { average: wait } })
-    for (const place of [runtime.workflow, runtime.ends!["done"]!, runtime.steps["check"]!]) {
+    expect(itemOf(runtime.steps, "check").windows[hours]).toMatchObject({ finishedThrough: count, time: { average: time } })
+    expect(itemOf(runtime.edges, edge).windows[hours]).toMatchObject({ finishedThrough: count, wait: { average: wait } })
+    for (const place of [runtime.workflow, itemOf(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends)), "done"), itemOf(runtime.steps, "check")]) {
       expect(place.windows[hours]).toMatchObject({
         cpu: { average: cpu },
         usage: [{ unit: "usd", stats: { average: usd } }, { unit: "percent", stats: { average: points } }],
@@ -291,28 +293,28 @@ test("a task spanning the oldest window includes earlier attempts once in its fi
       await ctx.db.insert("stepRuns", {
         workflow, task, flow, step: "check", budget: "cpu", status: call === 1 ? "failed" : "ended",
         call, version: "legacy", startedAt: endedAt - 100, endedAt,
-        takenFrom: { place: "line:" + graph.lines[0]!.id, enteredAt: now },
+        takenFrom: { place: "line:" + nth(graph.lines, 0).id, enteredAt: now },
         spend: noSpend, used: { ...nothingUsed, ownCpuSeconds: call }, files: [], transcripts: [],
       })
     }
   })
   const result = await t.query(api.steps.activityRuntime, { workflow, asOf })
   expect(result.workflow.windows[168]).toMatchObject({ count: 0, completed: 1, cpu: { total: 3000 } })
-  expect(result.steps["check"]!.windows[1]).toMatchObject({ count: 0, completed: 1, finishedThrough: 1, cpu: { total: 3000 } })
-  expect(result.edges[graph.lines[0]!.id]!.windows[1].finishedThrough).toBe(1)
+  expect(itemOf(result.steps, "check").windows[1]).toMatchObject({ count: 0, completed: 1, finishedThrough: 1, cpu: { total: 3000 } })
+  expect(Option.fromNullishOr(itemOf(result.edges, nth(graph.lines, 0).id).windows[1].finishedThrough)).toEqual(Option.some(1))
 })
 
 test("Finished keeps a retried visit on its retired route after the same outcome changes destination", async () => {
   const t = convexTest(schema, modules)
   const take = async (step: string) =>
-    (await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step }], leaseMs: 60_000 }))!.run
+    Option.getOrThrow(Option.fromNullOr(await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step }], leaseMs: 60_000 }))).run
   const choose = { id: "choose", kind: "code" as const, endStates: ["chosen"] }
   const start = { from: { event: "arrive" }, to: { step: "choose" } }
   const oldStart = { from: { event: "submit" }, to: { step: "choose" } }
   const chosen = { step: "choose", endState: "chosen" }
   const retired = { from: chosen, to: { step: "check" } }
-  const check = { ...graph.steps[0]!, retries: { limit: 2, delayMs: 0, giveUp: "ok" } }
-  const finish = graph.lines[1]!
+  const check = { ...nth(graph.steps, 0), retries: { limit: 2, delayMs: 0, giveUp: "ok" } }
+  const finish = nth(graph.lines, 1)
   await t.mutation(api.workflows.register, { graph: {
     ...graph, events: [{ id: "submit", kind: "task" }], steps: [choose, check],
     lines: [oldStart, retired, finish].map(line => ({ ...line, id: lineIdOf(line) })),
@@ -325,10 +327,10 @@ test("Finished keeps a retried visit on its retired route after the same outcome
   await t.mutation(api.worker.fail, { run: first, error: "retry", measurements })
   const retry = await take("check")
   await t.mutation(api.worker.complete, { workflow, run: retry, endState: "ok", measurements })
-  const { takenFrom } = (await t.run(ctx => ctx.db.get(first)))!
-  const origin = (await t.run(ctx => ctx.db.get(predecessor)))!
-  expect(takenFrom.enteredAt).toBe(origin.endedAt!)
-  expect((await t.run(ctx => ctx.db.get(retry)))!.takenFrom).toEqual(takenFrom)
+  const { takenFrom } = Option.getOrThrow(Option.fromNullOr(await t.run(ctx => ctx.db.get(first))))
+  const origin = Option.getOrThrow(Option.fromNullOr(await t.run(ctx => ctx.db.get(predecessor))))
+  expect(takenFrom.enteredAt).toBe(Option.getOrThrow(Option.fromUndefinedOr(origin.endedAt)))
+  expect(Option.getOrThrow(Option.fromNullOr(await t.run(ctx => ctx.db.get(retry)))).takenFrom).toEqual(takenFrom)
 
   const redirected = { from: chosen, to: { step: "draft" } }
   const inputs = ["covered", "ready"].map(endState => ({ from: { step: "draft", endState }, to: { step: "check" } }))
@@ -341,14 +343,14 @@ test("Finished keeps a retried visit on its retired route after the same outcome
   expect(JSON.stringify(result)).not.toContain("private payload")
   expect(Object.keys(result.edges)).not.toContain(lineIdOf(retired))
   for (const hours of [24, 168] as const) {
-    expect(result.workflow.windows[hours].completed).toBe(1)
-    expect(result.ends!["done"]!.windows[hours].completed).toBe(1)
-    expect(result.steps["check"]!.windows[hours]).toMatchObject({
+    expect(Option.fromNullOr(result.workflow.windows[hours].completed)).toEqual(Option.some(1))
+    expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "done").windows[hours].completed)).toEqual(Option.some(1))
+    expect(itemOf(result.steps, "check").windows[hours]).toMatchObject({
       finishedThrough: 1, cpu: { total: 2000 }, time: { total: expect.any(Number) }, wait: { total: expect.any(Number) },
     })
     for (const line of [start, redirected, ...inputs]) {
-      expect(result.edges[lineIdOf(line)]!.windows[hours]).toMatchObject({
-        count: 0, completed: 0, finishedThrough: 0, time: null, wait: null, cpu: null, usage: null,
+      expect(itemOf(result.edges, lineIdOf(line)).windows[hours]).toMatchObject({
+        count: 0, completed: 0, finishedThrough: 0, ...nulls("time", "wait", "cpu", "usage"),
       })
     }
   }
@@ -358,8 +360,8 @@ test("Finished keeps a retried visit on its retired route after the same outcome
   await t.mutation(api.worker.complete, { workflow, run: await take("draft"), endState: "covered" })
   await t.mutation(api.worker.complete, { workflow, run: await take("check"), endState: "ok", measurements })
   const mixed = await read()
-  expect(inputs.map(line => mixed.edges[lineIdOf(line)]!.windows[24].finishedThrough)).toEqual([1, 0])
-  expect(mixed.steps["check"]!.windows[24].finishedThrough).toBe(2)
+  expect(inputs.map(line => Option.fromNullishOr(itemOf(mixed.edges, lineIdOf(line)).windows[24].finishedThrough))).toEqual([Option.some(1), Option.some(0)])
+  expect(Option.fromNullishOr(itemOf(mixed.steps, "check").windows[24].finishedThrough)).toEqual(Option.some(2))
 
   // A single unproven attempt makes both inputs unavailable, even alongside a proven retry.
   for (const invalidInput of [
@@ -370,31 +372,31 @@ test("Finished keeps a retried visit on its retired route after the same outcome
   ]) {
     await t.run(ctx => ctx.db.patch(first, { takenFrom: invalidInput }))
     const invalid = await read()
-    for (const line of inputs) expect(invalid.edges[lineIdOf(line)]!.windows[24].finishedThrough).toBeNull()
-    expect(invalid.steps["check"]!.windows[24]).toMatchObject({ finishedThrough: 2, cpu: { total: 3000 } })
-    expect(invalid.ends!["done"]!.windows[24].completed).toBe(2)
+    for (const line of inputs) expect(Option.fromNullishOr(itemOf(invalid.edges, lineIdOf(line)).windows[24].finishedThrough)).toEqual(Option.none())
+    expect(itemOf(invalid.steps, "check").windows[24]).toMatchObject({ finishedThrough: 2, cpu: { total: 3000 } })
+    expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(invalid.ends)), "done").windows[24].completed)).toEqual(Option.some(2))
   }
   await t.run(async ctx => {
     await ctx.db.patch(first, { takenFrom })
     await ctx.db.delete(predecessor)
   })
   const pruned = await read()
-  for (const line of inputs) expect(pruned.edges[lineIdOf(line)]!.windows[168].finishedThrough).toBeNull()
+  for (const line of inputs) expect(Option.fromNullishOr(itemOf(pruned.edges, lineIdOf(line)).windows[168].finishedThrough)).toEqual(Option.none())
 })
 
 test("an end-state queue reused for a different step cannot identify the old input", async () => {
   const t = convexTest(schema, modules)
   const pending = { end: "pending" }
   const start = { from: { event: "arrive" }, to: pending }
-  const finish = graph.lines[1]!
+  const finish = nth(graph.lines, 1)
   const endStates = ["pending", "done"]
   await t.mutation(api.workflows.register, { graph: {
     ...graph, endStates,
     lines: [start, { from: pending, to: { step: "check" } }, finish].map(line => ({ ...line, id: lineIdOf(line) })),
   } })
   await t.mutation(api.tasks.create, { workflow, fields: {} })
-  const taken = await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "check" }], leaseMs: 60_000 })
-  await t.mutation(api.worker.complete, { workflow, run: taken!.run, endState: "ok" })
+  const taken = Option.getOrThrow(Option.fromNullOr(await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "check" }], leaseMs: 60_000 })))
+  await t.mutation(api.worker.complete, { workflow, run: taken.run, endState: "ok" })
   const reused = { from: pending, to: { step: "prepare" } }
   const next = { from: { step: "prepare", endState: "ready" }, to: { step: "check" } }
   await t.mutation(api.workflows.register, { graph: {
@@ -402,9 +404,9 @@ test("an end-state queue reused for a different step cannot identify the old inp
     lines: [start, reused, next, finish].map(line => ({ ...line, id: lineIdOf(line) })),
   } })
   const result = await t.query(api.steps.activityRuntime, { workflow, asOf: Date.now() + 1000 })
-  expect(result.edges[lineIdOf(reused)]!.windows[24]).toMatchObject({ count: 0, completed: 0, finishedThrough: 0 })
-  expect(result.edges[lineIdOf(next)]!.windows[24].finishedThrough).toBeNull()
-  expect(result.steps["check"]!.windows[24].finishedThrough).toBe(1)
+  expect(itemOf(result.edges, lineIdOf(reused)).windows[24]).toMatchObject({ count: 0, completed: 0, finishedThrough: 0 })
+  expect(Option.fromNullishOr(itemOf(result.edges, lineIdOf(next)).windows[24].finishedThrough)).toEqual(Option.none())
+  expect(Option.fromNullishOr(itemOf(result.steps, "check").windows[24].finishedThrough)).toEqual(Option.some(1))
 })
 
 test("imported elapsed time comes from the original admission and is unavailable if its time is missing", async () => {
@@ -413,38 +415,38 @@ test("imported elapsed time comes from the original admission and is unavailable
   const read = () => t.query(component.steps.activityRuntime, { workflow, asOf: 100 })
   const imported = await read()
   expect(imported.workflow.windows[1]).toMatchObject({ time: { total: 25 }, completed: 1 })
-  expect(imported.steps["check"]!.windows[1].finishedThrough).toBeNull()
-  expect(imported.edges[graph.lines[0]!.id]!.windows[1].finishedThrough).toBeNull()
+  expect(Option.fromNullishOr(itemOf(imported.steps, "check").windows[1].finishedThrough)).toEqual(Option.none())
+  expect(Option.fromNullishOr(itemOf(imported.edges, nth(graph.lines, 0).id).windows[1].finishedThrough)).toEqual(Option.none())
   // A subscription can observe a later completion before its next clock refresh.
   const before = await t.query(component.steps.activityRuntime, { workflow, asOf: 20 })
   expect(before.workflow.windows[1]).toMatchObject({ count: 1, completed: 0 })
   const { createdAt: _, ...unknown } = snapshot
   await t.mutation(load, { ...unknown, sourceId: "unknown" })
-  expect((await read()).workflow.windows[1].time).toBeNull()
+  expect(Option.fromNullOr((await read()).workflow.windows[1].time)).toEqual(Option.none())
 })
 
 test("taking a queued task preserves its edge and arrival window until it finishes", async () => {
   try {
     setSystemTime(new Date(100))
     const { t, load } = await fixture()
-    const edge = graph.lines[0]!.id
+    const edge = nth(graph.lines, 0).id
     const read = (asOf: number) => t.query(component.steps.activityRuntime, { workflow, asOf })
     const task = await t.mutation(load, { ...snapshot, at: { line: edge } })
-    expect((await read(100)).edges[edge]!.windows[1].count).toBe(1)
+    expect(Option.fromNullOr(itemOf((await read(100)).edges, edge).windows[1].count)).toEqual(Option.some(1))
     await t.mutation(component.workflows.setPaused, { workflow, paused: false })
-    const run = (await t.mutation(component.worker.take, { worker: "runner", steps: [{ workflow, step: "check" }], leaseMs: 60_000 }))!
+    const run = Option.getOrThrow(Option.fromNullOr(await t.mutation(component.worker.take, { worker: "runner", steps: [{ workflow, step: "check" }], leaseMs: 60_000 })))
     const active = await read(100)
-    expect(active.edges[edge]!.windows[1].count).toBe(1)
-    expect(active.edges[edge]!.queued).toEqual([])
-    expect(active.steps["check"]!.running).toHaveLength(1)
-    expect((await read(3_600_080)).steps["check"]!.windows[1].count).toBe(0)
+    expect(Option.fromNullOr(itemOf(active.edges, edge).windows[1].count)).toEqual(Option.some(1))
+    expect(Option.fromNullOr(itemOf(active.edges, edge).queued)).toEqual(Option.some([]))
+    expect(Option.getOrThrow(Option.fromNullOr(itemOf(active.steps, "check").running))).toHaveLength(1)
+    expect(Option.fromNullOr(itemOf((await read(3_600_080)).steps, "check").windows[1].count)).toEqual(Option.some(0))
     setSystemTime(new Date(125))
     await t.mutation(component.worker.complete, { workflow, run: run.run, endState: "ok" })
     const done = await read(Date.now())
-    const actual = (await t.query(component.tasks.get, { task }))!.stepRuns[0]!
-    expect(done.edges[edge]!.windows[1].count).toBe(1)
-    expect(done.edges[edge]!.windows[1].wait?.total).toBe(actual.startedAt - snapshot.enteredAt)
-    expect(done.workflow.windows[1].time?.total).toBe(actual.endedAt! - snapshot.createdAt)
+    const actual = nth(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task }))).stepRuns, 0)
+    expect(Option.fromNullOr(itemOf(done.edges, edge).windows[1].count)).toEqual(Option.some(1))
+    expect(Option.getOrThrow(Option.fromNullOr(itemOf(done.edges, edge).windows[1].wait)).total).toBe(actual.startedAt - snapshot.enteredAt)
+    expect(Option.getOrThrow(Option.fromNullOr(done.workflow.windows[1].time)).total).toBe(Option.getOrThrow(Option.fromUndefinedOr(actual.endedAt)) - snapshot.createdAt)
   } finally {
     setSystemTime()
   }
@@ -455,10 +457,10 @@ test("the deployment alone can import, and only for its bound registration", asy
   expect(migrate.isInternal).toBe(true)
   await t.mutation(component.workflows.register, { graph: { ...graph, name: "other" } })
   const existing = await t.mutation(component.tasks.create, { workflow: "other", fields: snapshot.fields })
-  const before = await t.query(component.tasks.get, { task: existing })
+  const maybeBefore = Option.fromNullOr(await t.query(component.tasks.get, { task: existing }))
   await expect(t.mutation(load, { ...snapshot, workflow: "other" })).rejects.toThrow("owner")
   await expect(t.mutation(component.tasks.importTask, { ...snapshot, owner: { ...binding, workflow: "other" } })).rejects.toThrow("owner")
-  expect(await t.query(component.tasks.get, { task: existing })).toEqual(before)
+  expect(Option.fromNullOr(await t.query(component.tasks.get, { task: existing }))).toEqual(maybeBefore)
   expect(await t.query(component.tasks.find, { workflow, limit: 10 })).toEqual([])
   await t.mutation(component.workflows.remove, { workflow })
   await t.mutation(component.workflows.register, { graph })
@@ -468,17 +470,17 @@ test("the deployment alone can import, and only for its bound registration", asy
 test("exact source identity survives replay and later edits, with normal reads and original note order", async () => {
   const { t, load } = await fixture()
   const task = await t.mutation(load, snapshot)
-  const notes = [1, 0, 2].map((i) => ({ ...snapshot.notes[i]!, workflow }))
+  const notes = [1, 0, 2].map((i) => ({ ...nth(snapshot.notes, i), workflow }))
   expect(await t.query(component.tasks.notes, { task })).toEqual(notes)
-  expect(await t.query(component.tasks.get, { task })).toMatchObject({
+  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task })))).toMatchObject({
     createdAt: 5, fields: snapshot.fields, endedAs: "done", places: [{ startedBy: "arrive", place: "end:done" }], stepRuns: [],
   })
   expect(await t.query(component.tasks.find, { workflow, limit: 5 })).toEqual([{ taskId: task, fields: snapshot.fields, files: [], notes, at: snapshot.at }])
-  const page = await t.query(component.places.tasksAt, { workflow, place: snapshot.at, paginationOpts: { cursor: null, numItems: 5 } })
-  expect(page.page[0]?.enteredAt).toBe(30)
+  const page = await t.query(component.places.tasksAt, { workflow, place: snapshot.at, paginationOpts: { ...nulls("cursor"), numItems: 5 } })
+  expect(nth(page.page, 0).enteredAt).toBe(30)
   await t.mutation(component.tasks.setFields, { task, fields: { changed: true } })
   expect(await t.mutation(load, snapshot)).toBe(task)
-  expect((await t.query(component.tasks.get, { task }))?.fields).toEqual({ changed: true })
+  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task }))).fields).toEqual({ changed: true })
   expect(await t.query(component.tasks.notes, { task })).toEqual(notes)
   expect(await t.mutation(load, { ...snapshot, sourceId: "archive/1" })).not.toBe(task)
   await t.mutation(component.workflows.register, { graph: { ...graph, endStates: ["done", "cancelled"] } })
@@ -487,27 +489,27 @@ test("exact source identity survives replay and later edits, with normal reads a
 
 test("an interrupted step occupies one admission slot but has no runner until taken once", async () => {
   const { t, load } = await fixture()
-  const line = graph.lines[0]!.id
+  const line = nth(graph.lines, 0).id
   const at = { step: "check", from: line }
   const task = await t.mutation(load, { ...snapshot, at })
   const counts = () => t.query(component.workflows.counts, { workflow })
   expect(await counts()).toMatchObject({ runLimit: { inProgress: 1 }, budgets: { cpu: { inUse: 0 } } })
-  expect(await t.query(component.tasks.get, { task })).toMatchObject({ places: [{ startedBy: "arrive", place: "step:check" }], stepRuns: [] })
+  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task })))).toMatchObject({ places: [{ startedBy: "arrive", place: "step:check" }], stepRuns: [] })
   const take = () => t.mutation(component.worker.take, { worker: "fixture", steps: [{ workflow, step: "check" }], leaseMs: 60000 })
-  expect(await take()).toBeNull()
+  expect(Option.fromNullOr(await take())).toEqual(Option.none())
   await t.mutation(component.workflows.setPaused, { workflow, paused: false })
   await expect(t.mutation(load, { ...snapshot, at })).rejects.toThrow("paused")
-  const taken = await take()
-  expect(taken?.task.id).toBe(task)
-  expect(await take()).toBeNull()
+  const taken = Option.getOrThrow(Option.fromNullOr(await take()))
+  expect(taken.task.id).toBe(task)
+  expect(Option.fromNullOr(await take())).toEqual(Option.none())
   await t.mutation(component.workflows.setPaused, { workflow, paused: true })
   await expect(t.mutation(load, { ...snapshot, at })).rejects.toThrow("quiescent")
-  await t.mutation(component.worker.complete, { workflow, run: taken!.run, endState: "ok" })
+  await t.mutation(component.worker.complete, { workflow, run: taken.run, endState: "ok" })
   expect(await t.mutation(load, { ...snapshot, at })).toBe(task)
-  expect((await t.query(component.tasks.get, { task }))?.endedAs).toBe("done")
+  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task }))).endedAs)).toEqual(Option.some("done"))
   expect(await counts()).toMatchObject({ runLimit: { inProgress: 0 }, budgets: { cpu: { inUse: 0 } } })
   await expect(t.mutation(load, { ...snapshot, sourceId: "invalid", at: { ...at, from: "missing" } })).rejects.toThrow("place")
-  expect(await take()).toBeNull()
+  expect(Option.fromNullOr(await take())).toEqual(Option.none())
 })
 
 test("grouped int64 source keys cannot be reassigned and conflicting retries leave all rows intact", async () => {
@@ -515,7 +517,7 @@ test("grouped int64 source keys cannot be reassigned and conflicting retries lea
   const at = 1764547200125.5
   const input = {
     ...snapshot, key: "waiting-fixture", sourceId: "tasks:9007199254740993", sourceKeys: ["tasks:9007199254740994"],
-    fields: { key: "waiting-fixture", address: 9007199254740993n }, enteredAt: at, at: { line: graph.lines[0]!.id },
+    fields: { key: "waiting-fixture", address: 9007199254740993n }, enteredAt: at, at: { line: nth(graph.lines, 0).id },
     notes: [{ ordinal: 1, at, note: "second" }, { ordinal: 0, at, note: "first" }],
   }
   const task = await t.mutation(load, input)
@@ -527,7 +529,7 @@ test("grouped int64 source keys cannot be reassigned and conflicting retries lea
   ] }])
   await expect(t.mutation(load, { ...input, fields: { ...input.fields, address: 9007199254740992n } })).rejects.toThrow("Conflicting")
   await expect(t.mutation(load, { ...input, notes: [] })).rejects.toThrow("Conflicting")
-  await expect(t.mutation(load, { ...snapshot, sourceId: input.sourceKeys[0]! })).rejects.toThrow("Conflicting")
+  await expect(t.mutation(load, { ...snapshot, sourceId: nth(input.sourceKeys, 0) })).rejects.toThrow("Conflicting")
   await expect(t.mutation(load, { ...snapshot, sourceId: "new", key: input.key })).rejects.toThrow("Conflicting")
   expect(await read()).toEqual(before)
 })
@@ -537,7 +539,7 @@ test("declared list identity is checked and cannot replace a task", async () => 
   const { t, load } = await fixture({
     ...graph,
     events: [...graph.events, { id: "items", kind: "list", key: "address", leftAs: "done" }],
-    steps: [{ ...graph.steps[0]!, syncs: "items" }],
+    steps: [{ ...nth(graph.steps, 0), syncs: "items" }],
     lines: [...graph.lines, { ...list, id: lineIdOf(list) }],
   })
   const input = { ...snapshot, key: "a", startedBy: "items", fields: { address: "a" }, at: { line: lineIdOf(list) } }
@@ -555,14 +557,14 @@ test("interrupted work resumes by time across different input lines and fails ba
     lines: [...graph.lines, { ...request, id: lineIdOf(request) }],
   })
   const earlier = await t.mutation(load, { ...snapshot, startedBy: "z", at: { step: "check", from: lineIdOf(request) }, enteredAt: 1 })
-  const later = await t.mutation(load, { ...snapshot, sourceId: "later", at: { step: "check", from: graph.lines[0]!.id }, enteredAt: 2 })
+  const later = await t.mutation(load, { ...snapshot, sourceId: "later", at: { step: "check", from: nth(graph.lines, 0).id }, enteredAt: 2 })
   await t.mutation(component.workflows.setPaused, { workflow, paused: false })
   const take = () => t.mutation(component.worker.take, { worker: "test", steps: [{ workflow, step: "check" }], leaseMs: 60000 })
-  const taken = await take()
-  expect(taken?.task.id).toBe(earlier)
-  await t.mutation(component.worker.fail, { run: taken!.run, error: "retry" })
-  expect((await t.query(component.tasks.get, { task: earlier }))?.places).toEqual([{ startedBy: "z", place: `line:${lineIdOf(request)}` }])
-  expect((await take())?.task.id).toBe(later)
+  const taken = Option.getOrThrow(Option.fromNullOr(await take()))
+  expect(taken.task.id).toBe(earlier)
+  await t.mutation(component.worker.fail, { run: taken.run, error: "retry" })
+  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task: earlier }))).places).toEqual([{ startedBy: "z", place: `line:${lineIdOf(request)}` }])
+  expect(Option.getOrThrow(Option.fromNullOr(await take())).task.id).toBe(later)
 })
 
 test("same-clock registration invalidates even an exact replay", async () => {
@@ -576,7 +578,7 @@ test("same-clock registration invalidates even an exact replay", async () => {
     expect(current.version).toBe(binding.version)
     expect(current.generation).toBe(binding.generation + 1)
     await expect(t.mutation(load, snapshot)).rejects.toThrow("owner")
-    expect((await t.query(component.tasks.get, { task }))?.endedAs).toBe("done")
+    expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task }))).endedAs)).toEqual(Option.some("done"))
   } finally {
     setSystemTime()
   }
@@ -598,25 +600,25 @@ test("resuming preserves consumed traversals, prior failures and pending retry d
   await expect(t.mutation(load, { ...checkpoint, priorFailures: 2 })).rejects.toThrow("retry checkpoint")
   await t.mutation(component.workflows.setPaused, { workflow, paused: false })
   const take = () => t.mutation(component.worker.take, { worker: "fixture", steps: [{ workflow, step: "check" }], leaseMs: 60000 })
-  const first = await take()
-  expect(first?.task.id).toBe(retry)
-  await t.mutation(component.worker.fail, { run: first!.run, error: "second failure" })
-  expect((await t.query(component.tasks.get, { task: retry }))?.endedAs).toBe("done")
-  for (const endedAs of [undefined, "done"]) {
-    const taken = await take()
-    expect(taken?.task.id).toBe(looping)
-    await t.mutation(component.worker.complete, { workflow, run: taken!.run, endState: "again" })
-    expect((await t.query(component.tasks.get, { task: looping }))?.endedAs).toBe(endedAs)
+  const first = Option.getOrThrow(Option.fromNullOr(await take()))
+  expect(first.task.id).toBe(retry)
+  await t.mutation(component.worker.fail, { run: first.run, error: "second failure" })
+  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task: retry }))).endedAs)).toEqual(Option.some("done"))
+  for (const maybeEndedAs of [Option.none(), Option.some("done")]) {
+    const taken = Option.getOrThrow(Option.fromNullOr(await take()))
+    expect(taken.task.id).toBe(looping)
+    await t.mutation(component.worker.complete, { workflow, run: taken.run, endState: "again" })
+    expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task: looping }))).endedAs)).toEqual(maybeEndedAs)
   }
-  expect(await take()).toBeNull()
-  expect((await t.query(component.tasks.get, { task: delayed }))?.stepRuns).toEqual([])
+  expect(Option.fromNullOr(await take())).toEqual(Option.none())
+  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task: delayed }))).stepRuns).toEqual([])
 })
 
 test("a paused import schedules nothing and leaves no lease, child or run, even on rejected input", async () => {
   const t = convexTest(schema, modules)
   await t.mutation(api.workflows.register, { graph, paused: true })
   const owner = await t.query(api.tasks.migrationOwner, { workflow })
-  const input = { ...snapshot, owner, at: { step: "check", from: graph.lines[0]!.id } }
+  const input = { ...snapshot, owner, at: { step: "check", from: nth(graph.lines, 0).id } }
   const state = () => t.run(async (ctx) => ({
     scheduled: await ctx.db.system.query("_scheduled_functions").collect(),
     runs: await ctx.db.query("stepRuns").collect(),
@@ -638,16 +640,16 @@ test("a resumed task keeps int64 fields through files-only completion and exact 
   const { t, load } = await fixture()
   const address = 9007199254740993n
   const fields = { address, inputs: [{ address }], ready: false }
-  const task = await t.mutation(load, { ...snapshot, fields, at: { step: "check", from: graph.lines[0]!.id } })
+  const task = await t.mutation(load, { ...snapshot, fields, at: { step: "check", from: nth(graph.lines, 0).id } })
   await t.mutation(component.workflows.setPaused, { workflow, paused: false })
-  const taken = await t.mutation(component.worker.take, { worker: "fixture", steps: [{ workflow, step: "check" }], leaseMs: 60000 })
-  expect(taken?.task.id).toBe(task)
+  const taken = Option.getOrThrow(Option.fromNullOr(await t.mutation(component.worker.take, { worker: "fixture", steps: [{ workflow, step: "check" }], leaseMs: 60000 })))
+  expect(taken.task.id).toBe(task)
   const files = [{ name: "result", ref: "fixture/result" }]
-  await t.mutation(component.worker.complete, { workflow, run: taken!.run, endState: "ok", files })
-  expect(await t.query(component.tasks.get, { task })).toMatchObject({
+  await t.mutation(component.worker.complete, { workflow, run: taken.run, endState: "ok", files })
+  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task })))).toMatchObject({
     fields, files, endedAs: "done", places: [{ startedBy: "arrive", place: "end:done" }],
   })
-  const find = (where: Partial<typeof fields>) => t.query(component.tasks.find, { workflow, where, limit: 2 })
+  const find = (where: Readonly<Record<string, unknown>>) => t.query(component.tasks.find, { workflow, where, limit: 2 })
   expect(await find(fields)).toMatchObject([{ taskId: task, fields, files, at: { end: "done" } }])
   expect(await find({ address: address - 1n })).toEqual([])
   expect(await find({ inputs: [{ address: address - 1n }] })).toEqual([])

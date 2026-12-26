@@ -1,21 +1,25 @@
 import { expect, test } from "bun:test"
-import { Option } from "effect"
+import { Option, Record } from "effect"
+import { nulls } from "../src/testing/nulls"
 import type { ActivityMeasurements, ActivityRuntime, ActivityWindow } from "../src/activity"
 import { findFinishedWindow, historicalCount } from "./activity-history"
 
-const windowOf = (completed: number | null): ActivityWindow =>
-  ({ count: 17, completed, time: null, wait: null, cpu: null, usage: null })
+const uncounted = { count: 17, ...nulls("completed", "time", "wait", "cpu", "usage") }
+const windowOf = (completed: number): ActivityWindow => ({ ...uncounted, completed })
+const maybeWindowOf = Option.match<ActivityWindow, number>({ onNone: () => uncounted, onSome: windowOf })
 
 function readings(hour: ActivityWindow, day = hour): ActivityMeasurements {
   return { queued: [], running: [], windows: { 1: hour, 24: day, 168: day } }
 }
 
-function snapshot(total: number | null, ends: Record<string, number | null> = {}): ActivityRuntime {
+function snapshotOf(maybeTotal: Option.Option<number>, ends: Readonly<Record<string, Option.Option<number>>> = {}): ActivityRuntime {
   return {
-    asOf: 0, workflow: readings(windowOf(total)), steps: {}, edges: {},
-    ends: Object.fromEntries(Object.entries(ends).map(([id, value]) => [id, readings(windowOf(value))])),
+    asOf: 0, workflow: readings(maybeWindowOf(maybeTotal)), steps: {}, edges: {},
+    ends: Record.map(ends, (maybeValue) => readings(maybeWindowOf(maybeValue))),
   }
 }
+
+const snapshot = (total: number, ends: Readonly<Record<string, number>> = {}) => snapshotOf(Option.some(total), Record.map(ends, Option.some))
 
 test("steps and queues use visits by finished runs from the selected window, never local counts", () => {
   const visits = readings({ ...windowOf(8), finishedThrough: 1 }, { ...windowOf(11), finishedThrough: 6 })
@@ -33,7 +37,7 @@ test("steps and queues use visits by finished runs from the selected window, nev
 
 test("invalid visit counts hide local metrics as well as percentages", () => {
   const old = { ...windowOf(1), wait: { total: 10, p50: 10, p90: 10, p99: 10 } }
-  for (const window of [old, ...[null, -1, 0.5, 3].map(finishedThrough => ({ ...old, finishedThrough }))]) {
+  for (const window of [old, { ...old, ...nulls("finishedThrough") }, ...[-1, 0.5, 3].map(finishedThrough => ({ ...old, finishedThrough }))]) {
     const runtime = { ...snapshot(2), steps: { review: readings(window) }, edges: { enter: readings(window) } }
     for (const place of [{ kind: "step", id: "review" }, { kind: "edge", id: "enter" }, { kind: "edge", id: "missing" }] as const) {
       expect(findFinishedWindow({ runtime, hours: 1, place })).toEqual(Option.none())
@@ -46,19 +50,19 @@ test("a measured zero is valid only with a measured workflow total", () => {
   const window = { ...windowOf(0), finishedThrough: 0 }
   const edges = { enter: readings(window) }
   const steps = { review: readings(window) }
-  const stepCount = (total: number | null) => historicalCount({
-    runtime: { ...snapshot(total), steps }, hours: 168, place: { kind: "step", id: "review" },
+  const stepCount = (maybeTotal: Option.Option<number>) => historicalCount({
+    runtime: { ...snapshotOf(maybeTotal), steps }, hours: 168, place: { kind: "step", id: "review" },
   })
-  expect(stepCount(0)).toBe("0 ran · —")
-  expect(stepCount(4)).toBe("0 ran · 0%")
-  expect(stepCount(null)).toBe("Unavailable")
+  expect(stepCount(Option.some(0))).toBe("0 ran · —")
+  expect(stepCount(Option.some(4))).toBe("0 ran · 0%")
+  expect(stepCount(Option.none())).toBe("Unavailable")
   const place = { kind: "edge", id: "enter" } as const
   expect(Option.getOrThrow(findFinishedWindow({ runtime: { ...snapshot(0), edges }, hours: 1, place }))).toBe(window)
-  expect(findFinishedWindow({ runtime: { ...snapshot(null), edges }, hours: 1, place })).toEqual(Option.none())
+  expect(findFinishedWindow({ runtime: { ...snapshotOf(Option.none()), edges }, hours: 1, place })).toEqual(Option.none())
 })
 
 test("round the named ends together without dropping a rare outcome", () => {
-  const labels = (runtime: ActivityRuntime) => Object.keys(runtime.ends!).map(id =>
+  const labels = (runtime: ActivityRuntime) => Object.keys(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends))).map(id =>
     historicalCount({ runtime, hours: 168, place: { kind: "end", id } }))
   expect(labels(snapshot(3, { approved: 1, failed: 1, expired: 1 }))).toEqual(["1 · 33.4%", "1 · 33.3%", "1 · 33.3%"])
   expect(labels(snapshot(6, { approved: 4, failed: 1, expired: 1 }))).toEqual(["4 · 66.7%", "1 · 16.7%", "1 · 16.6%"])
@@ -70,8 +74,8 @@ test("zero visits, no completions and missing history are different", () => {
   const label = (runtime: ActivityRuntime) => historicalCount({ runtime, hours: 1, place })
   expect(label(snapshot(5, { approved: 5, failed: 0 }))).toBe("0 · 0%")
   expect(label(snapshot(0, { failed: 0 }))).toBe("0 · —")
-  expect(label(snapshot(null, { failed: 0 }))).toBe("Unavailable")
-  expect(label(snapshot(2, { approved: null, failed: 1 }))).toBe("Unavailable")
+  expect(label(snapshotOf(Option.none(), { failed: Option.some(0) }))).toBe("Unavailable")
+  expect(label(snapshotOf(Option.some(2), { approved: Option.none(), failed: Option.some(1) }))).toBe("Unavailable")
   expect(label(snapshot(2, { failed: 1 }))).toBe("Unavailable")
   expect(label(snapshot(2, { approved: 2 }))).toBe("Unavailable")
 })

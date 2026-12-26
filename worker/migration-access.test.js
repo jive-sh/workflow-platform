@@ -3,6 +3,7 @@ import { expect, test } from "bun:test"
 import { defineSchema, defineTable } from "convex/server"
 import { v } from "convex/values"
 import { defineTestApp } from "convex-test"
+import { Option } from "effect"
 import { workflowHolder } from "jive-abstract-organization/app/compute/launcher-tables.js"
 import { workerFunctions } from "jive-abstract-organization/app/worker-access/functions.js"
 import { taskMigration } from "../src/migration"
@@ -31,7 +32,7 @@ const workers = workerFunctions({
 })
 
 test("a live compute identity can call workers.take for its workflow but cannot migrate", async () => {
-  const previous = process.env.CONVEX_SITE_URL
+  const maybePrevious = Option.fromUndefinedOr(process.env.CONVEX_SITE_URL)
   const issuer = "https://fixture.example"
   process.env.CONVEX_SITE_URL = issuer
   try {
@@ -60,7 +61,7 @@ test("a live compute identity can call workers.take for its workflow but cannot 
     expect(await t.query(component.tasks.find, { workflow, limit: 1 })).toEqual([])
     expect(await t.mutation(deployment.internal.migration.migrate, input)).toBeString()
   } finally {
-    if (previous === undefined) delete process.env.CONVEX_SITE_URL
-    else process.env.CONVEX_SITE_URL = previous
+    if (Option.isNone(maybePrevious)) delete process.env.CONVEX_SITE_URL
+    else process.env.CONVEX_SITE_URL = maybePrevious.value
   }
 })
