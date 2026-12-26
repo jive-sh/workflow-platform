@@ -104,7 +104,7 @@ const isHandle = (value: unknown): value is FunctionHandle<"action", ExistingWor
  */
 export function computeLauncherFunctions(input: ComputeLauncherInput) {
   const { organization, mount } = input
-  const maybeScopedPool = Option.fromUndefinedOr(input.workerScopedPool)
+  const maybeScopedPool = input.maybeWorkerScopedPool
   if (Option.exists(maybeScopedPool, (pool) => !pool.trim() || /[/*]/.test(pool))) throw new Error("invalid worker pool scope")
   const inScope = (id: string) => Option.match(maybeScopedPool, {
     onNone: () => true,
@@ -147,7 +147,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
       binding.connection === `${mount}:${row.connection}` && binding.instance === receipt.pool)
     if (Option.isNone(maybeBinding)) return Option.none()
     const maybeCapability = Option.filter(
-      Option.fromNullOr(await input.resources.workerCapability(ctx, { workflow, step, resource, binding: maybeBinding.value, permission: "run" })),
+      await input.resources.findWorkerCapability(ctx, { workflow, step, resource, binding: maybeBinding.value, permission: "run" }),
       ({ caller }) => caller.organization === organization && caller.holder === row.holder,
     )
     if (Option.isNone(maybeCapability)) return Option.none()
@@ -167,14 +167,13 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
       // The app verifies that this installation and pool are active on each read.
       requirements: await resources.requirementsFor(ctx, workflow),
       holdAgents: definition.graph.steps.some((step) => step.kind === "agent") && (await input.readSpendingLimit(ctx)).holds,
-      maybeModelAvailable: Option.some(async (names, bound) => Option.isSome(Option.fromNullOr(await resources.firstAvailableModel(ctx, workflow, names, bound)))),
-      maybeModelChoiceAvailable: Option.map(Option.fromUndefinedOr(resources.modelChoiceAvailable), (isAvailable) => (group, bound) =>
-        isAvailable.call(resources, ctx, workflow, group, bound)),
+      maybeModelAvailable: Option.some(async (names, bound) => Option.isSome(await resources.findAvailableModel(ctx, workflow, names, bound))),
+      maybeModelChoiceAvailable: Option.some((group, bound) => resources.modelChoiceAvailable(ctx, workflow, group, bound)),
     })
     const capabilities = new Map<string, WorkerCapability>()
     for (const [step, machine] of machines.byStep) {
       const maybeCapability = Option.filter(
-        Option.fromNullOr(await resources.workerCapability(ctx, { workflow, step, resource: machine.resource, permission: "run", binding: machine.binding })),
+        await resources.findWorkerCapability(ctx, { workflow, step, resource: machine.resource, permission: "run", binding: machine.binding }),
         ({ caller }) => caller.organization === organization && caller.holder.trim().length > 0,
       )
       if (Option.isSome(maybeCapability)) capabilities.set(step, maybeCapability.value)
@@ -436,10 +435,10 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             throw new Error("worker does not match claim")
           }
           const { assignment, step } = maybeClaim.value
-          const maybeAddresses = Option.all({ issuer: named(Option.fromUndefinedOr(input.organizationIssuer())), url: named(Option.fromUndefinedOr(process.env["CONVEX_CLOUD_URL"])) })
+          const maybeAddresses = Option.all({ issuer: named(input.findOrganizationIssuer()), url: named(Option.fromUndefinedOr(process.env["CONVEX_CLOUD_URL"])) })
           if (Option.isNone(maybeAddresses)) throw new Error("missing organization addresses")
           const { issuer, url } = maybeAddresses.value
-          const token = await input.signWorkerToken({ issuer, signingKey: input.signingKey(), organization, worker, workflow, expiresAt: deadline, now: Date.now() })
+          const token = await input.signWorkerToken({ issuer, maybeSigningKey: input.findSigningKey(), organization, worker, workflow, expiresAt: deadline, now: Date.now() })
           const environment = {
             JIVE_ORGANIZATION_URL: url, JIVE_ORGANIZATION_SITE_URL: issuer, JIVE_WORKER_MODULE: input.workerModule,
             JIVE_WORKER_TOKEN: token, JIVE_WORKER_ID: worker, JIVE_WORKFLOW: workflow, JIVE_WORKFLOW_MODULE: assignment.module,

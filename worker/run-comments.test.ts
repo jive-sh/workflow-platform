@@ -5,36 +5,39 @@ import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
 import { WorkflowComments } from "../src/definition/workflow-comments"
 import type { TaskFile } from "../src/graph"
-import type { ICommentCalls, IWorkflowPlatformClient, TakenStep } from "./platform-client"
+import { QuietOrganization, takenFrom } from "./fakes"
+import type { CompleteInput, ICommentCalls } from "./platform-client"
 import { WorkflowPlatformClient } from "./platform-client"
-import { workOnce } from "./worker"
+import { workOnce, WORKER_DEFAULTS } from "./worker"
 
 const answering = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "answering",
   task: TaskSchema.make({ fields: Schema.Struct({ comment: Schema.String, replied: Schema.optionalKey(Schema.String) }) }),
   endStates: ["answered"],
   budgets: { agents: 0, cpu: 1 },
-  events: { arrive: { kind: "task" } },
+  events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
   steps: (step) => ({
     reply: step.code({
+      ...Workflow.STEP_DEFAULTS,
       endStates: ["answered"],
-      access: { services: [WorkflowComments] },
+      access: { ...Workflow.NO_ACCESS, services: [WorkflowComments] },
       run: function* (task) {
         const comments = yield* WorkflowComments
         const read = yield* comments.get({ comment: task.fields.comment })
         yield* comments.react({ comment: read.comment.id, agent: "clanker", emoji: "👀", on: true })
         const posted = yield* comments.reply({ conversation: read.conversation, agent: "clanker", text: "🤖: hello", key: `reply:${read.comment.id}` })
-        return { endState: "answered" as const, fields: { replied: posted.comment } }
+        return pipe(Workflow.outcome("answered"), Workflow.withFields({ replied: posted.comment }))
       },
     }),
   }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "reply" } },
-    { from: { step: "reply", endState: "answered" }, to: { end: "answered" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "reply" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "reply", endState: "answered" }, to: { end: "answered" } },
   ],
 })
 
-const taken: TakenStep = { run: "run-7", workflow: "answering", step: "reply", task: { id: "task-1", fields: { comment: "c1" }, files: [], notes: [] } }
+const taken = takenFrom({ run: "run-7", workflow: "answering", step: "reply", task: { id: "task-1", fields: { comment: "c1" }, files: [], notes: [] } })
 
 const conversation = {
   place: { workflow: "skillRefinement", version: { kind: "current" }, element: "step:judge", link: "https://jive.sh/c1", graph: null },
@@ -62,24 +65,16 @@ class RecordingCommentCalls implements ICommentCalls {
   }
 }
 
-class OneTaskPlatform implements IWorkflowPlatformClient {
-  readonly completed: Array<unknown> = [];
-  constructor(private readonly calls: Option.Option<ICommentCalls>) {}
-  *budgets() {
-    return Option.none()
+class OneTaskPlatform extends QuietOrganization {
+  readonly completed: Array<CompleteInput> = [];
+  constructor(private readonly calls: Option.Option<ICommentCalls>) { super() }
+  override *takeNext() {
+    return Option.some(taken)
   }
-  *take() {
-    return taken
-  }
-  *complete(input: unknown) {
+  override *complete(input: CompleteInput) {
     this.completed.push(input)
   }
-  *fail() {}
-  *heartbeat() {}
-  *findTasks() {
-    return []
-  }
-  commentCalls() {
+  override commentCalls() {
     return this.calls
   }
 }
@@ -96,7 +91,7 @@ const unusedFileStore = {
 const workWith = (platform: OneTaskPlatform) =>
   Effect.runPromiseExit(
     pipe(
-      Effect.gen(() => workOnce({ worker: "w", workflows: [answering], leaseMs: 60_000 })),
+      Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [answering], leaseMs: 60_000 })),
       Effect.provideService(WorkflowPlatformClient, platform),
       Effect.provideService(FileStore, unusedFileStore),
     ),
@@ -113,8 +108,7 @@ describe("a step that uses WorkflowComments", () => {
       { call: "react", input: { run: "run-7", comment: "c1", agent: "clanker", emoji: "👀", on: true } },
       { call: "reply", input: { run: "run-7", conversation: "c1", agent: "clanker", text: "🤖: hello", key: "reply:c1" } },
     ])
-    expect(platform.completed).toHaveLength(1)
-    expect((platform.completed[0] as { fields: unknown }).fields).toEqual({ comment: "c1", replied: "c2" })
+    expect(platform.completed.map(({ fields }) => fields)).toEqual([{ comment: "c1", replied: "c2" }])
   })
 
   test("is refused by a worker whose organization's server has no comment functions", async () => {

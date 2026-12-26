@@ -4,17 +4,18 @@
 
 Use [`mountActivity`](./activity.ts) to show a workflow, its current queues and the time or model usage of completed tasks.
 Install the `elkjs` peer dependency. The diagram includes its own styles and follows the device colour scheme unless
-you pass `dark: true` or `dark: false`.
+you pass `theme: "dark"` or `theme: "light"`.
 
 ```ts
-import { mountActivity } from "@jive-sh/workflow-platform/dashboard/activity.ts"
+import { ACTIVITY_DEFAULTS, ACTIVITY_VIEW_DEFAULTS, mountActivity } from "@jive-sh/workflow-platform/dashboard/activity.ts"
 import type { ActivityRuntime, ActivityWorkflow } from "@jive-sh/workflow-platform"
+import { Option } from "effect"
 
 function showWorkflow(element: HTMLElement, workflow: ActivityWorkflow) {
-  const view = mountActivity({ element, workflow })
+  const view = mountActivity({ ...ACTIVITY_VIEW_DEFAULTS, element, workflow })
   return {
     refresh(runtime: ActivityRuntime) {
-      view.update({ workflow, runtime })
+      view.update({ ...ACTIVITY_DEFAULTS, workflow, maybeRuntime: Option.some(runtime) })
     },
     destroy: view.destroy,
   }
@@ -22,20 +23,21 @@ function showWorkflow(element: HTMLElement, workflow: ActivityWorkflow) {
 ```
 
 The host supplies the [definition and measurements](../src/activity.ts). Use [`activityOfGraph`](../src/activity-graph.ts)
-to convert a registered graph and [`activityRuntime(history, { metrics: "finished" })`](../src/activity-runtime.ts)
-to summarize task history for the diagram. The one-argument call keeps statistics by step completion time
+to convert a registered graph and [`finishedActivityRuntime(history, { localCounts: "available" })`](../src/activity-runtime.ts)
+to summarize task history for the diagram. `activityRuntime(history)` keeps statistics by step completion time
 for other consumers. Without `finishedThrough`, the diagram still shows live counts but marks the affected
 Finished counts and metrics as unavailable.
 Each update to the same workflow changes the readings on the cards already shown. It keeps the reader’s filters, zoom,
 position, highlighted path and focus. An open tooltip or task list stays open with the new readings.
-Omitting the snapshot clears the measurements.
+An update replaces everything the diagram shows, so give it the comment counts, callbacks and theme each time. One without
+a snapshot clears the measurements.
 
 Drag the canvas in any direction, even past the edges of the diagram. Scroll or pinch to zoom from 20% to 400%
 around the pointer or the midpoint between your fingers. Select the filled circle to center the next start
 in the visible part of the canvas, or the ringed circle to center the next end. Each button cycles through
 its symbols in workflow order and keeps the current zoom. Select the zoom percentage to return to the first start at 100%.
 With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and `Home` or `0` to reset.
-If a native page scrolls around a WebView, pass `getVisibleRange` to `mountActivity` so the buttons center
+If a native page scrolls around a WebView, pass `maybeGetVisibleRange` to `mountActivity` so the buttons center
 their targets in the part of the WebView that the page shows.
 
 Hover over an icon to preview its tooltip, or select the icon to keep the tooltip open. It belongs to the diagram, so it pans
@@ -50,14 +52,14 @@ Select **Exit fullscreen** at the top right to return to the page. Nothing else 
 the key, tooltip or task list that is open.
 
 In fullscreen the browser hides the rest of the page. To show comments or other controls over the diagram, put them in
-an element of your own and pass it to `mountActivity` as `overlay`. It appears only in fullscreen, and its children
+an element of your own and pass it to `mountActivity` as `maybeOverlay`. It appears only in fullscreen, and its children
 set their own position, such as `position: fixed`. If you replace an expanded diagram with another one, pass
 `fullscreen: true` to start the new one expanded.
 
-For a native app, pass `onFullscreenChange` to `mountActivity` to resize the same WebView when the diagram
+For a native app, pass `maybeOnFullscreenChange` to `mountActivity` to resize the same WebView when the diagram
 opens or closes fullscreen. Call `view.dismiss()` from the device’s Back button to close what is open over the diagram.
 
-To link two diagrams, pass the same `panGroup: new Set()` instance to both calls to `mountActivity`. Panning
+To link two diagrams, pass the same `maybePanGroup: Option.some(group)`, one `new Set()`, to both calls to `mountActivity`. Panning
 moves both diagrams by the same distance on screen. Zoom, start and end navigation, and reset affect only the current diagram.
 
 Each label on the lower edge of a task names an outcome. Follow its point to the queue with the same name
@@ -88,10 +90,10 @@ Their earlier visits count even if they happened before that period.
 The Usage tab separates dollar charges by provider and model, and percentages by subscription and quota window.
 Configured models without measurements are labelled separately.
 
-Use `onSelect` for inspection or child workflow navigation and `onComment` for comment buttons.
+Use `maybeOnSelect` for inspection or child workflow navigation and `maybeOnComment` for comment buttons.
 Both receive the workflow ID, a stable [element key](./element-keys.ts) and the displayed label.
 Call `view.setCommentCounts(counts)` to refresh counts. For a key that stays visible while data loads,
-mount `mountActivityLegend({ element })` in a separate container and pass `showLegend: false` to the diagram.
+mount `mountActivityLegend({ element, theme: "device" })` in a separate container and pass `showLegend: false` to the diagram.
 Call `destroy()` on each view when removing it.
 
 ### Model groups and step assignments
@@ -107,8 +109,8 @@ When the workflow declares [model groups](../src/activity.ts), two read-only sec
 **Step assignments** shows each agent or decision step, its group and the active model and connector.
 These choices stay current even in **Finished**. Inspect a run to see which model it used.
 
-Pass the authorized group readings in `runtime.modelGroups` when calling `view.update`.
-Give each binding its public `plan`, such as **Claude Max**, and each window its `resetsAt` in Unix milliseconds
+Pass the authorized group readings in the snapshot's `modelGroups` when calling `view.update`.
+Give each binding its public `maybePlan`, such as **Claude Max**, and each window its `resetsAt` in Unix milliseconds
 when the provider supplies them. Without a plan, the tooltip shows the connector’s name. Two accounts on the same plan
 show both names. The tooltip shows **Unknown** for a missing reading or reset time. After a reset time passes, it shows
 **Passed** and the use becomes **Unknown** until the next report.
@@ -126,20 +128,22 @@ Give it a panel, a `<select>` for the metric and a container for the pie chart. 
 
 ```ts
 import { activityOfGraph } from "@jive-sh/workflow-platform"
-import { mountActivity, mountWorkflowInspection } from "@jive-sh/workflow-platform/dashboard/index.ts"
+import { ACTIVITY_VIEW_DEFAULTS, INSPECTION_DEFAULTS, mountActivity, mountWorkflowInspection } from "@jive-sh/workflow-platform/dashboard/index.ts"
 import "@jive-sh/workflow-platform/dashboard/dashboard.css"
+import { Option } from "effect"
 
 const inspection = mountWorkflowInspection({
+  ...INSPECTION_DEFAULTS,
   graph,
-  client,
-  queries: api.workforce,
+  maybeLive: Option.some({ client, queries: api.workforce }),
   elements: { panel, picker, pie },
-  fileHref: file => "/files/" + encodeURIComponent(file.ref),
+  findFileHref: file => Option.some("/files/" + encodeURIComponent(file.ref)),
 })
 const diagram = mountActivity({
+  ...ACTIVITY_VIEW_DEFAULTS,
   element,
   workflow: activityOfGraph(graph),
-  onSelect: inspection.select,
+  maybeOnSelect: Option.some(inspection.select),
 })
 ```
 
@@ -147,12 +151,12 @@ The pie shows the current tasks in each step or the total time, tokens or cost a
 to inspect that step. Changes to the workforce’s counts refresh the chart and the open panel.
 
 - Select a step to see its tasks, notes, access, model priority, statistics and latest finished runs.
-  A child workflow step includes the runs of its agent steps. Supply `fileHref` to link to transcripts,
-  `taskName` to label tasks from their fields and `serviceWords` to label custom services.
+  A child workflow step includes the runs of its agent steps. Supply `findFileHref` to link to transcripts,
+  `findTaskName` to label tasks from their fields and `serviceWords` to label custom services.
 - Select a line to see its endpoints, guard, limit and the tasks waiting on that line, oldest first.
-- Omit both `client` and `queries` to inspect a definition without live data. The panel describes the
+- Leave `maybeLive` at its default to inspect a definition without live data. The panel describes the
   selected step or line and the metric controls stay hidden. To compare versions, pass the same
-  `compare` object to both mounts, with `differences: graphDifferences({ current, proposed })` and
+  `maybeCompare` to both mounts, an `Option` of an object with `differences: graphDifferences({ current, proposed })` and
   `side: "current"` or `side: "proposed"`.
 
 The host controls comments and child workflow navigation. It can call `inspection.select(selection)` inside

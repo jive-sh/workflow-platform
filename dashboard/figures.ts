@@ -96,7 +96,7 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
       const waiting = linesInto(input.graph, step.id).reduce((total, line) => total + tasksOnLine(input.counts, line.id), 0)
       steps[step.id] = taskCountText({ status: "running", maybeValue: Option.some(running) })
       queues[step.id] = taskCountText({ status: "queued", maybeValue: Option.some(waiting) })
-      slices.push({ step: step.id, label: input.stepName(step.id), value: running, words: `${running} ${running === 1 ? "task" : "tasks"}` })
+      slices.push({ maybeStep: Option.some(step.id), label: input.stepName(step.id), value: running, words: `${running} ${running === 1 ? "task" : "tasks"}` })
     }
     for (const end of input.counts.ends) ends[end.end] = `${end.tasks}`
     return done(pieOf("Tasks in each step now", (n) => `${n} tasks`, "No task is in a step now."))
@@ -108,7 +108,7 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
       if (Option.isSome(maybeFinished)) {
         const { perTask, wallSeconds } = maybeFinished.value
         steps[step.id] = `median ${duration(perTask.wallSeconds.median * 1000)}`
-        slices.push({ step: step.id, label: input.stepName(step.id), value: wallSeconds, words: duration(wallSeconds * 1000) })
+        slices.push({ maybeStep: Option.some(step.id), label: input.stepName(step.id), value: wallSeconds, words: duration(wallSeconds * 1000) })
       }
       const maybeWaits = Option.fromUndefinedOr(input.waits.get(step.id))
       if (Option.isSome(maybeWaits)) queues[step.id] = `waited median ${duration(maybeWaits.value.median)}, longest ${duration(maybeWaits.value.longest)}`
@@ -124,7 +124,7 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
     const value = input.metric === "tokens" ? tokensOf(spend) : spend.costUsd
     const words = input.metric === "tokens" ? tokenWords(value) : dollars(value)
     steps[step.id] = words
-    slices.push({ step: step.id, label: input.stepName(step.id), value, words })
+    slices.push({ maybeStep: Option.some(step.id), label: input.stepName(step.id), value, words })
   }
   return input.metric === "tokens"
     ? done(pieOf("Tokens by step", tokenWords, "No agent step has spent tokens yet."))

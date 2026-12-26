@@ -1,7 +1,6 @@
 import { Option, Record } from "effect"
 import type { ActivityEffect, ActivityInput, ActivityMeasurements, ActivityModel, ActivityNode, ActivityWindow } from "../src/activity"
-import type { ActivitySelection } from "./activity"
-import type { ReadData } from "./activity-data"
+import type { ActivityData, ActivitySelection } from "./activity"
 import type { ActivityShape } from "./activity-graph"
 import type { activityDetails } from "./activity-details"
 import { findFinishedWindow, historicalCount } from "./activity-history"
@@ -71,7 +70,7 @@ export function taskOutline({ width, height }: { width: number; height: number }
 const commentBubble = '<svg aria-hidden="true" width="20" height="20" viewBox="-10 -10 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M-6 -6h12a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-7l-5 3v-3a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2Z"/></svg>'
 
 /** The comments of an element: where the host takes comments, each step has a control, and any other element that has some. */
-export const findCommentControl = ({ selection, commentCounts, maybeOnComment }: Pick<ReadData, "commentCounts" | "maybeOnComment"> & {
+export const findCommentControl = ({ selection, commentCounts, maybeOnComment }: Pick<ActivityData, "commentCounts" | "maybeOnComment"> & {
   selection: ActivitySelection
 }) => {
   const count = Option.getOrElse(Option.fromUndefinedOr(commentCounts.get(selection.key)), () => 0)
@@ -83,7 +82,7 @@ export const findCommentControl = ({ selection, commentCounts, maybeOnComment }:
 }
 
 interface Scene {
-  data: ReadData
+  data: ActivityData
   filters: Filters
   details: ReturnType<typeof activityDetails>
   selected: string

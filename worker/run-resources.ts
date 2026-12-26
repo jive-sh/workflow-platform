@@ -4,8 +4,8 @@ import type { BoundResource } from "../src/graph"
 import type { IResourceCalls, TakenStep } from "./platform-client"
 
 /** What the organization bound a resource of a taken step to; none when the take names no such resource. */
-export const boundResource = (taken: Pick<TakenStep, "resources">, name: string): Option.Option<BoundResource> =>
-  Option.flatMap(Option.fromUndefinedOr(taken.resources), Record.get(name))
+export const boundResource = (taken: Pick<TakenStep, "maybeResources">, name: string): Option.Option<BoundResource> =>
+  Option.flatMap(taken.maybeResources, Record.get(name))
 
 /**
  * The `Resources` a worker gives one run: every call goes to the organization's server as that run's, which checks it
@@ -29,9 +29,9 @@ export class RunResources implements IResources {
       return yield* Effect.fail(refusal("this resource has no remote connector grant"))
     }
     const calls = this.maybeCalls.value
-    const given = Option.getOrElse(Option.fromUndefinedOr(input.args), () => ({}))
+    const given = input.args
     // The model of a selected resource is the selection's, and it does only what its interface is for.
-    const maybeSelected = Option.filter(Option.fromUndefinedOr(this.taken.modelChoice), ({ resource }) => resource === input.resource)
+    const maybeSelected = Option.filter(this.taken.maybeModelChoice, ({ resource }) => resource === input.resource)
     const generates = Option.exists(maybeBinding, ({ type }) => type === "generative-inference")
     if (Option.isSome(maybeSelected) && call !== (generates ? "inference.generate" : "classifiers.classify")) {
       return yield* Effect.fail(refusal("operation does not match the selected model"))

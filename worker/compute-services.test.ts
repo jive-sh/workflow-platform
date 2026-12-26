@@ -16,7 +16,8 @@ import { Resources } from "../src/definition/resources"
 import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
 import { type ComputeWorkerEnvironment, runComputeWorker } from "./compute-worker"
-import { type IResourceCalls, type IWorkflowPlatformClient, type TakenStep, WorkflowPlatformClient } from "./platform-client"
+import { QuietOrganization, takenFrom } from "./fakes"
+import { type CompleteInput, type IResourceCalls, type TakeInput, type TakenStep, WorkflowPlatformClient } from "./platform-client"
 
 /** A service only a step on another compute resource uses; the machine under test never has it. */
 interface IBrowser {
@@ -45,6 +46,7 @@ const compileOnThisMachine = (input: { readonly compiler: string; readonly sourc
   })
 
 const fixture = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "computeServicesFixture",
   task: TaskSchema.make({ fields: Schema.Struct({ source: Schema.String, digest: Schema.String }) }),
   endStates: ["compiled", "opened"],
@@ -55,62 +57,57 @@ const fixture = Workflow.make({
     // The licensed compiler, one of the project's inputs in an object store: a resource, read through its connector.
     inputs: { provider: "object-store", type: "object", permissions: ["read"] },
   },
-  events: { arrive: { kind: "task" } },
+  events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
   steps: (step) => ({
     compile: step.code({
+      ...Workflow.STEP_DEFAULTS,
       endStates: ["compiled"],
-      access: { resources: ["compileMachines", "inputs"], services: [Resources] },
+      access: { ...Workflow.NO_ACCESS, resources: ["compileMachines", "inputs"], services: [Resources] },
       run: function* (task) {
         const fetched = (yield* (yield* Resources).call({ resource: "inputs", module: "objects", function: "get", args: { id: "msvc6/cl.exe" } })) as { readonly status: string; readonly bytes: string }
         if (fetched.status !== "found") return yield* Effect.fail(new Error(`the compiler could not be read: ${fetched.status}`))
         const digest = yield* compileOnThisMachine({ compiler: fetched.bytes, source: task.fields.source })
-        return { endState: "compiled" as const, fields: { digest } }
+        return pipe(Workflow.outcome("compiled"), Workflow.withFields({ digest }))
       },
     }),
     open: step.code({
+      ...Workflow.STEP_DEFAULTS,
       endStates: ["opened"],
-      access: { resources: ["browserMachines"], services: [Browser] },
+      access: { ...Workflow.NO_ACCESS, resources: ["browserMachines"], services: [Browser] },
       run: function* () {
         yield* (yield* Browser).open({ page: "/" })
-        return { endState: "opened" as const }
+        return Workflow.outcome("opened")
       },
     }),
   }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "compile" } },
-    { from: { step: "compile", endState: "compiled" }, to: { step: "open" } },
-    { from: { step: "open", endState: "opened" }, to: { end: "opened" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "compile" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "compile", endState: "compiled" }, to: { step: "open" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "open", endState: "opened" }, to: { end: "opened" } },
   ],
 })
 
 /** Hands out `tasks` in turn, then nothing; records every take, completion, failure and resource call. */
-class FakeOrganization implements IWorkflowPlatformClient {
+class FakeOrganization extends QuietOrganization {
   readonly takes: Array<ReadonlyArray<{ readonly workflow: string; readonly step: string }>> = []
-  readonly completions: Array<{ readonly endState: string; readonly fields?: unknown }> = []
+  readonly completions: Array<{ readonly endState: string; readonly fields: unknown }> = []
   readonly failures: Array<string> = []
   readonly resourceCallsMade: Array<unknown> = []
   constructor(
     private readonly tasks: Array<TakenStep>,
     private readonly answersResourceCalls: boolean,
-  ) {}
-  *budgets() {
-    return Option.none()
-  }
-  *take(input: { readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> }) {
+  ) { super() }
+  override *takeNext(input: TakeInput) {
     this.takes.push(input.steps)
-    return this.tasks.shift() ?? null
+    return Option.fromUndefinedOr(this.tasks.shift())
   }
-  *complete(input: { readonly endState: string; readonly fields?: unknown }) {
+  override *complete(input: CompleteInput) {
     this.completions.push({ endState: input.endState, fields: input.fields })
   }
-  *fail(input: { readonly error: string }) {
+  override *fail(input: { readonly error: string }) {
     this.failures.push(input.error)
   }
-  *heartbeat() {}
-  *findTasks() {
-    return []
-  }
-  resourceCalls(): Option.Option<IResourceCalls> {
+  override resourceCalls(): Option.Option<IResourceCalls> {
     if (!this.answersResourceCalls) return Option.none()
     const made = this.resourceCallsMade
     return Option.some({
@@ -131,10 +128,10 @@ const environment = (resource: string): ComputeWorkerEnvironment => ({
   JIVE_WORKFLOW: "computeServicesFixture",
   JIVE_WORKFLOW_MODULE: "fixture-package/workflows",
   JIVE_COMPUTE_RESOURCE: resource,
-  JIVE_COMPUTE_STEP: "compile",
+  JIVE_COMPUTE_STEP: Option.some("compile"),
 })
 
-const taken = (input: { readonly run: string; readonly source: string }): TakenStep => ({
+const taken = (input: { readonly run: string; readonly source: string }) => takenFrom({
   run: input.run,
   workflow: "computeServicesFixture",
   step: "compile",

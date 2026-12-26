@@ -3,12 +3,13 @@ import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { Option } from "effect";
 import { organizationWorkerPlatform } from "./compute-worker";
-import { ConvexWorkflowPlatformClient } from "./platform-client";
+import { ConvexWorkflowPlatformClient, WORKER_FUNCTION_DEFAULTS } from "./platform-client";
 
 const url = "https://organization.example";
 const heartbeat = "workers:heartbeat";
 const mutation = (name: string) => makeFunctionReference<"mutation">(`workers:${name}`);
 const functions = {
+  ...WORKER_FUNCTION_DEFAULTS,
   take: mutation("take"),
   complete: mutation("complete"),
   fail: mutation("fail"),
@@ -27,6 +28,7 @@ test("a machine's worker gives the heartbeat thread its token, and an owner's cl
     JIVE_WORKFLOW: "w",
     JIVE_WORKFLOW_MODULE: "a-package",
     JIVE_COMPUTE_RESOURCE: "machines",
+    JIVE_COMPUTE_STEP: Option.none(),
   });
   const convex = new ConvexHttpClient(url, { logger: false });
   expect(machine.heartbeatTarget()).toEqual(Option.some({ url, heartbeat, authToken: "a-token" }));

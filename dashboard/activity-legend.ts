@@ -1,6 +1,6 @@
 import { Option, Record } from "effect"
 import type { ActivityStep } from "../src/activity"
-import type { VisibleRange } from "./activity-data"
+import type { VisibleRange } from "./activity"
 import { crossingPaths } from "./activity-crossings"
 import { mergeGeometry } from "./activity-graph"
 import { icon } from "./activity-icons"
@@ -60,16 +60,18 @@ export function diagramFrame(host: HTMLElement) {
   const editor = element("section", "editor")
   root.append(element("style", "", activityStyles), editor)
   const preference = matchMedia("(prefers-color-scheme: dark)")
-  // The host's choice. None follows the device.
-  let maybeDark = Option.none<boolean>()
-  const apply = () => editor.classList.toggle("light", !Option.getOrElse(maybeDark, () => preference.matches))
+  let theme: Theme = "device"
+  const apply = () => editor.classList.toggle("light", theme === "device" ? !preference.matches : theme === "light")
   preference.addEventListener("change", apply)
   return {
     editor,
-    theme(maybeChosen: Option.Option<boolean>) { maybeDark = maybeChosen; apply() },
+    theme(chosen: Theme) { theme = chosen; apply() },
     destroy() { preference.removeEventListener("change", apply); host.remove() },
   }
 }
+
+/** The colours a diagram is drawn in: the host's choice, or the device's own scheme. */
+export type Theme = "device" | "dark" | "light"
 
 /** The key of a diagram. Over a diagram it closes by itself, and stays within the part of the page that shows. */
 export function activityLegend(maybeOverlay: Option.Option<{ signal: AbortSignal; maybeVisibleRange: Option.Option<VisibleRange> }>) {
@@ -143,11 +145,11 @@ export function activityLegend(maybeOverlay: Option.Option<{ signal: AbortSignal
   return { toolbar, title, toggle, key, close: () => show(false) }
 }
 
-export function mountActivityLegend({ element: container, dark }: { element: HTMLElement; dark?: boolean }) {
+export function mountActivityLegend({ element: container, theme }: { element: HTMLElement; theme: Theme }) {
   const host = element("div")
   container.replaceChildren(host)
   const frame = diagramFrame(host)
-  frame.theme(Option.fromUndefinedOr(dark))
+  frame.theme(theme)
   const legend = activityLegend(Option.none())
   legend.title.textContent = "Activity diagram"
   frame.editor.append(legend.toolbar, legend.key)

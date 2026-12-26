@@ -1,4 +1,4 @@
-import { Context, Data, type Effect } from "effect"
+import { Context, Data, type Effect, Option } from "effect"
 import type { TaskFile, TaskNote } from "../graph"
 
 export class TasksCallFailed extends Data.TaggedError("TasksCallFailed")<{ readonly cause: unknown }> {
@@ -23,19 +23,22 @@ export interface FoundTask {
   readonly at: TaskPlace
 }
 
+/** A search for tasks of the step's own workflow, whatever their fields and wherever they are. */
+export const FIND_DEFAULTS = { maybeWorkflow: Option.none(), maybeWhere: Option.none(), maybeAt: Option.none() } as const
+
 /**
  * Other tasks a step's run can read, of the workflows its `access.tasks.read` lists. It writes to them through its
  * outcome's `others`, which Convex applies with the run's own result.
  */
 export interface ITasks {
   /**
-   * Tasks of `workflow` (by default the step's own) whose fields equal every value in `where`, compared as stored,
-   * narrowed to one place by `at`; at most `limit` of them, in no set order.
+   * Tasks of `maybeWorkflow` (the step's own when none) whose fields equal every value in `maybeWhere`, compared as stored,
+   * narrowed to one place by `maybeAt`; at most `limit` of them, in no set order. `FIND_DEFAULTS` narrows nothing.
    */
   find(input: {
-    readonly workflow?: string
-    readonly where?: Readonly<Record<string, unknown>>
-    readonly at?: TasksAt
+    readonly maybeWorkflow: Option.Option<string>
+    readonly maybeWhere: Option.Option<Readonly<Record<string, unknown>>>
+    readonly maybeAt: Option.Option<TasksAt>
     readonly limit: number
   }): Effect.fn.Return<ReadonlyArray<FoundTask>, TasksCallFailed>
 }

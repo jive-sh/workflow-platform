@@ -47,7 +47,7 @@ export function* modelCapabilities(input: {
   }))
   const isLegacy = served.some(({ workflow, steps }) => steps.some((step) => !choosesModel(step) && generativeResourceNames(workflow.graph, step).length > 0))
   const grouped = served.filter(({ steps }) => steps.some(choosesModel))
-  const maybeModelOffers = Option.filter(Option.fromUndefinedOr(input.options.modelOffers), () => grouped.length > 0)
+  const maybeModelOffers = Option.filter(input.options.maybeModelOffers, () => grouped.length > 0)
   const offers: Array<OfferOfWorkflow> = []
   if (Option.isSome(maybeModelOffers)) {
     for (const { workflow, steps } of grouped) {
@@ -80,7 +80,7 @@ const isServedHere = (input: {
 }): boolean => {
   const { graph, step, taken, bound } = input
   const offers = input.offers.filter((offer) => offer.workflow === taken.workflow && offer.available)
-  const isOffered = Option.exists(Option.fromUndefinedOr(taken.modelChoice), (choice) => bound.binding.instance === choice.model &&
+  const isOffered = Option.exists(taken.maybeModelChoice, (choice) => bound.binding.instance === choice.model &&
     offers.some((offer) => offer.resource === bound.resource && offer.model === choice.model && offer.connector === choice.connector))
   if (!isOffered) return false
   // A writer can also need a local classifier. Its grant is independent of the writer selection.
@@ -104,8 +104,8 @@ export function selectedModel(input: {
   readonly offers: ReadonlyArray<OfferOfWorkflow>
 }): BoundModel | "unselected" | "refused" {
   const { graph, step, taken } = input
-  const maybeChoice = Option.fromUndefinedOr(taken.modelChoice)
-  const maybeAssigned = Option.fromUndefinedOr(taken.modelResource)
+  const maybeChoice = taken.maybeModelChoice
+  const maybeAssigned = taken.maybeModelResource
   if (!acceptsModel({ graph, step, maybeChoice })) return "refused"
   if (Option.isNone(maybeChoice)) {
     const candidates = generativeResourceNames(graph, step)
@@ -128,7 +128,7 @@ export function selectedModel(input: {
 
 /** The resource a take selected: its choice's, or the one it assigned to a step without groups. */
 const selectedResource = (taken: TakenStep): Option.Option<string> =>
-  Option.orElse(Option.map(Option.fromUndefinedOr(taken.modelChoice), ({ resource }) => resource), () => Option.fromUndefinedOr(taken.modelResource))
+  Option.orElse(Option.map(taken.maybeModelChoice, ({ resource }) => resource), () => taken.maybeModelResource)
 
 /** The resources a run may reach: those its step's access names, but of the models only the one selected. */
 export const scopedResourceNames = (input: { readonly graph: WorkflowGraph; readonly step: GraphStep; readonly taken: TakenStep }): ReadonlyArray<string> => {

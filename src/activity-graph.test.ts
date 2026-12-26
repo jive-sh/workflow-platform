@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Schema } from "effect"
+import { Schema, Option } from "effect"
 import { jev } from "./activity"
 import { activityOfGraph } from "./activity-graph"
 import { AgentRunner } from "./definition/agent-runner"
@@ -10,23 +10,25 @@ import { problemsOf } from "./graph"
 test("the executable definition keeps package-defined inputs, effects, guards, IDs and model order", () => {
   const generation = { provider: "agentic", type: "generative-inference" }
   const { graph } = Workflow.make({
-    name: "example", title: "Example", task: TaskSchema.make({ fields: Schema.Struct({}) }),
+    ...Workflow.WORKFLOW_DEFAULTS,
+    name: "example", maybeTitle: Option.some("Example"), task: TaskSchema.make({ fields: Schema.Struct({}) }),
     resources: { spare: generation, primary: generation },
     modelGroups: { writing: { kind: "agent", choices: [{ resource: "primary", model: "First" }, { resource: "spare", model: "Second" }] } },
-    events: { draft: { kind: "task", source: { resource: "chess.match", eventTypes: ["castled"] } } },
+    events: { draft: { ...Workflow.EVENT_DEFAULTS, kind: "task", maybeSource: Option.some({ resource: "chess.match", eventTypes: ["castled"] }) } },
     endStates: ["draft"], budgets: { cpu: 1, agents: 1 },
     steps: (step) => ({
       draft: step.agent({
+        ...Workflow.STEP_DEFAULTS,
         modelGroup: "writing",
-        endStates: [{ id: "ready", label: "Yes" }], access: { services: [AgentRunner] },
-        activity: { title: "Draft", description: "Describe the match", question: "Ready?",
-          effects: [{ op: "action", resource: "chess.match", name: "annotate" }] },
-        run: function* () { return { endState: "ready" as const } },
+        endStates: [{ id: "ready", label: "Yes" }], access: { ...Workflow.NO_ACCESS, services: [AgentRunner] },
+        maybeActivity: Option.some({ ...Workflow.ACTIVITY_DEFAULTS, title: "Draft", description: "Describe the match", maybeQuestion: Option.some("Ready?"),
+          effects: [{ op: "action", resource: "chess.match", name: "annotate" }] }),
+        run: function* () { return Workflow.outcome("ready") },
       }),
     }),
     lines: [
-      { from: { event: "draft" }, to: { step: "draft" } },
-      { from: { step: "draft", endState: "ready" }, to: { end: "draft" } },
+      { ...Workflow.LINE_DEFAULTS, from: { event: "draft" }, to: { step: "draft" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "draft", endState: "ready" }, to: { end: "draft" } },
     ],
   })
   const primary = { icon: "a", name: "First", credential: "secret" }

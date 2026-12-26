@@ -28,6 +28,116 @@ Write `.js` in the import: TypeScript and Convex's bundler both resolve it to th
 writes `@jive-sh/workflow-platform/component/_generated/component.js` into an app installing the component, for the
 component's API types.
 
+## Upgrading to 5.0
+
+5.0 changes names and types only. What is stored, what is sent, and the graph and version of a workflow stay as they are, but for
+[a default written out](#a-default-written-out), so a 4.x component, launcher or worker can be replaced while
+it works. A value that may be missing is an `Option` whose name
+starts with `maybe`, and a function that may find nothing starts with `find` or `select`.
+
+**An organization moves to 5.0 together with all its workflow packages.** bun gives a package built with 4.x the platform the
+organization has, whatever its peer range says, and the package then refuses to load, naming what changed. One that carries a 4.x
+platform of its own does load, and a step it gives a 5.0 worker fails its run with a message that names the package to rebuild.
+Rebuild a compiled workflow package with a compiler that emits 5.0's `Workflow.make`.
+
+One step, before and after:
+
+```ts
+// 4.x
+step.code({
+  activity: { title: "Check", description: "Checks the report.", question: "Does it pass?" },
+  endStates: ["checked", "failed"],
+  access: { services: [FileStore.FileStore] },
+  retries: { limit: 2, delayMs: 1000, giveUp: "failed" },
+  run: function* (task) {
+    return { endState: "checked" as const, fields: { checked: true }, note: task.fields.title }
+  },
+})
+
+// 5.0
+step.code({
+  ...Workflow.STEP_DEFAULTS,
+  maybeActivity: Option.some({
+    ...Workflow.ACTIVITY_DEFAULTS, title: "Check", description: "Checks the report.", maybeQuestion: Option.some("Does it pass?"),
+  }),
+  endStates: ["checked", "failed"],
+  access: { ...Workflow.NO_ACCESS, services: [FileStore.FileStore] },
+  maybeRetries: Option.some({ limit: 2, delayMs: 1000, giveUp: "failed" } as const),
+  run: function* (task) {
+    return pipe(Workflow.outcome("checked"), Workflow.withFields({ checked: true }), Workflow.withNote(task.fields.title))
+  },
+})
+```
+
+Inside `Option.some`, TypeScript takes a name for any string. Where the name has to be an end state (`giveUp`) or a field
+(`maybePer`), write `as const` after it or after the object that holds it.
+
+A workflow, a step, an event, a line or an activity that still says something under its 4.x name is refused where it is made, with the
+new name. The compiler can't say so where the old name comes in by a spread, or in an event.
+
+### A default written out
+
+A step that says `effects: []`, `classifiers: []` or `kind: "code"` in its activity, or `tasks: { read: [], write: [] }` in its
+access, had that in its workflow's graph. 5.0 leaves it out, as 4.x did when nobody wrote it. The step does the same, but the graph
+loses that part, so the workflow gets another version when it is rebuilt.
+
+### A workflow package
+
+| 4.x | 5.0 |
+| --- | --- |
+| `return { endState, fields, note, files, fingerprint, listed, used, others }` | `Workflow.outcome(endState)` with [`withFields`, `withNote` and the others](#what-a-step-returns) |
+| `Workflow.make({ title, description, package, retention, inProgress: { limit, per } })` | `...Workflow.WORKFLOW_DEFAULTS`, then `maybeTitle`, `maybeDescription`, `maybePackage`, `maybeRetention`, `maybeInProgress: Option.some({ limit, maybePer })`, and `maybeReview` |
+| An event's `title`, `source`, `resumes` | `...Workflow.EVENT_DEFAULTS`, then `maybeTitle`, `maybeSource`, `maybeResumes` |
+| A timer's `fields` | `turnFields: Workflow.turnWith({ … })` |
+| A line's `limit` | `...Workflow.LINE_DEFAULTS`, then `maybeLimit` |
+| A step's `activity`, `machine`, `retries`, `retention`, `collect` | `...Workflow.STEP_DEFAULTS`, then `maybeActivity`, `maybeMachine`, `maybeRetries`, `maybeRetention`, `maybeCollect` |
+| `step.code` with a `modelGroup` and `activity.kind: "decision"` | `step.decision` with `modelGroup` and `activity` |
+| `Workflow.stepsOf(task, modelGroups)` | `Workflow.stepsWithModelsOf(task, modelGroups)` |
+| `TaskSchema.make({ fields, files })` | `TaskSchema.makeWithFiles({ fields, files })` |
+| `task.modelChoice`, and `task.resources` where the step names some | `task.maybeModelChoice`, and `task.resources` always, `{}` for none |
+| `tasks.find({ workflow, where, at, limit })` | `...Tasks.FIND_DEFAULTS`, then `maybeWorkflow`, `maybeWhere`, `maybeAt` |
+| `runner.run({ instructions, cached, tools })` | `...AgentRunner.RUN_DEFAULTS`, then `maybeInstructions`, `maybeCached` |
+| `resources.call` without `args` | `args: {}` |
+| A comment's `editedAt` | `maybeEditedAt` |
+
+### An organization
+
+| 4.x | 5.0 |
+| --- | --- |
+| `entryStepOfEvent`, `firstAvailableModel` | `findEntryStep`, `selectModel`: each answers an `Option`. A check that reads one must follow, such as refusing a timer's agent turn over the spending limit |
+| `ActivityModelBinding`'s `windows`, `plan`, `account` | `...MODEL_BINDING_DEFAULTS`, then `maybeWindows`, `maybePlan`, `maybeAccount`. `resolve` answers an `Option` of one |
+| `computeTakeAllowed({ workerScopedPool, registered })` | `maybeWorkerScopedPool`, `maybeRegistered` |
+| `computeLauncherFunctions({ workerScopedPool, organizationIssuer, signingKey })` | `maybeWorkerScopedPool`, `findOrganizationIssuer`, `findSigningKey`. `signWorkerToken` is given `maybeSigningKey` |
+| Its `resources.firstAvailableModel` and `workerCapability` | `findAvailableModel` and `findWorkerCapability`. `modelChoiceAvailable` is required |
+| `definition.review` | `definition.maybeReview` |
+| `workflow.task.fields` encodes to a `Record<string, unknown>` | It encodes to an `object`. Check it with `Predicate.isObject` to read a field by its name |
+| `retentionOf(graph, null)` | `workflowRetentionOf(graph)` |
+| `WorkflowDefinition<any, any, any>` for a workflow of any kind | `AnyWorkflow`, or `AnyWorkflow<Services>` for ones a worker is to run. Only the workflow's own type can call a step's `run` |
+| The launcher's `resources` and `readSpendingLimit` get a `GenericMutationCtx<any>` | They get a `GenericMutationCtx<GenericDataModel>`, and may still take the organization's own |
+| `modelGroupDeclarationProblems` | Its input is complete: `resources`, `modelGroups` with `maybeTitle`, and steps of `{ id, kind, maybeActivityKind, maybeModelGroup }`. A problem has `maybeStep` and `maybeGroup` |
+
+### A worker
+
+| 4.x | 5.0 |
+| --- | --- |
+| `workOnce({ modelOffers, steps, fileStoreOf })`, and the two other loops | `...WORKER_DEFAULTS`, then `maybeModelOffers`, `maybeSteps`, `maybeFileStoreOf` |
+| A client's `take`, null for nothing | `takeNext`, an `Option`. `heartbeatTarget`, `commentCalls` and `resourceCalls` are always there |
+| `TakenStep`'s `lastFingerprint`, `modelResource`, `modelChoice`, `resources` | `maybeLastFingerprint`, `maybeModelResource`, `maybeModelChoice`, `maybeResources` |
+| `WorkerFunctions`' `budgets`, `comments`, `resourceCall` | `...WORKER_FUNCTION_DEFAULTS`, then `maybeBudgets`, `maybeComments`, `maybeResourceCall` |
+| `workflowOf`; `computeStepsOf({ step })` | `findWorkflow`; `maybeStep` |
+| An agent runner's `forResource({ model })` and `usage` | `maybeForResource`, given `maybeModel`, and `maybeUsage` |
+
+### A page
+
+| 4.x | 5.0 |
+| --- | --- |
+| `mountActivity({ runtime, dark, onSelect, onComment, compare, panGroup, getVisibleRange, overlay, onFullscreenChange })` | `...ACTIVITY_VIEW_DEFAULTS`, then `maybeRuntime`, `theme`, `maybeOnSelect`, `maybeOnComment`, `maybeCompare`, `maybePanGroup`, `maybeGetVisibleRange`, `maybeOverlay`, `maybeOnFullscreenChange` |
+| `view.update({ … })`, which kept what it left out | `...ACTIVITY_DEFAULTS`, then all that the diagram shows |
+| `mountWorkflowInspection({ client, queries, compare, taskName, fileHref })` | `...INSPECTION_DEFAULTS`, then `maybeLive: Option.some({ client, queries })`, `maybeCompare`, `findTaskName`, `findFileHref` |
+| `mountActivityLegend({ element, dark })` | `{ element, theme }`: `"device"`, `"dark"` or `"light"` |
+| `activityRuntime(history, { metrics: "finished" })` | `finishedActivityRuntime(history, { localCounts: "available" })` |
+| `differenceMark` | `findDifferenceMark` |
+
 ## Upgrading to 4.0
 
 Existing Convex registrations and run records can stay in place. Older graphs retain their queue IDs,
@@ -53,32 +163,55 @@ this flag, after checking the worker version, permissions and model choice again
 
 ```ts
 import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
-import { Schema } from "effect"
+import { Option, pipe, Schema } from "effect"
 
 export const review = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "review",
-  task: TaskSchema.make({ fields: Schema.Struct({ title: Schema.String, good: Schema.Boolean }) }),
+  task: TaskSchema.make({ fields: Schema.Struct({ title: Schema.String, good: Schema.Boolean, checkedAt: Schema.Number }) }),
   endStates: ["approved", "rejected"],
   budgets: { agents: 0, cpu: 1 },
-  events: { arrive: { kind: "task", title: "Review submitted" } },
+  events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task", maybeTitle: Option.some("Review submitted") } },
   steps: (step) => ({
     check: step.code({
+      ...Workflow.STEP_DEFAULTS,
       endStates: [{ id: "ok", label: "Passed" }, { id: "bad", label: "Needs changes" }],
       run: function* (task) {
-        return { endState: task.fields.good ? ("ok" as const) : ("bad" as const) }
+        if (!task.fields.good) return pipe(Workflow.outcome("bad"), Workflow.withNote("the review found something to change"))
+        return pipe(Workflow.outcome("ok"), Workflow.withFields({ checkedAt: Date.now() }))
       },
     }),
   }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "check" } },
-    { from: { step: "check", endState: "ok" }, to: { end: "approved" } },
-    { from: { step: "check", endState: "bad" }, to: { end: "rejected" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "check" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "ok" }, to: { end: "approved" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "bad" }, to: { end: "rejected" } },
   ],
 })
 ```
 
+A workflow, an event, a step, its activity and a line each start with their defaults, and name what differs from them.
+What may be missing is an `Option` whose name starts with `maybe`.
+
 A package that builds its steps as values of their own, to export them (as a compiled diagram binds its elements to
 them), gets the same builder outside a workflow from `Workflow.stepsOf(taskSchema)` (1.1.0).
+
+### What a step returns
+
+A step ends in one of its end states with `Workflow.outcome("ok")`. Each of these adds something to it:
+
+| Function | What it adds |
+| --- | --- |
+| `withFields({ checkedAt })` | Sets these fields of the task and leaves the others as they are. A field the task lacks, or a value of another type, fails to compile |
+| `withNote(note)` | What the step has to say about the task, for its record and for later steps |
+| `withFiles([{ name, bytes }])` | Files of the task. One of a name it has takes its place |
+| `withFingerprint(text)` | What the step read of its inputs, given to its next run as `lastFingerprint` |
+| `withUsed({ ...Workflow.NOTHING_USED, childCpuSeconds })` | What processes it started have used |
+| `withListed(items)` | Every item of a declared list. `step.syncList` does this itself |
+| `withOthers([write])` | Writes to other tasks, applied with the step's own result |
+
+A write to another task starts with `Workflow.writeTo({ taskId, note })`. `inWorkflow(name)` names a workflow other than the
+step's own, `settingFields(fields)` and `addingFiles(files)` change the task, and `requeuedBy(event)` sends it back through that event.
 
 ### Outcomes and input names
 
@@ -88,7 +221,7 @@ and route that ID exactly once in `lines`, including retries and failures. A lin
 a workflow end finishes the task. Two outcomes that lead to the same step keep separate queues.
 
 When migrating a handwritten workflow, move a line's `guard` to its outcome's `label` and name the
-trigger with `events.<id>.title`. Keep the existing event, step and outcome IDs and destinations to preserve
+trigger with `events.<id>.maybeTitle`. Keep the existing event, step and outcome IDs and destinations to preserve
 queued work and historical line IDs. Generic step helpers should accept a nonempty tuple such as
 `readonly [string, ...string[]]`.
 
@@ -101,8 +234,8 @@ A step's `access` lists what its code may use: services (the platform's or an or
 tasks it may read and write. Nothing listed grants nothing, a `run` that uses anything else fails to compile, and the
 worker gives a run only what its step lists.
 
-A workflow carries the npm package it comes from (1.11.0): `Workflow.make({ package: { name, version, repository } })`,
-which the definition holds as `package` (an `Option`, none when not given). A workflow package's build writes it from
+A workflow carries the npm package it comes from (1.11.0): `maybePackage: Option.some({ name, version, repository })` in `Workflow.make`,
+which the definition holds as `package` (an `Option`). A workflow package's build writes it from
 the package's own `package.json` and git remote (`jive-abstract-agentic-workflow` 0.4.0), so no one writes it by hand.
 It stays out of the graph, so a release of the package that leaves the diagram as it was keeps the workflow's
 `version`. The component's `workflows.register` takes it as `package` and keeps it on the workflow, `workflows.get`
@@ -128,7 +261,8 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
 
 - **Events:** a task, a request, a change to a field (which can resume a task waiting at an end state), a timer, and a
   declared item list kept in step by `step.syncList`. A workflow may have any number of them, of any kinds. A timer's
-  turn task is what the schema decodes from the fields the timer names (`{ kind: "timer", everyMs, fields }`, as
+  turn task is what the schema decodes from the fields the timer names
+  (`{ ...Workflow.EVENT_DEFAULTS, kind: "timer", everyMs, turnFields: Workflow.turnWith({ title }) }`, as
   stored), or from `{}` when it names none; so a workflow whose items arrive with required fields names its turn's
   values on the timer and its schema keeps refusing an item without them (2.1.0). A named field the schema lacks, or a
   required one left out, refuses the workflow at registration. A timer's turn starts a task only when it can make
@@ -137,11 +271,11 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   one 5-minute timer). A turn that starts none is kept as skipped with why (`events.skippedTimerTurns`).
 - **Description (2.1.0)** comes from the workflow’s process documentation. `Workflow.make` stores it as
   `graph.description`. The host can display it above the diagram with [`showDescription`](dashboard/description.ts).
-- **Steps:** code, an agent, a sub-workflow (`step.workflow`, or `step.each` with `collect`), an inputs gate
+- **Steps:** code, a decision by a classifier, an agent, a sub-workflow (`step.workflow`, or `step.each` with `maybeCollect`), an inputs gate
   (`step.inputsChanged`), retries with a delay and a give-up end state, notes on a task that later steps read, and
-  writes to other tasks (`StepOutcome.others`) in the same transaction as the step's own result. A note written that
+  writes to other tasks (`Workflow.withOthers`) in the same transaction as the step's own result. A note written that
   way carries its writer as `by: { workflow, step, task }` (1.1.0; 1.0.0 put the writer in the note's words).
-- **Bounded loops (1.9.0):** a line out of a step's end state can carry a `limit: { times, giveUp }`, such as a loop
+- **Bounded loops (1.9.0):** a line out of a step's end state can carry a `maybeLimit: Option.some({ times, giveUp })`, such as a loop
   back to an earlier step: after a task's flow has travelled it `times` times, the step's next end in that state leaves
   through `giveUp`, another of the step's end states, with why as a task note, and the run records `giveUp` as its end
   state. The count starts over when a change event resumes the flow. The dashboard shows the limit under the line's
@@ -159,7 +293,7 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   parent's step waits on, at no budget cost, and that end is no end of the step, so a parent line out of it is refused.
   `tasksAt` says where each parked child waits, in words (`inside`). `step.workflow({ workflow, returns })` copies
   the named child fields onto the parent as the step ends. To redo a child after its final end, send the parent back
-  into its step, from another workflow's step with `others: [{ workflow, taskId, requeue: { event }, note }]`; a child
+  into its step, from another workflow's step with `Workflow.withOthers`, `Workflow.inWorkflow` and `Workflow.requeuedBy`; a child
   re-opened after its parent moved on is kept on the parent as a note.
 - **Agents:** `AgentRunner` with no tools, a reading mode or a working mode with write scopes, a cached input, and a
   turn limit; the organization implements it.
@@ -246,14 +380,15 @@ output directory. The image must contain the workflow module and the platform wo
 
 ```ts
 import { TaskSchema, Workflow } from "@jive-sh/workflow-platform"
-import { Schema } from "effect"
+import { Option, pipe, Schema } from "effect"
 
 export const reports = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "reports",
   task: TaskSchema.make({ fields: Schema.Struct({ title: Schema.String }) }),
   endStates: ["done"],
   budgets: { agents: 0, cpu: 2 },
-  events: { arrive: { kind: "task" } },
+  events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
   resources: {
     machines: { provider: "compute", type: "worker", permissions: ["run"] },
     source: { provider: "compute", type: "filesystem", permissions: ["mount"] },
@@ -261,8 +396,9 @@ export const reports = Workflow.make({
   },
   steps: (step) => ({
     report: step.code({
-      access: { resources: ["machines", "source", "output"] },
-      machine: {
+      ...Workflow.STEP_DEFAULTS,
+      access: { ...Workflow.NO_ACCESS, resources: ["machines", "source", "output"] },
+      maybeMachine: Option.some({
         image: "registry.example.org/reports:1", module: "reports/workflows", most: 2,
         command: ["bun", "/work/node_modules/@jive-sh/workflow-platform/worker/compute-worker.ts"],
         cpus: 2, memoryGib: 4, network: { kind: "internet" }, timeoutSeconds: 600,
@@ -270,14 +406,14 @@ export const reports = Workflow.make({
           { filesystem: "source", path: "/source", readOnly: true },
           { filesystem: "output", path: "/output" },
         ],
-      },
+      }),
       endStates: ["done"],
-      run: function* ({ fields }) { return { endState: "done" as const, note: fields.title } },
+      run: function* ({ fields }) { return pipe(Workflow.outcome("done"), Workflow.withNote(fields.title)) },
     }),
   }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "report" } },
-    { from: { step: "report", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "report" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "report", endState: "done" }, to: { end: "done" } },
   ],
 })
 ```
@@ -288,7 +424,7 @@ The network can be `none`, `internet`, or `addresses` with an address list and o
 access to the organization's Convex and HTTP endpoints. A command that installs packages also needs registry access.
 `machineCommand(packages)` builds a Bun install command for versioned packages including the platform.
 The bundled worker has no `AgentRunner`. A step that declares that service needs a custom worker command
-that provides it. For a model bound through a connector, the runner must implement `forResource`. The graph
+that provides it. For a model bound through a connector, the runner must implement `maybeForResource`. The graph
 validator recognizes the bundled entry point and the generated install command. A custom wrapper is responsible
 for providing the services its steps declare.
 
@@ -321,16 +457,16 @@ A stale generation cannot schedule another turn. Empty queues and failed launch 
 wake in place. Remove the app's previous cron for `computeLauncher:launch` when switching to this scheduler.
 
 The launcher resolves `resources.requirementsFor(ctx, workflow)` and asks the organization for
-`resources.workerCapability(ctx, { workflow, step, resource, permission: "run", binding })`. The binding
+`resources.findWorkerCapability(ctx, { workflow, step, resource, permission: "run", binding })`. The binding
 comes from the named requirement. The organization checks the active installation, step access, declared
-permission and current binding. It returns `null` to deny the operation, or returns the connector caller and
+permission and current binding. It answers `Option.none()` to deny the operation, or the connector caller and
 three action references from that installation.
 
 ```ts
-return {
+return Option.some({
   caller: { organization, holder },
   workers: { createBound: workers.createBound, getBound: workers.getBound, removeBound: workers.removeBound },
-}
+})
 ```
 
 The organization supplies the caller and the connection. Only the binding grants `run` on the exact pool.
@@ -349,8 +485,8 @@ the workflow module and resolved machine, including filesystem IDs. Worker token
 and never stored on the receipt. The connector checks creator ownership on each lifecycle operation.
 
 For grouped steps, supply `resources.modelChoiceAvailable(ctx, workflow, group, bound)`. Return true
-when an authorized choice has capacity for its exact model. Without this check the launcher skips those steps.
-Older definitions continue to use `resources.firstAvailableModel(ctx, workflow, names, bound)`.
+when an authorized choice has capacity for its exact model.
+Older definitions use `resources.findAvailableModel(ctx, workflow, names, bound)`, an `Option` of the binding.
 Immediately before provider creation the launcher rechecks the installation, assignment, spending hold and
 model availability. The engine checks the current queue, pause state, budgets and run limits in that same
 transaction. It counts dispatched machines first, then matches reservations to waiting work in queue order.
@@ -384,9 +520,9 @@ same mutation. Use the pool scope from the trusted installation.
 
 ```ts
 const allowed = await computeTakeAllowed({
-  db: ctx.db, device: args.worker, steps: args.steps, workerScopedPool,
+  db: ctx.db, device: args.worker, steps: args.steps, maybeWorkerScopedPool,
   definition: workflow.definition,
-  registered: await ctx.runQuery(workflow.component.workflows.get, { workflow: name }),
+  maybeRegistered: Option.fromNullOr(await ctx.runQuery(workflow.component.workflows.get, { workflow: name })),
   requirements: await resources.requirementsFor(ctx, name),
 })
 if (!allowed) return null
@@ -425,7 +561,7 @@ for that workflow until the old installation records its end.
 ### Limit a test deployment to one pool
 
 Use the connector's trusted component setting `WORKER_SCOPED_POOL` for a pool-scoped deployment. Forward the
-same value as `workerScopedPool` to both `computeLauncherFunctions` and `computeTakeAllowed` from the app.
+same value as `maybeWorkerScopedPool` to both `computeLauncherFunctions` and `computeTakeAllowed` from the app.
 Never read it from a task or worker request. For `jive-compute-test`, bind only that exact pool and filesystem IDs
 such as `jive-compute-test/source`. The launcher leaves foreign rows untouched and defers new starts for a workflow
 with active rows outside its scope. Those rows remain visible through `launched({ active: true })`.
@@ -453,7 +589,7 @@ lists the resources it uses and the `Resources` service:
 ```ts
 resources: { source: { provider: "git-host", type: "repository", permissions: ["read"] } },
 // in a code or agent step:
-access: { services: [Resources.Resources], resources: ["source"] },
+access: { ...Workflow.NO_ACCESS, services: [Resources.Resources], resources: ["source"] },
 run: function* () {
   const resources = yield* Resources.Resources
   const answer = yield* resources.call({ resource: "source", module: "repositories", function: "get", args: { id } })
@@ -500,9 +636,9 @@ const modelGroups = {
 ```
 
 Use the model IDs and permission names supported by the installed connectors. Pass these same `modelGroups` to
-`Workflow.stepsOf(taskSchema, modelGroups)` when exporting steps separately. On `step.agent`, specify
-`modelGroup: "writing"`. On `step.code` with `activity.kind: "decision"`, specify `modelGroup: "checking"`.
-Ordinary code and human steps omit the group. The builder adds the selected group's resources to the step's
+`Workflow.stepsWithModelsOf(taskSchema, modelGroups)` when exporting steps separately. On `step.agent`, specify
+`modelGroup: "writing"`. On `step.decision`, a code step that asks a classifier, specify `modelGroup: "checking"` and its `activity`.
+`step.code` takes no group. The builder adds the selected group's resources to the step's
 explicit access. Continue declaring the services the step uses, such as `AgentRunner` or `Resources`.
 
 An empty group, a missing selection, an unknown group or a group of the wrong kind fails type checking.
@@ -512,10 +648,10 @@ were introduced retain their existing resource order.
 
 The organization checks bindings and grants before selecting the first available resource and model in order.
 If no choice is available, the task stays in its queue. A successful claim records `modelChoice` on the step run.
-The worker receives that choice through `StepInput.modelChoice`. Changing priorities affects new claims and leaves
+The worker receives that choice through `StepInput.maybeModelChoice`. Changing priorities affects new claims and leaves
 previous run records intact. The organization's spending limit still applies to new agent runs.
 
-The worker needs an `AgentRunner.forResource` adapter for the installed generative connector. The adapter uses the
+The worker needs an `AgentRunner.maybeForResource` adapter for the installed generative connector. The adapter uses the
 run's scoped resource client for inference and returns the usual transcript and spend. Classifier resources serve
 classification steps through their own connector.
 
@@ -528,7 +664,7 @@ an organization installs to prove that path. Each request's one step
 runs on a machine the launcher starts, writes a file through the organization and reads it back, keeps `machine.json`
 (the machine's worker id, CPUs, memory and Bun version) on its task, and ends `checked`.
 
-The worker loop's options take the same narrowing: `steps` limits a worker to some steps, and `fileStoreOf` gives each
+The worker loop's options take the same narrowing: `maybeSteps` limits a worker to some steps, and `maybeFileStoreOf` gives each
 run its own file store.
 
 ## The organization's spending limit (1.13.0)

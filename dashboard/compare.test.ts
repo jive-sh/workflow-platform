@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { Option } from "effect"
 import { lineIdOf, type GraphLine, type WorkflowGraph } from "../src/graph"
-import { differenceMark, graphDifferences } from "./compare"
+import { type Difference, findDifferenceMark, graphDifferences } from "./compare"
 
 const line = (from: GraphLine["from"], to: GraphLine["to"], limit?: GraphLine["limit"]): GraphLine => ({ id: lineIdOf({ from, to }), from, to, ...(limit === undefined ? {} : { limit }) })
 
@@ -68,10 +69,12 @@ describe("graphDifferences", () => {
   })
 
   test("marks additions only on the proposed side, removals only on the current side, changes on both", () => {
-    expect(differenceMark({ difference: { status: "added" }, side: "proposed" })?.tag).toBe("NEW")
-    expect(differenceMark({ difference: { status: "added" }, side: "current" })).toBeUndefined()
-    expect(differenceMark({ difference: { status: "removed" }, side: "current" })?.tag).toBe("REMOVED")
-    expect(differenceMark({ difference: { status: "removed" }, side: "proposed" })).toBeUndefined()
-    expect(differenceMark({ difference: { status: "changed", changes: [] }, side: "current" })?.tag).toBe("CHANGED")
+    const maybeTag = (difference: Difference, side: "current" | "proposed") => Option.map(findDifferenceMark({ difference, side }), ({ tag }) => tag)
+    expect(maybeTag({ status: "added" }, "proposed")).toEqual(Option.some("NEW"))
+    expect(maybeTag({ status: "added" }, "current")).toEqual(Option.none())
+    expect(maybeTag({ status: "removed" }, "current")).toEqual(Option.some("REMOVED"))
+    expect(maybeTag({ status: "removed" }, "proposed")).toEqual(Option.none())
+    expect(maybeTag({ status: "changed", changes: [] }, "current")).toEqual(Option.some("CHANGED"))
+    expect(maybeTag({ status: "changed", changes: [] }, "proposed")).toEqual(Option.some("CHANGED"))
   })
 })

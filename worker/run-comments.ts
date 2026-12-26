@@ -11,14 +11,14 @@ const Comment = Schema.Struct({
   ]),
   text: Schema.String,
   createdAt: Schema.Number,
-  editedAt: Schema.optionalKey(Schema.Number),
+  maybeEditedAt: Schema.OptionFromOptionalKey(Schema.Number),
   reactions: Schema.Array(
     Schema.Struct({
       emoji: Schema.String,
       by: Schema.Union([Schema.Struct({ kind: Schema.Literal("person"), account: Schema.String }), Schema.Struct({ kind: Schema.Literal("agent"), agent: Schema.String })]),
     }),
   ),
-})
+}).pipe(Schema.encodeKeys({ maybeEditedAt: "editedAt" }))
 const Conversation = Schema.Struct({
   place: Schema.Struct({ workflow: Schema.String, version: Version, element: Schema.String, link: Schema.String, graph: Schema.Unknown }),
   conversation: Schema.String,

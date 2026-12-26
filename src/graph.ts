@@ -91,14 +91,21 @@ export const retentionValidator = v.object({ days: v.optional(v.number()), keepA
 export type Retention = Infer<typeof retentionValidator>
 export const defaultRetention = { days: 7, keepAtLeastRuns: 10_000 } as const
 
-/** What a step keeps: its own setting, else its workflow's, else the platform's. */
-export const retentionOf = (graph: WorkflowGraph, step: string | null): { readonly days: number; readonly keepAtLeastRuns: number } => {
-  const maybeStep = Option.flatMap(Option.fromNullOr(step), (id) => Arr.findFirst(graph.steps, (candidate) => candidate.id === id))
-  const settings = Arr.getSomes([Option.flatMap(maybeStep, (one) => Option.fromUndefinedOr(one.retention)), Option.fromUndefinedOr(graph.retention)])
+/** What is kept by the first of these settings that says it, else by the platform's. */
+const firstRetention = (maybeSettings: ReadonlyArray<Option.Option<Retention>>): { readonly days: number; readonly keepAtLeastRuns: number } => {
   const setting = (name: keyof typeof defaultRetention): number =>
-    Option.getOrElse(Option.firstSomeOf(settings.map((one) => Option.fromUndefinedOr(one[name]))), () => defaultRetention[name])
+    Option.getOrElse(Option.firstSomeOf(Arr.getSomes(maybeSettings).map((one) => Option.fromUndefinedOr(one[name]))), () => defaultRetention[name])
   return { days: setting("days"), keepAtLeastRuns: setting("keepAtLeastRuns") }
 }
+
+/** What a workflow keeps where a step doesn't say: its own setting, else the platform's. */
+export const workflowRetentionOf = (graph: WorkflowGraph) => firstRetention([Option.fromUndefinedOr(graph.retention)])
+
+/** What a step keeps: its own setting, else its workflow's, else the platform's. */
+export const retentionOf = (graph: WorkflowGraph, step: string) => firstRetention([
+  Option.flatMap(Arr.findFirst(graph.steps, (candidate) => candidate.id === step), (one) => Option.fromUndefinedOr(one.retention)),
+  Option.fromUndefinedOr(graph.retention),
+])
 
 const activityValidator = v.object({
   title: v.string(),
@@ -285,10 +292,13 @@ export const sameStart = (a: LineStart, b: LineStart) =>
 export const lineFrom = (graph: WorkflowGraph, start: LineStart): Option.Option<GraphLine> =>
   Arr.findFirst(graph.lines, (line) => sameStart(line.from, start))
 
-/** The first step a new task can enter, including when an end state serves as its queue. */
-export const entryStepOfEvent = (graph: WorkflowGraph, event: string): GraphStep | undefined => {
+/**
+ * The first step a new task can enter, including when an end state serves as its queue. An organization that holds agent
+ * steps over its spending limit asks it whether a timer's turn would start one.
+ */
+export const findEntryStep = (graph: WorkflowGraph, event: string): Option.Option<GraphStep> => {
   const maybeEntry = Option.flatMap(lineFrom(graph, { event }), (line) => ("end" in line.to ? lineFrom(graph, { end: line.to.end }) : Option.some(line)))
-  return Option.getOrUndefined(Option.flatMap(maybeEntry, ({ to }) => ("step" in to ? Arr.findFirst(graph.steps, (step) => step.id === to.step) : Option.none())))
+  return Option.flatMap(maybeEntry, ({ to }) => ("step" in to ? Arr.findFirst(graph.steps, (step) => step.id === to.step) : Option.none()))
 }
 
 export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray<string> =>
@@ -409,7 +419,7 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
       else if (Option.isNone(Option.fromUndefinedOr(fields))) problems.push(`timer event ${event.id} has no fields for its turn task`)
     }
     if (event.kind === "list" && !ends.has(event.leftAs)) problems.push(`event ${event.id} ends a task that left its list in ${event.leftAs}, which is not an end state of the workflow`)
-    if (event.kind === "list" && !graph.steps.some((step) => step.syncs === event.id)) problems.push(`list event ${event.id} has no step that syncs it`)
+    if (event.kind === "list" && !graph.steps.some((step) => Option.contains(Option.fromUndefinedOr(step.syncs), event.id))) problems.push(`list event ${event.id} has no step that syncs it`)
   }
   for (const step of graph.steps) {
     const maybeAccess = Option.fromUndefinedOr(step.access)

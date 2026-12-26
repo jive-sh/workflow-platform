@@ -11,6 +11,7 @@ import * as Workflow from "../../src/definition/workflow";
 import { type ComputeLauncherInput, type Requirement, type WorkerCapability } from "../../src/compute/bindings";
 import { activateComputeScheduler, computeLauncherFunctions } from "../../src/compute/launcher";
 import { computeLauncherTables, computeTakeAllowed, type Launch } from "../../src/compute/tables";
+import { optionalField } from "../../src/optional-field";
 import { journal, jsonNull, modulePaths, START, thisVersion } from "./backend";
 
 /**
@@ -36,10 +37,11 @@ const machine = {
   ],
 } as const;
 const run = function* () {
-  return yield* Effect.succeed({ endState: "done" as const });
+  return yield* Effect.succeed(Workflow.outcome("done"));
 };
 /** A workflow with a step on a machine, one with a module of its own, a writer that may use two models, and one without a machine. */
 const reports = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: WORKFLOW,
   task: TaskSchema.make({ fields: Schema.Struct({}) }),
   endStates: ["finished"],
@@ -60,28 +62,46 @@ const reports = Workflow.make({
       ],
     },
   },
-  events: { arrive: { kind: "task" }, send: { kind: "request" }, ask: { kind: "request" }, other: { kind: "request" } },
+  events: {
+    arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" },
+    send: { ...Workflow.EVENT_DEFAULTS, kind: "request" },
+    ask: { ...Workflow.EVENT_DEFAULTS, kind: "request" },
+    other: { ...Workflow.EVENT_DEFAULTS, kind: "request" },
+  },
   steps: (step) => ({
-    render: step.code({ machine: { ...machine, most: 2 }, access: { resources: ["machines", "data"] }, endStates: ["done"], run }),
-    publish: step.code({ machine: { ...machine, module: "custom/workflows", filesystems: [] }, access: { resources: ["spare"] }, endStates: ["done"], run }),
-    write: step.agent({
-      modelGroup: "writers",
-      machine: { ...machine, filesystems: [] },
-      access: { services: [AgentRunner], resources: ["spare", "writer", "second"] },
+    render: step.code({
+      ...Workflow.STEP_DEFAULTS,
+      maybeMachine: Option.some({ ...machine, most: 2 }),
+      access: { ...Workflow.NO_ACCESS, resources: ["machines", "data"] },
       endStates: ["done"],
       run,
     }),
-    byHand: step.code({ access: { resources: ["machines"] }, endStates: ["done"], run }),
+    publish: step.code({
+      ...Workflow.STEP_DEFAULTS,
+      maybeMachine: Option.some({ ...machine, module: "custom/workflows", filesystems: [] }),
+      access: { ...Workflow.NO_ACCESS, resources: ["spare"] },
+      endStates: ["done"],
+      run,
+    }),
+    write: step.agent({
+      ...Workflow.STEP_DEFAULTS,
+      modelGroup: "writers",
+      maybeMachine: Option.some({ ...machine, filesystems: [] }),
+      access: { ...Workflow.NO_ACCESS, services: [AgentRunner], resources: ["spare", "writer", "second"] },
+      endStates: ["done"],
+      run,
+    }),
+    byHand: step.code({ ...Workflow.STEP_DEFAULTS, access: { ...Workflow.NO_ACCESS, resources: ["machines"] }, endStates: ["done"], run }),
   }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "render" } },
-    { from: { event: "send" }, to: { step: "publish" } },
-    { from: { event: "ask" }, to: { step: "write" } },
-    { from: { event: "other" }, to: { step: "byHand" } },
-    { from: { step: "render", endState: "done" }, to: { end: "finished" } },
-    { from: { step: "publish", endState: "done" }, to: { end: "finished" } },
-    { from: { step: "write", endState: "done" }, to: { end: "finished" } },
-    { from: { step: "byHand", endState: "done" }, to: { end: "finished" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "render" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "send" }, to: { step: "publish" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "ask" }, to: { step: "write" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "other" }, to: { step: "byHand" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "render", endState: "done" }, to: { end: "finished" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "publish", endState: "done" }, to: { end: "finished" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "write", endState: "done" }, to: { end: "finished" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "byHand", endState: "done" }, to: { end: "finished" } },
   ],
 });
 /** The same workflow as a package built before model groups made it: its writer lists the models it may use, in order. */
@@ -121,7 +141,7 @@ export interface Control {
 export interface FixtureOptions {
   readonly groups: "groups" | "legacy";
   readonly scope: Option.Option<string>;
-  /** Whether the organization answers `modelChoiceAvailable`, as those from 4.0.0 on do. */
+  /** Whether the organization can say that a choice is free. One that couldn't, before 4.0.0, had no writer started. */
   readonly answersChoices: boolean;
   readonly registered: boolean;
 }
@@ -169,41 +189,37 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
     module: "launcher",
     mount: MOUNT,
     workerModule: "workers",
-    ...Option.match(maybeScope, { onNone: () => ({}), onSome: (workerScopedPool) => ({ workerScopedPool }) }),
+    maybeWorkerScopedPool: maybeScope,
     workflows: [definition],
     components,
     resources: {
       requirementsFor,
-      firstAvailableModel: async (_ctx, _workflow, resources, bindings) => {
+      // What was asked is written down by the names it had in 4.3.0, whose transcript this is held to.
+      findAvailableModel: async (_ctx, _workflow, resources, bindings) => {
         asked.push({ firstAvailableModel: resources, bound: Object.keys(bindings) });
-        const maybeName = Option.fromUndefinedOr(resources.find((name) => control.models.includes(name)));
-        return Option.getOrNull(
-          Option.map(
-            Option.flatMap(maybeName, (name) => Record.get(bindings, name)),
-            (binding) => ({ binding }),
-          ),
+        const maybeName = Arr.findFirst(resources, (name) => control.models.includes(name));
+        return Option.map(
+          Option.flatMap(maybeName, (name) => Record.get(bindings, name)),
+          (binding) => ({ binding }),
         );
       },
-      ...(answersChoices
-        ? {
-            modelChoiceAvailable: async (_ctx, _workflow, group, bindings) => {
-              asked.push({ modelChoiceAvailable: group, bound: Object.keys(bindings) });
-              return group.choices.some(({ resource }) => control.models.includes(resource));
-            },
-          }
-        : {}),
-      workerCapability: async (_ctx, request) => {
+      modelChoiceAvailable: async (_ctx, _workflow, group, bindings) => {
+        if (!answersChoices) return false;
+        asked.push({ modelChoiceAvailable: group, bound: Object.keys(bindings) });
+        return group.choices.some(({ resource }) => control.models.includes(resource));
+      },
+      findWorkerCapability: async (_ctx, request) => {
         asked.push({ workerCapability: request });
         const connector = components[MOUNT];
-        if (!control.permitted || !isConnector(connector)) return Option.getOrNull(Option.none());
-        return { caller: { organization: control.organization, holder: control.holder }, workers: connector.workers };
+        if (!control.permitted || !isConnector(connector)) return Option.none();
+        return Option.some({ caller: { organization: control.organization, holder: control.holder }, workers: connector.workers });
       },
     },
     readSpendingLimit: async () => ({ holds: control.holdsAgents }),
-    organizationIssuer: () => Option.getOrUndefined(control.issuer),
-    signingKey: () => Option.getOrUndefined(control.signingKey),
-    signWorkerToken: async (claims) => {
-      asked.push({ signed: claims });
+    findOrganizationIssuer: () => control.issuer,
+    findSigningKey: () => control.signingKey,
+    signWorkerToken: async ({ maybeSigningKey, ...claims }) => {
+      asked.push({ signed: { ...claims, ...optionalField("signingKey", maybeSigningKey) } });
       control.whileSigning();
       return "a-token";
     },
@@ -316,9 +332,9 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
             db: ctx.db,
             device,
             steps,
-            ...Option.match(maybeScope, { onNone: () => ({}), onSome: (workerScopedPool) => ({ workerScopedPool }) }),
+            maybeWorkerScopedPool: maybeScope,
             definition,
-            registered: await ctx.runQuery(component.workflows.get, { workflow: WORKFLOW }),
+            maybeRegistered: Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: WORKFLOW })),
             requirements: await requirementsFor(),
           });
           if (!allowed) return "refused";

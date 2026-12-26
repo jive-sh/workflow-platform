@@ -5,7 +5,6 @@ import { Array as Arr, Effect, Option, Result, Schedule, Schema } from "effect"
 import { generativeResourceNames, type GraphLine, type GraphStep, type TaskFile, type WorkflowGraph } from "../src/graph"
 import { modelGroupOf } from "../src/graph-reads"
 import type { Immutable } from "../src/immutable"
-import { optionalField } from "../src/optional-field"
 import type { ActivityData, ActivitySelection } from "./activity"
 import { differenceWords } from "./compare"
 import { figuresOf, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksOnLine, tokensOf, type WorkflowCounts } from "./figures"
@@ -40,25 +39,29 @@ export interface WorkforceQueries {
   readonly task: Query<{ workflow: string; task: string }, Immutable<Infer<typeof Wire.taskFields>>>
 }
 
+/** What to inspect and where, after `...INSPECTION_DEFAULTS`. */
 export interface WorkflowInspectionOptions {
   readonly graph: WorkflowGraph
-  /** Supply both for live inspection. Without them only the definition is shown. */
-  readonly client?: ConvexClient
-  readonly queries?: WorkforceQueries
-  readonly compare?: ActivityData["compare"]
+  /** Where the workforce answers. With none, only the definition is shown. */
+  readonly maybeLive: Option.Option<{ readonly client: ConvexClient; readonly queries: WorkforceQueries }>
+  readonly maybeCompare: ActivityData["maybeCompare"]
   readonly elements: {
     readonly panel: HTMLElement
     readonly picker: HTMLSelectElement
     readonly pie: HTMLElement
   }
-  readonly dark?: boolean
-  /** A task's name in the panel, from its fields; its id when absent or when this gives nothing. */
-  readonly taskName?: (fields: Readonly<Record<string, unknown>>) => string | undefined
-  /** Where a transcript can be opened from this page; null when it can't. */
-  readonly fileHref?: (file: TaskFile) => string | null
+  readonly dark: boolean
+  /** A task's name in the panel, from its fields; with none it is shown by its id. */
+  readonly findTaskName: (fields: Readonly<Record<string, unknown>>) => Option.Option<string>
+  /** Where a transcript can be opened from this page; none when it can't. */
+  readonly findFileHref: (file: TaskFile) => Option.Option<string>
   /** The organization's own worker services in words, beside the platform's. */
-  readonly serviceWords?: Readonly<Record<string, string>>
+  readonly serviceWords: Readonly<Record<string, string>>
 }
+/** Inspects a definition alone, in light colours, and shows tasks by their ids. */
+export const INSPECTION_DEFAULTS = {
+  maybeLive: Option.none(), maybeCompare: Option.none(), dark: false, findTaskName: () => Option.none<string>(), findFileHref: () => Option.none<string>(), serviceWords: {},
+} as const
 
 export interface WorkflowInspection {
   readonly select: (selection: ActivitySelection) => void
@@ -108,7 +111,6 @@ const nameOf = (graph: WorkflowGraph, id: string) =>
   Option.match(Option.flatMap(Arr.findFirst(graph.steps, (step) => step.id === id), activityOf), { onNone: () => workflowWords(id), onSome: ({ title }) => title })
 /** The name of the workflow a step runs; none for a step of its own. */
 const subWorkflowOf = (step: GraphStep) => Option.map(Option.fromUndefinedOr(step.workflow), ({ name }) => name)
-const isDark = (options: WorkflowInspectionOptions) => Option.contains(Option.fromUndefinedOr(options.dark), true)
 
 const chart = Effect.fn(function* (options: WorkflowInspectionOptions, reader: Readings, counts: WorkflowCounts, metric: Metric) {
   const { graph } = options
@@ -122,20 +124,12 @@ const chart = Effect.fn(function* (options: WorkflowInspectionOptions, reader: R
   }
   return figuresOf({
     metric, graph, counts, stats, innerGraphs: reader.children, waits: new Map(),
-    dark: isDark(options), stepName: id => nameOf(graph, id),
+    dark: options.dark, stepName: id => nameOf(graph, id),
   }).pie
 })
 
 const taskName = (options: WorkflowInspectionOptions, fields: TaskRow["fields"], id: string) =>
-  Option.getOrElse(Option.flatMap(Option.fromUndefinedOr(options.taskName), (nameTask) => Option.fromNullishOr(nameTask(fields))), () => id)
-/** What a panel is told of a task and a run, with null for what isn't recorded. */
-const encodeNote = Schema.encodeSync(Schema.Struct({ lastNote: Schema.OptionFromNullOr(Schema.String) }))
-const encodeRun = Schema.encodeSync(Schema.Struct({
-  endState: Schema.OptionFromNullOr(Schema.String), error: Schema.OptionFromNullOr(Schema.String), agent: Schema.OptionFromNullOr(Schema.String),
-  tokens: Schema.OptionFromNullOr(Schema.Number), costUsd: Schema.OptionFromNullOr(Schema.Number),
-}))
-const encodeLink = Schema.encodeSync(Schema.Struct({ name: Schema.String, href: Schema.OptionFromNullOr(Schema.String) }))
-const encodeTokens = Schema.encodeSync(Schema.Struct({ tokens: Schema.OptionFromNullOr(Schema.Struct({ input: Schema.Number, output: Schema.Number })) }))
+  Option.getOrElse(options.findTaskName(fields), () => id)
 
 const runBy = ({ call, ...run }: Option.Option.Value<ReturnType<typeof runOf>>) =>
   `${Option.match(Option.fromUndefinedOr(run.worker), { onNone: () => "run by the workforce", onSome: (worker) => `run by ${worker}` })}, try ${call}`
@@ -146,8 +140,8 @@ const placeTasks = (options: WorkflowInspectionOptions, total: number, rows: Rea
   tasks: rows.map(row => ({
     name: taskName(options, row.fields, row.task),
     enteredAt: row.enteredAt,
-    ...encodeNote({ lastNote: Option.fromUndefinedOr(row.note) }),
-    ...optionalField("detail", Option.map(runOf(row), runBy)),
+    maybeLastNote: Option.fromUndefinedOr(row.note),
+    maybeDetail: Option.map(runOf(row), runBy),
   })),
 })
 
@@ -158,20 +152,17 @@ const finishedRuns = Effect.fn(function* (options: WorkflowInspectionOptions, re
   return yield* Effect.forEach(finished, run => Effect.gen(function* () {
     const maybeRecord = Option.fromNullOr(yield* reader.task(workflow, run.task))
     const maybeSpend = step.kind === "agent" ? Option.some(run.spend) : Option.none()
-    const maybeLink = Option.fromUndefinedOr(options.fileHref)
     return {
       taskName: Option.match(maybeRecord, { onNone: () => run.task, onSome: ({ fields }) => taskName(options, fields, run.task) }),
       call: run.call,
       endedAt: run.endedAt,
-      ...encodeRun({
-        endState: Option.fromUndefinedOr(run.endState),
-        error: Option.fromUndefinedOr(run.error),
-        agent: Option.fromUndefinedOr(run.agent),
-        tokens: Option.map(maybeSpend, tokensOf),
-        costUsd: Option.map(maybeSpend, ({ costUsd }) => costUsd),
-      }),
-      ...optionalField("modelChoice", Option.map(Option.fromUndefinedOr(run.modelChoice), ({ model, connector }) => ({ model, connector }))),
-      transcripts: run.transcripts.map((file) => encodeLink({ name: file.name, href: Option.flatMap(maybeLink, (link) => Option.fromNullishOr(link(file))) })),
+      maybeEndState: Option.fromUndefinedOr(run.endState),
+      maybeError: Option.fromUndefinedOr(run.error),
+      maybeAgent: Option.fromUndefinedOr(run.agent),
+      maybeTokens: Option.map(maybeSpend, tokensOf),
+      maybeCostUsd: Option.map(maybeSpend, ({ costUsd }) => costUsd),
+      maybeModelChoice: Option.fromUndefinedOr(run.modelChoice),
+      transcripts: run.transcripts.map((file) => ({ name: file.name, maybeHref: options.findFileHref(file) })),
     }
   }))
 })
@@ -199,7 +190,7 @@ interface Live {
 }
 
 const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, step: GraphStep, name: string, maybeLive: Option.Option<Live>) {
-  const extra = [...accessWords(step, Option.getOrElse(Option.fromUndefinedOr(options.serviceWords), () => ({})))]
+  const extra = [...accessWords(step, options.serviceWords)]
   const maybeCount = Option.flatMap(maybeLive, ({ counts }) => Arr.findFirst(counts.steps, (each) => each.step === step.id))
   // An older step has no group: the workforce says which models it tries, and a version that isn't running which it may.
   const priority = Option.getOrElse(Option.flatMap(maybeCount, (count) => Option.fromUndefinedOr(count.modelPriority)), () => [])
@@ -235,17 +226,17 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
   return stepPanel({
     name,
     place: placeTasks(options, Option.match(maybeCount, { onNone: () => page.page.length, onSome: ({ tasks }) => tasks }), page.page),
-    stats: {
+    maybeStats: Option.some({
       calls: stats.calls,
-      ...encodeTokens({ tokens: spends ? Option.some({ input: spend.fresh + spend.cacheWrite + spend.cacheRead, output: spend.output }) : Option.none() }),
+      maybeTokens: spends ? Option.some({ input: spend.fresh + spend.cacheWrite + spend.cacheRead, output: spend.output }) : Option.none(),
       timePerTaskMs: { median: stats.perTask.wallSeconds.median * 1000, p90: stats.perTask.wallSeconds.p90 * 1000 },
       endStates: stats.endStates.map(end => ({ end: end.endState, runs: end.runs })),
       over: "all runs so far",
       notes: [...notes, ...(spends ? [`Cost: ${dollars(spend.costUsd)}.`] : []), "Time per task counts the tasks whose runs here have all finished."],
-    },
+    }),
     now: Date.now(),
     extra,
-    runs: Result.isSuccess(runs) ? runs.success : { runs: [], from: `Could not read the runs: ${runs.failure}` },
+    maybeRuns: Option.some(Result.isSuccess(runs) ? runs.success : { runs: [], from: `Could not read the runs: ${runs.failure}` }),
   })
 })
 
@@ -270,7 +261,7 @@ const inspectLine = Effect.fn(function* (options: WorkflowInspectionOptions, lin
 
 const inspect = Effect.fn(function* (options: WorkflowInspectionOptions, selection: ActivitySelection, maybeLive: Option.Option<Live>) {
   const { key, label } = selection
-  const maybeDifference = Option.flatMap(Option.fromUndefinedOr(options.compare), ({ differences }) => Option.fromUndefinedOr(differences.get(key)))
+  const maybeDifference = Option.flatMap(options.maybeCompare, ({ differences }) => Option.fromUndefinedOr(differences.get(key)))
   const words = Option.match(maybeDifference, { onNone: () => [], onSome: differenceWords })
   const changes = Arr.match(words, {
     onEmpty: () => "",
@@ -301,17 +292,14 @@ const latestRead = (show: (html: string) => void) => {
 /** Inspect one graph using its original element keys. The host handles navigation and comments. */
 export const mountWorkflowInspection = (options: WorkflowInspectionOptions): WorkflowInspection => {
   const { graph, elements: { panel, picker, pie } } = options
-  const maybeClient = Option.fromUndefinedOr(options.client)
-  const maybeQueries = Option.fromUndefinedOr(options.queries)
-  if (Option.isSome(maybeClient) !== Option.isSome(maybeQueries)) throw new Error("Live inspection needs both client and queries")
-  const maybeSource = Option.all({ client: maybeClient, queries: maybeQueries })
+  const maybeSource = options.maybeLive
   let destroyed = false
   /** The newest counts. None until the first come, and for a definition that is only shown. */
   let maybeLive = Option.none<Live>()
   let maybeSelected = Option.none<ActivitySelection>()
   let metric: Metric = "tasks"
   panel.classList.add("jive-panel")
-  panel.classList.toggle("jive-dark", isDark(options))
+  panel.classList.toggle("jive-dark", options.dark)
   panel.hidden = true
   pie.classList.add("jive-pie-box")
   pie.hidden = picker.hidden = Option.isNone(maybeSource)

@@ -96,9 +96,6 @@ export const graphDifferences = (input: { readonly current: WorkflowGraph; reado
 export type ComparedSide = "current" | "proposed"
 
 /** The mark a difference gets on one side, if any: its tag's words and the marker class the view adds to the element. */
-export const differenceMark = (input: { readonly difference: Difference; readonly side: ComparedSide }): { readonly tag: string; readonly marker: string } | undefined =>
-  Option.getOrUndefined(findDifferenceMark(input))
-
 export const findDifferenceMark = ({ difference, side }: {
   readonly difference: Difference; readonly side: ComparedSide
 }): Option.Option<{ readonly tag: string; readonly marker: string }> => {

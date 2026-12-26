@@ -6,8 +6,8 @@
 import { Array as Arr, Option } from "effect";
 
 export interface PieSlice {
-  /** The graph step ID that opens its panel. Absent for "other steps". */
-  readonly step?: string;
+  /** The graph step ID that opens its panel. None for "other steps". */
+  readonly maybeStep: Option.Option<string>;
   readonly label: string;
   readonly value: number;
   /** The value in words with its unit, as the badges write it. */
@@ -35,7 +35,7 @@ export const topSlices = (input: { readonly slices: ReadonlyArray<PieSlice>; rea
   const sorted = [...input.slices].filter((slice) => slice.value > 0).sort((a, b) => b.value - a.value);
   if (sorted.length <= MOST_SLICES + 1) return sorted;
   const rest = sorted.slice(MOST_SLICES).reduce((total, slice) => total + slice.value, 0);
-  return [...sorted.slice(0, MOST_SLICES), { label: 'other steps', value: rest, words: input.wordsOf(rest) }];
+  return [...sorted.slice(0, MOST_SLICES), { maybeStep: Option.none(), label: 'other steps', value: rest, words: input.wordsOf(rest) }];
 };
 
 const point = (input: { readonly angle: number; readonly radius: number }) => ({
@@ -48,9 +48,8 @@ export const pieHtml = (input: { readonly title: string; readonly slices: Readon
   const total = input.slices.reduce((sum, slice) => sum + slice.value, 0);
   if (total === 0) return `<h3>${escape(input.title)}</h3><p class="jive-empty">${escape(input.empty)}</p>`;
   const mode = input.dark ? 'dark' : 'light';
-  const stepOf = (slice: PieSlice) => Option.fromUndefinedOr(slice.step);
   const colourOf = (slice: PieSlice, index: number) =>
-    Option.getOrElse(Option.flatMap(stepOf(slice), () => Arr.get(SLOTS[mode], index)), () => OTHER[mode]);
+    Option.getOrElse(Option.flatMap(slice.maybeStep, () => Arr.get(SLOTS[mode], index)), () => OTHER[mode]);
   const surface = input.dark ? '#22262a' : '#ffffff';
   const ink = input.dark ? '#e3e7e4' : '#16201a';
   let start = 0;
@@ -73,12 +72,12 @@ export const pieHtml = (input: { readonly title: string; readonly slices: Readon
       <text x="${textX}" y="${elbow.y - 2}" text-anchor="${right ? 'start' : 'end'}" fill="${ink}" font-size="11" font-weight="bold">${escape(slice.label)}</text>
       <text x="${textX}" y="${elbow.y + 11}" text-anchor="${right ? 'start' : 'end'}" fill="${ink}" font-size="11">${escape(slice.words)}</text>`;
     start = end;
-    const target = Option.match(stepOf(slice), { onNone: () => '', onSome: (step) => ` data-step="${escape(step)}" class="jive-slice" role="button" tabindex="0"` });
+    const target = Option.match(slice.maybeStep, { onNone: () => '', onSome: (step) => ` data-step="${escape(step)}" class="jive-slice" role="button" tabindex="0"` });
     return `<g${target}><title>${escape(`${slice.label}: ${slice.words}, ${percent(slice.value / total)}`)}</title>${shape}${label}</g>`;
   });
   const rows = input.slices
     .map(
-      (slice, index) => `<li${Option.match(stepOf(slice), { onNone: () => '', onSome: (step) => ` data-step="${escape(step)}" class="jive-slice"` })}>
+      (slice, index) => `<li${Option.match(slice.maybeStep, { onNone: () => '', onSome: (step) => ` data-step="${escape(step)}" class="jive-slice"` })}>
         <span class="jive-swatch" style="background:${colourOf(slice, index)}"></span>
         <span class="jive-slice-name">${escape(slice.label)}</span>
         <span class="jive-slice-value">${escape(slice.words)}, ${percent(slice.value / total)}</span></li>`,

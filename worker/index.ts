@@ -1,5 +1,5 @@
 export { adminClient } from "./admin-client"
-export { ComputeWorkerEnvironment, ComputeWorkerMisconfigured, computeStepsOf, organizationWorkerPlatform, runComputeWorker, WorkerRouteFileStore, workflowOf } from "./compute-worker"
+export { ComputeWorkerEnvironment, ComputeWorkerMisconfigured, computeStepsOf, organizationWorkerPlatform, findWorkflow, runComputeWorker, WorkerRouteFileStore } from "./compute-worker"
 export { DirectoryFileStore, directoryFileStoreLayer } from "./directory-file-store"
 export {
   ConvexWorkflowPlatformClient,
@@ -12,8 +12,10 @@ export {
   type TakenStep,
   type TakeInput,
   type WorkerModelOffer,
+  type CommentFunctions,
+  WORKER_FUNCTION_DEFAULTS,
   type WorkerFunctions,
   type WorkflowBudgets,
   WorkflowPlatformClient,
 } from "./platform-client"
-export { type ServicesOfWorkflows, WorkerLacksService, type WorkerOptions, type WorkerServices, type WorkResult, workForever, workOnce, workUntilIdle } from "./worker"
+export { type ServicesOfWorkflows, WORKER_DEFAULTS, WorkerLacksService, type WorkerOptions, type WorkerServices, type WorkResult, workForever, workOnce, workUntilIdle } from "./worker"

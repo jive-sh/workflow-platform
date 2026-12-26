@@ -1,8 +1,9 @@
 import { expect, mock, spyOn, test } from "bun:test"
+import { Option } from "effect"
 import { ConvexClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
 import type { WorkflowGraph } from "../src/graph"
-import { graphDifferences, mountWorkflowInspection, type WorkforceQueries } from "./index"
+import { graphDifferences, INSPECTION_DEFAULTS, mountWorkflowInspection, type WorkforceQueries } from "./index"
 
 const graph: WorkflowGraph = {
   name: "review",
@@ -50,7 +51,7 @@ test("a proposal describes the original step, line and end keys without live dat
   const elements = elementsOf()
   const { panel, pie, picker } = elements
   const differences = graphDifferences({ current: { ...graph, steps: [], endStates: [], lines: [] }, proposed: graph })
-  const inspection = mountWorkflowInspection({ graph, elements, compare: { side: "proposed", differences } })
+  const inspection = mountWorkflowInspection({ ...INSPECTION_DEFAULTS, graph, elements, maybeCompare: Option.some({ side: "proposed", differences }) })
   expect(picker.hidden).toBe(true)
   expect(pie.hidden).toBe(true)
   inspection.select(step)
@@ -101,8 +102,8 @@ const liveInspection = (definition = graph) => {
   Object.assign(client, { query: read })
   const elements = elementsOf()
   const inspection = mountWorkflowInspection({
-    graph: definition, elements, client, queries,
-    taskName: fields => String(fields["title"]), fileHref: file => "/files/" + file.ref,
+    ...INSPECTION_DEFAULTS, graph: definition, elements, maybeLive: Option.some({ client, queries }),
+    findTaskName: fields => Option.some(String(fields["title"])), findFileHref: file => Option.some("/files/" + file.ref),
     serviceWords: { Reports: "reports" },
   })
   const [ref, args, update, fail] = updates.mock.calls[0]!
@@ -181,13 +182,6 @@ test("a newer selection wins and disposal prevents reads and late writes to reus
   expect(view.pie.innerHTML).toBe("reused")
 })
 
-test("live inspection needs both a client and its queries", () => {
-  const client = new ConvexClient("https://test.convex.cloud", { disabled: true })
-  const refused = "Live inspection needs both client and queries"
-  expect(() => mountWorkflowInspection({ graph, elements: elementsOf(), client })).toThrow(refused)
-  expect(() => mountWorkflowInspection({ graph, elements: elementsOf(), queries })).toThrow(refused)
-})
-
 test("a selection is read once the counts are there, and what fails is said as text", async () => {
   const view = liveInspection()
   view.select(step)
@@ -248,7 +242,7 @@ test("a step whose workflow isn't registered says so", async () => {
 test("a difference in an element's panel is text", async () => {
   const elements = elementsOf()
   const differences = new Map([[step.key, { status: "changed" as const, changes: ["It <changes>."] }]])
-  const inspection = mountWorkflowInspection({ graph, elements, compare: { side: "current", differences } })
+  const inspection = mountWorkflowInspection({ ...INSPECTION_DEFAULTS, graph, elements, maybeCompare: Option.some({ side: "current", differences }) })
   inspection.select(step)
   expect(elements.panel.innerHTML).toContain("<strong>Changed in the proposed version:</strong><p>It &lt;changes&gt;.</p>")
   inspection.destroy()

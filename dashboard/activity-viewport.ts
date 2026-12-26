@@ -1,5 +1,5 @@
 import { Array as Arr, Option } from "effect"
-import type { VisibleRange } from "./activity-data"
+import type { VisibleRange } from "./activity"
 import { tooltipMargin, type Box } from "./activity-tooltip"
 import { centerOnSymbol, entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, revealBox, zoomView, type Point } from "./activity-transform"
 import { element } from "./activity-legend"

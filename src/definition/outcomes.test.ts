@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Schema } from "effect"
+import { Effect, Option, pipe, Schema } from "effect"
 import { activityOfGraph } from "../activity-graph"
 import { activityInputTitle } from "../activity"
 import { inputPlacesOf, problemsOf } from "../graph"
@@ -9,35 +9,38 @@ import * as Workflow from "./workflow"
 const task = TaskSchema.make({ fields: Schema.Struct({}) })
 const step = Workflow.stepsOf(task)
 const check = step.code({
+  ...Workflow.STEP_DEFAULTS,
   endStates: [{ id: "yes", label: "Tests passed" }, "skip", "retry", "failed"],
-  retries: { limit: 2, delayMs: 100, giveUp: "failed" },
-  run: function* () { return { endState: "yes" as const } },
+  maybeRetries: Option.some({ limit: 2, delayMs: 100, giveUp: "failed" } as const),
+  run: function* () { return Workflow.outcome("yes") },
 })
 
 const { graph } = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "checks", task, budgets: { agents: 0, cpu: 1 },
   events: {
-    manual: { kind: "request", title: "Run checks" },
-    push: { kind: "task", source: { resource: "git", eventTypes: ["push"] } },
-    timer: { kind: "timer", everyMs: 300_000 },
+    manual: { ...Workflow.EVENT_DEFAULTS, kind: "request", maybeTitle: Option.some("Run checks") },
+    push: { ...Workflow.EVENT_DEFAULTS, kind: "task", maybeSource: Option.some({ resource: "git", eventTypes: ["push"] }) },
+    timer: { ...Workflow.EVENT_DEFAULTS, kind: "timer", everyMs: 300_000 },
   },
   endStates: ["published", "stopped"],
   steps: () => ({
     check: Workflow.withOutcomeLabels(check, { skip: "Already checked" }),
     publish: step.code({
+      ...Workflow.STEP_DEFAULTS,
       endStates: ["sent"],
-      run: function* () { return { endState: "sent" as const } },
+      run: function* () { return Workflow.outcome("sent") },
     }),
   }),
   lines: [
-    { from: { event: "manual" }, to: { step: "check" } },
-    { from: { event: "push" }, to: { step: "check" } },
-    { from: { event: "timer" }, to: { step: "check" } },
-    { from: { step: "check", endState: "yes" }, to: { step: "publish" } },
-    { from: { step: "check", endState: "skip" }, to: { step: "publish" } },
-    { from: { step: "check", endState: "retry" }, to: { step: "check" }, limit: { times: 2, giveUp: "failed" } },
-    { from: { step: "check", endState: "failed" }, to: { end: "stopped" } },
-    { from: { step: "publish", endState: "sent" }, to: { end: "published" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "manual" }, to: { step: "check" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "push" }, to: { step: "check" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "timer" }, to: { step: "check" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "yes" }, to: { step: "publish" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "skip" }, to: { step: "publish" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "retry" }, to: { step: "check" }, maybeLimit: Option.some({ times: 2, giveUp: "failed" } as const) },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "failed" }, to: { end: "stopped" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "publish", endState: "sent" }, to: { end: "published" } },
   ],
 })
 
@@ -74,11 +77,87 @@ test("a second name or a label for a nonexistent outcome fails at the declaratio
 
 // Compile-only cases. A worker that bypasses these checks is also refused by the component at completion.
 export const invalidOutcomes = () => {
-  const run = function* () { return { endState: "wrong" as const } }
+  const run = function* () { return Workflow.outcome("wrong") }
   // @ts-expect-error a step without outcomes has no route, even on failure
-  step.code({ endStates: [], run })
+  step.code({ ...Workflow.STEP_DEFAULTS, endStates: [], run })
   // @ts-expect-error the return value cannot widen the outcome ID
-  step.code({ endStates: [{ id: "only", label: "Only outcome" }], run })
+  step.code({ ...Workflow.STEP_DEFAULTS, endStates: [{ id: "only", label: "Only outcome" }], run })
+}
+
+const Report = TaskSchema.make({ fields: Schema.Struct({
+  machine: Schema.String,
+  state: Schema.Literals(["open", "done"]),
+  names: Schema.Array(Schema.String),
+  tries: Schema.optionalKey(Schema.Number),
+  size: Schema.Struct({ files: Schema.Number, note: Schema.NullOr(Schema.String) }),
+}) })
+const reporting = Workflow.stepsOf(Report)
+const checking = { ...Workflow.STEP_DEFAULTS, endStates: ["checked", "failed"] } as const
+
+test("what a step returns holds what it changed, and everything else is as it was", () => {
+  expect(Workflow.outcome("checked")).toMatchObject({
+    endState: "checked", maybeFields: Option.none(), files: [], used: Workflow.NOTHING_USED, maybeNote: Option.none(),
+    maybeFingerprint: Option.none(), maybeListed: Option.none(), others: [],
+  })
+  const file = (name: string) => ({ name, bytes: new Uint8Array() })
+  const write = pipe(
+    Workflow.writeTo({ taskId: "t", note: "sent back" }), Workflow.inWorkflow("other"), Workflow.settingFields({ x: 1 }),
+    Workflow.addingFiles([file("a")]), Workflow.addingFiles([file("b")]), Workflow.requeuedBy("again"),
+  )
+  expect(write).toEqual({
+    taskId: "t", note: "sent back", maybeWorkflow: Option.some("other"), maybeFields: Option.some({ x: 1 }), files: [file("a"), file("b")],
+    maybeRequeue: Option.some({ event: "again" }),
+  })
+  expect(pipe(
+    Workflow.outcome("checked"), Workflow.withFields({ machine: "a", tries: 1 }), Workflow.withFields({ machine: "b" }),
+    Workflow.withFiles([file("a")]), Workflow.withFiles([file("b")]), Workflow.withNote("ok"), Workflow.withFingerprint("f"),
+    Workflow.withUsed({ ...Workflow.NOTHING_USED, compiles: 2 }), Workflow.withOthers([write]), Workflow.withListed([{ machine: "c" }]),
+  )).toMatchObject({
+    endState: "checked", maybeFields: Option.some({ machine: "b", tries: 1 }), files: [file("a"), file("b")], maybeNote: Option.some("ok"),
+    maybeFingerprint: Option.some("f"), used: { childCpuSeconds: 0, compiles: 2, usage: [] }, others: [write], maybeListed: Option.some([{ machine: "c" }]),
+  })
+})
+
+// Compile-only cases: what a step changes has to be its own task's fields, each of the type it has there.
+export const changes = () => {
+  reporting.code({ ...checking, run: function* ({ fields }) {
+    if (fields.machine === "a") return Workflow.outcome("failed")
+    if (fields.machine === "b") return pipe(Workflow.outcome("checked"), Workflow.withFields({ state: "done", tries: 1 }))
+    if (fields.machine === "c") return pipe(Workflow.outcome("checked"), Workflow.withFields({ ...fields, size: { files: 1, note: null } }))
+    return pipe(Workflow.outcome(fields.state === "open" ? "failed" : "checked"), Workflow.withNote("ok"), Workflow.withFields({ names: [...fields.names, "d"] }))
+  } })
+  const helper = function* (): Effect.fn.Return<Workflow.StepOutcome<"checked", typeof Report.fields.Type>> { return Workflow.outcome("checked") }
+  reporting.code({ ...checking, run: function* () { return pipe(yield* Effect.gen(helper), Workflow.withFields({ machine: "a" })) } })
+  // @ts-expect-error the step has no such end state
+  reporting.code({ ...checking, run: function* () { return Workflow.outcome("chekced") } })
+  // @ts-expect-error the task has no such field
+  reporting.code({ ...checking, run: function* () { return pipe(Workflow.outcome("checked"), Workflow.withFields({ machin: "a" })) } })
+  // @ts-expect-error the task has only one of these fields
+  reporting.code({ ...checking, run: function* () { return pipe(Workflow.outcome("checked"), Workflow.withFields({ machine: "a", other: 1 })) } })
+  // @ts-expect-error the field holds a text
+  reporting.code({ ...checking, run: function* () { return pipe(Workflow.outcome("checked"), Workflow.withFields({ machine: 1 })) } })
+  // @ts-expect-error the field has no such value
+  reporting.code({ ...checking, run: function* () { return pipe(Workflow.outcome("checked"), Workflow.withFields({ state: "gone" })) } })
+  // @ts-expect-error part of a field is missing
+  reporting.code({ ...checking, run: function* () { return pipe(Workflow.outcome("checked"), Workflow.withFields({ size: { files: 1 } })) } })
+  // @ts-expect-error a field set to nothing is no way to leave it as it was
+  reporting.code({ ...checking, run: function* () { return pipe(Workflow.outcome("checked"), Workflow.withFields({ machine: undefined })) } })
+  // @ts-expect-error a wrong field stays wrong when a right one follows it
+  reporting.code({ ...checking, run: function* () { return pipe(Workflow.outcome("checked"), Workflow.withFields({ machine: 1 }), Workflow.withFields({ names: [] })) } })
+  // @ts-expect-error fields nobody named can't be checked
+  reporting.code({ ...checking, run: function* () { const some: Record<string, unknown> = {}; return pipe(Workflow.outcome("checked"), Workflow.withFields(some)) } })
+  // @ts-expect-error nor can fields that may be missing
+  reporting.code({ ...checking, run: function* () { const some: Partial<typeof Report.fields.Type> = {}; return pipe(Workflow.outcome("checked"), Workflow.withFields(some)) } })
+  // @ts-expect-error an item of the list lacks fields its task needs
+  reporting.code({ ...checking, run: function* () { return pipe(Workflow.outcome("checked"), Workflow.withListed([{ machine: "a" }])) } })
+  const timed = { ...Workflow.WORKFLOW_DEFAULTS, name: "timed", task: Report, budgets: { agents: 0, cpu: 1 }, endStates: ["done"], steps: () => ({}), lines: [] } as const
+  Workflow.make({ ...timed, events: { tick: { ...Workflow.EVENT_DEFAULTS, kind: "timer", everyMs: 1, turnFields: Workflow.turnWith({ machine: "a", tries: 1 }) } } })
+  // @ts-expect-error a timer's turn names a field the task hasn't
+  Workflow.make({ ...timed, events: { tick: { ...Workflow.EVENT_DEFAULTS, kind: "timer", everyMs: 1, turnFields: Workflow.turnWith({ machin: "a" }) } } })
+  // @ts-expect-error a timer's turn gives a field another type
+  Workflow.make({ ...timed, events: { tick: { ...Workflow.EVENT_DEFAULTS, kind: "timer", everyMs: 1, turnFields: Workflow.turnWith({ machine: 1 }) } } })
+  // @ts-expect-error the step has no such outcome to label
+  Workflow.withOutcomeLabels(check, { gone: "Gone" })
 }
 
 test("registration rejects malformed outcome sets and incomplete or duplicate routes", () => {
@@ -92,9 +171,10 @@ test("registration rejects malformed outcome sets and incomplete or duplicate ro
 
 test("an incomplete handwritten definition fails before any registration", () => {
   expect(() => Workflow.make({
+    ...Workflow.WORKFLOW_DEFAULTS,
     name: "incomplete", task, budgets: { agents: 0, cpu: 1 },
-    endStates: ["finished"], events: { manual: { kind: "task" } },
+    endStates: ["finished"], events: { manual: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
     steps: () => ({ check }),
-    lines: [{ from: { event: "manual" }, to: { step: "check" } }],
+    lines: [{ ...Workflow.LINE_DEFAULTS, from: { event: "manual" }, to: { step: "check" } }],
   })).toThrow("end state yes of step check has nowhere to go")
 })

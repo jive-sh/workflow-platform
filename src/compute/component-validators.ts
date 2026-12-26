@@ -1,0 +1,27 @@
+import { v } from "convex/values";
+import { graphValidator, workflowPackageValidator } from "../graph";
+
+/** What the launcher asks a workflow's component and is answered, as JSON. `bindings.ts` holds the types these state. */
+
+/** A workflow as its component has it registered. */
+export const registration = v.object({ graph: graphValidator, package: v.optional(workflowPackageValidator) });
+/** Null for a workflow that isn't registered. */
+export const maybeRegistration = v.union(registration, v.null());
+
+/** A machine that is starting or running, as the component counts it. */
+export const reservation = v.object({
+  worker: v.string(),
+  resource: v.string(),
+  step: v.optional(v.string()),
+  draining: v.optional(v.boolean()),
+  proposed: v.optional(v.boolean()),
+});
+/** The steps a resource's machines could run now, and how many machines it may have at most. */
+export const capacity = v.object({ resource: v.string(), most: v.optional(v.number()), steps: v.array(v.string()) });
+export const demand = v.object({
+  workflow: v.string(),
+  live: v.array(reservation),
+  available: v.array(capacity),
+  refreshOnly: v.optional(v.boolean()),
+  confirm: v.optional(v.string()),
+});

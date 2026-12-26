@@ -7,36 +7,49 @@ import { declaredResource } from "./graph-reads"
 import type { ModelChoice } from "./model-groups"
 import { optionalField } from "./optional-field"
 
-/** Resolve only authorized bindings. The installation determines eligibility for this exact resource and model. */
+/**
+ * What a model is bound to, after `...MODEL_BINDING_DEFAULTS`. Resolve only authorized bindings. The installation determines
+ * eligibility for this exact resource and model.
+ */
 export interface ActivityModelBinding {
   readonly icon: string
   readonly connector: string
   readonly available: boolean
-  readonly windows?: readonly ActivityModelWindow[] | null
+  /** What is left of the subscription's windows: none when it isn't known, and an empty list when the connector reports none. */
+  readonly maybeWindows: Option.Option<readonly ActivityModelWindow[]>
   /** The public plan name, when the provider gives one. */
-  readonly plan?: string
-  /** Private. Resources on the same account share their readings. Defaults to the declared resource. Never published. */
-  readonly account?: string
+  readonly maybePlan: Option.Option<string>
+  /** Private. Resources on the same account share their readings. With none, a resource has its own. Never published. */
+  readonly maybeAccount: Option.Option<string>
 }
+export const MODEL_BINDING_DEFAULTS = { maybeWindows: Option.none(), maybePlan: Option.none(), maybeAccount: Option.none() } as const
 
-type ResolveModel = (choice: ModelChoice) => ActivityModelBinding | undefined
+/** Whose model a choice is now; none for one that nothing is bound to. */
+export type ResolveModel = (choice: ModelChoice) => Option.Option<ActivityModelBinding>
 type ModelGraph = Pick<WorkflowGraph, "resources" | "modelGroups">
 
 // The caller supplies display labels. Never substitute a binding key, path or sign-in address.
-export const displayLabel = (value: string) => value.trim().length > 0 && !/[\\/@\u0000-\u001f]/.test(value)
+export const displayLabel = (value: string) => value.trim().length > 0 && !/[\\/@]/.test(value) && !Array.from(value).some((character) => character < " ")
 
-/** Use the same ordered selection at claim time and when reporting the next choice. Never publish the resource key. */
-export const firstAvailableModel = ({ group, resolve }: {
+/** A choice of a group, with the connector it is bound to and its place in the group. */
+export interface AvailableModel extends ModelChoice {
+  readonly connector: string
+  readonly index: number
+}
+
+/**
+ * The first choice of a group whose model is free; none when no choice is. Use the same ordered selection at claim time and
+ * when reporting the next choice. Never publish the resource key.
+ */
+export const selectModel = ({ group, resolve }: {
   readonly group: { readonly choices: readonly ModelChoice[] }
   readonly resolve: ResolveModel
-}) => {
+}): Option.Option<AvailableModel> => {
   for (const [index, choice] of group.choices.entries()) {
-    const binding = resolve(choice)
-    if (binding?.available && displayLabel(binding.connector)) {
-      return { resource: choice.resource, model: choice.model, connector: binding.connector, index }
-    }
+    const maybeAvailable = Option.filter(resolve(choice), (binding) => binding.available && displayLabel(binding.connector))
+    if (Option.isSome(maybeAvailable)) return Option.some({ resource: choice.resource, model: choice.model, connector: maybeAvailable.value.connector, index })
   }
-  return null
+  return Option.none()
 }
 
 /** A model as it is drawn: its name, and the icon and connector of its binding where they are fit to show. */
@@ -87,30 +100,33 @@ export const activityModelGroups = ({ graph, resolve }: {
   readonly graph: ModelGraph
   readonly resolve: ResolveModel
 }): Readonly<Record<string, ActivityRuntimeModelGroup>> => {
-  const bindings = new Map<string, ActivityModelBinding | undefined>()
+  const bindings = new Map<string, Option.Option<ActivityModelBinding>>()
   const subscriptions = new Map<string, Pick<ActivityModel, "subscription" | "windows">>()
+  /** Asks once for each choice of a declared resource, however many groups list it. */
   const lookup: ResolveModel = choice => {
-    if (!Object.hasOwn(graph.resources ?? {}, choice.resource)) return undefined
+    if (Option.isNone(declaredResource(graph, choice.resource))) return Option.none()
     const key = JSON.stringify([choice.resource, choice.model])
-    if (!bindings.has(key)) {
-      const binding = resolve(choice)
-      bindings.set(key, binding && displayLabel(binding.connector) ? binding : undefined)
-    }
-    return bindings.get(key)
-  }
-  return Object.fromEntries(Object.entries(graph.modelGroups ?? {}).map(([id, group]) => {
-    const active = firstAvailableModel({ group, resolve: lookup })?.index ?? null
-    const choices = group.choices.map(choice => {
-      const binding = lookup(choice)
-      if (!binding) return { ...displayModel(choice.model, Option.none()), ...displayWindows(Option.none()) }
-      const account = JSON.stringify(binding.account === undefined ? { resource: choice.resource } : { account: binding.account })
-      if (!subscriptions.has(account)) subscriptions.set(account, {
-        subscription: displaySubscription(subscriptions.size, Option.fromUndefinedOr(binding.plan)),
-        ...displayWindows(Option.fromNullishOr(binding.windows)),
-      })
-      return { ...displayModel(choice.model, Option.some(binding)), ...subscriptions.get(account) }
+    return Option.getOrElse(Option.fromUndefinedOr(bindings.get(key)), () => {
+      const maybeBinding = Option.filter(resolve(choice), ({ connector }) => displayLabel(connector))
+      bindings.set(key, maybeBinding)
+      return maybeBinding
     })
-    return [id, { active, choices }]
+  }
+  /** What is left of a binding's account, read once and shown with every model on it. */
+  const subscriptionOf = (choice: ModelChoice, { maybeAccount, maybePlan, maybeWindows }: ActivityModelBinding) => {
+    const account = JSON.stringify(Option.match(maybeAccount, { onNone: () => ({ resource: choice.resource }), onSome: (one) => ({ account: one }) }))
+    return Option.getOrElse(Option.fromUndefinedOr(subscriptions.get(account)), () => {
+      const subscription = { subscription: displaySubscription(subscriptions.size, maybePlan), ...displayWindows(maybeWindows) }
+      subscriptions.set(account, subscription)
+      return subscription
+    })
+  }
+  return Record.map(groupsOf(graph), (group) => ({
+    ...encodeActive({ active: Option.map(selectModel({ group, resolve: lookup }), ({ index }) => index) }),
+    choices: group.choices.map((choice) => Option.match(lookup(choice), {
+      onNone: () => ({ ...displayModel(choice.model, Option.none()), ...displayWindows(Option.none()) }),
+      onSome: (binding) => ({ ...displayModel(choice.model, Option.some(binding)), ...subscriptionOf(choice, binding) }),
+    })),
   }))
 }
 

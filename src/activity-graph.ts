@@ -5,7 +5,7 @@ import { generativeResourceNames, type GraphEvent, type GraphStep, type LineEnd,
 import { declaredResource, resourcesOf } from "./graph-reads"
 import { optionalField } from "./optional-field"
 
-export { activityModelGroups, firstAvailableModel, type ActivityModelBinding } from "./activity-models"
+export { activityModelGroups, type ActivityModelBinding, type AvailableModel, MODEL_BINDING_DEFAULTS, type ResolveModel, selectModel } from "./activity-models"
 
 const words = (id: string) => id.replace(/[-_]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2")
 

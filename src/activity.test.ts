@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import type { ActivityAttempt, ActivityHistory, ActivityWorkflow } from "./activity"
-import { activityRuntime } from "./activity-runtime"
+import { activityRuntime, finishedActivityRuntime } from "./activity-runtime"
 
 const workflow: ActivityWorkflow = {
   id: "draft", title: "Draft", inputs: [{ id: "start", name: "enqueue" }],
@@ -61,7 +62,7 @@ test("large queues retain exact totals with bounded task details", () => {
   expect(JSON.stringify(runtime).length).toBeLessThan(65_536)
 })
 
-const finished = { metrics: "finished" } as const
+const finished = { localCounts: "available" } as const
 const hour = 3_600_000
 const review: ActivityWorkflow = {
   ...workflow,
@@ -92,7 +93,7 @@ test("Finished ranks visits by workflow finish, retaining local counts and group
     ],
   }
   const local = activityRuntime(data)
-  const runtime = activityRuntime(data, finished)
+  const runtime = finishedActivityRuntime(data, finished)
   expect(local.steps["write"]!.windows[1]).not.toHaveProperty("finishedThrough")
   expect(local.steps["write"]!.windows[1].cpu?.total).toBe(366)
   for (const { hours, count, time, wait, cpu, usage } of [
@@ -122,6 +123,16 @@ test("Finished ranks visits by workflow finish, retaining local counts and group
   expect(JSON.stringify(runtime)).not.toContain("unfinished")
 })
 
+test("Finished without complete local counts shows none, and keeps what it knows of finished tasks", () => {
+  const data = { ...history, workflow: review, attempts: [attempt], completions: [{ taskId: attempt.taskId, runId: attempt.runId, queuedAt: 5, endedAt: 25, end: "done" }] }
+  const counts = (localCounts: "available" | "unavailable") => {
+    const write = Option.getOrThrow(Option.fromUndefinedOr(finishedActivityRuntime(data, { localCounts }).steps["write"])).windows[1]
+    return { arrived: Option.fromNullOr(write.count), left: Option.fromNullOr(write.completed), finished: Option.fromNullishOr(write.finishedThrough) }
+  }
+  expect(counts("available")).toEqual({ arrived: Option.some(1), left: Option.some(1), finished: Option.some(1) })
+  expect(counts("unavailable")).toEqual({ arrived: Option.none(), left: Option.none(), finished: Option.some(1) })
+})
+
 test("Finished averages each account over runs with observations, including zero, and each end over its own runs", () => {
   const quota = { ...charge, unit: "percent", subscription: "one", window: "week", value: 0.125 } as const
   const tiny = { ...charge, value: 0.0000001 }
@@ -130,7 +141,7 @@ test("Finished averages each account over runs with observations, including zero
     { runId: "b", end: "done", usage: [{ ...charge, value: 0 }, { ...quota, subscription: "two", value: 4 }] },
     { runId: "c", end: "other", usage: [{ ...quota, value: 0 }, { ...charge, model: "other", value: 5 }] },
   ]
-  const runtime = activityRuntime({
+  const runtime = finishedActivityRuntime({
     ...history, workflow: { ...review, ends: [...review.ends!, { id: "other", title: "Other" }] },
     attempts: runs.map(({ runId, usage }) => ({ ...attempt, runId, usage })),
     completions: runs.map(({ runId, end }) => ({ taskId: attempt.taskId, runId, end, queuedAt: 5, endedAt: 25 })),
@@ -154,7 +165,7 @@ test("Finished averages each account over runs with observations, including zero
 
 test("Finished keeps incomplete metrics unavailable while averaging other observations", () => {
   const { queuedAt: _, cpuMs: __, ...partial } = attempt
-  const runtime = activityRuntime({
+  const runtime = finishedActivityRuntime({
     ...history, workflow: review,
     attempts: [attempt, { ...partial, runId: "partial", usageIncomplete: true }],
     completions: [attempt.runId, "partial"].map(runId => ({ taskId: attempt.taskId, runId, end: "done", queuedAt: 5, endedAt: 25 })),
@@ -172,28 +183,28 @@ test("Finished distinguishes missing history, missing incoming queues, unvisited
   const completion = { taskId: "t", runId: "r", endedAt: asOf, end: "done" }
   const { edge: _, ...unattributed } = attempt
   const data = { ...history, workflow: review, asOf, attempts: [unattributed], completions: [completion] }
-  const result = activityRuntime(data, finished)
+  const result = finishedActivityRuntime(data, finished)
   expect(result.steps["write"]!.windows[1]).toMatchObject({ finishedThrough: 1, time: { total: 15 } })
   expect(result.edges["queue"]!.windows[1]).toMatchObject({ finishedThrough: null, wait: null })
   expect(result.steps["review"]!.windows[1].finishedThrough).toBe(0)
   expect(result.edges["next"]!.windows[1].finishedThrough).toBe(0)
-  const pruned = activityRuntime({ ...data, attempts: [{ ...attempt, step: "review", edge: "next" }] }, finished)
+  const pruned = finishedActivityRuntime({ ...data, attempts: [{ ...attempt, step: "review", edge: "next" }] }, finished)
   expect(pruned.steps["write"]!.windows[1].finishedThrough).toBeNull()
   expect(pruned.edges["queue"]!.windows[1].finishedThrough).toBeNull()
   expect(pruned.steps["review"]!.windows[1]).toMatchObject({ finishedThrough: 1, time: { total: 15 } })
   expect(pruned.edges["next"]!.windows[1]).toMatchObject({ finishedThrough: 1, wait: { total: 5 } })
   expect(pruned.workflow.windows[1].cpu).toBeNull()
-  const partial = activityRuntime({ ...data, completions: [completion, { ...completion, runId: "missing", endedAt: hour }] }, finished)
+  const partial = finishedActivityRuntime({ ...data, completions: [completion, { ...completion, runId: "missing", endedAt: hour }] }, finished)
   expect(partial.steps["write"]!.windows[1].finishedThrough).toBe(1)
   expect(partial.workflow.windows[24].completed).toBe(2)
   expect(partial.steps["write"]!.windows[24]).toMatchObject({ finishedThrough: null, time: null })
   expect(partial.edges["next"]!.windows[24].finishedThrough).toBeNull()
   for (const unavailable of [{ attempts: null }, { completions: null }]) {
-    const runtime = activityRuntime({ ...data, ...unavailable }, finished)
+    const runtime = finishedActivityRuntime({ ...data, ...unavailable }, finished)
     expect(runtime.steps["write"]!.windows[1].finishedThrough).toBeNull()
     expect(runtime.edges["next"]!.windows[1].finishedThrough).toBeNull()
   }
-  const empty = activityRuntime({ ...data, completions: [] }, finished)
+  const empty = finishedActivityRuntime({ ...data, completions: [] }, finished)
   expect(empty.steps["write"]!.windows[24]).toMatchObject({ completed: 1, finishedThrough: 0 })
   for (const place of [empty.workflow, empty.ends!["done"]!, empty.steps["write"]!, empty.edges["queue"]!]) {
     expect(place.windows[24]).toMatchObject({ time: null, wait: null, cpu: null, usage: null })
@@ -212,7 +223,7 @@ test("Finished follows a pruned chain upstream through cycles without losing the
       { id: "published", from: "publish", to: "done" },
     ],
   }
-  const runtime = activityRuntime({
+  const runtime = finishedActivityRuntime({
     ...history, workflow: chain, asOf: 3 * hour,
     attempts: [{ ...attempt, step: "publish", edge: "publishQueue" }],
     completions: [{ taskId: "t", runId: "r", endedAt: hour, end: "done" }],

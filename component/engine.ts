@@ -10,7 +10,7 @@ import {
   computeResourcesOf,
   everySubWorkflowTaskEnded,
   endStateOfPlace,
-  entryStepOfEvent,
+  findEntryStep,
   type GraphEvent,
   type GraphLine,
   type GraphStep,
@@ -720,7 +720,7 @@ const currentTimer = function* (input: TimerTurn): Run<Option.Option<Timer>> {
 const whyTimerTurnCannotProgress = function* (input: { readonly workflow: WorkflowRow; readonly event: string }): Run<Option.Option<string>> {
   const store = yield* WorkflowStore
   if (isPaused(input.workflow)) return Option.some("new work is stopped by the organization")
-  const maybeStep = Option.fromUndefinedOr(entryStepOfEvent(input.workflow.graph, input.event))
+  const maybeStep = findEntryStep(input.workflow.graph, input.event)
   if (Option.isNone(maybeStep)) return Option.none()
   const step = maybeStep.value
   const maybeLine = lineFrom(input.workflow.graph, { event: input.event })

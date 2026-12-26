@@ -2,7 +2,7 @@ import { spyOn } from "bun:test";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { Option, Predicate, Record, Schema } from "effect";
-import { ConvexWorkflowPlatformClient } from "../../worker";
+import { ConvexWorkflowPlatformClient, WORKER_FUNCTION_DEFAULTS } from "../../worker";
 import { type Entry, jsonNull } from "./backend";
 
 /** What an organization's server answers to a call of one function; what it throws is the call's error. */
@@ -103,10 +103,10 @@ export const wholeClient = () =>
     convex(),
     {
       ...FUNCTIONS,
-      budgets: query("budgets"),
-      comments: { get: query("commentGet"), react: mutation("commentReact"), reply: mutation("commentReply"), edit: mutation("commentEdit") },
-      resourceCall: makeFunctionReference<"action">("workers:resourceCall"),
+      maybeBudgets: Option.some(query("budgets")),
+      maybeComments: Option.some({ get: query("commentGet"), react: mutation("commentReact"), reply: mutation("commentReply"), edit: mutation("commentEdit") }),
+      maybeResourceCall: Option.some(makeFunctionReference<"action">("workers:resourceCall")),
     },
     { authToken: TOKEN },
   );
-export const bareClient = () => new ConvexWorkflowPlatformClient(convex(), FUNCTIONS);
+export const bareClient = () => new ConvexWorkflowPlatformClient(convex(), { ...WORKER_FUNCTION_DEFAULTS, ...FUNCTIONS });

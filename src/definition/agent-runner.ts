@@ -1,4 +1,4 @@
-import { Context, Data, type Effect } from "effect"
+import { Context, Data, type Effect, Option } from "effect"
 import type { ActivityUsage } from "../activity"
 import type { IResources } from "./resources"
 import type { BoundResource, TaskFile } from "../graph"
@@ -15,8 +15,8 @@ export class AgentRunFailed extends Data.TaggedError("AgentRunFailed")<{ readonl
  * cost in US dollars at the prices of the agent that ran them: the runner knows the model, so it prices the run.
  */
 export interface AgentRunResult {
-  /** Attributable charges reported by this provider. Omit when billing or quota attribution is unavailable. */
-  readonly usage?: readonly ActivityUsage[]
+  /** Attributable charges reported by this provider. None when billing or quota attribution is unavailable. */
+  readonly maybeUsage: Option.Option<readonly ActivityUsage[]>
   readonly output: string
   readonly agent: string
   /** The run's whole transcript, kept through the organization's `FileStore`; the step's record lists it. */
@@ -37,28 +37,43 @@ export type AgentTools =
   | { readonly kind: "reading"; readonly folder: string; readonly maxTurns: number }
   | { readonly kind: "working"; readonly folder: string; readonly maxTurns: number; readonly mayWrite: ReadonlyArray<string> }
 
-/** What a step asks of one agent run. */
+/** What a step asks of one agent run, with `...RUN_DEFAULTS` before it. */
 export interface AgentRunInput {
-  readonly instructions?: string
+  readonly maybeInstructions: Option.Option<string>
   /**
    * Text that stays the same from run to run, such as a function's disassembly and its notes on a second try, sent after
    * the instructions so the provider reads it from its cache rather than charging for it fresh.
    */
-  readonly cached?: string
+  readonly maybeCached: Option.Option<string>
   readonly prompt: string
   readonly files: ReadonlyArray<TaskFile>
-  readonly tools?: AgentTools
+  readonly tools: AgentTools
+}
+
+/** An agent run that is told nothing but its prompt, and answers in one turn. */
+export const RUN_DEFAULTS = { maybeInstructions: Option.none(), maybeCached: Option.none(), tools: { kind: "none" } } as const
+
+/** The connector a run of a step was given for its inference, by the resource the step names. */
+export interface BoundInference {
+  readonly resource: string
+  /** The model the run was given, for a step with a model group. */
+  readonly maybeModel: Option.Option<string>
+  readonly binding: BoundResource
+  readonly resources: IResources
 }
 
 /**
  * The interface a workflow's agent steps use to run an agent; the organization provides the implementation (which
- * model or provider, which machine, which credentials). The step says what the agent is told to be (`instructions`, its
+ * model or provider, which machine, which credentials). The step says what the agent is told to be (`maybeInstructions`, its
  * system prompt), what it is asked, which of the task's files it may read, and which tools it may use where. The worker
  * adds every run's spend and transcript to the step's record.
  */
 export interface IAgentRunner {
-  /** A runner using the selected connector for every inference request in this step. Its calls are scoped to this run and resource. */
-  forResource?(input: { readonly resource: string; readonly model?: string; readonly binding: BoundResource; readonly resources: IResources }): IAgentRunner
+  /**
+   * A runner using the selected connector for every inference request in this step. Its calls are scoped to this run and
+   * resource. None for a runner that can't be bound to one, which a worker refuses for a step with a model group.
+   */
+  readonly maybeForResource: Option.Option<(input: BoundInference) => IAgentRunner>
   run(input: AgentRunInput): Effect.fn.Return<AgentRunResult, AgentRunFailed>
 }
 

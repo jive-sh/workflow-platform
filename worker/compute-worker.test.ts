@@ -5,58 +5,54 @@ import { FileStore } from "../src/definition/file-store"
 import * as TaskSchema from "../src/definition/task-schema"
 import * as Workflow from "../src/definition/workflow"
 import { type ComputeWorkerEnvironment, runComputeWorker, WorkerRouteFileStore } from "./compute-worker"
-import { type IWorkflowPlatformClient, type TakenStep, WorkflowPlatformClient } from "./platform-client"
+import { QuietOrganization, takenFrom } from "./fakes"
+import { type CompleteInput, type TakeInput, type TakenStep, WorkflowPlatformClient } from "./platform-client"
 
 const checked = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: "checked",
   task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
   endStates: ["done"],
   budgets: { agents: 0, cpu: 2 },
   resources: { machines: { provider: "compute", type: "worker", permissions: ["run"] } },
-  events: { arrive: { kind: "task" } },
+  events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
   steps: (step) => ({
     onMachine: step.code({
+      ...Workflow.STEP_DEFAULTS,
       endStates: ["done"],
-      access: { resources: ["machines"], services: [FileStore] },
+      access: { ...Workflow.NO_ACCESS, resources: ["machines"], services: [FileStore] },
       run: function* (input) {
         const store = yield* FileStore
         const file = yield* store.write({ name: "result.txt", bytes: new TextEncoder().encode(`n=${input.fields.n}`) })
-        return { endState: "done" as const, files: [], note: `stored ${file.ref}` }
+        return pipe(Workflow.outcome("done"), Workflow.withFiles([]), Workflow.withNote(`stored ${file.ref}`))
       },
     }),
     elsewhere: step.code({
+      ...Workflow.STEP_DEFAULTS,
       endStates: ["done"],
       run: function* () {
-        return { endState: "done" as const }
+        return Workflow.outcome("done")
       },
     }),
   }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "onMachine" } },
-    { from: { step: "onMachine", endState: "done" }, to: { step: "elsewhere" } },
-    { from: { step: "elsewhere", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "onMachine" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "onMachine", endState: "done" }, to: { step: "elsewhere" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "elsewhere", endState: "done" }, to: { end: "done" } },
   ],
 })
 
 /** A platform that hands out `tasks` in turn, then nothing, recording each take's steps and each completion's note. */
-class FakePlatform implements IWorkflowPlatformClient {
+class FakePlatform extends QuietOrganization {
   readonly takes: Array<ReadonlyArray<{ readonly workflow: string; readonly step: string }>> = []
-  readonly notes: Array<string | undefined> = []
-  constructor(private readonly tasks: Array<TakenStep>) {}
-  *budgets() {
-    return Option.none()
-  }
-  *take(input: { readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> }) {
+  readonly notes: Array<Option.Option<string>> = []
+  constructor(private readonly tasks: Array<TakenStep>) { super() }
+  override *takeNext(input: TakeInput) {
     this.takes.push(input.steps)
-    return this.tasks.shift() ?? null
+    return Option.fromUndefinedOr(this.tasks.shift())
   }
-  *complete(input: { readonly note?: string }) {
-    this.notes.push(input.note)
-  }
-  *fail() {}
-  *heartbeat() {}
-  *findTasks() {
-    return []
+  override *complete(input: CompleteInput) {
+    this.notes.push(Option.fromUndefinedOr(input.note))
   }
 }
 
@@ -69,7 +65,7 @@ const environment = (site: string): ComputeWorkerEnvironment => ({
   JIVE_WORKFLOW: "checked",
   JIVE_WORKFLOW_MODULE: "checked-package/workflows",
   JIVE_COMPUTE_RESOURCE: "machines",
-  JIVE_COMPUTE_STEP: "onMachine",
+  JIVE_COMPUTE_STEP: Option.some("onMachine"),
 })
 
 /** The organization's file routes on 127.0.0.1: they keep what a run posts, under the run, for the right token only. */
@@ -108,13 +104,13 @@ describe("a compute worker", () => {
     const site = fakeOrganizationSite()
     try {
       const platform = new FakePlatform([
-        { run: "run-1", workflow: "checked", step: "onMachine", task: { id: "task-1", fields: { n: 1 }, files: [], notes: [] } },
-        { run: "run-2", workflow: "checked", step: "onMachine", task: { id: "task-2", fields: { n: 2 }, files: [], notes: [] } },
+        takenFrom({ run: "run-1", workflow: "checked", step: "onMachine", task: { id: "task-1", fields: { n: 1 }, files: [], notes: [] } }),
+        takenFrom({ run: "run-2", workflow: "checked", step: "onMachine", task: { id: "task-2", fields: { n: 2 }, files: [], notes: [] } }),
       ])
       const exit = await work({ platform, environment: environment(site.site), exports: { anything: checked, other: 1 } })
       expect(exit).toEqual(Exit.succeed(2))
       expect(platform.takes.every((steps) => JSON.stringify(steps) === JSON.stringify([{ workflow: "checked", step: "onMachine" }]))).toBe(true)
-      expect(platform.notes).toEqual(["stored run-1/result.txt", "stored run-2/result.txt"])
+      expect(platform.notes).toEqual([Option.some("stored run-1/result.txt"), Option.some("stored run-2/result.txt")])
       expect(new TextDecoder().decode(site.kept.get("run-2/result.txt"))).toBe("n=2")
     } finally {
       site.stop()

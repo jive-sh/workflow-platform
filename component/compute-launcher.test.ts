@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { componentsGeneric, defineSchema, makeFunctionReference, actionGeneric, mutationGeneric, type FunctionReference } from "convex/server"
 import { v } from "convex/values"
 import { convexTest } from "convex-test"
-import { Option, Schema } from "effect"
+import { Array as Arr, Option, Schema } from "effect"
 import {
   activateComputeScheduler, AgentRunner, computeLauncherFunctions, computeLauncherTables, computeTakeAllowed, COMPUTE_WORKER_ENTRY, type WorkerCapability, type WorkerRequest,
   machineCommand, RESULT_GRACE_MS, problemsOf, TaskSchema, Workflow, MACHINE_BATCH, type MachineSpec,
@@ -29,26 +29,27 @@ const machine = {
     { filesystem: "data", path: "/write", readOnly: false },
   ],
 } as const satisfies MachineSpec
-const run = function* () { return { endState: "done" as const } }
+const run = function* () { return Workflow.outcome("done") }
 const definition = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
   name: workflow,
   task: TaskSchema.make({ fields: Schema.Struct({ group: Schema.String }) }),
   endStates: ["done"],
   budgets: { cpu: 3, agents: 1 },
   resources: { machines: { provider: "compute", type: "worker", permissions: ["run"] }, data: { provider: "compute", type: "filesystem", permissions: ["mount"] } },
-  events: { arrive: { kind: "task" }, other: { kind: "request" }, send: { kind: "request" } },
+  events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" }, other: { ...Workflow.EVENT_DEFAULTS, kind: "request" }, send: { ...Workflow.EVENT_DEFAULTS, kind: "request" } },
   steps: (step) => ({
-    render: step.code({ machine: { ...machine, most: 1 }, access: { resources: ["machines", "data"] }, endStates: ["done"], run }),
-    publish: step.code({ machine: { ...machine, module: "custom/workflows", most: 1, filesystems: [] }, access: { resources: ["machines"] }, endStates: ["done"], run }),
-    legacy: step.code({ access: { resources: ["machines"] }, endStates: ["done"], run }),
+    render: step.code({ ...Workflow.STEP_DEFAULTS, maybeMachine: Option.some({ ...machine, most: 1 }), access: { ...Workflow.NO_ACCESS, resources: ["machines", "data"] }, endStates: ["done"], run }),
+    publish: step.code({ ...Workflow.STEP_DEFAULTS, maybeMachine: Option.some({ ...machine, module: "custom/workflows", most: 1, filesystems: [] }), access: { ...Workflow.NO_ACCESS, resources: ["machines"] }, endStates: ["done"], run }),
+    legacy: step.code({ ...Workflow.STEP_DEFAULTS, access: { ...Workflow.NO_ACCESS, resources: ["machines"] }, endStates: ["done"], run }),
   }),
   lines: [
-    { from: { event: "arrive" }, to: { step: "render" } },
-    { from: { event: "send" }, to: { step: "publish" } },
-    { from: { step: "publish", endState: "done" }, to: { end: "done" } },
-    { from: { event: "other" }, to: { step: "legacy" } },
-    { from: { step: "render", endState: "done" }, to: { end: "done" } },
-    { from: { step: "legacy", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "render" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "send" }, to: { step: "publish" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "publish", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { event: "other" }, to: { step: "legacy" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "render", endState: "done" }, to: { end: "done" } },
+    { ...Workflow.LINE_DEFAULTS, from: { step: "legacy", endState: "done" }, to: { end: "done" } },
   ],
 })
 const previous = process.env["CONVEX_CLOUD_URL"]
@@ -119,28 +120,27 @@ async function fixture(options: {
   }
   const launcher = computeLauncherFunctions({
     module: "launcher", organization: "org", mount: "computeDigitalOcean", workerModule: "workers",
-    workflows: options.brokenFirst ? [broken, installed] : [installed], components, workerScopedPool,
+    workflows: options.brokenFirst ? [broken, installed] : [installed], components, maybeWorkerScopedPool: Option.some(workerScopedPool),
     resources: {
       requirementsFor,
-      firstAvailableModel: async (_, _workflow, names, bindings) => {
-        const name = names.find((entry) => !unavailable.has(entry))
-        return name ? { binding: bindings[name]! } : null
-      },
-      workerCapability: async (_, request) => {
+      findAvailableModel: async (_, _workflow, names, bindings) =>
+        Option.map(Option.fromUndefinedOr(names.find((entry) => !unavailable.has(entry))), (name) => ({ binding: bindings[name]! })),
+      modelChoiceAvailable: async () => false,
+      findWorkerCapability: async (_, request) => {
         requests.push(request)
         const sibling = options.sibling && request.resource === "spare" && request.step === "publish"
         if ((!sibling && (!control.permitted || request.resource !== "machines")) || request.workflow !== workflow
           || request.permission !== "run" || request.binding.connection !== (sibling ? "computeDigitalOcean:fixture" : control.connection)
-          || request.binding.instance !== workerScopedPool) return null
-        return {
+          || request.binding.instance !== workerScopedPool) return Option.none()
+        return Option.some({
           caller: { organization: control.organization, holder: control.holder },
           workers: (components["computeDigitalOcean"] as Pick<WorkerCapability, "workers">).workers,
-        }
+        })
       },
     },
     readSpendingLimit: async () => ({ holds: false }),
-    organizationIssuer: () => "https://fixture.convex.site",
-    signingKey: () => "synthetic",
+    findOrganizationIssuer: () => Option.some("https://fixture.convex.site"),
+    findSigningKey: () => Option.some("synthetic"),
     signWorkerToken: async ({ worker, workflow, expiresAt }) => {
       signed.push({ worker, workflow, expiresAt })
       control.beforeCreate()
@@ -215,11 +215,11 @@ async function fixture(options: {
     t, created, signed, requests, removed, inspected, result, component, launch, finish, installed, bound, lookups, launcher,
     control, unavailable, failedAttempts: () => attempts, due: () => t.mutation(seed.fixture.due, {}),
     // The organization supplies the authenticated device. The step list comes from the request.
-    take: (device: string, step: string) => t.run(async (ctx) => {
+    take: (device: string, step: string, pool = workerScopedPool) => t.run(async (ctx) => {
       const steps = [{ workflow, step }]
       if (!await computeTakeAllowed({
-        db: ctx.db, device, steps, workerScopedPool, definition: installed,
-        registered: await ctx.runQuery(component.workflows.get, { workflow }), requirements: await requirementsFor(),
+        db: ctx.db, device, steps, maybeWorkerScopedPool: Option.some(pool), definition: installed,
+        maybeRegistered: Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow })), requirements: await requirementsFor(),
       })) return null
       return ctx.runMutation(component.worker.take, { worker: device, steps, leaseMs: 60_000 })
     }),
@@ -447,8 +447,8 @@ test("pause, a shared run limit, a refusal and retry retain the original queue",
 })
 
 test("a worker can offer only its step and a mount needs explicit access and permission", () => {
-  expect(computeStepsOf({ workflow: definition, resource: "machines", step: "render" })).toEqual([{ workflow, step: "render" }])
-  expect(computeStepsOf({ workflow: definition, resource: "machines" })).toEqual([{ workflow, step: "legacy" }])
+  expect(computeStepsOf({ workflow: definition, resource: "machines", maybeStep: Option.some("render") })).toEqual([{ workflow, step: "render" }])
+  expect(computeStepsOf({ workflow: definition, resource: "machines", maybeStep: Option.none() })).toEqual([{ workflow, step: "legacy" }])
   for (const graph of [
     { ...definition.graph, steps: definition.graph.steps.map((step) => ({ ...step, access: { services: [], resources: ["machines"] } })) },
     { ...definition.graph, resources: { ...definition.graph.resources, data: { provider: "compute", type: "filesystem", permissions: ["administer"] } } },
@@ -604,6 +604,19 @@ test.each([
   expect(f.created).toEqual([])
   expect(f.requests).toEqual([])
   expect(f.signed).toEqual([])
+})
+
+test("a machine whose assignment is good takes only where the deployment is scoped to its own pool", async () => {
+  const f = await fixture()
+  await f.enqueue()
+  await f.turn()
+  const { _id, _creationTime, worker, ...assigned } = Option.getOrThrow(Arr.head(await f.rows()))
+  expect(Option.fromNullOr(await f.take(`compute:${worker}`, "render", "jive-compute-test-other"))).toEqual(Option.none())
+  // The same assignment under a name of another pool: only the name says that the machine isn't this deployment's.
+  const foreign = "jive-compute-test-other/copy"
+  await f.t.run((ctx) => ctx.db.insert("computeLaunches", { ...assigned, worker: foreign }))
+  expect(Option.fromNullOr(await f.take(`compute:${foreign}`, "render"))).toEqual(Option.none())
+  expect(Option.isSome(Option.fromNullOr(await f.take(`compute:${worker}`, "render")))).toBe(true)
 })
 
 test("scope excludes foreign rows from provider actions without dropping their history", async () => {

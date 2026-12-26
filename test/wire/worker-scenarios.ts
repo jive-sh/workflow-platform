@@ -1,11 +1,13 @@
-import { Effect, Option, pipe, Result } from "effect";
+import { Effect, Option, pipe, Record, Result, Schema } from "effect";
 import { FetchHttpClient } from "effect/http";
+import type { ActivityUsage } from "../../src/activity";
 import { AgentRunFailed, AgentRunner, type AgentRunInput, type IAgentRunner } from "../../src/definition/agent-runner";
 import { FileStore, type IFileStore } from "../../src/definition/file-store";
 import { type IProgramBuild, ProgramBuild } from "../../src/definition/program-build";
-import { type ComputeWorkerEnvironment, organizationWorkerPlatform, runComputeWorker } from "../../worker/compute-worker";
+import { optionalField } from "../../src/optional-field";
+import { ComputeWorkerEnvironment, organizationWorkerPlatform, runComputeWorker } from "../../worker/compute-worker";
 import { type IWorkflowPlatformClient, type WorkerModelOffer, WorkflowPlatformClient } from "../../worker/platform-client";
-import { workOnce, type WorkResult, workUntilIdle } from "../../worker/worker";
+import { workOnce, type WorkResult, workUntilIdle, WORKER_DEFAULTS } from "../../worker/worker";
 import { type Entry, jsonNull } from "./backend";
 import { type Answers, bareClient, type Organization, organization, TOKEN, URL_OF_ROUTES, wholeClient } from "./organization";
 import { choosing, choosingWithoutGroups, computing, working } from "./worker-workflows";
@@ -17,22 +19,27 @@ import { choosing, choosingWithoutGroups, computing, working } from "./worker-wo
 
 const spend = { fresh: 1, cacheWrite: 2, cacheRead: 3, output: 4, requests: 1, costUsd: 0.25 };
 
+/** What a run reports of its charges, by its prompt. Any other run reports none. */
+const PRICES: Readonly<Record<string, ReadonlyArray<ActivityUsage>>> = {
+  priced: [{ provider: "p", model: "m", unit: "usd", value: 0.25 }],
+  "priced at nothing": [],
+};
 /** An organization's agent runner. It writes down what it is bound to, and asks for text through the resource it is given. */
 const agentRunner = (server: Organization): IAgentRunner => ({
   *run() {
     return yield* Effect.fail(new AgentRunFailed({ cause: "the runner isn't bound to a resource" }));
   },
-  forResource: (bound) => ({
+  maybeForResource: Option.some(({ maybeModel, ...bound }) => ({
+    maybeForResource: Option.none(),
     *run(input: AgentRunInput) {
       const generate = { module: "inference", function: "generate", args: { prompt: input.prompt, model: "the runner's own" } };
-      server.note("the runner is bound to", { ...bound, resources: "calls" });
+      server.note("the runner is bound to", { ...bound, ...optionalField("model", maybeModel), resources: "calls" });
       for (const resource of [bound.resource, "judge"]) {
         const answered = yield* Effect.result(Effect.gen(() => bound.resources.call({ ...generate, resource })));
         server.note(`the runner calls ${resource}`, Result.isSuccess(answered) ? { answered: answered.success } : { failed: answered.failure.message });
       }
       return {
-        ...(input.prompt === "priced" ? { usage: [{ provider: "p", model: "m", unit: "usd", value: 0.25 }] } : {}),
-        ...(input.prompt === "priced at nothing" ? { usage: [] } : {}),
+        maybeUsage: Record.get(PRICES, input.prompt),
         output: "text",
         agent: `agent of ${input.prompt}`,
         transcript: { name: `${input.prompt}.json`, ref: "r" },
@@ -40,7 +47,7 @@ const agentRunner = (server: Organization): IAgentRunner => ({
         spend,
       };
     },
-  }),
+  })),
 });
 const programBuild: IProgramBuild = {
   *build() {
@@ -165,7 +172,7 @@ const codeSteps = async () => {
     ),
   );
   for (const one of does) {
-    await ran(server, `the worker ran ${one}`, wholeClient(), () => workOnce({ worker, workflows: [working(server)], leaseMs }));
+    await ran(server, `the worker ran ${one}`, wholeClient(), () => workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server)], leaseMs }));
   }
   return server;
 };
@@ -181,7 +188,7 @@ const builtSteps = async () => {
   ];
   const server = organization(handing(taken));
   for (const { run } of taken) {
-    await ran(server, `the worker ran ${run}`, wholeClient(), () => workOnce({ worker, workflows: [working(server)], leaseMs }));
+    await ran(server, `the worker ran ${run}`, wholeClient(), () => workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server)], leaseMs }));
   }
   return server;
 };
@@ -221,7 +228,7 @@ const taking = async () => {
   const entries: Array<Entry> = [];
   for (const [what, taken, more] of cases) {
     const server = organization(handing(taken, more));
-    await ran(server, `the worker ran when ${what}`, wholeClient(), () => workOnce({ worker, workflows: [working(server)], leaseMs }));
+    await ran(server, `the worker ran when ${what}`, wholeClient(), () => workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server)], leaseMs }));
     server.close();
     entries.push(...server.entries);
   }
@@ -235,10 +242,18 @@ const taking = async () => {
     { workflow: "working", step: "changed" },
     { workflow: "other", step: "act" },
   ];
-  await ran(server, "a worker of one step ran", wholeClient(), () => workOnce({ worker, workflows: [working(server)], steps, leaseMs }));
-  await ran(server, "a worker of one step ran again", wholeClient(), () => workOnce({ worker, workflows: [working(server)], steps, leaseMs }));
-  await ran(server, "a worker of no step ran", wholeClient(), () => workOnce({ worker, workflows: [working(server)], steps: [], leaseMs }));
-  await ran(server, "a worker of an organization without comments ran", bareClient(), () => workOnce({ worker, workflows: [working(server)], leaseMs }));
+  await ran(server, "a worker of one step ran", wholeClient(), () =>
+    workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server)], maybeSteps: Option.some(steps), leaseMs }),
+  );
+  await ran(server, "a worker of one step ran again", wholeClient(), () =>
+    workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server)], maybeSteps: Option.some(steps), leaseMs }),
+  );
+  await ran(server, "a worker of no step ran", wholeClient(), () =>
+    workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server)], maybeSteps: Option.some([]), leaseMs }),
+  );
+  await ran(server, "a worker of an organization without comments ran", bareClient(), () =>
+    workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server)], leaseMs }),
+  );
   server.note("the last scenario", "ends");
   return { ...server, entries: [...entries, ...server.entries] };
 };
@@ -249,8 +264,12 @@ const runFiles = async () => {
   const server = organization(handing(taken));
   const fileStoreOf = ({ run, task }: { readonly run: string; readonly task: { readonly id: string } }) =>
     fileStore(server, `the store of ${run} and ${task.id}`);
-  await ran(server, "it ran", wholeClient(), () => workOnce({ worker, workflows: [working(server)], leaseMs, fileStoreOf }));
-  await ran(server, "it ran", wholeClient(), () => workOnce({ worker, workflows: [working(server)], leaseMs, fileStoreOf }));
+  await ran(server, "it ran", wholeClient(), () =>
+    workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server)], leaseMs, maybeFileStoreOf: Option.some(fileStoreOf) }),
+  );
+  await ran(server, "it ran", wholeClient(), () =>
+    workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server)], leaseMs, maybeFileStoreOf: Option.some(fileStoreOf) }),
+  );
   return server;
 };
 
@@ -290,12 +309,12 @@ const selections: Readonly<Record<string, object>> = {
 const choosingModels = async () => {
   const server = organization(handing(Object.values(selections), whole));
   for (const what of Object.keys(selections)) {
-    await ran(server, `the worker ran ${what}`, wholeClient(), () => workOnce({ worker, workflows: [choosing(server)], leaseMs }));
+    await ran(server, `the worker ran ${what}`, wholeClient(), () => workOnce({ ...WORKER_DEFAULTS, worker, workflows: [choosing(server)], leaseMs }));
   }
   const server2 = organization(handing([write], {}));
   // An organization that has no resource call can't let a runner reach its resource.
   await ran(server2, "a worker of an organization without resource calls ran", bareClient(), () =>
-    workOnce({ worker, workflows: [choosing(server2)], leaseMs }),
+    workOnce({ ...WORKER_DEFAULTS, worker, workflows: [choosing(server2)], leaseMs }),
   );
   return { ...server, entries: [...server.entries, ...server2.entries] };
 };
@@ -315,7 +334,9 @@ const withoutGroups = async () => {
   };
   const server = organization(handing(Object.values(cases), whole));
   for (const what of Object.keys(cases)) {
-    await ran(server, `the worker ran ${what}`, wholeClient(), () => workOnce({ worker, workflows: [choosingWithoutGroups(server)], leaseMs }));
+    await ran(server, `the worker ran ${what}`, wholeClient(), () =>
+      workOnce({ ...WORKER_DEFAULTS, worker, workflows: [choosingWithoutGroups(server)], leaseMs }),
+    );
   }
   return server;
 };
@@ -360,28 +381,29 @@ const offeringModels = async () => {
     };
   for (const [what, offered] of Object.entries(offers)) {
     await ran(server, `a worker offering ${what} ran`, wholeClient(), () =>
-      workOnce({ worker, workflows: [working(server), choosing(server)], leaseMs, modelOffers: offering(offered) }),
+      workOnce({ ...WORKER_DEFAULTS, worker, workflows: [working(server), choosing(server)], leaseMs, maybeModelOffers: Option.some(offering(offered)) }),
     );
   }
   for (const what of ["a writer beside a classifier elsewhere", "a decision here"]) {
     await ran(server, `a worker ran ${what}`, wholeClient(), () =>
-      workOnce({ worker, workflows: [choosing(server)], leaseMs, modelOffers: offering([writer, judge]) }),
+      workOnce({ ...WORKER_DEFAULTS, worker, workflows: [choosing(server)], leaseMs, maybeModelOffers: Option.some(offering([writer, judge])) }),
     );
   }
   return server;
 };
 
-const environment = (more: object): ComputeWorkerEnvironment => ({
-  JIVE_ORGANIZATION_URL: "https://organization.example",
-  JIVE_ORGANIZATION_SITE_URL: URL_OF_ROUTES,
-  JIVE_WORKER_MODULE: "workers",
-  JIVE_WORKER_TOKEN: TOKEN,
-  JIVE_WORKER_ID: "compute:one",
-  JIVE_WORKFLOW: "computing",
-  JIVE_WORKFLOW_MODULE: "a-package/workflows",
-  JIVE_COMPUTE_RESOURCE: "machines",
-  ...more,
-});
+const environment = (more: object): ComputeWorkerEnvironment =>
+  Schema.decodeUnknownSync(ComputeWorkerEnvironment)({
+    JIVE_ORGANIZATION_URL: "https://organization.example",
+    JIVE_ORGANIZATION_SITE_URL: URL_OF_ROUTES,
+    JIVE_WORKER_MODULE: "workers",
+    JIVE_WORKER_TOKEN: TOKEN,
+    JIVE_WORKER_ID: "compute:one",
+    JIVE_WORKFLOW: "computing",
+    JIVE_WORKFLOW_MODULE: "a-package/workflows",
+    JIVE_COMPUTE_RESOURCE: "machines",
+    ...more,
+  });
 /** A machine's worker, from its environment on: its token on every request, and its files under its run. */
 const computeWorker = async () => {
   const taken = ["run-1", "run-2"].map((run) => ({
@@ -421,7 +443,7 @@ const untilIdle = async () => {
   const server = organization(handing([{ ...act, task: given("nothing") }, write, decide], whole));
   await Effect.runPromise(
     pipe(
-      Effect.gen(() => workUntilIdle({ worker, workflows: [working(server), choosing(server)], leaseMs })),
+      Effect.gen(() => workUntilIdle({ ...WORKER_DEFAULTS, worker, workflows: [working(server), choosing(server)], leaseMs })),
       Effect.map((results) => server.note("it ran", results.map(summary))),
       Effect.provideService(WorkflowPlatformClient, wholeClient()),
       Effect.provideService(FileStore, fileStore(server, "the worker's store")),

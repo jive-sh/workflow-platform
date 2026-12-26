@@ -12,11 +12,10 @@ import { makeFunctionReference } from "convex/server"
 import { Array as Arr, Cause, Data, Effect, Option, pipe, Predicate, Record, Schema } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
 import { FileStore, FileStoreError, type IFileStore } from "../src/definition/file-store"
-import type { WorkflowDefinition } from "../src/definition/workflow"
+import type { AnyWorkflow } from "../src/definition/workflow"
 import { computeResourcesOf } from "../src/graph"
-import { optionalField } from "../src/optional-field"
 import { ConvexWorkflowPlatformClient, type TakenStep, WorkflowPlatformClient } from "./platform-client"
-import { workUntilIdle } from "./worker"
+import { WORKER_DEFAULTS, workUntilIdle } from "./worker"
 
 /** What the launcher puts in the machine's environment, checked before anything else runs. */
 export const ComputeWorkerEnvironment = Schema.Struct({
@@ -35,7 +34,8 @@ export const ComputeWorkerEnvironment = Schema.Struct({
   JIVE_WORKFLOW_MODULE: Schema.String,
   /** The compute resource of the workflow whose steps this machine runs. */
   JIVE_COMPUTE_RESOURCE: Schema.String,
-  JIVE_COMPUTE_STEP: Schema.optionalKey(Schema.String),
+  /** The one step this machine was started for. None on a machine of a resource whose steps name no machine. */
+  JIVE_COMPUTE_STEP: Schema.OptionFromOptionalKey(Schema.String),
 })
 export type ComputeWorkerEnvironment = typeof ComputeWorkerEnvironment.Type
 
@@ -48,7 +48,7 @@ export class ComputeWorkerMisconfigured extends Data.TaggedError("ComputeWorkerM
 /** How long a taken task stays this worker's without a heartbeat; heartbeats go every third of it. */
 const LEASE_MS = 2 * 60_000
 
-const isWorkflowDefinition = (value: unknown): value is WorkflowDefinition<any, any, any> =>
+const isWorkflowDefinition = (value: unknown): value is AnyWorkflow =>
   Predicate.isObject(value) && "name" in value && "graph" in value && "runnableSteps" in value
 
 interface NamedWorkflow {
@@ -56,21 +56,19 @@ interface NamedWorkflow {
   readonly workflow: string
 }
 /** The definition named `workflow` among a module's exports, whatever each export is called. */
-const findWorkflow = (input: NamedWorkflow): Option.Option<WorkflowDefinition<any, any, never>> =>
-  Arr.findFirst(Object.values(input.exports), (value): value is WorkflowDefinition<any, any, never> => isWorkflowDefinition(value) && value.name === input.workflow)
-/** `findWorkflow`, or null when there is none. */
-export const workflowOf = (input: NamedWorkflow) => Option.getOrNull(findWorkflow(input))
+export const findWorkflow = (input: NamedWorkflow): Option.Option<AnyWorkflow<never>> =>
+  Arr.findFirst(Object.values(input.exports), (value): value is AnyWorkflow<never> => isWorkflowDefinition(value) && value.name === input.workflow)
 
 /**
  * The steps of `workflow` on its compute resource `resource`, as `workUntilIdle` takes them: the one step a machine of
  * its own was started for, or else every step that names no machine.
  */
-export const computeStepsOf = (input: { readonly workflow: WorkflowDefinition<any, any, any>; readonly resource: string; readonly step?: string }) => {
+export const computeStepsOf = (input: { readonly workflow: AnyWorkflow; readonly resource: string; readonly maybeStep: Option.Option<string> }) => {
   const { name, graph, runnableSteps } = input.workflow
   const maybeResource = Arr.findFirst(computeResourcesOf(graph), (one) => one.resource === input.resource)
   const steps = Option.match(maybeResource, { onNone: () => [], onSome: (resource) => resource.steps })
-  const namesMachine = (step: string) => Option.isSome(Option.flatMap(Record.get(runnableSteps, step), (one) => Option.fromUndefinedOr(one.machine)))
-  const isTaken = Option.match(Option.fromUndefinedOr(input.step), { onNone: () => (step: string) => !namesMachine(step), onSome: (own) => (step: string) => step === own })
+  const namesMachine = (step: string) => Option.isSome(Option.flatMap(Record.get(runnableSteps, step), (one) => one.maybeMachine))
+  const isTaken = Option.match(input.maybeStep, { onNone: () => (step: string) => !namesMachine(step), onSome: (own) => (step: string) => step === own })
   return steps.filter(isTaken).map((step) => ({ workflow: name, step }))
 }
 
@@ -136,14 +134,14 @@ export const organizationWorkerPlatform = (env: ComputeWorkerEnvironment): Conve
       fail: functionOf<"mutation">("fail"),
       heartbeat: functionOf<"mutation">("heartbeat"),
       findTasks: functionOf<"query">("findTasks"),
-      budgets: functionOf<"query">("budgets"),
-      comments: {
+      maybeBudgets: Option.some(functionOf<"query">("budgets")),
+      maybeComments: Option.some({
         get: functionOf<"query">("commentGet"),
         react: functionOf<"mutation">("commentReact"),
         reply: functionOf<"mutation">("commentReply"),
         edit: functionOf<"mutation">("commentEdit"),
-      },
-      resourceCall: functionOf<"action">("resourceCall"),
+      }),
+      maybeResourceCall: Option.some(functionOf<"action">("resourceCall")),
     },
     { authToken: env.JIVE_WORKER_TOKEN },
   )
@@ -165,18 +163,19 @@ export const runComputeWorker = function* (input: {
   const maybeWorkflow = findWorkflow({ exports, workflow: env.JIVE_WORKFLOW })
   if (Option.isNone(maybeWorkflow)) return yield* Effect.fail(new ComputeWorkerMisconfigured({ reason: `${env.JIVE_WORKFLOW_MODULE} exports no workflow named ${env.JIVE_WORKFLOW}` }))
   const workflow = maybeWorkflow.value
-  const steps = computeStepsOf({ workflow, resource: env.JIVE_COMPUTE_RESOURCE, ...optionalField("step", Option.fromUndefinedOr(env.JIVE_COMPUTE_STEP)) })
+  const steps = computeStepsOf({ workflow, resource: env.JIVE_COMPUTE_RESOURCE, maybeStep: env.JIVE_COMPUTE_STEP })
   if (steps.length === 0) return yield* Effect.fail(new ComputeWorkerMisconfigured({ reason: `no step of ${env.JIVE_WORKFLOW} uses the compute resource ${env.JIVE_COMPUTE_RESOURCE}` }))
 
   const http = yield* HttpClient.HttpClient
   const results = yield* pipe(
     Effect.gen(() =>
       workUntilIdle({
+        ...WORKER_DEFAULTS,
         worker: env.JIVE_WORKER_ID,
         workflows: [workflow],
-        steps,
+        maybeSteps: Option.some(steps),
         leaseMs: LEASE_MS,
-        fileStoreOf: (taken: TakenStep) => new WorkerRouteFileStore(http, env.JIVE_ORGANIZATION_SITE_URL, env.JIVE_WORKER_TOKEN, taken.run),
+        maybeFileStoreOf: Option.some((taken: TakenStep) => new WorkerRouteFileStore(http, env.JIVE_ORGANIZATION_SITE_URL, env.JIVE_WORKER_TOKEN, taken.run)),
       }),
     ),
     Effect.provideService(FileStore, noSharedFileStore),

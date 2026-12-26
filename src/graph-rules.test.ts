@@ -5,13 +5,14 @@ import { Option, Predicate } from "effect";
 import { COMPUTE_WORKER_ENTRY, machineCommand, runsBundledWorker } from "./compute/command";
 import {
   defaultRetention,
-  entryStepOfEvent,
+  findEntryStep,
   generativeResourceNames,
   type GraphStep,
   isModelAlternative,
   lineIdOf,
   problemsOf,
   retentionOf,
+  workflowRetentionOf,
   type WorkflowGraph,
 } from "./graph";
 import { taskMigration } from "./migration";
@@ -59,10 +60,12 @@ test("a step keeps its own records' time, else its workflow's, else the platform
   expect(retentionOf(graph, "write")).toEqual({ days: 3, keepAtLeastRuns: 5 });
   expect(retentionOf(graph, "other")).toEqual({ days: 3, keepAtLeastRuns: defaultRetention.keepAtLeastRuns });
   expect(retentionOf(GRAPH, "write")).toEqual(defaultRetention);
+  expect(workflowRetentionOf(graph)).toEqual({ days: 3, keepAtLeastRuns: defaultRetention.keepAtLeastRuns });
+  expect(workflowRetentionOf(GRAPH)).toEqual(defaultRetention);
 });
 
 test("an event's entry step is found through the end state its tasks wait at", () => {
-  const maybeStep = (event: string) => Option.map(Option.fromUndefinedOr(entryStepOfEvent(GRAPH, event)), ({ id }) => id);
+  const maybeStep = (event: string) => Option.map(findEntryStep(GRAPH, event), ({ id }) => id);
   expect(maybeStep("arrive")).toEqual(Option.some("write"));
   expect(maybeStep("ask")).toEqual(Option.none());
   expect(maybeStep("missing")).toEqual(Option.none());

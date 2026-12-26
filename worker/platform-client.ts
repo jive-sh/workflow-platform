@@ -23,20 +23,21 @@ const TaskNote = Schema.Struct({
 })
 const File = Schema.Struct({ name: Schema.String, ref: Schema.String })
 
-const TakenStep = Schema.Struct({
+/** A taken step, from the JSON of the workforce's `take`. */
+export const TakenStep = Schema.Struct({
   run: Schema.String,
   workflow: Schema.String,
   step: Schema.String,
   task: Schema.Struct({ id: Schema.String, fields: Schema.Unknown, files: Schema.Array(File), notes: Schema.Array(TaskNote) }),
-  lastFingerprint: Schema.optionalKey(Schema.String),
-  modelResource: Schema.optionalKey(Schema.String),
-  modelChoice: Schema.optionalKey(Schema.Struct({ resource: Schema.String, model: Schema.String, connector: Schema.String })),
-  resources: Schema.optionalKey(
+  maybeLastFingerprint: Schema.OptionFromOptionalKey(Schema.String),
+  maybeModelResource: Schema.OptionFromOptionalKey(Schema.String),
+  maybeModelChoice: Schema.OptionFromOptionalKey(Schema.Struct({ resource: Schema.String, model: Schema.String, connector: Schema.String })),
+  maybeResources: Schema.OptionFromOptionalKey(
     Schema.Record(Schema.String, Schema.Struct({ connection: Schema.String, provider: Schema.String, type: Schema.String, instance: Schema.String })),
   ),
-})
+}).pipe(Schema.encodeKeys({ maybeLastFingerprint: "lastFingerprint", maybeModelResource: "modelResource", maybeModelChoice: "modelChoice", maybeResources: "resources" }))
 export type TakenStep = typeof TakenStep.Type
-const decodeTaken = Schema.decodeUnknownEffect(Schema.NullOr(TakenStep))
+const decodeTaken = Schema.decodeUnknownEffect(Schema.OptionFromNullOr(TakenStep))
 
 const Found = Schema.Array(
   Schema.Struct({
@@ -75,14 +76,15 @@ export type FindTasksInput = Immutable<Infer<typeof Wire.findingTasks>>
 /** What a worker asks of the workflow platform in Convex: take a task, report on it, and read other tasks for its run. */
 export interface IWorkflowPlatformClient {
   /**
-   * Each workflow's budget limits, so a worker asks `take` only for steps a budget can admit. Every component call in
-   * `take` costs tens of milliseconds, and `take` makes one per workflow it is given, so asking for all 30 of a
+   * Each workflow's budget limits, so a worker asks `takeNext` only for steps a budget can admit. Every component call in
+   * a take costs tens of milliseconds, and a take makes one per workflow it is given, so asking for all 30 of a
    * workforce's workflows held each take near a second while nothing could run (2026-11-29). The workforce's `budgets`
    * query reads only the workflow rows, which change only when a workflow registers or its budgets are set, so Convex
    * answers it from its cache. None when the workforce has no `budgets` function: the worker then asks for every step.
    */
   budgets(): Effect.fn.Return<Option.Option<WorkflowBudgets>, PlatformCallFailed>
-  take(input: TakeInput): Effect.fn.Return<TakenStep | null, PlatformCallFailed>
+  /** The next task for one of the steps a worker offers; none when nothing waits that it may take. */
+  takeNext(input: TakeInput): Effect.fn.Return<Option.Option<TakenStep>, PlatformCallFailed>
   complete(input: CompleteInput): Effect.fn.Return<void, PlatformCallFailed>
   /** Reports a failed run; `outside`, sent only when an outside service failed it, makes it no try. */
   fail(input: FailInput): Effect.fn.Return<void, PlatformCallFailed>
@@ -92,19 +94,19 @@ export interface IWorkflowPlatformClient {
    * heartbeat function's name. A step can hold the worker's thread for minutes, and a heartbeat behind it lost a working
    * run's lease (2026-11-29). None for a client with no deployment behind it (a test's fake): its heartbeats run inline.
    */
-  heartbeatTarget?(): Option.Option<HeartbeatTarget>
+  heartbeatTarget(): Option.Option<HeartbeatTarget>
   /** Tasks of `in` that the run `run` of `workflow` asks for; Convex refuses a workflow its step may not read. */
   findTasks(input: FindTasksInput): Effect.fn.Return<ReadonlyArray<FoundTask>, PlatformCallFailed>
   /**
    * The organization's comment functions, called as a run (`WorkflowComments`); none when its server has none, and a
    * worker then refuses to start for a step that uses them.
    */
-  commentCalls?(): Option.Option<ICommentCalls>
+  commentCalls(): Option.Option<ICommentCalls>
   /**
    * The organization's resource call, made as a run (`Resources`); none when its server has none, and a worker then
    * refuses to start for a step that uses it.
    */
-  resourceCalls?(): Option.Option<IResourceCalls>
+  resourceCalls(): Option.Option<IResourceCalls>
 }
 
 /** The organization's resource call, as a run makes it: one resource function of the connector its resource is bound to. */
@@ -134,7 +136,15 @@ export type HeartbeatTarget = Immutable<Infer<typeof Wire.heartbeatTarget>>
 
 export class WorkflowPlatformClient extends Context.Service<WorkflowPlatformClient, IWorkflowPlatformClient>()("WorkflowPlatformClient") {}
 
-/** The workforce functions `workforceFunctions` defines, as the workforce app's generated `api` names them. */
+/** The organization's comment functions, as a run's worker calls them. */
+export interface CommentFunctions {
+  readonly get: FunctionReference<"query">
+  readonly react: FunctionReference<"mutation">
+  readonly reply: FunctionReference<"mutation">
+  readonly edit: FunctionReference<"mutation">
+}
+
+/** The workforce functions `workforceFunctions` defines, as the workforce app's generated `api` names them, after `...WORKER_FUNCTION_DEFAULTS`. */
 export interface WorkerFunctions {
   readonly take: FunctionReference<"mutation">
   readonly complete: FunctionReference<"mutation">
@@ -142,17 +152,15 @@ export interface WorkerFunctions {
   readonly heartbeat: FunctionReference<"mutation">
   readonly findTasks: FunctionReference<"query">
   /** Each workflow's budget limits (`IWorkflowPlatformClient.budgets`); a workforce without it is asked for every step. */
-  readonly budgets?: FunctionReference<"query">
-  /** The organization's comment functions (`IWorkflowPlatformClient.commentCalls`); absent, no step may use `WorkflowComments`. */
-  readonly comments?: {
-    readonly get: FunctionReference<"query">
-    readonly react: FunctionReference<"mutation">
-    readonly reply: FunctionReference<"mutation">
-    readonly edit: FunctionReference<"mutation">
-  }
-  /** The organization's resource call (`IWorkflowPlatformClient.resourceCalls`); absent, no step may use `Resources`. */
-  readonly resourceCall?: FunctionReference<"action">
+  readonly maybeBudgets: Option.Option<FunctionReference<"query">>
+  /** The organization's comment functions (`IWorkflowPlatformClient.commentCalls`); with none, no step may use `WorkflowComments`. */
+  readonly maybeComments: Option.Option<CommentFunctions>
+  /** The organization's resource call (`IWorkflowPlatformClient.resourceCalls`); with none, no step may use `Resources`. */
+  readonly maybeResourceCall: Option.Option<FunctionReference<"action">>
 }
+
+/** A workforce that has only the functions every one has. */
+export const WORKER_FUNCTION_DEFAULTS = { maybeBudgets: Option.none(), maybeComments: Option.none(), maybeResourceCall: Option.none() } as const
 
 export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
   constructor(
@@ -165,7 +173,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     private readonly options: Immutable<Infer<typeof Wire.credentials>> = {},
   ) {}
 
-  private call(name: Exclude<keyof WorkerFunctions, "findTasks" | "budgets" | "comments" | "resourceCall">, args: Record<string, unknown>) {
+  private call(name: "take" | "complete" | "fail" | "heartbeat", args: Record<string, unknown>) {
     return Effect.tryPromise({
       try: (): Promise<unknown> => this.client.mutation(this.functions[name], args),
       catch: (cause) => new PlatformCallFailed({ call: name, cause }),
@@ -173,7 +181,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
   }
 
   *budgets() {
-    const maybeBudgets = Option.fromUndefinedOr(this.functions.budgets)
+    const { maybeBudgets } = this.functions
     if (Option.isNone(maybeBudgets)) return Option.none<WorkflowBudgets>()
     const read = yield* Effect.tryPromise({
       try: (): Promise<unknown> => this.client.query(maybeBudgets.value, {}),
@@ -182,7 +190,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     return Option.some(yield* Effect.mapError(decodeBudgets(read), (cause) => new PlatformCallFailed({ call: "budgets", cause })))
   }
 
-  *take(input: TakeInput) {
+  *takeNext(input: TakeInput) {
     const taken = yield* this.call("take", { ...input, steps: [...input.steps] })
     return yield* Effect.mapError(decodeTaken(taken), (cause) => new PlatformCallFailed({ call: "take", cause }))
   }
@@ -221,7 +229,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
 
   commentCalls(): Option.Option<ICommentCalls> {
     const client = this.client
-    return Option.map(Option.fromUndefinedOr(this.functions.comments), (functions): ICommentCalls => {
+    return Option.map(this.functions.maybeComments, (functions): ICommentCalls => {
       const query = (call: string, args: Record<string, unknown>) =>
         Effect.tryPromise({ try: (): Promise<unknown> => client.query(functions.get, args), catch: (cause) => new PlatformCallFailed({ call, cause }) })
       const mutation = (call: "react" | "reply" | "edit", args: Record<string, unknown>) =>
@@ -245,7 +253,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
 
   resourceCalls(): Option.Option<IResourceCalls> {
     const client = this.client
-    return Option.map(Option.fromUndefinedOr(this.functions.resourceCall), (resourceCall): IResourceCalls => ({
+    return Option.map(this.functions.maybeResourceCall, (resourceCall): IResourceCalls => ({
       *call(input) {
         return yield* Effect.tryPromise({
           try: (): Promise<unknown> => client.action(resourceCall, { ...input, args: { ...input.args } }),

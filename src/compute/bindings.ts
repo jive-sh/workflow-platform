@@ -1,10 +1,11 @@
-import type { FunctionReference, GenericMutationCtx } from "convex/server"
+import type { GenericDataModel, FunctionReference, GenericMutationCtx } from "convex/server"
 import { compareValues, convexToJson, type Infer } from "convex/values"
 import { Array as Arr, Option, Schema, Struct } from "effect"
-import type { WorkflowDefinition } from "../definition/workflow"
-import { computeResourcesOf, generativeResourceNames, isModelAlternative, type BoundResource, type WorkflowGraph, type WorkflowPackage } from "../graph"
+import type { AnyWorkflow } from "../definition/workflow"
+import { computeResourcesOf, generativeResourceNames, isModelAlternative, type BoundResource, type WorkflowGraph } from "../graph"
 import { declaredResource, modelGroupOf, permits, resourcesOf } from "../graph-reads"
 import { optionalField } from "../optional-field"
+import type * as Wire from "./component-validators"
 import type { providerMachineValidator } from "./machine"
 
 type BoundRequest = {
@@ -45,37 +46,39 @@ export interface ComputeLauncherInput {
   readonly module: string
   readonly mount: string
   readonly workerModule: string
-  /** Forward the connector mount's trusted pool setting when that deployment is scoped. */
-  readonly workerScopedPool?: string
-  readonly workflows: ReadonlyArray<WorkflowDefinition<any, any>>
+  /** The connector mount's trusted pool setting, for a deployment that is scoped to one pool. */
+  readonly maybeWorkerScopedPool: Option.Option<string>
+  readonly workflows: ReadonlyArray<AnyWorkflow>
   readonly components: Readonly<Record<string, object>>
   readonly resources: {
-    requirementsFor(ctx: GenericMutationCtx<any>, workflow: string): Promise<ReadonlyArray<Requirement>>
-    firstAvailableModel(ctx: GenericMutationCtx<any>, workflow: string, names: ReadonlyArray<string>,
-      bound: Readonly<Record<string, BoundResource>>): Promise<{ binding: BoundResource } | null>
-    modelChoiceAvailable?(ctx: GenericMutationCtx<any>, workflow: string, group: RegisteredGroup,
+    requirementsFor(ctx: GenericMutationCtx<GenericDataModel>, workflow: string): Promise<ReadonlyArray<Requirement>>
+    /** The model a step without a group would be given now; none when no model it may use is free. */
+    findAvailableModel(ctx: GenericMutationCtx<GenericDataModel>, workflow: string, names: ReadonlyArray<string>,
+      bound: Readonly<Record<string, BoundResource>>): Promise<Option.Option<{ binding: BoundResource }>>
+    /** Whether a choice of a step's model group is free now. */
+    modelChoiceAvailable(ctx: GenericMutationCtx<GenericDataModel>, workflow: string, group: RegisteredGroup,
       bound: Readonly<Record<string, BoundResource>>): Promise<boolean>
-    workerCapability(ctx: GenericMutationCtx<any>, request: WorkerRequest): Promise<WorkerCapability | null>
+    /** What the organization grants a step's machine; none refuses it one. */
+    findWorkerCapability(ctx: GenericMutationCtx<GenericDataModel>, request: WorkerRequest): Promise<Option.Option<WorkerCapability>>
   }
-  readonly readSpendingLimit: (ctx: GenericMutationCtx<any>) => Promise<{ holds: boolean }>
-  readonly organizationIssuer: () => string | undefined
-  readonly signingKey: () => string | undefined
+  readSpendingLimit(ctx: GenericMutationCtx<GenericDataModel>): Promise<{ holds: boolean }>
+  readonly findOrganizationIssuer: () => Option.Option<string>
+  readonly findSigningKey: () => Option.Option<string>
+  /** Signs a machine's token, and fails without a key to sign it with. */
   readonly signWorkerToken: (claims: {
-    organization: string; worker: string; workflow: string; expiresAt: number; now: number; issuer: string; signingKey: string | undefined
+    organization: string; worker: string; workflow: string; expiresAt: number; now: number; issuer: string; maybeSigningKey: Option.Option<string>
   }) => Promise<string>
 }
 
-export type Registration = { graph: WorkflowGraph; package?: WorkflowPackage }
-export type Reservation = { worker: string; resource: string; step?: string; draining?: boolean; proposed?: boolean }
-export type Capacity = { resource: string; most?: number; steps: string[] }
+export type Registration = Infer<typeof Wire.registration>
+export type Reservation = Infer<typeof Wire.reservation>
+export type Capacity = Infer<typeof Wire.capacity>
 
 // The published library is rooted at src. Its component fixture checks these references against codegen.
 export interface LauncherComponent {
-  workflows: { get: FunctionReference<"query", "internal", { workflow: string }, Registration | null> }
+  workflows: { get: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.maybeRegistration>> }
   worker: {
-    machineDemand: FunctionReference<"mutation", "internal", {
-      workflow: string; live: Reservation[]; available: Capacity[]; refreshOnly?: boolean; confirm?: string
-    }, { start: string[]; drain: string[]; more: boolean }>
+    machineDemand: FunctionReference<"mutation", "internal", Infer<typeof Wire.demand>, { start: string[]; drain: string[]; more: boolean }>
   }
 }
 
@@ -102,14 +105,14 @@ export type FingerprintedMachine = BoundMachine & { identity: string }
  * machine that is bound whole, and `available` for those of them that could also run a task.
  */
 export async function boundMachines(input: {
-  readonly definition: WorkflowDefinition<any, any>
+  readonly definition: AnyWorkflow
   readonly maybeRegistered: Option.Option<Registration>
   readonly requirements: ReadonlyArray<Requirement>
   readonly mount: string
   readonly holdAgents: boolean
   /** Whether a model is free now, for a step without a group. None to ask lets the step run. */
   readonly maybeModelAvailable: Option.Option<(names: ReadonlyArray<string>, bound: Bound) => Promise<boolean>>
-  /** Whether a choice of a group is free now. None to ask keeps the group's steps from running. */
+  /** Whether a choice of a group is free now. With none to ask, the group's steps don't run. */
   readonly maybeModelChoiceAvailable: Option.Option<(group: RegisteredGroup, bound: Bound) => Promise<boolean>>
   readonly maybeScopedPool: Option.Option<string>
 }) {

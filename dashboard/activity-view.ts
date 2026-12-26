@@ -1,7 +1,6 @@
-import { Array as Arr, Option, Struct } from "effect"
-import type { ActivityData, ActivitySelection, ActivityView } from "./activity"
+import { Array as Arr, Option } from "effect"
+import type { ActivityData, ActivitySelection, ActivityView, VisibleRange } from "./activity"
 import { activityCard, reading, taskOutline } from "./activity-card"
-import { readData, type VisibleRange } from "./activity-data"
 import { activityDetails } from "./activity-details"
 import { activityFullscreen } from "./activity-fullscreen"
 import { activityGraph, layoutActivity } from "./activity-graph"
@@ -55,7 +54,7 @@ export function renderActivity({ host, data: initial, panGroup, maybeVisibleRang
   units.setAttribute("aria-live", "polite")
   const canvas = element("section", "canvas")
   const modelPanels = element("div", "model-panels")
-  modelPanels.innerHTML = modelPanelsHtml(readData(data))
+  modelPanels.innerHTML = modelPanelsHtml(data)
   const definition = element("details")
   definition.id = "definition"
   const source = element("pre")
@@ -99,8 +98,7 @@ export function renderActivity({ host, data: initial, panGroup, maybeVisibleRang
       const isSelected = Option.contains(Option.fromUndefinedOr(node.dataset["key"]), selected)
       for (const copy of Option.toArray(findIn(node, ".copy"))) copy.setAttribute("aria-pressed", String(isSelected))
     }
-    const { maybeOnSelect, maybeOnComment } = readData(data)
-    const maybeOpen = Option.orElse(maybeOnSelect, () => maybeOnComment)
+    const maybeOpen = Option.orElse(data.maybeOnSelect, () => data.maybeOnComment)
     if (Option.isSome(maybeOpen)) maybeOpen.value(selection)
   }
 
@@ -113,12 +111,11 @@ export function renderActivity({ host, data: initial, panGroup, maybeVisibleRang
   function draw() {
     if (signal.aborted) return
     const generation = ++sequence
-    const read = readData(data)
-    const { workflow, maybeRuntime } = read
+    const { workflow, maybeRuntime } = data
     const { hours, metric, mode } = filters
-    frame.theme(read.maybeDark)
+    frame.theme(data.theme)
     legend.title.textContent = workflow.title
-    legend.toggle.hidden = !read.showsLegend
+    legend.toggle.hidden = !data.showLegend
     if (legend.toggle.hidden) legend.close()
     canvas.setAttribute("aria-label", workflow.title)
     source.textContent = JSON.stringify(workflow, (_key, value: unknown) => value, 2)
@@ -153,7 +150,7 @@ export function renderActivity({ host, data: initial, panGroup, maybeVisibleRang
     const { nodes, connections } = graph
     const boxes = new Map<string, HTMLElement>()
     for (const [id, shape] of nodes) {
-      const box = activityCard(shape, { data: read, filters, details, selected, select })
+      const box = activityCard(shape, { data, filters, details, selected, select })
       boxes.set(id, box)
       flow.append(box)
     }
@@ -294,10 +291,9 @@ export function renderActivity({ host, data: initial, panGroup, maybeVisibleRang
         selection.select([])
         selected = ""
       }
-      // A snapshot belongs to the definition it came with. Whatever else the host leaves out stays as it was.
-      data = { ...Struct.omit(data, ["runtime"]), ...next }
+      data = next
       const panels = element("div")
-      panels.innerHTML = modelPanelsHtml(readData(data))
+      panels.innerHTML = modelPanelsHtml(data)
       reconcileChildren({ current: modelPanels, next: panels, adopt: adoptNothing })
       draw()
     },

@@ -1,4 +1,4 @@
-import { Context, Data, type Effect } from "effect"
+import { Context, Data, type Effect, type Option } from "effect"
 
 export class WorkflowCommentsCallFailed extends Data.TaggedError("WorkflowCommentsCallFailed")<{ readonly call: string; readonly cause: unknown }> {
   override get message() {
@@ -24,7 +24,7 @@ export interface WorkflowComment {
   readonly author: CommentAuthor
   readonly text: string
   readonly createdAt: number
-  readonly editedAt?: number
+  readonly maybeEditedAt: Option.Option<number>
   readonly reactions: ReadonlyArray<CommentReaction>
 }
 

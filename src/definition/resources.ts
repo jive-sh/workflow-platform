@@ -20,7 +20,7 @@ export interface IResources {
     readonly module: string
     readonly function: string
     /** The function's own arguments; never the connection or the caller, which the organization's server names. */
-    readonly args?: Readonly<Record<string, unknown>>
+    readonly args: Readonly<Record<string, unknown>>
   }): Effect.fn.Return<unknown, ResourceCallFailed>
 }
 

@@ -4,11 +4,8 @@ import type { IProgramBuild, ProgramBuildResult, UnitCompiled } from "../src/def
 import type { TaskFile } from "../src/graph"
 import type { ActivityUsage } from "../src/activity"
 import { noSpend, type StepMeasurements, type StepSpend } from "../src/graph"
-import type { StepOutcome } from "../src/definition/step"
+import type { StepUse } from "../src/definition/outcome"
 import { optionalField } from "../src/optional-field"
-
-/** What a step measured of the processes it started. */
-export type ReportedUse = Pick<StepOutcome<string, unknown>, "used">
 
 /**
  * Measures one step run on this worker: the worker process's CPU and memory while it ran, and the spend of every agent
@@ -27,6 +24,8 @@ export class StepMeter {
   meteredAgentRunner(inner: IAgentRunner): IAgentRunner {
     const add = (result: AgentRunResult) => this.addAgentRun(result)
     return {
+      // It is bound already, where the step's model is one.
+      maybeForResource: Option.none(),
       *run(input: AgentRunInput) {
         const result: AgentRunResult = yield* inner.run(input)
         add(result)
@@ -55,7 +54,7 @@ export class StepMeter {
   }
 
   private addAgentRun(result: AgentRunResult) {
-    const charges = Option.getOrElse(Option.fromUndefinedOr(result.usage), () => [])
+    const charges = Option.getOrElse(result.maybeUsage, () => [])
     this.usage.push(...charges)
     if (charges.length === 0) this.usageIncomplete = true
     this.spend = {
@@ -74,23 +73,20 @@ export class StepMeter {
   /** The step's figures so far, with what the step itself reported about processes it started. */
   measurements(input: {
     readonly files: ReadonlyArray<string>
-    readonly reported: ReportedUse
+    readonly reported: StepUse
     readonly maybeFingerprint: Option.Option<string>
   }) {
     return Effect.sync((): StepMeasurements => {
       const cpu = process.cpuUsage(this.cpuAtStart)
-      const maybeUsed = Option.fromUndefinedOr(input.reported.used)
-      const figure = (name: "childCpuSeconds" | "compiles") =>
-        Option.getOrElse(Option.flatMap(maybeUsed, (used) => Option.fromUndefinedOr(used[name])), () => 0)
-      const usage = [...this.usage, ...Option.getOrElse(Option.flatMap(maybeUsed, (used) => Option.fromUndefinedOr(used.usage)), () => [])]
+      const usage = [...this.usage, ...input.reported.usage]
       this.peakRssBytes = Math.max(this.peakRssBytes, process.memoryUsage().rss)
       return {
         ...(usage.length > 0 ? { usage } : {}),
         ...(this.usageIncomplete ? { usageIncomplete: true } : {}),
-        spend: { ...this.spend, compiles: this.spend.compiles + figure("compiles") },
+        spend: { ...this.spend, compiles: this.spend.compiles + input.reported.compiles },
         used: {
           ownCpuSeconds: (cpu.user + cpu.system) / 1_000_000,
-          childCpuSeconds: figure("childCpuSeconds"),
+          childCpuSeconds: input.reported.childCpuSeconds,
           peakMemoryMb: this.peakRssBytes / (1024 * 1024),
           filesWritten: input.files.length,
         },

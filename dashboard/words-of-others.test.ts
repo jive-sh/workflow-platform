@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { Option } from "effect";
 import type { ActivityModel, ActivityWorkflow } from "../src/activity";
 import type { WorkflowGraph } from "../src/graph";
 import { activityGraph } from "./activity-graph";
@@ -15,33 +16,34 @@ const run: StepRun = {
   taskName: script,
   call: 1,
   endedAt: now,
-  endState: script,
-  error: null,
-  agent: script,
-  tokens: 5,
-  costUsd: 1,
-  transcripts: [{ name: script, href: script }],
+  maybeEndState: Option.some(script),
+  maybeError: Option.none(),
+  maybeAgent: Option.some(script),
+  maybeModelChoice: Option.none(),
+  maybeTokens: Option.some(5),
+  maybeCostUsd: Option.some(1),
+  transcripts: [{ name: script, maybeHref: Option.some(script) }],
 };
 const panelOf = (runs: ReadonlyArray<StepRun>) =>
   stepPanel({
     name: script,
     now,
     extra: [script],
-    place: { total: 1, tasks: [{ name: script, enteredAt: now, lastNote: script, detail: script }] },
-    stats: {
+    place: { total: 1, tasks: [{ name: script, enteredAt: now, maybeLastNote: Option.some(script), maybeDetail: Option.some(script) }] },
+    maybeStats: Option.some({
       calls: 1,
-      tokens: null,
+      maybeTokens: Option.none(),
       timePerTaskMs: { median: 1, p90: 1 },
       endStates: [{ end: script, runs: 1 }],
       over: script,
       notes: [script],
-    },
-    runs: { runs, from: script },
+    }),
+    maybeRuns: Option.some({ runs, from: script }),
   });
 
 describe("words a task, a run or a graph brings are never HTML", () => {
   test("in a step's panel", () => {
-    const html = panelOf([run, { ...run, error: script, modelChoice: { model: script, connector: script } }]);
+    const html = panelOf([run, { ...run, maybeError: Option.some(script), maybeModelChoice: Option.some({ model: script, connector: script }) }]);
     expect(html).not.toContain("<img");
     // The name, the extra line, the task's name, detail and note, the cover, the end, the note and where the runs are from.
     // Then each run's name, agent, link and file, one's end, and the other's error, model and connector.
@@ -55,7 +57,7 @@ describe("words a task, a run or a graph brings are never HTML", () => {
       from: script,
       now,
       extra: [script],
-      place: { total: 1, tasks: [{ name: script, enteredAt: now, lastNote: null }] },
+      place: { total: 1, tasks: [{ name: script, enteredAt: now, maybeLastNote: Option.none(), maybeDetail: Option.none() }] },
     });
     expect(html).not.toContain("<img");
     expect(count(html, shown)).toBe(4);
@@ -63,7 +65,7 @@ describe("words a task, a run or a graph brings are never HTML", () => {
       title: script,
       dark: false,
       empty: script,
-      slices: [{ step: script, label: script, value: 1, words: script }],
+      slices: [{ maybeStep: Option.some(script), label: script, value: 1, words: script }],
     });
     expect(pie).not.toContain("<img");
     expect(count(pie, `data-step="${shown}"`)).toBe(2);
@@ -73,10 +75,10 @@ describe("words a task, a run or a graph brings are never HTML", () => {
 
 describe("what isn't recorded is said, and is never nought", () => {
   test("a run that failed says why, and one without an end state, an agent, a cost or a page says that", () => {
-    expect(panelOf([{ ...run, endState: "done", error: "it broke" }])).toContain("failed: it broke");
+    expect(panelOf([{ ...run, maybeEndState: Option.some("done"), maybeError: Option.some("it broke") }])).toContain("failed: it broke");
     const html = panelOf([
-      { ...run, endState: null, agent: null, costUsd: null, transcripts: [{ name: "log", href: null }] },
-      { ...run, tokens: null, transcripts: [] },
+      { ...run, maybeEndState: Option.none(), maybeAgent: Option.none(), maybeCostUsd: Option.none(), transcripts: [{ name: "log", maybeHref: Option.none() }] },
+      { ...run, maybeTokens: Option.none(), transcripts: [] },
     ]);
     for (const words of [
       "ended with no end state",
@@ -92,7 +94,7 @@ describe("what isn't recorded is said, and is never nought", () => {
   });
 
   test("a step without stats, and an empty place", () => {
-    const html = stepPanel({ name: "Draft", now, place: { total: 0, tasks: [] }, stats: undefined });
+    const html = stepPanel({ name: "Draft", now, place: { total: 0, tasks: [] }, extra: [], maybeStats: Option.none(), maybeRuns: Option.none() });
     expect(html).toContain("No stats recorded for this step yet.");
     expect(html).toContain("No tasks in this step now.");
     expect(html).not.toContain("Latest finished runs");
@@ -100,7 +102,7 @@ describe("what isn't recorded is said, and is never nought", () => {
 
   test("the steps a pie adds up have the gray of other steps, and open none", () => {
     const slices = Array.from({ length: 9 }, (_, index) => ({
-      step: `step${index}`,
+      maybeStep: Option.some(`step${index}`),
       label: `Step ${index}`,
       value: 9 - index,
       words: "some",

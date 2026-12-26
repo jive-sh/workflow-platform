@@ -1,10 +1,10 @@
 import { defineTable, type DataModelFromSchemaDefinition, type GenericDatabaseReader, type SchemaDefinition } from "convex/server"
 import { v } from "convex/values"
 import { Option } from "effect"
-import type { WorkflowDefinition } from "../definition/workflow"
+import type { AnyWorkflow } from "../definition/workflow"
 import { isTrue } from "../optional-field"
 import { isAssigned } from "./assignment"
-import { boundMachines, type FingerprintedMachine, type Registration, type Requirement } from "./bindings"
+import { boundMachines, type Registration, type Requirement } from "./bindings"
 import { providerMachineValidator } from "./machine"
 
 /** The table the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
@@ -60,11 +60,6 @@ export type Launch = LauncherModel["computeLaunches"]["document"]
 
 export const RESULT_GRACE_MS = 10 * 60_000
 
-/** Whether a machine is still the one its step would be given now, by its receipt and its fingerprint. */
-export function matchesAssignment(row: Launch, mount: string, current: FingerprintedMachine | undefined) {
-  return isAssigned(row, mount, Option.fromUndefinedOr(current))
-}
-
 /**
  * Run inside the organization's take mutation after authenticating the compute device.
  * Old rows have no step assignment. They can still report runs they own through the
@@ -73,15 +68,17 @@ export function matchesAssignment(row: Launch, mount: string, current: Fingerpri
 export async function computeTakeAllowed(input: {
   db: GenericDatabaseReader<LauncherModel>
   device: string
-  workerScopedPool?: string | undefined
-  definition: WorkflowDefinition<any, any>
-  registered: Registration | null
+  /** The connector mount's trusted pool setting, for a deployment that is scoped to one pool. */
+  maybeWorkerScopedPool: Option.Option<string>
+  definition: AnyWorkflow
+  /** The workflow as its component has it registered. With none, no machine takes for it. */
+  maybeRegistered: Option.Option<Registration>
   requirements: ReadonlyArray<Requirement>
   steps: ReadonlyArray<{ workflow: string; step: string }>
 }): Promise<boolean> {
   if (!input.device.startsWith("compute:") || !input.steps.length) return false
   const worker = input.device.slice("compute:".length)
-  const maybeScopedPool = Option.fromUndefinedOr(input.workerScopedPool)
+  const maybeScopedPool = input.maybeWorkerScopedPool
   if (Option.exists(maybeScopedPool, (pool) => !worker.startsWith(pool + "/"))) return false
   const maybeRow = Option.fromNullOr(await input.db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", worker)).unique())
   if (Option.isNone(maybeRow)) return false
@@ -98,7 +95,7 @@ export async function computeTakeAllowed(input: {
   const { name } = input.definition
   if (!Option.contains(Option.fromNullOr(row.workflow), name) || !input.steps.every((asked) => asked.workflow === name && asked.step === step)) return false
   const { byStep } = await boundMachines({
-    definition: input.definition, maybeRegistered: Option.fromNullOr(input.registered), requirements: input.requirements,
+    definition: input.definition, maybeRegistered: input.maybeRegistered, requirements: input.requirements,
     mount: assignment.mount, maybeScopedPool, holdAgents: false, maybeModelAvailable: Option.none(), maybeModelChoiceAvailable: Option.none(),
   })
   return isAssigned(row, assignment.mount, Option.fromUndefinedOr(byStep.get(step)))

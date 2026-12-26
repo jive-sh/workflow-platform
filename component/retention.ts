@@ -2,7 +2,7 @@ import { deleteReview } from "./review"
 import { paginationOptsValidator } from "convex/server"
 import { v } from "convex/values"
 import { Option, Schema } from "effect"
-import { retentionOf } from "../src/graph"
+import { retentionOf, workflowRetentionOf } from "../src/graph"
 import { internal } from "./_generated/api"
 import type { Id } from "./_generated/dataModel"
 import { action, type ActionCtx, internalAction, internalMutation, internalQuery, type MutationCtx } from "./_generated/server"
@@ -176,7 +176,7 @@ const passOver = async (ctx: ActionCtx, input: { readonly workflow: string; read
   }
   const timers = new Set(graph.events.filter((event) => event.kind === "timer").map((event) => event.id))
   if (timers.size > 0) {
-    const keeps = retentionOf(graph, null)
+    const keeps = workflowRetentionOf(graph)
     const before = beforeOf(keeps.days)
     for (const end of graph.endStates) {
       await pastTheNewest({
