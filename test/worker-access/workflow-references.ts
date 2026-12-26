@@ -17,4 +17,5 @@ export const workflowReferences: WorkflowReferences = {
   workflow: query("workflow"),
   task: query("task"),
   maybeCallResource: Option.some(makeFunctionReference<"action">("workflows:callResource")),
+  maybeWithdrawTask: Option.none(),
 };

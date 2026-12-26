@@ -54,5 +54,27 @@ export class TaskInProgress extends Data.TaggedError("TaskInProgress")<{ readonl
   }
 }
 
+export class TaskWithdrawn extends Data.TaggedError("TaskWithdrawn")<{ readonly task: string; readonly endState: string }> {
+  override get message() {
+    return `task ${this.task} was withdrawn to ${this.endState}, so it is never sent back`;
+  }
+}
+
+export class EndStateNotFinal extends Data.TaggedError("EndStateNotFinal")<{ readonly workflow: string; readonly endState: string }> {
+  override get message() {
+    return `workflow ${this.workflow} has no final end state ${this.endState}: a withdrawn task goes to one of its end states that no line leaves and no change event resumes`;
+  }
+}
+
 export type EngineError =
-  WorkflowNotRegistered | InvalidGraph | StepNotFound | UnknownEndState | UnknownEvent | TaskNotFound | InvalidTaskFields | StepRunNotRunning | TaskInProgress;
+  | WorkflowNotRegistered
+  | InvalidGraph
+  | StepNotFound
+  | UnknownEndState
+  | UnknownEvent
+  | TaskNotFound
+  | InvalidTaskFields
+  | StepRunNotRunning
+  | TaskInProgress
+  | TaskWithdrawn
+  | EndStateNotFinal;

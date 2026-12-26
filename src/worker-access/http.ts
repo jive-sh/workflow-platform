@@ -1,7 +1,9 @@
 import { httpActionGeneric, type Auth } from "convex/server";
 import { Option, Record, Result, Schema } from "effect";
-import { WORKER_REFUSED, workerOf, type Worker, type WorkerPurpose } from "./claims";
-import { MAX_FEEDBACK_BYTES, MAX_FILE_BYTES, MAX_FILE_NAME } from "./limits";
+import { namesWorkflow, WORKER_REFUSED, workerOf, type Worker, type WorkerPurpose } from "./claims";
+import { MAX_FEEDBACK_BYTES, MAX_FEEDBACK_ID, MAX_FILE_BYTES, MAX_FILE_NAME } from "./limits";
+import { attempt, findRefusalTag } from "./refusals";
+import { FeedbackRetraction, RETRACTION_NOT_OFFERED, statusOfRetraction } from "./retraction";
 import { ownIssuerOfServer } from "./own-issuer";
 import type { WorkerAccessInput, WorkerFunctionReference } from "./settings";
 import { sha256 } from "./sha256";
@@ -13,6 +15,7 @@ export interface WorkerHttpReferences {
   readonly recordFile: WorkerFunctionReference<"mutation">;
   readonly recordFeedback: WorkerFunctionReference<"mutation">;
   readonly forgetFile: WorkerFunctionReference<"mutation">;
+  readonly retractFeedback: WorkerFunctionReference<"mutation">;
 }
 
 /** An HTTP answer with nothing cached and nothing readable by another origin. */
@@ -30,8 +33,8 @@ const FeedbackItem = Schema.fromJsonString(
   }),
 );
 const Recorded = Schema.Struct({ task: Schema.String, added: Schema.Boolean });
+const RetractedItem = Schema.fromJsonString(Schema.Struct({ item: Schema.String }));
 /** The status of a feedback item that wasn't recorded, by the tag of its refusal. Every other refusal is the worker's: 403. */
-const Refusal = Schema.Struct({ data: Schema.Struct({ tag: Schema.String }) });
 const STATUS_OF_REFUSAL: Readonly<Record<string, number>> = { FeedbackDiffers: 409, WorkerRequestTooLarge: 429 };
 
 /** A request's body, or none when it is larger than `limit`, which its declared length may already say. */
@@ -41,15 +44,6 @@ const findBody = async (request: Request, limit: number): Promise<Option.Option<
 };
 
 const textOfQuery = (request: Request, name: string): string => Option.getOrElse(Option.fromNullOr(new URL(request.url).searchParams.get(name)), () => "");
-
-/** Whether a call is let through: `runAllowed`, `recordFile` and the like refuse by throwing. */
-const attempt = async <Answer>(call: () => Promise<Answer>): Promise<Result.Result<Answer, unknown>> => {
-  try {
-    return Result.succeed(await call());
-  } catch (error) {
-    return Result.fail(error);
-  }
-};
 
 /**
  * The HTTP routes a worker uses: `POST /worker/files?run=&name=` keeps a file for the run, `GET /worker/files?run=&ref=`
@@ -62,6 +56,10 @@ export const workerHttp = ({ organization, maybeFeedback }: Pick<WorkerAccessInp
     Result.getSuccess(
       await attempt(async () => workerOf(Option.fromNullOr(await auth.getUserIdentity()), { organization, purpose, maybeOwnIssuer: ownIssuerOfServer() })),
     );
+
+  /** Whether the caller's token is an intake token for the workflow feedback goes to: what both feedback routes require. */
+  const takesFeedback = async (ctx: { readonly auth: Auth }): Promise<boolean> =>
+    Option.exists(Option.all({ who: await findWorker(ctx, "intake"), feedback: maybeFeedback }), ({ who, feedback }) => namesWorkflow(who, feedback.workflow));
 
   return {
     storeFile: httpActionGeneric(async (ctx, request) => {
@@ -91,9 +89,7 @@ export const workerHttp = ({ organization, maybeFeedback }: Pick<WorkerAccessInp
       });
     }),
     addFeedback: httpActionGeneric(async (ctx, request) => {
-      const maybeWorker = await findWorker(ctx, "intake");
-      const mayAdd = Option.exists(Option.all({ who: maybeWorker, feedback: maybeFeedback }), ({ who, feedback }) => who.workflows.includes(feedback.workflow));
-      if (!mayAdd) return refuseWorker();
+      if (!(await takesFeedback(ctx))) return refuseWorker();
       const maybeBody = await findBody(request, MAX_FEEDBACK_BYTES * 2);
       if (Option.isNone(maybeBody)) return refuse(413, "the item is too large");
       const maybeItem = Schema.decodeUnknownOption(FeedbackItem)(new TextDecoder().decode(maybeBody.value));
@@ -120,11 +116,31 @@ export const workerHttp = ({ organization, maybeFeedback }: Pick<WorkerAccessInp
       );
       if (Result.isFailure(recorded)) {
         await forget();
-        const maybeStatus = Option.flatMap(Schema.decodeUnknownOption(Refusal)(recorded.failure), ({ data }) => Record.get(STATUS_OF_REFUSAL, data.tag));
+        const maybeStatus = Option.flatMap(findRefusalTag(recorded.failure), (tag) => Record.get(STATUS_OF_REFUSAL, tag));
         return refuseWorker(Option.getOrElse(maybeStatus, () => 403));
       }
       if (!recorded.success.added) await forget();
       return answer(200, recorded.success);
+    }),
+    /**
+     * `POST /worker/feedback/retract` with `{ "item": "<id>" }`: the device that added the item withdraws its task, in one
+     * transaction (`retractFeedback`). Answers 200, 404 or 409 with `{ outcome, … }`; an organization that retracts nothing
+     * answers 404 with a refusal and no outcome.
+     */
+    retractFeedback: httpActionGeneric(async (ctx, request) => {
+      if (!(await takesFeedback(ctx))) return refuseWorker();
+      const maybeBody = await findBody(request, MAX_FEEDBACK_ID * 4);
+      if (Option.isNone(maybeBody)) return refuse(413, "the request is too large");
+      const maybeItem = Schema.decodeUnknownOption(RetractedItem)(new TextDecoder().decode(maybeBody.value));
+      if (Option.isNone(maybeItem)) return refuse(400, "not a feedback item's id");
+      const { item } = maybeItem.value;
+      const retracted = await attempt(() => ctx.runMutation(references.retractFeedback, { item }));
+      if (Result.isFailure(retracted)) {
+        if (Option.contains(findRefusalTag(retracted.failure), RETRACTION_NOT_OFFERED.tag)) return refuse(404, RETRACTION_NOT_OFFERED.message);
+        return refuseWorker();
+      }
+      const done = Schema.decodeUnknownSync(FeedbackRetraction)(retracted.success);
+      return answer(statusOfRetraction(done), done);
     }),
   };
 };

@@ -21,6 +21,22 @@ export interface WorkflowReferences {
    * `resourceCall` refuses every call, and no step of these workers may use `Resources`.
    */
   readonly maybeCallResource: Option.Option<WorkerFunctionReference<"action">>;
+  /**
+   * Withdraws one task of a workflow (`{ workflow, task, endState, note }`), calling its component's `tasks.withdraw`. With
+   * none, `POST /worker/feedback/retract` refuses every item.
+   */
+  readonly maybeWithdrawTask: Option.Option<WorkerFunctionReference<"mutation">>;
+}
+
+/**
+ * How a feedback item handed over by mistake is retracted, as its workflow says (skill refinement's `retraction`): the
+ * final end its task is withdrawn to, the ends an item is kept at instead because it already changed what the workflow
+ * changes, and, by step, what a step that acts outside the platform leaves in place.
+ */
+export interface RetractionSettings {
+  readonly endState: string;
+  readonly keepWhenEndedAs: ReadonlyArray<string>;
+  readonly changesThatStay: Readonly<Record<string, string>>;
 }
 
 /** The workflow a feedback item becomes a task of, and the fields and files that task starts with. */
@@ -30,6 +46,8 @@ export interface FeedbackSettings {
   /** The name of the file holding the item's text. */
   readonly textFile: string;
   readonly earlierTriesFile: string;
+  /** With none, `POST /worker/feedback/retract` refuses every item. */
+  readonly maybeRetraction: Option.Option<RetractionSettings>;
 }
 
 export interface WorkerAccessInput {

@@ -98,6 +98,8 @@ export interface IWorkflowStore {
   }): Effect.fn.Return<ReadonlyArray<TaskRow>>;
   setTaskData(input: { readonly task: Id<"tasks">; readonly fields: unknown; readonly files: ReadonlyArray<TaskFile> }): Effect.fn.Return<void>;
   markTaskEnded(input: { readonly task: Id<"tasks">; readonly endState: string }): Effect.fn.Return<void>;
+  /** Records that the task was withdrawn (`Engine.withdraw`), to which end state, now, and why. */
+  markTaskWithdrawn(input: { readonly task: Id<"tasks">; readonly endState: string; readonly note: string }): Effect.fn.Return<void>;
   /** The task left the end state it had ended in: a change event resumed it. */
   markTaskResumed(task: Id<"tasks">): Effect.fn.Return<void>;
   insertSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly workflow: string }): Effect.fn.Return<void>;
@@ -442,6 +444,10 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *markTaskEnded(input: { readonly task: Id<"tasks">; readonly endState: string }) {
     yield* Effect.promise(() => this.ctx.db.patch(input.task, { endedAs: input.endState }));
+  }
+
+  *markTaskWithdrawn(input: { readonly task: Id<"tasks">; readonly endState: string; readonly note: string }) {
+    yield* Effect.promise(() => this.ctx.db.patch(input.task, { withdrawn: { endState: input.endState, at: this.now, note: input.note } }));
   }
 
   *markTaskResumed(task: Id<"tasks">) {

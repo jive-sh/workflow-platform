@@ -85,7 +85,10 @@ export const workerOf = (
   return { issuedBy, device, deviceName, workflows };
 };
 
-/** Refuses a workflow the token doesn't name; used for every workflow a call names, its own and any it reads or writes. */
+/** Whether the token names a workflow: what every call checks of each workflow it names, its own and any it reads or writes. */
+export const namesWorkflow = (worker: Worker, workflow: string): boolean => worker.workflows.includes(workflow);
+
+/** Refuses a workflow the token doesn't name (`namesWorkflow`). */
 export const refuseWorkflow = (worker: Worker, workflow: string): void => {
-  if (!worker.workflows.includes(workflow)) refuse();
+  if (!namesWorkflow(worker, workflow)) refuse();
 };

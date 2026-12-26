@@ -12,13 +12,12 @@ import {
   type QueryBuilder,
 } from "convex/server";
 import { ConvexError, v, type GenericId } from "convex/values";
-import { Option, Schema } from "effect";
-import { outsideFailureValidator } from "../graph";
+import { Array as Arr, Option, Result, Schema } from "effect";
+import { outsideFailureValidator, stepOfPlace } from "../graph";
 import { workerChecks, type WorkerCtx, type WorkerModel, type WorkerRun } from "./checks";
 import { refuseWorkflow, type Worker } from "./claims";
 import {
   MAX_ERROR_BYTES,
-  MAX_FEEDBACK_ID,
   MAX_FEEDBACK_PER_HOUR,
   MAX_FIELDS_BYTES,
   MAX_FILE_BYTES,
@@ -27,12 +26,15 @@ import {
   MAX_FILTER_BYTES,
   MAX_NOTE_BYTES,
   MAX_OTHERS,
+  refuseFeedbackItemName,
   refuseLease,
   refuseMoreThan,
   refuseOver,
 } from "./limits";
-import { readsOfStep } from "./registered";
-import type { WorkerAccessInput } from "./settings";
+import { readsOfStep, stepsActingOutside } from "./registered";
+import { attempt, findRefusalTag } from "./refusals";
+import { changesOf, RETRACTION_NOT_OFFERED, TaskRead, Withdrawal, type FeedbackRetraction } from "./retraction";
+import type { FeedbackSettings, WorkerAccessInput } from "./settings";
 import { takeArguments, taskFinder } from "./take";
 
 const query: QueryBuilder<WorkerModel, "public"> = queryGeneric;
@@ -90,6 +92,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     fileAllowed: makeFunctionReference<"query", { run: string; ref: string }>(`${module}:fileAllowed`),
     recordFile: makeFunctionReference<"mutation", { run: string; ref: string; name: string; size: number }>(`${module}:recordFile`),
     recordFeedback: makeFunctionReference<"mutation", { item: string; contentHash: string; ref: string; size: number }>(`${module}:recordFeedback`),
+    retractFeedback: makeFunctionReference<"mutation", { item: string }>(`${module}:retractFeedback`),
     forgetFile: makeFunctionReference<"mutation", { ref: string }>(`${module}:forgetFile`),
   };
 
@@ -99,6 +102,22 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     refuseOtherWorkflow(await ownRun(ctx, who, run), workflow);
     return who;
   };
+
+  /** The intake worker that calls, with the feedback settings, when its token may hand items to their workflow. */
+  const intakeOf = async (ctx: WorkerCtx): Promise<{ readonly who: Worker; readonly feedback: FeedbackSettings }> => {
+    const who = await worker(ctx, "intake");
+    const feedback = Option.getOrThrowWith(maybeFeedback, () => refusal("WorkerRefused", "this organization takes no feedback items"));
+    refuseWorkflow(who, feedback.workflow);
+    return { who, feedback };
+  };
+  /** The feedback item this device added under that name, if it added one: another device's item by the same name is never it. */
+  const findFeedbackItem = async (ctx: Reader, { device, item }: { readonly device: string; readonly item: string }) =>
+    Option.fromNullOr(
+      await ctx.db
+        .query("feedbackItems")
+        .withIndex("by_device_item", (q) => q.eq("device", device).eq("item", item))
+        .unique(),
+    );
 
   return {
     /** Takes the oldest task this worker may run, under its device's own name: the `worker` argument of the platform's call is not taken. */
@@ -261,19 +280,11 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       args: { item: v.string(), contentHash: v.string(), ref: v.string(), size: v.number(), earlierRef: v.optional(v.string()) },
       handler: async (ctx, args) => {
         const { item, contentHash, ref, size } = args;
-        const who = await worker(ctx, "intake");
+        const { who, feedback } = await intakeOf(ctx);
         const { device, deviceName } = who;
-        const { workflow, textFile, earlierTriesFile, fieldsOf } = Option.getOrThrowWith(maybeFeedback, () =>
-          refusal("WorkerRefused", "this organization takes no feedback items"),
-        );
-        refuseWorkflow(who, workflow);
-        if (item.length > MAX_FEEDBACK_ID || !/^[0-9A-Za-z-]+$/.test(item)) throw refusal("WorkerRefused", "that item's name isn't one of skill-sync's");
-        const maybeBefore = Option.fromNullOr(
-          await ctx.db
-            .query("feedbackItems")
-            .withIndex("by_device_item", (q) => q.eq("device", device).eq("item", item))
-            .unique(),
-        );
+        const { workflow, textFile, earlierTriesFile, fieldsOf } = feedback;
+        refuseFeedbackItemName(item);
+        const maybeBefore = await findFeedbackItem(ctx, { device, item });
         if (Option.isSome(maybeBefore)) {
           if (maybeBefore.value.contentHash !== contentHash) throw refusal("FeedbackDiffers", "this device already added that item with other content");
           return { task: maybeBefore.value.task, added: false };
@@ -296,6 +307,53 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         await ctx.db.insert("feedbackItems", { device, item, contentHash, task, addedAt: Date.now() });
         for (const file of files) await ctx.db.insert("workerFiles", { ...file, size, workflow, task, device, writtenAt: Date.now() });
         return { task, added: true };
+      },
+    }),
+    /**
+     * Retracts one feedback item this device added, in one transaction: finds its task by the device and the item, refuses
+     * one that ended where the workflow keeps it (`keepWhenEndedAs`), else withdraws the task to the workflow's
+     * retraction end. Every answer names the steps already run for the task that act outside the platform, and what of
+     * that stays. An item no feedback row of this device names is not found, whoever else added one by that name.
+     */
+    retractFeedback: internalMutation({
+      args: { item: v.string() },
+      handler: async (ctx, { item }): Promise<FeedbackRetraction> => {
+        const { who, feedback } = await intakeOf(ctx);
+        const { workflow } = feedback;
+        const notOffered = () => refusal(RETRACTION_NOT_OFFERED.tag, RETRACTION_NOT_OFFERED.message);
+        const retraction = Option.getOrThrowWith(feedback.maybeRetraction, notOffered);
+        const withdrawTask = Option.getOrThrowWith(workflows.maybeWithdrawTask, notOffered);
+        refuseFeedbackItemName(item);
+        const maybeAdded = await findFeedbackItem(ctx, { device: who.device, item });
+        if (Option.isNone(maybeAdded)) return { outcome: "notFound" };
+        const { task } = maybeAdded.value;
+        const read = Schema.decodeUnknownSync(TaskRead)(await ctx.runQuery(workflows.task, { workflow, task }));
+        const acting = stepsActingOutside(await ctx.runQuery(workflows.workflow, { workflow }));
+        const changesThatStay = changesOf({ runs: read.stepRuns, acting, retraction });
+        if (Option.exists(read.endedAs, (end) => retraction.keepWhenEndedAs.includes(end))) {
+          const at = Math.max(0, ...read.stepRuns.flatMap(({ endedAt }) => Option.toArray(endedAt)));
+          return { outcome: "ended", task, endedAs: Option.getOrThrow(read.endedAs), at, fields: read.fields };
+        }
+        const note = `retracted by ${who.deviceName} (device ${who.device}) at ${new Date().toISOString()}`;
+        const withdrawn = await attempt(() => ctx.runMutation(withdrawTask, { workflow, task, endState: retraction.endState, note }));
+        if (Result.isFailure(withdrawn)) {
+          const maybeTag = findRefusalTag(withdrawn.failure);
+          if (Option.contains(maybeTag, "TaskInProgress")) {
+            const step = Option.getOrElse(
+              Arr.findFirst(read.places, ({ place }) => stepOfPlace(place)),
+              () => "",
+            );
+            return { outcome: "inStep", task, step };
+          }
+          if (Option.contains(maybeTag, "EndStateNotFinal")) {
+            return { outcome: "notRetractableYet", task, reason: `the registered version of ${workflow} has no final ${retraction.endState} end yet` };
+          }
+          throw withdrawn.failure;
+        }
+        const done = Schema.decodeUnknownSync(Withdrawal)(withdrawn.success);
+        if (done.outcome === "withdrawn") return { outcome: "retracted", task, changesThatStay };
+        if (done.outcome === "whenStepEnds") return { outcome: "retractedWhenStepEnds", task, step: done.step, changesThatStay };
+        return { outcome: "alreadyRetracted", task, at: done.at };
       },
     }),
     /** Deletes a stored file that became no task's: the routes call it when a feedback item turned out to be added already. */

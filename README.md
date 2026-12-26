@@ -308,6 +308,18 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   one of the step's compiles.
 - **Queues:** requeue with a note, move tasks to the front, an in-progress limit per workflow or per field value (a
   lock across steps), and retention of records (7 days and the newest 10,000 runs by default).
+- **Withdrawing a task (5.4.0):** `tasks.withdraw({ task, endState, note })` stops all further work on a task that
+  should not have been made, such as feedback handed over by mistake. `endState` is one of the workflow's end states
+  that no line leaves and no change event resumes; the call refuses any other (`EndStateNotFinal`).
+  - A task waiting in a queue, or parked at another end state, goes to `endState` at once: `{ outcome: "withdrawn" }`.
+  - A task in a step whose run changes nothing outside the platform goes there when that run ends, whether it
+    completes, fails or loses its lease, and the step after it never starts: `{ outcome: "whenStepEnds", step }`.
+  - A task in a step that declares an `action` effect (it changes something outside, such as installing a file), or
+    in a sub-workflow step, is refused with `TaskInProgress` until that step ends, since its run can't be cut short.
+  - Withdrawing again answers `{ outcome: "alreadyWithdrawn", at, step? }` and changes nothing.
+  The task keeps `withdrawn: { endState, at, note }`, which `tasks.get` returns, and a `withdrawn: <note>` task note.
+  It is never sent back afterwards: `requeue` refuses it (`TaskWithdrawn`), a `writeOther` requeue skips it, a list
+  sync leaves it, and a field change starts no change event on it.
 - **Records:** every step run's worker, times, end state, error, spend (tokens by kind, requests, cost, compiles),
   CPU and memory, files and agent transcripts, read through the workforce's `stepStats`, `stepRuns`, `tasksAt`,
   `counts` and `task` queries.
@@ -726,7 +738,25 @@ and resource/model binding layers directly on `@jive-sh/workflow-platform` witho
   `WORKER_SIGNING_KEY_VARIABLE`, `newWorkerSigningKey`, `findSigningKey`, `workerJwksOf`, `computeDevice`,
   `signWorkerToken`, `signOrganizationWorkerJwt`, `managedWorkerIssuer`, `MANAGED_ISSUER_DEFAULTS`,
   `deviceWorkerAuthority`, `managedWorkerTokenHttp`, `readsOfStep`, `servicesOfStep`, `findRegisteredVersion`,
-  and request/size/lease limit helpers.
+  `stepsActingOutside`, `FeedbackRetraction`, and request/size/lease limit helpers.
+- **Retracting feedback (5.4.0):** `workerHttp`'s `retractFeedback` serves `POST /worker/feedback/retract` with
+  `{ "item": "<id>" }`, beside `POST /worker/feedback`, under the same intake token. The internal `retractFeedback`
+  works in one transaction:
+  - It finds the task by the token's device and the item, so only the device that added an item retracts it.
+  - It refuses a task that ended at one of `maybeFeedback`'s `maybeRetraction.keepWhenEndedAs`.
+  - Otherwise it withdraws the task to `maybeRetraction.endState`, through `workflows.maybeWithdrawTask`, which calls
+    the component's `tasks.withdraw`.
+  - Answers: 200 `retracted`, `retractedWhenStepEnds` or `alreadyRetracted`; 404 `notFound`; 409 `ended`, `inStep`,
+    or `notRetractableYet` when the registered version has no such final end.
+  - `retracted` and `retractedWhenStepEnds` list `changesThatStay`: each step already run for the task that declares
+    an `action` effect, with its title, the workflow's words for what stays, and its newest run's note.
+  - An organization with no `maybeRetraction` or no `maybeWithdrawTask` answers 404 with a refusal and no outcome.
+    The organization mounts the route with
+    `router.route({ path: "/worker/feedback/retract", method: "POST", handler: routes.retractFeedback })`.
+  - Upgrading from 5.3: `FeedbackSettings.maybeRetraction` and `WorkflowReferences.maybeWithdrawTask` are required,
+    so an organization that doesn't retract feedback sets both to `Option.none()`.
+  - The note on a withdrawn task names the device that retracted it, by its name and ID. A worker's token carries no
+    account.
 - **Workflow comments (`src/comments`):** `commentTables` (`workflowComments`, `workflowCommentReactions`),
   `workflowVersionValidator`, `commentAuthorValidator`, `reactorValidator`, `WORKFLOW_COMMENTS_SERVICE`,
   `COMMENT_TASK_EVENT`, and `workflowCommentFunctions` (`list`, `add`, `react`, `edit`, `commentGet`, `commentReact`,

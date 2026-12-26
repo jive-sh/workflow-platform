@@ -1,6 +1,10 @@
 import { Array as Arr, Option, Schema } from "effect";
+import { actsOutsidePlatform, StepActivityEffects } from "../graph";
 
-/** What a workflow registered, of all that `workflowFunctions`' `workflow` answers: what each step may use, and the package it came from. */
+/**
+ * What a workflow registered, of all that `workflowFunctions`' `workflow` answers: what each step may use, what it
+ * declares of its activity (`actsOutsidePlatform`), and the package it came from.
+ */
 const Registered = Schema.Struct({
   graph: Schema.Struct({
     steps: Schema.Array(
@@ -12,11 +16,24 @@ const Registered = Schema.Struct({
             tasks: Schema.OptionFromOptionalKey(Schema.Struct({ read: Schema.Array(Schema.String) })),
           }),
         ),
+        ...StepActivityEffects.fields,
       }),
     ),
   }),
 });
 const Packaged = Schema.Struct({ package: Schema.Struct({ version: Schema.String }) });
+
+/** The steps that declare an `action` effect (`actsOutsidePlatform`), each by its id with its activity's title. */
+export const stepsActingOutside = (registered: unknown): ReadonlyMap<string, string> =>
+  new Map(
+    Option.match(Schema.decodeUnknownOption(Registered)(registered), {
+      onNone: () => [],
+      onSome: ({ graph }) =>
+        graph.steps
+          .filter(actsOutsidePlatform)
+          .flatMap((step) => Option.toArray(Option.map(Option.fromUndefinedOr(step.activity), ({ title }) => [step.id, title] as const))),
+    }),
+  );
 
 /** What a step may use, as its own workflow registered it: none for a step or a workflow that isn't there. */
 const findAccess = (registered: unknown, step: string) =>

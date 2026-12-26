@@ -47,3 +47,10 @@ export const refuseLease = (leaseMs: number): void => {
     throw new ConvexError({ tag: "WorkerRefused", message: "a lease is from one second to 30 minutes" });
   }
 };
+
+/** A feedback item is named as skill-sync names it: letters, digits and hyphens, at most `MAX_FEEDBACK_ID` long. */
+export const refuseFeedbackItemName = (item: string): void => {
+  if (item.length > MAX_FEEDBACK_ID || !/^[0-9A-Za-z-]+$/.test(item)) {
+    throw new ConvexError({ tag: "WorkerRefused", message: "that item's name isn't one of skill-sync's" });
+  }
+};

@@ -19,6 +19,7 @@ import {
 } from "../src/graph";
 import type { Doc } from "./_generated/dataModel";
 import { internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
+import { withdrawalValidator } from "./schema";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
 import { notesOf } from "./notes";
@@ -90,6 +91,7 @@ export const get = query({
       fields: v.any(),
       files: v.array(taskFileValidator),
       endedAs: v.optional(v.string()),
+      withdrawn: v.optional(withdrawalValidator),
       parent: v.optional(parentRefValidator),
       places: v.array(v.object({ startedBy: v.string(), place: v.string() })),
       stepRuns: v.array(stepRunValidator),
@@ -116,6 +118,7 @@ export const get = query({
       fields,
       files: task.files,
       ...optionalField("endedAs", Option.fromUndefinedOr(task.endedAs)),
+      ...optionalField("withdrawn", Option.fromUndefinedOr(task.withdrawn)),
       ...optionalField("parent", Option.fromUndefinedOr(task.parent)),
       places: flows.map((flow) => ({ startedBy: flow.startedBy, place: flow.place })),
       stepRuns: runs.map((run) => ({
@@ -223,6 +226,25 @@ export const requeue = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     await runEngine(ctx, Engine.requeue({ task: args.task, event: args.event, maybeFields: Option.fromNullishOr(args.fields), note: args.note }));
+  },
+});
+
+/**
+ * Withdraws a task so that no step starts for it again (`Engine.withdraw`): it ends at `endState`, one of its workflow's
+ * final end states, now or, when a step's run has it, as that run ends; `note` is kept as why. A task already withdrawn
+ * answers when that was. A task in a step that acts outside the platform is refused (`TaskInProgress`) until it ends.
+ */
+export const withdraw = mutation({
+  args: { task: v.id("tasks"), endState: v.string(), note: v.string() },
+  returns: v.union(
+    v.object({ outcome: v.literal("withdrawn") }),
+    v.object({ outcome: v.literal("whenStepEnds"), step: v.string() }),
+    v.object({ outcome: v.literal("alreadyWithdrawn"), at: v.number(), step: v.optional(v.string()) }),
+  ),
+  handler: async (ctx, args) => {
+    const done = await runEngine(ctx, Engine.withdraw(args));
+    if (done.outcome !== "alreadyWithdrawn") return done;
+    return { outcome: done.outcome, at: done.at, ...optionalField("step", done.maybeStep) };
   },
 });
 

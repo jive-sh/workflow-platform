@@ -3,7 +3,7 @@ import { machineValidator } from "./compute/machine";
 import { AgentRunner } from "./definition/agent-runner";
 import { allows, declaredResource, isDecision, modelGroupOf, resourcesOf, servicesOf } from "./graph-reads";
 import { modelGroupProblems, modelGroupsValidator } from "./model-groups";
-import { Array as Arr, Option } from "effect";
+import { Array as Arr, Option, Schema } from "effect";
 import { type Infer, v } from "convex/values";
 
 /**
@@ -150,6 +150,20 @@ export const stepValidator = v.object({
   syncs: v.optional(v.string()),
 });
 export type GraphStep = Infer<typeof stepValidator>;
+
+/**
+ * What a step declares of its activity: its title and its effects, as a registered graph holds them and as read back
+ * from one that comes from outside the component (`stepsActingOutside` in worker access).
+ */
+export const StepActivityEffects = Schema.Struct({
+  activity: Schema.optionalKey(Schema.Struct({ title: Schema.String, effects: Schema.optionalKey(Schema.Array(Schema.Struct({ op: Schema.String }))) })),
+});
+
+/** Whether a step declares an `action` effect: it changes something outside the platform, so its run can't be cut short. Pure. */
+export const actsOutsidePlatform = (step: typeof StepActivityEffects.Type): boolean =>
+  Option.exists(Option.fromUndefinedOr(step.activity), (activity) =>
+    Option.exists(Option.fromUndefinedOr(activity.effects), (all) => all.some(({ op }) => op === "action")),
+  );
 
 export const lineStartValidator = v.union(
   v.object({ event: v.string() }),

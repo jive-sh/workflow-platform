@@ -18,6 +18,7 @@ import {
   workflowPackageValidator,
 } from "../src/graph";
 
+export const withdrawalValidator = v.object({ endState: v.string(), at: v.number(), note: v.string() });
 export const stepRunStatusValidator = v.union(v.literal("running"), v.literal("ended"), v.literal("failed"));
 export const budgetNameValidator = v.union(v.literal("agents"), v.literal("cpu"), v.literal("none"));
 
@@ -82,6 +83,11 @@ export default defineSchema({
      * left the list after the task ended, so its item's return sends it back to work.
      */
     listedAs: v.optional(v.object({ event: v.string(), key: v.string(), leftWhileEnded: v.optional(v.boolean()) })),
+    /**
+     * Set once the task was withdrawn (`Engine.withdraw`): the final end state it goes to, when, and why. A task withdrawn
+     * while a step runs it reaches that end when the run ends; no step starts for it after this is set.
+     */
+    withdrawn: v.optional(withdrawalValidator),
   })
     .index("by_workflow", ["workflow"])
     .index("by_listed", ["workflow", "listedAs.event", "listedAs.key"])

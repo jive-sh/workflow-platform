@@ -4,6 +4,7 @@ import { MACHINE_BATCH } from "../src/compute/machine";
 import { acceptsModel, type SelectedModel } from "../src/model-selection";
 import { optionalField } from "../src/optional-field";
 import {
+  actsOutsidePlatform,
   budgetOfStepKind,
   type Budgets,
   createsTasks,
@@ -22,6 +23,7 @@ import {
   type OutsideFailure,
   placeAtEndOf,
   problemsOf,
+  resumableEndsOf,
   stepOfPlace,
   type SkippedOther,
   type StepMeasurements,
@@ -33,6 +35,7 @@ import {
 } from "../src/graph";
 import type { Id } from "./_generated/dataModel";
 import {
+  EndStateNotFinal,
   type EngineError,
   InvalidGraph,
   InvalidTaskFields,
@@ -40,6 +43,7 @@ import {
   StepRunNotRunning,
   TaskInProgress,
   TaskNotFound,
+  TaskWithdrawn,
   UnknownEndState,
   UnknownEvent,
   WorkflowNotRegistered,
@@ -344,6 +348,7 @@ const leaveStep = function* (input: {
     });
   }
   if (Option.isSome(Option.fromUndefinedOr(input.step.workflow))) yield* store.clearSubWorkflowTasks(input.flow._id);
+  if (yield* endedIfWithdrawn({ workflow: input.workflow, flow: input.flow._id, task: input.flow.task })) return;
   const moved = yield* store.moveFlow({
     flow: input.flow._id,
     place: placeAtEndOf(route.line),
@@ -388,6 +393,8 @@ const changeTask = function* (input: {
   const after = yield* fieldsOf(input);
   const changed = new Set([...new Set([...Object.keys(before), ...Object.keys(after)])].filter((field) => differs(field, before, after)));
   yield* store.setTaskData({ task: input.task._id, fields: input.fields, files: input.files });
+  // A withdrawn task keeps what is written to it, but no change starts work on it again.
+  if (Option.isSome(Option.fromUndefinedOr(input.task.withdrawn))) return;
   const task: TaskRow = { ...input.task, fields: input.fields, files: [...input.files] };
   for (const event of input.workflow.graph.events) {
     if (event.kind !== "change" || !changed.has(event.field)) continue;
@@ -890,6 +897,8 @@ export const requeue = function* (input: {
 }): Run<void> {
   const store = yield* WorkflowStore;
   const task = yield* taskWithId(input.task);
+  const maybeWithdrawn = Option.fromUndefinedOr(task.withdrawn);
+  if (Option.isSome(maybeWithdrawn)) return yield* Effect.fail(new TaskWithdrawn({ task: task._id, endState: maybeWithdrawn.value.endState }));
   const workflow = yield* workflowNamed(task.workflow);
   if (!workflow.graph.events.some((candidate) => candidate.id === input.event && createsTasks(candidate)))
     return yield* Effect.fail(new UnknownEvent({ workflow: workflow.name, event: input.event }));
@@ -969,6 +978,77 @@ export const moveToFront = function* (input: {
   }
   yield* advance(workflow.name);
   return { moved: waiting.map((entry) => entry.id), notWaiting };
+};
+
+/** Moves a flow to a withdrawn task's end state, which marks the task ended there when it is the task's arrival flow. */
+const endWithdrawn = function* (input: { readonly workflow: WorkflowRow; readonly flow: Id<"flows">; readonly endState: string }): Run<void> {
+  const store = yield* WorkflowStore;
+  const moved = yield* store.moveFlow({ flow: input.flow, place: `end:${input.endState}`, enteredAt: store.now, ...AT_ONCE });
+  yield* afterArriving({ workflow: input.workflow, flow: moved });
+};
+
+/**
+ * When a run of a withdrawn task ends, however it ends (`leaveStep`, `fail`), its flow goes to the withdrawal's end
+ * instead of anywhere the run would send it. Whether the task was withdrawn, so the caller stops there.
+ */
+const endedIfWithdrawn = function* (input: { readonly workflow: WorkflowRow; readonly flow: Id<"flows">; readonly task: Id<"tasks"> }): Run<boolean> {
+  const maybeWithdrawn = Option.fromUndefinedOr((yield* taskWithId(input.task)).withdrawn);
+  if (Option.isNone(maybeWithdrawn)) return false;
+  yield* endWithdrawn({ workflow: input.workflow, flow: input.flow, endState: maybeWithdrawn.value.endState });
+  return true;
+};
+
+/** An end state a withdrawn task can stay at: no line leaves it and no change event resumes it. Pure. */
+const isFinalEnd = (graph: WorkflowGraph, endState: string): boolean =>
+  graph.endStates.includes(endState) && Option.isNone(lineFrom(graph, { end: endState })) && !resumableEndsOf(graph).has(endState);
+
+/** What `withdraw` did: ended the task now, recorded it for when its step's run ends, or found it withdrawn already. */
+export type Withdrawal =
+  | { readonly outcome: "withdrawn" }
+  | { readonly outcome: "whenStepEnds"; readonly step: string }
+  | { readonly outcome: "alreadyWithdrawn"; readonly at: number; readonly maybeStep: Option.Option<string> };
+
+/**
+ * Withdraws a task: no step starts for it again, and it ends at `endState`, one of its workflow's final end states, with
+ * `note` kept as why. A task waiting in a queue or ended elsewhere goes there now. A task in a step whose run acts only
+ * on the platform goes there when that run ends, whatever the run reports, so the step after it never starts. A task in a
+ * step that acts on something outside the platform (`actsOutsidePlatform`), running or interrupted, or in a sub-workflow step, is refused until that step
+ * ends, since its run can't be cut short half way. A withdrawn task is never sent back (`requeue`, `writeOther`, list
+ * sync) and no change event starts work on it.
+ */
+export const withdraw = function* (input: { readonly task: Id<"tasks">; readonly endState: string; readonly note: string }): Run<Withdrawal> {
+  const store = yield* WorkflowStore;
+  const task = yield* taskWithId(input.task);
+  const workflow = yield* workflowNamed(task.workflow);
+  const flows = yield* store.flowsOfTask(task._id);
+  // Each flow in a step, with whether a run has it now: an interrupted flow waits in its step with no run yet.
+  const inSteps: Array<{ readonly flow: FlowRow; readonly step: GraphStep; readonly isRunning: boolean }> = [];
+  for (const flow of flows) {
+    const maybeStep = stepOfPlace(flow.place);
+    if (Option.isNone(maybeStep)) continue;
+    const step = yield* stepNamed({ workflow, step: maybeStep.value });
+    inSteps.push({ flow, step, isRunning: Option.isSome(yield* store.runningStepRunOf(flow._id)) });
+  }
+  // What waits for its step to end: a running run, and a sub-workflow step, which waits on its children.
+  const running = inSteps.filter(({ step, isRunning }) => isRunning || step.kind === "workflow");
+  const maybeRunning = Arr.head(running);
+  // A task withdrawn before says so whatever end it is asked for, even one a later version of its workflow lacks.
+  const maybeWithdrawn = Option.fromUndefinedOr(task.withdrawn);
+  if (Option.isSome(maybeWithdrawn)) {
+    return { outcome: "alreadyWithdrawn", at: maybeWithdrawn.value.at, maybeStep: Option.map(maybeRunning, (one) => one.step.id) };
+  }
+  if (!isFinalEnd(workflow.graph, input.endState)) return yield* Effect.fail(new EndStateNotFinal({ workflow: workflow.name, endState: input.endState }));
+  // A step that acts outside the platform is refused whether its run is going or was interrupted part way.
+  const maybeRefused = Arr.findFirst(inSteps, (one) => one.step.kind === "workflow" || actsOutsidePlatform(one.step));
+  if (Option.isSome(maybeRefused)) return yield* Effect.fail(new TaskInProgress({ task: task._id, step: maybeRefused.value.step.id }));
+  yield* store.markTaskWithdrawn({ task: task._id, endState: input.endState, note: input.note });
+  yield* store.insertTaskNote({ task: task._id, note: `withdrawn: ${input.note}` });
+  for (const flow of flows) {
+    if (running.some((one) => one.flow._id === flow._id)) continue;
+    yield* endWithdrawn({ workflow, flow: flow._id, endState: input.endState });
+  }
+  if (Option.isSome(maybeRunning)) return { outcome: "whenStepEnds", step: maybeRunning.value.step.id };
+  return { outcome: "withdrawn" };
 };
 
 export interface TakenStep {
@@ -1304,6 +1384,7 @@ export const writeOther = function* (input: {
   const maybeStep = Arr.findFirst(yield* store.flowsOfTask(task._id), (flow) => stepOfPlace(flow.place));
   if (Option.isSome(maybeStep)) return Option.some(`it was in step ${maybeStep.value} when the run ended`);
   const maybeEvent = input.maybeRequeue;
+  if (Option.isSome(maybeEvent) && Option.isSome(Option.fromUndefinedOr(task.withdrawn))) return Option.some("it was withdrawn, so it is never sent back");
   if (Option.isSome(maybeEvent) && !workflow.graph.events.some((candidate) => candidate.id === maybeEvent.value && createsTasks(candidate))) {
     return Option.some(`${workflow.name} has no task or request event ${maybeEvent.value} to send it back through`);
   }
@@ -1451,6 +1532,7 @@ const syncListFrom = function* (
     const leftWhileEnded = Option.contains(Option.fromUndefinedOr(listedAs.leftWhileEnded), true);
     if (listed.has(key)) {
       if (Option.isNone(maybeEndedAs) || (maybeEndedAs.value !== event.leftAs && !leftWhileEnded)) continue;
+      if (Option.isSome(Option.fromUndefinedOr(task.withdrawn))) continue;
       // Back on a list of work to do: it needs work again (a function that regressed), however it ended.
       if (leftWhileEnded) yield* store.setLeftWhileEnded({ task: task._id, left: false });
       yield* requeue({
@@ -1518,6 +1600,7 @@ export const fail = function* (input: {
     maybeOutside: input.maybeOutside,
   });
   const workflow = yield* workflowNamed(run.workflow);
+  if (yield* endedIfWithdrawn({ workflow, flow: run.flow, task: run.task })) return yield* advance(run.workflow);
   const step = yield* stepNamed({ workflow, step: run.step });
   // This flow's runs in this step, newest first, this one included.
   const runs = (yield* store.stepRunsOfTask(run.task))

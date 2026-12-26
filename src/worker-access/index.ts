@@ -48,7 +48,15 @@ export {
   workerJwksOf,
   type WorkerTokenClaims,
 } from "./organization-tokens";
-export { findRegisteredVersion, readsOfStep, servicesOfStep } from "./registered";
-export { WORKER_ACCESS_DEFAULTS, type FeedbackSettings, type WorkerAccessInput, type WorkerFunctionReference, type WorkflowReferences } from "./settings";
+export { findRegisteredVersion, readsOfStep, servicesOfStep, stepsActingOutside } from "./registered";
+export {
+  WORKER_ACCESS_DEFAULTS,
+  type FeedbackSettings,
+  type RetractionSettings,
+  type WorkerAccessInput,
+  type WorkerFunctionReference,
+  type WorkflowReferences,
+} from "./settings";
+export { FeedbackRetraction, type ChangeThatStays } from "./retraction";
 export { workerTables } from "./tables";
 export { takeArguments, taskFinder, type Taken } from "./take";

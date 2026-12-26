@@ -341,6 +341,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             version: string;
             worker?: string;
           }>;
+          withdrawn?: { at: number; endState: string; note: string };
           workflow: string;
         },
         Name
@@ -470,6 +471,15 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         { olderThanMs: number; upTo: number; workflow: string },
         { continued: number; restarted: number },
+        Name
+      >;
+      withdraw: FunctionReference<
+        "mutation",
+        "internal",
+        { endState: string; note: string; task: string },
+        | { outcome: "withdrawn" }
+        | { outcome: "whenStepEnds"; step: string }
+        | { at: number; outcome: "alreadyWithdrawn"; step?: string },
         Name
       >;
       writeOther: FunctionReference<
