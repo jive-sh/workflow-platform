@@ -1,7 +1,7 @@
 import { type ObjectType, v } from "convex/values"
 import { Option } from "effect"
 import { modelChoiceValidator } from "../src/model-selection"
-import { optionalField } from "../src/optional-field"
+import { isTrue, optionalField } from "../src/optional-field"
 import { outsideFailureValidator, skippedOtherValidator, stepMeasurementsValidator, taskFileValidator, taskNoteValidator } from "../src/graph"
 import { internal } from "./_generated/api"
 import { internalMutation, mutation, query } from "./_generated/server"
@@ -9,7 +9,6 @@ import * as Engine from "./engine"
 import { runEngine } from "./runEngine"
 
 const offeredStep = { workflow: v.string(), step: v.string(), drainOnly: v.optional(v.boolean()) }
-const isTrue = (maybeFlag: Option.Option<boolean>): boolean => Option.contains(maybeFlag, true)
 const offeredStepOf = (offered: ObjectType<typeof offeredStep>) => ({
   workflow: offered.workflow, step: offered.step, drainOnly: isTrue(Option.fromUndefinedOr(offered.drainOnly)),
 })

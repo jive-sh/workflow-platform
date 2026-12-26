@@ -1,7 +1,10 @@
-import { defineTable, defineSchema, type DataModelFromSchemaDefinition, type GenericDatabaseReader } from "convex/server"
-import { compareValues, v } from "convex/values"
+import { defineTable, type DataModelFromSchemaDefinition, type GenericDatabaseReader, type SchemaDefinition } from "convex/server"
+import { v } from "convex/values"
+import { Option } from "effect"
 import type { WorkflowDefinition } from "../definition/workflow"
-import { boundMachines, type BoundMachine, type Registration, type Requirement } from "./bindings"
+import { isTrue } from "../optional-field"
+import { isAssigned } from "./assignment"
+import { boundMachines, type FingerprintedMachine, type Registration, type Requirement } from "./bindings"
 import { providerMachineValidator } from "./machine"
 
 /** The table the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
@@ -52,16 +55,14 @@ export const computeLauncherTables = {
     .index("by_holder", ["holder"]),
 }
 
-const schema = defineSchema(computeLauncherTables)
-export type LauncherModel = DataModelFromSchemaDefinition<typeof schema>
+export type LauncherModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof computeLauncherTables, true>>
 export type Launch = LauncherModel["computeLaunches"]["document"]
 
 export const RESULT_GRACE_MS = 10 * 60_000
 
-export function matchesAssignment(row: Launch, mount: string, current: (BoundMachine & { identity: string }) | undefined) {
-  return current !== undefined && row.receipt?.pool === current.pool && row.assignment?.mount === mount && row.assignment.identity === current.identity
-    && row.connection === current.connection && row.resource === current.resource && row.worker.startsWith(current.pool + "/")
-    && row.assignment.module === current.module && compareValues(row.assignment.machine, current.machine) === 0
+/** Whether a machine is still the one its step would be given now, by its receipt and its fingerprint. */
+export function matchesAssignment(row: Launch, mount: string, current: FingerprintedMachine | undefined) {
+  return isAssigned(row, mount, Option.fromUndefinedOr(current))
 }
 
 /**
@@ -80,14 +81,25 @@ export async function computeTakeAllowed(input: {
 }): Promise<boolean> {
   if (!input.device.startsWith("compute:") || !input.steps.length) return false
   const worker = input.device.slice("compute:".length)
-  if (input.workerScopedPool !== undefined && !worker.startsWith(input.workerScopedPool + "/")) return false
-  const row = await input.db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", worker)).unique()
-  if (!row?.assignment || !row.receipt || row.awaitingCreate || !row.step || row.state === "ended" || row.draining || row.result !== undefined
-    || row.deadline <= Date.now() || row.workflow !== input.definition.name
-    || !input.steps.every(({ workflow, step }) => row.workflow === workflow && row.step === step)) return false
-  const { byStep } = await boundMachines({
-    definition: input.definition, registered: input.registered, requirements: input.requirements,
-    mount: row.assignment.mount, workerScopedPool: input.workerScopedPool, holdAgents: false,
+  const maybeScopedPool = Option.fromUndefinedOr(input.workerScopedPool)
+  if (Option.exists(maybeScopedPool, (pool) => !worker.startsWith(pool + "/"))) return false
+  const maybeRow = Option.fromNullOr(await input.db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", worker)).unique())
+  if (Option.isNone(maybeRow)) return false
+  const row = maybeRow.value
+  const maybeAssigned = Option.all({
+    assignment: Option.fromUndefinedOr(row.assignment),
+    receipt: Option.fromUndefinedOr(row.receipt),
+    step: Option.filter(Option.fromUndefinedOr(row.step), (step) => step.length > 0),
   })
-  return matchesAssignment(row, row.assignment.mount, byStep.get(row.step))
+  const isOver = row.state === "ended" || isTrue(Option.fromUndefinedOr(row.draining)) || Option.isSome(Option.fromUndefinedOr(row.result))
+    || row.deadline <= Date.now()
+  if (Option.isNone(maybeAssigned) || isTrue(Option.fromUndefinedOr(row.awaitingCreate)) || isOver) return false
+  const { assignment, step } = maybeAssigned.value
+  const { name } = input.definition
+  if (!Option.contains(Option.fromNullOr(row.workflow), name) || !input.steps.every((asked) => asked.workflow === name && asked.step === step)) return false
+  const { byStep } = await boundMachines({
+    definition: input.definition, maybeRegistered: Option.fromNullOr(input.registered), requirements: input.requirements,
+    mount: assignment.mount, maybeScopedPool, holdAgents: false, maybeModelAvailable: Option.none(), maybeModelChoiceAvailable: Option.none(),
+  })
+  return isAssigned(row, assignment.mount, Option.fromUndefinedOr(byStep.get(step)))
 }

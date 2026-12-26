@@ -377,7 +377,7 @@ const fingerprints = async (org: Launching) => {
       resources: { ...Option.getOrElse(Option.fromUndefinedOr(definition.graph.resources), () => ({})), ...resources },
       steps: definition.graph.steps.map((step) => ({ ...step, ...Option.getOrElse(Record.get(changes, step.id), () => ({})) })),
     };
-    return { definition: { ...definition, graph }, registered: { ...registered, graph } };
+    return { definition: { ...definition, graph }, maybeRegistered: Option.some({ ...registered, graph }) };
   };
   const pool = { provider: "compute", type: "worker" };
   const machine = { image: "i", command: ["c"], cpus: 1, memoryGib: 1, timeoutSeconds: 60, network: { kind: "none" as const }, filesystems: [] };
@@ -391,13 +391,13 @@ const fingerprints = async (org: Launching) => {
     ),
     everything: {},
     "agents held back": { holdAgents: true },
-    "no pool of its own": { workerScopedPool: Option.getOrUndefined(Option.none()) },
-    "no model": { modelAvailable: async () => false, modelChoiceAvailable: async () => false },
-    "nobody to ask for a choice": { modelChoiceAvailable: Option.getOrUndefined(Option.none()) },
-    "another version registered": { registered: { ...registered, graph: { ...definition.graph, name: "other" } } },
-    "none registered": { registered: jsonNull },
-    "no package": { registered: Struct.omit(registered, ["package"]) },
-    "a package with a repository": { registered: { ...registered, package: { ...registered.package, repository: "https://example.org" } } },
+    "no pool of its own": { maybeScopedPool: Option.none() },
+    "no model": { maybeModelAvailable: Option.some(async () => false), maybeModelChoiceAvailable: Option.some(async () => false) },
+    "nobody to ask for a choice": { maybeModelChoiceAvailable: Option.none() },
+    "another version registered": { maybeRegistered: Option.some({ ...registered, graph: { ...definition.graph, name: "other" } }) },
+    "none registered": { maybeRegistered: Option.none() },
+    "no package": { maybeRegistered: Option.some(Struct.omit(registered, ["package"])) },
+    "a package with a repository": { maybeRegistered: Option.some({ ...registered, package: { ...registered.package, repository: "https://example.org" } }) },
     "a pinned filesystem": {
       requirements: requirements.map((one) =>
         one.name === "data" && one.status === "bound" ? { ...one, binding: { ...one.binding, immutableId: "share-1" } } : one,
@@ -408,13 +408,13 @@ const fingerprints = async (org: Launching) => {
     await org.note(`machines with ${what}`, async () => {
       const given = {
         definition,
-        registered,
+        maybeRegistered: Option.some(registered),
         requirements,
         mount: "compute",
         holdAgents: false,
-        workerScopedPool: POOL,
-        modelAvailable: async () => true,
-        modelChoiceAvailable: async () => true,
+        maybeScopedPool: Option.some(POOL),
+        maybeModelAvailable: Option.some(async () => true),
+        maybeModelChoiceAvailable: Option.some(async () => true),
         ...more,
       };
       const { available, byStep } = await boundMachines(given);

@@ -2,11 +2,19 @@ import {
   createFunctionHandle, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference,
   type FunctionHandle, type GenericMutationCtx, type GenericQueryCtx,
 } from "convex/server"
-import { compareValues, v } from "convex/values"
-import { boundMachines, type LauncherComponent, type BoundMachine, type ComputeLauncherInput, type CreateWorker, type ExistingWorker, type WorkerCapability } from "./bindings"
+import { compareValues, type ObjectType, v } from "convex/values"
+import { Array as Arr, Option, Predicate, Schema, Struct } from "effect"
+import { computeWorker } from "../graph"
+import { allows, declaredResource, resourcesOf } from "../graph-reads"
+import { isTrue, optionalField } from "../optional-field"
+import { isAssigned } from "./assignment"
+import {
+  boundMachines, type ComputeLauncherInput, type CreateWorker, type ExistingWorker, type FingerprintedMachine, type LauncherComponent, type Requirement,
+  type WorkerCapability,
+} from "./bindings"
 import { workerNameOf } from "./command"
 import { MACHINE_BATCH } from "./machine"
-import { RESULT_GRACE_MS, matchesAssignment, type Launch, type LauncherModel } from "./tables"
+import { RESULT_GRACE_MS, type Launch, type LauncherModel } from "./tables"
 
 export type { ComputeLauncherInput, WorkerCapability, WorkerRequest } from "./bindings"
 
@@ -24,8 +32,44 @@ const launches = async (ctx: Query) => [
   ...await ctx.db.query("computeLaunches").withIndex("by_state", (q) => q.eq("state", "starting")).collect(),
   ...await ctx.db.query("computeLaunches").withIndex("by_state", (q) => q.eq("state", "running")).collect(),
 ]
-const find = (ctx: Query, worker: string) =>
-  ctx.db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", worker)).unique()
+const find = async (ctx: Query, worker: string): Promise<Option.Option<Launch>> =>
+  Option.fromNullOr(await ctx.db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", worker)).unique())
+
+/** A text that is there and not empty. */
+const named = (maybeText: Option.Option<string>): Option.Option<string> => Option.filter(maybeText, (text) => text.length > 0)
+const isAwaiting = (row: Launch): boolean => isTrue(Option.fromUndefinedOr(row.awaitingCreate))
+const isDraining = (row: Launch): boolean => isTrue(Option.fromUndefinedOr(row.draining))
+const isUnconfirmed = (row: Launch): boolean => isTrue(Option.fromUndefinedOr(row.cleanupUnconfirmed))
+const resultOf = (row: Launch): Option.Option<string> => Option.fromUndefinedOr(row.result)
+const neverStarted = (row: Launch): boolean => Option.exists(resultOf(row), (result) => result.startsWith("not started:"))
+/** Whether an ended machine's output may still be read. */
+const isPastGrace = (row: Launch): boolean => Date.now() >= row.deadline + RESULT_GRACE_MS
+const isOf = (row: Launch, organization: string): boolean => Option.exists(Option.fromUndefinedOr(row.receipt), (receipt) => receipt.organization === organization)
+const isOfWorkflow = (row: Launch, workflow: string): boolean => Option.contains(Option.fromNullOr(row.workflow), workflow)
+const isMountedAt = (row: Launch, mount: string): boolean => Option.exists(Option.fromUndefinedOr(row.assignment), (assignment) => assignment.mount === mount)
+/** The value a caller has made sure is there. */
+const present = <Value>(maybeValue: Option.Option<Value>, what: string): Value => Option.getOrThrowWith(maybeValue, () => new Error(`the launcher lost ${what}`))
+
+const isLive = (maybeJob: Option.Option<{ readonly state: { readonly kind: string } }>): boolean =>
+  Option.exists(maybeJob, ({ state }) => state.kind === "pending" || state.kind === "inProgress")
+
+/** An exit code as a row keeps it: null when there is none. */
+const encodeExit = Schema.encodeSync(Schema.Struct({ exitCode: Schema.OptionFromNullOr(Schema.Number) }))
+/** An index position after a row's workflow, which rows of the first launcher have as null. */
+const encodeAfterWorkflow = Schema.encodeSync(Schema.Tuple([Schema.Literal("workflow"), Schema.OptionFromNullOr(Schema.String)]))
+/** The value a field has in a row without it. */
+const ABSENT = Schema.encodeSync(Schema.Tuple([Schema.OptionFromUndefinedOr(Schema.Never)]))([Option.none()])
+
+/**
+ * What a connector's action answers, read no further than the launcher acts on it. An answer that names no worker where it
+ * must is an error of the connector's, and fails the action.
+ */
+const Answer = Schema.Struct({ status: Schema.optionalKey(Schema.Unknown), reason: Schema.OptionFromOptionalNullOr(Schema.Unknown) })
+const answerOf = Schema.decodeUnknownSync(Answer)
+const Named = Schema.Struct({ resource: Schema.Struct({
+  id: Schema.optionalKey(Schema.Unknown), pool: Schema.optionalKey(Schema.Unknown), state: Schema.optionalKey(Schema.Unknown), exitCode: Schema.optionalKey(Schema.Unknown),
+}) })
+const resourceOf = (answer: unknown) => Schema.decodeUnknownSync(Named)(answer).resource
 
 const WAKE_INTERVAL_MS = 60_000
 const scheduleWake = async (ctx: Mutation, module: string) => {
@@ -33,112 +77,139 @@ const scheduleWake = async (ctx: Mutation, module: string) => {
   const job = await ctx.scheduler.runAfter(WAKE_INTERVAL_MS, makeFunctionReference<"mutation">(`${module}:wake`), { generation })
   return { module, generation, job }
 }
+const findSchedule = async (ctx: Mutation, module: string) =>
+  Option.fromNullOr(await ctx.db.query("computeSchedules").withIndex("by_module", (q) => q.eq("module", module)).unique())
 
 /** Call in the installation's activation transaction after binding resources and registering the workflows. */
 export async function activateComputeScheduler(ctx: Mutation, { module }: { module: string }) {
-  const schedule = await ctx.db.query("computeSchedules").withIndex("by_module", (q) => q.eq("module", module)).unique()
-  if (schedule) {
-    const job = await ctx.db.system.get(schedule.job)
-    if (job?.state.kind === "pending" || job?.state.kind === "inProgress") return
-    await ctx.db.replace(schedule._id, await scheduleWake(ctx, module))
-  } else {
+  const maybeSchedule = await findSchedule(ctx, module)
+  if (Option.isNone(maybeSchedule)) {
     await ctx.db.insert("computeSchedules", await scheduleWake(ctx, module))
+    return
   }
+  const schedule = maybeSchedule.value
+  if (isLive(Option.fromNullOr(await ctx.db.system.get(schedule.job)))) return
+  await ctx.db.replace(schedule._id, await scheduleWake(ctx, module))
 }
+
+/** An installed workflow's component. A reference answers every name it is asked for, so there is nothing in it to check. */
+const isLauncherComponent = (value: unknown): value is LauncherComponent => Predicate.isNotNullish(value)
+const isBound = (requirement: Requirement): requirement is Extract<Requirement, { status: "bound" }> => requirement.status === "bound"
+const isCreation = (value: unknown): value is { readonly createBound: FunctionHandle<"action", CreateWorker> } => Predicate.hasProperty(value, "createBound")
+const isHandle = (value: unknown): value is FunctionHandle<"action", ExistingWorker> => typeof value === "string"
 
 /**
  * The organization exports these six functions from its existing internal launcher module.
  * Reservations and scheduled work commit together. Provider actions run outside the transaction.
  */
 export function computeLauncherFunctions(input: ComputeLauncherInput) {
-  const { organization, mount, workerScopedPool } = input
-  if (workerScopedPool !== undefined && (!workerScopedPool.trim() || /[/*]/.test(workerScopedPool))) throw new Error("invalid worker pool scope")
-  const inScope = (id: string) => workerScopedPool === undefined || (id.startsWith(workerScopedPool + "/") && /^[^/*]+\/[^/*]+$/.test(id))
+  const { organization, mount } = input
+  const maybeScopedPool = Option.fromUndefinedOr(input.workerScopedPool)
+  if (Option.exists(maybeScopedPool, (pool) => !pool.trim() || /[/*]/.test(pool))) throw new Error("invalid worker pool scope")
+  const inScope = (id: string) => Option.match(maybeScopedPool, {
+    onNone: () => true,
+    onSome: (pool) => id.startsWith(pool + "/") && /^[^/*]+\/[^/*]+$/.test(id),
+  })
   const installed = new Map(input.workflows.map((definition) => [definition.name, definition]))
-  const declared = input.workflows.filter((definition) => definition.graph.steps.some((step) => step.machine !== undefined))
+  // The components are references made as they are asked for, so none can be found by its name among an object's own.
+  const componentOf = (workflow: string) => Option.filter(Option.fromUndefinedOr(input.components[workflow]), isLauncherComponent)
+  const declared = input.workflows.filter((definition) => definition.graph.steps.some((step) => Option.isSome(Option.fromUndefinedOr(step.machine))))
   for (const definition of declared) {
-    if (!input.components[definition.name]) throw new Error(`no installed workflow component for ${definition.name}`)
+    if (Option.isNone(componentOf(definition.name))) throw new Error(`no installed workflow component for ${definition.name}`)
   }
   const launch = makeFunctionReference<"action">(`${input.module}:launch`)
-  const claim = makeFunctionReference<"mutation">(`${input.module}:claim`)
-  const settle = makeFunctionReference<"mutation">(`${input.module}:settle`)
-  const launched = makeFunctionReference<"query">(`${input.module}:launched`)
+  const claim = makeFunctionReference<"mutation", Record<string, unknown>, unknown>(`${input.module}:claim`)
+  const settle = makeFunctionReference<"mutation", Record<string, unknown>, unknown>(`${input.module}:settle`)
+  const launchedNames = makeFunctionReference<"query", Record<string, never>, string[]>(`${input.module}:launched`)
+  const launchedRow = makeFunctionReference<"query", { worker: string }, Parameters<typeof Option.fromNullOr<Launch>>[0]>(`${input.module}:launched`)
   const workerAction = makeFunctionReference<"action">(`${input.module}:worker`)
 
   // A sibling declaration may still grant this pool. Only the original name and
   // step can authorize a receipt. Filesystem and queue admission apply to new work.
-  const workerOperation = async (ctx: Mutation, row: Launch, operation: "getBound" | "removeBound") => {
-    const { workflow, step, resource, receipt } = row
-    if (!workflow || !step || !resource || !receipt || row.assignment?.mount !== mount || row.awaitingCreate
-      || row.cleanupUnconfirmed || !inScope(row.worker) || receipt.organization !== organization) return null
-    if (row.state === "ended" && (operation === "removeBound" || row.result?.startsWith("not started:")
-      || Date.now() >= row.deadline + RESULT_GRACE_MS)) return null
-    const graph = installed.get(workflow)?.graph
-    const declared = graph?.resources?.[resource]
-    if (!declared || declared.provider !== "compute" || declared.type !== "worker" || !declared.permissions?.includes("run")
-      || !graph?.steps.some((entry) => entry.id === step && entry.machine && entry.access?.resources?.includes(resource))) return null
-    const requirement = (await input.resources.requirementsFor(ctx, workflow)).find((entry) => entry.name === resource)
-    if (requirement?.status !== "bound") return null
-    const { binding } = requirement
-    if (binding.provider !== declared.provider || binding.type !== declared.type
-      || binding.connection !== `${mount}:${row.connection}` || binding.instance !== receipt.pool) return null
-    const capability = await input.resources.workerCapability(ctx, { workflow, step, resource, binding, permission: "run" })
-    if (!capability || capability.caller.organization !== organization || capability.caller.holder !== row.holder) return null
-    const handle = await createFunctionHandle(capability.workers[operation])
-    return handle === receipt[operation] ? handle : null
+  const workerOperation = async (ctx: Mutation, row: Launch, operation: "getBound" | "removeBound"): Promise<Option.Option<string>> => {
+    const maybeOwned = Option.all({
+      workflow: named(Option.fromNullOr(row.workflow)),
+      step: named(Option.fromUndefinedOr(row.step)),
+      resource: named(Option.fromNullOr(row.resource)),
+      receipt: Option.fromUndefinedOr(row.receipt),
+    })
+    if (Option.isNone(maybeOwned) || !isMountedAt(row, mount) || isAwaiting(row) || isUnconfirmed(row) || !inScope(row.worker) || !isOf(row, organization)) return Option.none()
+    if (row.state === "ended" && (operation === "removeBound" || neverStarted(row) || isPastGrace(row))) return Option.none()
+    const { workflow, step, resource, receipt } = maybeOwned.value
+    const maybeDeclared = Option.flatMap(Option.fromUndefinedOr(installed.get(workflow)), ({ graph }) =>
+      Option.filter(declaredResource(graph, resource), (declaration) => allows(declaration, { ...computeWorker, permission: "run" }) &&
+        graph.steps.some((entry) => entry.id === step && Option.isSome(Option.fromUndefinedOr(entry.machine)) && resourcesOf(entry).includes(resource))))
+    if (Option.isNone(maybeDeclared)) return Option.none()
+    const declaration = maybeDeclared.value
+    const maybeRequirement = Arr.findFirst(await input.resources.requirementsFor(ctx, workflow), (entry) => entry.name === resource)
+    const maybeBinding = Option.filter(Option.map(Option.filter(maybeRequirement, isBound), ({ binding }) => binding), (binding) =>
+      binding.provider === declaration.provider && binding.type === declaration.type &&
+      binding.connection === `${mount}:${row.connection}` && binding.instance === receipt.pool)
+    if (Option.isNone(maybeBinding)) return Option.none()
+    const maybeCapability = Option.filter(
+      Option.fromNullOr(await input.resources.workerCapability(ctx, { workflow, step, resource, binding: maybeBinding.value, permission: "run" })),
+      ({ caller }) => caller.organization === organization && caller.holder === row.holder,
+    )
+    if (Option.isNone(maybeCapability)) return Option.none()
+    const handle: string = await createFunctionHandle(maybeCapability.value.workers[operation])
+    return Option.liftPredicate(handle, (one) => one === receipt[operation])
   }
 
   const resolve = async (ctx: Mutation, workflow: string) => {
-    const definition = installed.get(workflow)
-    const component = input.components[workflow] as LauncherComponent | undefined
-    if (!definition || !component) return null
-    const registered = await ctx.runQuery(component.workflows.get, { workflow })
-    if (!registered) return null
+    const maybeInstalled = Option.all({ definition: Option.fromUndefinedOr(installed.get(workflow)), component: componentOf(workflow) })
+    if (Option.isNone(maybeInstalled)) return Option.none()
+    const { definition, component } = maybeInstalled.value
+    const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }))
+    if (Option.isNone(maybeRegistered)) return Option.none()
+    const { resources } = input
     const machines = await boundMachines({
-      definition, registered, mount, workerScopedPool,
+      definition, maybeRegistered, mount, maybeScopedPool,
       // The app verifies that this installation and pool are active on each read.
-      requirements: await input.resources.requirementsFor(ctx, workflow),
+      requirements: await resources.requirementsFor(ctx, workflow),
       holdAgents: definition.graph.steps.some((step) => step.kind === "agent") && (await input.readSpendingLimit(ctx)).holds,
-      modelAvailable: async (names, bound) => (await input.resources.firstAvailableModel(ctx, workflow, names, bound)) !== null,
-      modelChoiceAvailable: async (group, bound) => input.resources.modelChoiceAvailable?.(ctx, workflow, group, bound) ?? false,
+      maybeModelAvailable: Option.some(async (names, bound) => Option.isSome(Option.fromNullOr(await resources.firstAvailableModel(ctx, workflow, names, bound)))),
+      maybeModelChoiceAvailable: Option.map(Option.fromUndefinedOr(resources.modelChoiceAvailable), (isAvailable) => (group, bound) =>
+        isAvailable.call(resources, ctx, workflow, group, bound)),
     })
     const capabilities = new Map<string, WorkerCapability>()
     for (const [step, machine] of machines.byStep) {
-      const capability = await input.resources.workerCapability(ctx, {
-        workflow, step, resource: machine.resource, permission: "run", binding: machine.binding,
-      })
-      if (!capability || capability.caller.organization !== organization || !capability.caller.holder.trim()) continue
-      capabilities.set(step, capability)
+      const maybeCapability = Option.filter(
+        Option.fromNullOr(await resources.workerCapability(ctx, { workflow, step, resource: machine.resource, permission: "run", binding: machine.binding })),
+        ({ caller }) => caller.organization === organization && caller.holder.trim().length > 0,
+      )
+      if (Option.isSome(maybeCapability)) capabilities.set(step, maybeCapability.value)
     }
     const available = machines.available.map((one) => ({ ...one, steps: one.steps.filter((step) => capabilities.has(step)) }))
-    return { component, available, byStep: machines.byStep, capabilities }
+    return Option.some({ component, available, byStep: machines.byStep, capabilities })
   }
 
   return {
     wake: internalMutationGeneric({
       args: { generation: v.string() },
       handler: async (ctx: Mutation, { generation }) => {
-        const schedule = await ctx.db.query("computeSchedules").withIndex("by_module", (q) => q.eq("module", input.module)).unique()
-        if (schedule?.generation !== generation) return
+        const maybeSchedule = Option.filter(await findSchedule(ctx, input.module), (schedule) => schedule.generation === generation)
+        if (Option.isNone(maybeSchedule)) return
         // Advance the generation and enqueue the turn atomically. A failed action cannot stop the clock.
-        await ctx.db.replace(schedule._id, await scheduleWake(ctx, input.module))
+        await ctx.db.replace(maybeSchedule.value._id, await scheduleWake(ctx, input.module))
         await ctx.scheduler.runAfter(0, launch, {})
       },
     }),
 
     launch: internalActionGeneric({
       args: { resume: v.optional(v.object(continuation)) },
-      handler: async (ctx, { resume }) => {
-        const workflows: string[] = resume ? [resume.workflow] : await ctx.runQuery(launched, {})
-        const turns = []
-        for (const workflow of workflows) {
-          const page = resume ?? { workflow }
+      handler: async (ctx, args) => {
+        const maybeResume = Option.fromUndefinedOr(args.resume)
+        const pages: ReadonlyArray<ObjectType<typeof continuation>> = Option.isSome(maybeResume) ? [maybeResume.value]
+          : (await ctx.runQuery(launchedNames, {})).map((workflow) => ({ workflow }))
+        const turns: unknown[] = []
+        for (const page of pages) {
+          const { workflow } = page
           try {
             turns.push(await ctx.runMutation(claim, page))
           } catch {
             // A failed claim rolls back scheduled cleanup too. A broken fallback is local to this workflow.
             try {
-              await ctx.runMutation(claim, { workflow, after: resume?.after, refreshOnly: true })
+              await ctx.runMutation(claim, { ...Struct.pick(page, ["workflow", "after"]), refreshOnly: true })
               turns.push({ workflow, status: "claim failed" })
             } catch {
               turns.push({ workflow, status: "claim and refresh failed" })
@@ -151,20 +222,25 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
 
     launched: internalQueryGeneric({
       args: { worker: v.optional(v.string()), active: v.optional(v.boolean()) },
-      handler: async (ctx: Query, { worker, active }) => {
-        if (active) return launches(ctx)
-        if (worker !== undefined) return find(ctx, worker)
+      handler: async (ctx: Query, args) => {
+        if (isTrue(Option.fromUndefinedOr(args.active))) return launches(ctx)
+        const maybeWorker = Option.fromUndefinedOr(args.worker)
+        if (Option.isSome(maybeWorker)) {
+          const maybeRow = await find(ctx, maybeWorker.value)
+          if (Option.isNone(maybeRow)) return
+          return maybeRow.value
+        }
         // An installation removed since the last turn still owns every machine it started.
         const names = new Set<string>(declared.map((definition) => definition.name))
         for (const state of ["starting", "running"] as const) {
-          let last: string | null | undefined
+          let maybeLast = Option.none<Launch>()
           for (;;) {
-            const row: Launch | null = await ctx.db.query("computeLaunches").withIndex("by_state_workflow", (q) =>
-              last === undefined ? q.eq("state", state) : q.eq("state", state).gt("workflow", last))
-              .filter((q) => q.neq(q.field("receipt"), undefined)).first()
-            if (!row) break
-            if (row.workflow !== null) names.add(row.workflow)
-            last = row.workflow
+            maybeLast = Option.fromNullOr(await ctx.db.query("computeLaunches").withIndex("by_state_workflow", (q) => {
+              const prefix = q.eq("state", state)
+              return Option.match(maybeLast, { onNone: () => prefix, onSome: (last) => prefix.gt(...encodeAfterWorkflow(["workflow", Option.fromNullOr(last.workflow)])) })
+            }).filter((q) => q.neq(q.field("receipt"), ...ABSENT)).first())
+            if (Option.isNone(maybeLast)) break
+            for (const name of Option.toArray(Option.fromNullOr(maybeLast.value.workflow))) names.add(name)
           }
         }
         return [...names]
@@ -178,22 +254,29 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           launch: v.id("computeLaunches"), operation: v.union(v.literal("getBound"), v.literal("removeBound")),
         })),
       },
-      handler: async (ctx: Mutation, { workflow, refreshOnly, after, startsAfter, beforeCreate, beforeWorkerAction }) => {
-        if (beforeWorkerAction) {
-          const row = await ctx.db.get(beforeWorkerAction.launch)
-          if (!row || row.workflow !== workflow) return null
-          return workerOperation(ctx, row, beforeWorkerAction.operation)
+      handler: async (ctx: Mutation, args) => {
+        const { workflow } = args
+        const maybeWorkerAction = Option.fromUndefinedOr(args.beforeWorkerAction)
+        if (Option.isSome(maybeWorkerAction)) {
+          const { launch: id, operation } = maybeWorkerAction.value
+          const maybeRow = Option.filter(Option.fromNullOr(await ctx.db.get(id)), (row) => isOfWorkflow(row, workflow))
+          const maybeHandle = Option.isNone(maybeRow) ? Option.none() : await workerOperation(ctx, maybeRow.value, operation)
+          if (Option.isNone(maybeHandle)) return
+          return maybeHandle.value
         }
         const now = Date.now()
-        const reservation = beforeCreate === undefined ? null : await find(ctx, beforeCreate)
-        if (beforeCreate !== undefined) {
-          const row = reservation
-          if (!row?.awaitingCreate) return null
-          if (row.state !== "starting" || row.draining || row.result !== undefined || now >= row.deadline
-            || row.workflow !== workflow || row.receipt?.organization !== organization
-            || row.assignment?.mount !== mount || !inScope(row.worker)) return false
+        const refreshOnly = isTrue(Option.fromUndefinedOr(args.refreshOnly))
+        const maybeAfter = Option.fromUndefinedOr(args.after)
+        const maybeStartsAfter = Option.fromUndefinedOr(args.startsAfter)
+        const maybeToCreate = Option.fromUndefinedOr(args.beforeCreate)
+        const maybeReservation = Option.isNone(maybeToCreate) ? Option.none<Launch>() : Option.filter(await find(ctx, maybeToCreate.value), isAwaiting)
+        if (Option.isSome(maybeToCreate)) {
+          if (Option.isNone(maybeReservation)) return
+          const row = maybeReservation.value
+          if (row.state !== "starting" || isDraining(row) || Option.isSome(resultOf(row)) || now >= row.deadline
+            || !isOfWorkflow(row, workflow) || !isOf(row, organization) || !isMountedAt(row, mount) || !inScope(row.worker)) return false
         }
-        const starting = startsAfter !== undefined || reservation !== null
+        const starting = Option.isSome(maybeStartsAfter) || Option.isSome(maybeReservation)
         // Refresh pages only read their own IDs. The worker key stays stable across starting -> running.
         // Admission needs the complete set of reservations.
         const limit = starting ? MAX_RESERVATIONS : MACHINE_BATCH
@@ -201,73 +284,80 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         for (const state of ["starting", "running"] as const) {
           active.push(...await ctx.db.query("computeLaunches").withIndex("by_workflow_state_worker", (q) => {
             const prefix = q.eq("workflow", workflow).eq("state", state)
-            return after === undefined ? prefix : prefix.gt("worker", after)
+            return Option.match(maybeAfter, { onNone: () => prefix, onSome: (after) => prefix.gt("worker", after) })
           }).take(limit + 1))
         }
         active.sort((a, b) => compareValues(a.worker, b.worker))
         const moreRows = active.length > limit
         if (starting && moreRows) throw new Error("Too many reservations for one component call")
         active.length = Math.min(active.length, limit)
-        const refreshPage = !starting && (moreRows || after !== undefined)
+        const refreshPage = !starting && (moreRows || Option.isSome(maybeAfter))
         // An unexpected live row without a receipt fences this workflow until
         // cutover completes. It never enters demand, dispatch or refresh.
-        const live = active.filter((row) => row.receipt && inScope(row.worker))
+        const live = active.filter((row) => Option.isSome(Option.fromUndefinedOr(row.receipt)) && inScope(row.worker))
         const fenced = live.length !== active.length
-        const starts: Array<BoundMachine & { step: string; identity: string; capability: WorkerCapability }> = []
+        const starts: Array<FingerprintedMachine & { step: string; capability: WorkerCapability }> = []
         let moreStarts = false
         let drain: string[] = []
-        if (!refreshOnly && (!fenced || live.length > 0)) {
-          const current = await resolve(ctx, workflow)
-          if (current) {
-            const { component, available, byStep, capabilities } = current
-            const currentAssignment = (row: Launch) => !!row.step && row.receipt?.organization === organization
-              && capabilities.get(row.step)?.caller.holder === row.holder && matchesAssignment(row, mount, byStep.get(row.step))
-            if (reservation) {
-              if (!currentAssignment(reservation)) return false
-              live.sort((a, b) => a._creationTime - b._creationTime || compareValues(a.worker, b.worker))
-            }
-            const demand = await ctx.runMutation(component.worker.machineDemand, {
-              ...(reservation ? { confirm: reservation.worker } : {}),
-              workflow, available: fenced || refreshPage ? [] : available, refreshOnly: refreshPage,
-              live: live.map((row) => ({
-                worker: row.worker, resource: row.resource ?? "", ...(row.step === undefined ? {} : { step: row.step }),
-                ...(reservation && row.awaitingCreate ? { proposed: true } : {}),
-                draining: !!row.draining || !currentAssignment(row),
-              })),
-            })
-            if (reservation) {
-              if (!reservation.step || demand.start[0] !== reservation.step) return false
-              const { workers } = capabilities.get(reservation.step)!
-              if (!reservation.receipt || reservation.receipt.getBound !== await createFunctionHandle(workers.getBound)
-                || reservation.receipt.removeBound !== await createFunctionHandle(workers.removeBound)) return false
-              const createBound = await createFunctionHandle(workers.createBound)
-              await ctx.db.patch(reservation._id, { awaitingCreate: undefined })
-              return { createBound }
-            }
-            // A retry page has no starts or drain decisions. Resume with a bounded
-            // refresh, even when this page was reached from a start continuation.
-            if (demand.more && !demand.start.length) {
-              await ctx.scheduler.runAfter(0, launch, { resume: { workflow } })
-              return { workflow, started: [], drain: [], refreshed: 0 }
-            }
-            for (const step of demand.start) starts.push({ ...byStep.get(step)!, step, capability: capabilities.get(step)! })
-            moreStarts = demand.more
-            drain = demand.drain
+        const maybeCurrent = !refreshOnly && (!fenced || live.length > 0) ? await resolve(ctx, workflow) : Option.none()
+        if (Option.isSome(maybeCurrent)) {
+          const { component, available, byStep, capabilities } = maybeCurrent.value
+          const currentAssignment = (row: Launch) => Option.exists(named(Option.fromUndefinedOr(row.step)), (step) => isOf(row, organization) &&
+            Option.exists(Option.fromUndefinedOr(capabilities.get(step)), ({ caller }) => caller.holder === row.holder) &&
+            isAssigned(row, mount, Option.fromUndefinedOr(byStep.get(step))))
+          if (Option.isSome(maybeReservation)) {
+            if (!currentAssignment(maybeReservation.value)) return false
+            live.sort((a, b) => a._creationTime - b._creationTime || compareValues(a.worker, b.worker))
           }
+          const demand = await ctx.runMutation(component.worker.machineDemand, {
+            ...optionalField("confirm", Option.map(maybeReservation, ({ worker }) => worker)),
+            workflow, available: fenced || refreshPage ? [] : available, refreshOnly: refreshPage,
+            live: live.map((row) => ({
+              worker: row.worker, resource: Option.getOrElse(Option.fromNullOr(row.resource), () => ""), ...optionalField("step", Option.fromUndefinedOr(row.step)),
+              ...(Option.isSome(maybeReservation) && isAwaiting(row) ? { proposed: true } : {}),
+              draining: isDraining(row) || !currentAssignment(row),
+            })),
+          })
+          if (Option.isSome(maybeReservation)) {
+            const reservation = maybeReservation.value
+            const maybeConfirmed = Option.filter(named(Option.fromUndefinedOr(reservation.step)), (step) => Option.contains(Arr.head(demand.start), step))
+            const maybeReceipt = Option.fromUndefinedOr(reservation.receipt)
+            if (Option.isNone(maybeConfirmed) || Option.isNone(maybeReceipt)) return false
+            const { workers } = present(Option.fromUndefinedOr(capabilities.get(maybeConfirmed.value)), "a confirmed step's permission")
+            const receipt = maybeReceipt.value
+            if (receipt.getBound !== await createFunctionHandle(workers.getBound)
+              || receipt.removeBound !== await createFunctionHandle(workers.removeBound)) return false
+            const createBound = await createFunctionHandle(workers.createBound)
+            await ctx.db.replace(reservation._id, Struct.omit(reservation, ["awaitingCreate"]))
+            return { createBound }
+          }
+          // A retry page has no starts or drain decisions. Resume with a bounded
+          // refresh, even when this page was reached from a start continuation.
+          if (demand.more && !demand.start.length) {
+            await ctx.scheduler.runAfter(0, launch, { resume: { workflow } })
+            return { workflow, started: [], drain: [], refreshed: 0 }
+          }
+          for (const step of demand.start) {
+            const machine = present(Option.fromUndefinedOr(byStep.get(step)), `the machine of step ${step}`)
+            starts.push({ ...machine, step, capability: present(Option.fromUndefinedOr(capabilities.get(step)), `the permission of step ${step}`) })
+          }
+          moreStarts = demand.more
+          drain = demand.drain
         }
-        if (reservation) return false
+        if (Option.isSome(maybeReservation)) return false
         let refreshed = 0
         const drainingWorkers = new Set(drain)
         // After the paged refresh, only the full admission pass knows which
         // idle workers are surplus. Mark one batch and recompute any remainder.
-        const targets = starting ? live.filter((row) => !row.draining && drainingWorkers.has(row.worker)) : live
+        const targets = starting ? live.filter((row) => !isDraining(row) && drainingWorkers.has(row.worker)) : live
         if (targets.length > MACHINE_BATCH) await ctx.scheduler.runAfter(0, launch, { resume: { workflow, startsAfter: 0 } })
         for (const row of targets.slice(0, MACHINE_BATCH)) {
-          if (row.cleanupUnconfirmed && now < row.deadline) continue
-          const job = row.job && await ctx.db.system.get(row.job)
-          const draining = row.draining || drainingWorkers.has(row.worker) || now >= row.deadline
-          if (job?.state.kind === "pending" || job?.state.kind === "inProgress") {
-            if (draining && !row.draining) await ctx.db.patch(row._id, { draining: true })
+          if (isUnconfirmed(row) && now < row.deadline) continue
+          const maybeJob = Option.fromUndefinedOr(row.job)
+          const isBusy = Option.isSome(maybeJob) && isLive(Option.fromNullOr(await ctx.db.system.get(maybeJob.value)))
+          const draining = isDraining(row) || drainingWorkers.has(row.worker) || now >= row.deadline
+          if (isBusy) {
+            if (draining && !isDraining(row)) await ctx.db.patch(row._id, { draining: true })
             continue
           }
           const next = await ctx.scheduler.runAfter(0, workerAction, { worker: row.worker, operation: "refresh" })
@@ -275,17 +365,18 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           refreshed++
         }
         if (moreRows) {
-          await ctx.scheduler.runAfter(0, launch, { resume: { workflow, after: active.at(-1)!.worker, refreshOnly: !!refreshOnly } })
+          const { worker: after } = present(Arr.last(active), "the last machine of a page")
+          await ctx.scheduler.runAfter(0, launch, { resume: { workflow, after, refreshOnly } })
         } else if (refreshPage && !refreshOnly) {
           await ctx.scheduler.runAfter(0, launch, { resume: { workflow, startsAfter: 0 } })
         }
-        if (startsAfter !== undefined && live.length < startsAfter) return { workflow, status: "capacity changed" }
+        if (Option.exists(maybeStartsAfter, (startsAfter) => live.length < startsAfter)) return { workflow, status: "capacity changed" }
         const started: string[] = []
         for (const { resource, step, pool, connection, machine, module, identity, capability } of starts) {
           if (live.length + started.length >= MAX_RESERVATIONS) break
           const name = workerNameOf({ workflow, unique: crypto.randomUUID() })
           const worker = `${pool}/${name}`
-          if (await find(ctx, worker)) throw new Error("machine identifier already claimed")
+          if (Option.isSome(await find(ctx, worker))) throw new Error("machine identifier already claimed")
           const { caller, workers } = capability
           const receipt = {
             organization: caller.organization, pool,
@@ -307,13 +398,23 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
 
     worker: internalActionGeneric({
       args: { worker: v.string(), operation: v.optional(v.union(v.literal("start"), v.literal("refresh"))) },
-      handler: async (ctx, { worker, operation }) => {
+      handler: async (ctx, args) => {
+        const { worker } = args
+        const maybeOperation = Option.fromUndefinedOr(args.operation)
+        const isRead = Option.isNone(maybeOperation)
+        const isStart = Option.contains(maybeOperation, "start")
         if (!inScope(worker)) return { status: "refused", reason: "worker outside connector scope" }
-        const row: Launch | null = await ctx.runQuery(launched, { worker })
-        if (!row) return { status: "missing" }
-        const { connection, holder, workflow, resource, deadline, receipt } = row
-        if (!receipt || !workflow || !resource) return { status: "refused", reason: "missing workflow worker receipt" }
-        if (receipt.organization !== organization || (row.assignment && row.assignment.mount !== mount)) {
+        const maybeRow = Option.fromNullOr(await ctx.runQuery(launchedRow, { worker }))
+        if (Option.isNone(maybeRow)) return { status: "missing" }
+        const row = maybeRow.value
+        const { connection, holder, deadline } = row
+        const maybeOwned = Option.all({
+          receipt: Option.fromUndefinedOr(row.receipt), workflow: named(Option.fromNullOr(row.workflow)), resource: named(Option.fromNullOr(row.resource)),
+        })
+        if (Option.isNone(maybeOwned)) return { status: "refused", reason: "missing workflow worker receipt" }
+        const { receipt, workflow, resource } = maybeOwned.value
+        const maybeAssignment = Option.fromUndefinedOr(row.assignment)
+        if (receipt.organization !== organization || Option.exists(maybeAssignment, (assignment) => assignment.mount !== mount)) {
           return { status: "refused", reason: "receipt belongs to another installation" }
         }
         const caller = { holder, organization: receipt.organization }
@@ -321,16 +422,23 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         const name = worker.slice(id.length + 1)
         if (!id || !name || worker !== `${id}/${name}` || /[/*]/.test(id) || /[/*]/.test(name)) return { status: "refused", reason: "invalid worker receipt" }
         const lookup = { connection, caller, id, worker }
-        if (!operation && row.state === "ended" && (row.result?.startsWith("not started:") || Date.now() >= deadline + RESULT_GRACE_MS)) return { status: "missing" }
-        if (operation && row.state === "ended") return { status: "ended" }
-        if (operation === "start" && !row.awaitingCreate) return { status: "already dispatched" }
-        if (operation === "start" && !row.draining && Date.now() < deadline) {
-          const { assignment, step } = row
-          if (!assignment || !step
-            || assignment.machine.filesystems.some((entry) => !inScope(entry.filesystem))) throw new Error("worker does not match claim")
-          const issuer = input.organizationIssuer()
-          const url = process.env["CONVEX_CLOUD_URL"]
-          if (!issuer || !url) throw new Error("missing organization addresses")
+        /** Whether an answer names another worker than the one asked for. */
+        const isAnother = (answer: unknown) => {
+          const answered = resourceOf(answer)
+          return answered.id !== worker || answered.pool !== id
+        }
+        if (isRead && row.state === "ended" && (neverStarted(row) || isPastGrace(row))) return { status: "missing" }
+        if (!isRead && row.state === "ended") return { status: "ended" }
+        if (isStart && !isAwaiting(row)) return { status: "already dispatched" }
+        if (isStart && !isDraining(row) && Date.now() < deadline) {
+          const maybeClaim = Option.all({ assignment: maybeAssignment, step: named(Option.fromUndefinedOr(row.step)) })
+          if (Option.isNone(maybeClaim) || maybeClaim.value.assignment.machine.filesystems.some((entry) => !inScope(entry.filesystem))) {
+            throw new Error("worker does not match claim")
+          }
+          const { assignment, step } = maybeClaim.value
+          const maybeAddresses = Option.all({ issuer: named(Option.fromUndefinedOr(input.organizationIssuer())), url: named(Option.fromUndefinedOr(process.env["CONVEX_CLOUD_URL"])) })
+          if (Option.isNone(maybeAddresses)) throw new Error("missing organization addresses")
+          const { issuer, url } = maybeAddresses.value
           const token = await input.signWorkerToken({ issuer, signingKey: input.signingKey(), organization, worker, workflow, expiresAt: deadline, now: Date.now() })
           const environment = {
             JIVE_ORGANIZATION_URL: url, JIVE_ORGANIZATION_SITE_URL: issuer, JIVE_WORKER_MODULE: input.workerModule,
@@ -339,70 +447,72 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           }
           const spec = { ...assignment.machine, pool: id, name, environment }
           // This is the last database transaction before the external action. Never retry an ambiguous create.
-          const allowed: { createBound: FunctionHandle<"action", CreateWorker> } | false | null =
-            await ctx.runMutation(claim, { workflow, beforeCreate: worker }).catch(() => false)
+          const maybeAnswered = Option.fromNullishOr(await ctx.runMutation(claim, { workflow, beforeCreate: worker }).catch(() => false))
           // A concurrent dispatch consumed the reservation. It alone owns settlement.
-          if (allowed === null) return { status: "already dispatched" }
-          if (!allowed || Date.now() >= deadline) {
-            await ctx.runMutation(settle, {
-              worker, result: "not started: assignment unavailable", exitCode: null, ended: true, pendingOnly: !allowed,
-            })
+          if (Option.isNone(maybeAnswered)) return { status: "already dispatched" }
+          const maybeAllowed = Option.liftPredicate(maybeAnswered.value, isCreation)
+          if (Option.isNone(maybeAllowed) || Date.now() >= deadline) {
+            await ctx.runMutation(settle, { worker, result: "not started: assignment unavailable", ended: true, pendingOnly: Option.isNone(maybeAllowed) })
             return { status: "refused" }
           }
-          const answer = await ctx.runAction(allowed.createBound, { connection, caller, id, spec })
-          if (answer.status === "ready" && (answer.resource.id !== worker || answer.resource.pool !== id)) {
+          const answer: unknown = await ctx.runAction(maybeAllowed.value.createBound, { connection, caller, id, spec })
+          const { status, reason: maybeReason } = answerOf(answer)
+          if (status === "ready" && isAnother(answer)) {
             await ctx.runMutation(settle, { worker, result: "worker receipt mismatch", ended: false })
             return { status: "refused", reason: "unexpected provider worker" }
           }
-          if (answer.status !== "ready" && answer.status !== "inProgress") {
-            await ctx.runMutation(settle, { worker, result: `not started: ${answer.reason ?? answer.status}`, exitCode: null, ended: true })
+          if (status !== "ready" && status !== "inProgress") {
+            await ctx.runMutation(settle, { worker, result: `not started: ${String(Option.getOrElse(maybeReason, () => status))}`, ended: true })
           }
-          return { status: answer.status }
+          return { status }
         }
-        if (row.awaitingCreate) {
-          if (operation) await ctx.runMutation(settle, { worker, result: "not started: dispatch interrupted", ended: true, pendingOnly: true })
+        if (isAwaiting(row)) {
+          if (!isRead) await ctx.runMutation(settle, { worker, result: "not started: dispatch interrupted", ended: true, pendingOnly: true })
           return { status: "missing" }
         }
-        const authorize = (operation: "getBound" | "removeBound"): Promise<FunctionHandle<"action", ExistingWorker> | null> =>
-          ctx.runMutation(claim, { workflow, beforeWorkerAction: { launch: row._id, operation } })
+        const authorize = async (operation: "getBound" | "removeBound") =>
+          Option.liftPredicate(await ctx.runMutation(claim, { workflow, beforeWorkerAction: { launch: row._id, operation } }), isHandle)
         const delegateCleanup = async () => {
           if (row.state !== "ended") await ctx.runMutation(settle, { worker, ended: false, cleanupUnconfirmed: true })
           return { status: "refused", reason: "worker permission unavailable" }
         }
-        if (row.cleanupUnconfirmed) return delegateCleanup()
-        const getBound = await authorize("getBound")
-        if (!getBound) return delegateCleanup()
-        const answer = await ctx.runAction(getBound, lookup).catch((error: unknown) => {
-          if (!operation || (!row.draining && Date.now() < deadline)) throw error
+        if (isUnconfirmed(row)) return delegateCleanup()
+        const maybeGetBound = await authorize("getBound")
+        if (Option.isNone(maybeGetBound)) return delegateCleanup()
+        const answer: unknown = await ctx.runAction(maybeGetBound.value, lookup).catch((error: unknown) => {
+          if (isRead || (!isDraining(row) && Date.now() < deadline)) throw error
           // A broken result read must not prevent deletion after expiry or drain.
           return { status: "unavailable" }
         })
-        if (answer.status === "found" && (answer.resource.id !== worker || answer.resource.pool !== id)) {
+        const { status } = answerOf(answer)
+        if (status === "found" && isAnother(answer)) {
           return { status: "refused", reason: "unexpected provider worker" }
         }
-        if (answer.status === "refused") return delegateCleanup()
-        if (!operation) return answer
-        if (answer.status === "missing") {
-          await ctx.runMutation(settle, { worker, result: "missing at the connector", exitCode: null, ended: true })
+        if (status === "refused") return delegateCleanup()
+        if (isRead) return answer
+        if (status === "missing") {
+          await ctx.runMutation(settle, { worker, result: "missing at the connector", ended: true })
           return answer
         }
-        const state = answer.status === "found" ? answer.resource.state : undefined
-        const terminal = state === "succeeded" || state === "failed" || state === "timedOut"
-        if (terminal || row.draining || Date.now() >= deadline) {
-          const result = terminal ? state : Date.now() >= deadline ? "past its deadline" : "removed"
-          if (terminal) await ctx.runMutation(settle, { worker, result, exitCode: answer.resource.exitCode, ended: false })
+        const maybeFound = status === "found" ? Option.some(resourceOf(answer)) : Option.none()
+        const maybeEnd = Option.filter(maybeFound, ({ state }) => state === "succeeded" || state === "failed" || state === "timedOut")
+        if (Option.isSome(maybeEnd) || isDraining(row) || Date.now() >= deadline) {
+          const result = Option.match(maybeEnd, { onNone: () => Date.now() >= deadline ? "past its deadline" : "removed", onSome: ({ state }) => state })
+          const exit = Option.match(maybeEnd, { onNone: () => ({}), onSome: Struct.pick(["exitCode"]) })
+          if (Option.isSome(maybeEnd)) await ctx.runMutation(settle, { worker, result, ...exit, ended: false })
           // Reading a result may span a rebind. Check the named permission again before deletion.
-          const removeBound = await authorize("removeBound")
-          if (!removeBound) return delegateCleanup()
-          const removed = await ctx.runAction(removeBound, lookup)
-          if (removed.status === "refused") return delegateCleanup()
-          if (removed.status === "removed" || removed.status === "missing") {
-            await ctx.runMutation(settle, { worker, result, exitCode: terminal ? answer.resource.exitCode : null, ended: true })
+          const maybeRemoveBound = await authorize("removeBound")
+          if (Option.isNone(maybeRemoveBound)) return delegateCleanup()
+          const removed: unknown = await ctx.runAction(maybeRemoveBound.value, lookup)
+          const removal = answerOf(removed).status
+          if (removal === "refused") return delegateCleanup()
+          if (removal === "removed" || removal === "missing") {
+            await ctx.runMutation(settle, { worker, result, ...exit, ended: true })
           }
           return removed
         }
-        if (state === "running") await ctx.runMutation(settle, { worker, ended: false })
-        return { status: answer.status }
+        if (Option.exists(maybeFound, ({ state }) => state === "running")) await ctx.runMutation(settle, { worker, ended: false })
+        return { status }
       },
     }),
 
@@ -413,9 +523,12 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
       },
       handler: async (ctx: Mutation, args) => {
         if (!inScope(args.worker)) return
-        const row = await find(ctx, args.worker)
-        if (!row?.receipt || row.state === "ended" || (args.pendingOnly && !row.awaitingCreate)) return
-        if (args.cleanupUnconfirmed || row.cleanupUnconfirmed) {
+        const maybeRow = Option.filter(await find(ctx, args.worker), (row) => Option.isSome(Option.fromUndefinedOr(row.receipt)) && row.state !== "ended")
+        if (Option.isNone(maybeRow)) return
+        const row = maybeRow.value
+        if (isTrue(Option.fromUndefinedOr(args.pendingOnly)) && !isAwaiting(row)) return
+        const maybeKept = resultOf(row)
+        if (isTrue(Option.fromUndefinedOr(args.cleanupUnconfirmed)) || isUnconfirmed(row)) {
           // Retain the reservation and keep acquired-run authentication valid until
           // token expiry. Neither refusal nor expiry proves the worker was deleted.
           const now = Date.now()
@@ -423,21 +536,21 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             draining: true, cleanupUnconfirmed: true,
             ...(now >= row.deadline ? {
               state: "ended" as const, endedAt: now,
-              result: row.result ?? "expired with connector cleanup unconfirmed", exitCode: row.exitCode ?? null,
+              result: Option.getOrElse(maybeKept, () => "expired with connector cleanup unconfirmed"),
+              ...encodeExit({ exitCode: Option.fromNullishOr(row.exitCode) }),
             } : {}),
           })
           return
         }
-        if (args.result === undefined) {
+        const maybeResult = Option.fromUndefinedOr(args.result)
+        if (Option.isNone(maybeResult)) {
           if (row.state === "starting") await ctx.db.patch(row._id, { state: "running" })
           return
         }
-        await ctx.db.patch(row._id, {
-          ...(args.ended ? {
-            state: "ended", endedAt: Date.now(), awaitingCreate: undefined,
-          } : { draining: true }),
-          ...(row.result === undefined ? { result: args.result, exitCode: args.exitCode ?? null } : {}),
-        })
+        // The first result stays: what comes after it is the launcher's own cleaning up.
+        const reported = Option.isSome(maybeKept) ? {} : { result: maybeResult.value, ...encodeExit({ exitCode: Option.fromNullishOr(args.exitCode) }) }
+        if (args.ended) await ctx.db.replace(row._id, { ...Struct.omit(row, ["awaitingCreate"]), state: "ended", endedAt: Date.now(), ...reported })
+        else await ctx.db.patch(row._id, { draining: true, ...reported })
       },
     }),
   }

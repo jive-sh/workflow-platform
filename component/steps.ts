@@ -9,7 +9,7 @@ import { lineIdOf, type LineStart, placeAtStartOf } from "../src/graph"
 import { activityOfGraph } from "../src/activity-graph"
 import { summarizeHistory } from "../src/activity-summary"
 import type { ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityTask } from "../src/activity"
-import { optionalField } from "../src/optional-field"
+import { isTrue, optionalField } from "../src/optional-field"
 import { findWorkflow } from "./store"
 
 /** The runs that have ended: Convex sorts the ones without the field, given by its missing value, before every time. */
@@ -80,8 +80,6 @@ async function activityRuns(ctx: QueryCtx, input: {
   }
   return { runs, local: true }
 }
-
-const isTrue = (maybeFlag: Option.Option<boolean>): boolean => Option.contains(maybeFlag, true)
 
 /** A single consistent snapshot. Never return task payloads, worker identifiers, notes or transcripts. */
 export const activityRuntime = query({

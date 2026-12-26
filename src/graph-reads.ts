@@ -18,10 +18,13 @@ export const servicesOf = (step: GraphStep): ReadonlyArray<string> =>
 export const declaredResource = (graph: Pick<WorkflowGraph, "resources">, name: string): Option.Option<ResourceDeclaration> =>
   Option.flatMap(Option.fromUndefinedOr(graph.resources), Record.get(name))
 
+/** Whether a declaration lists this permission. */
+export const permits = (declaration: ResourceDeclaration, permission: string): boolean =>
+  Option.exists(Option.fromUndefinedOr(declaration.permissions), (permissions) => permissions.includes(permission))
+
 /** Whether a declaration is of this provider's type and lists this permission. */
 export const allows = (declaration: ResourceDeclaration, needed: { readonly provider: string; readonly type: string; readonly permission: string }): boolean =>
-  declaration.provider === needed.provider && declaration.type === needed.type &&
-  Option.exists(Option.fromUndefinedOr(declaration.permissions), (permissions) => permissions.includes(needed.permission))
+  declaration.provider === needed.provider && declaration.type === needed.type && permits(declaration, needed.permission)
 
 /** The model group a step selects, by the name its workflow declares it under; none when it selects none or an undeclared one. */
 export const modelGroupOf = (graph: Pick<WorkflowGraph, "modelGroups">, step: GraphStep) =>

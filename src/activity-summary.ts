@@ -4,7 +4,7 @@ import type {
   ActivityRuntime, ActivityStats, ActivityTask, ActivityUsage, ActivityUsageStats, ActivityWindow, ActivityWorkflow,
 } from "./activity"
 import { runtimeModelGroups } from "./activity-models"
-import { optionalField } from "./optional-field"
+import { isTrue, optionalField } from "./optional-field"
 
 type RunningTask = NonNullable<ActivityHistory["running"]>[number]
 type QueuedTask = NonNullable<ActivityHistory["queued"]>[number]
@@ -32,7 +32,6 @@ export interface SummaryOptions {
   readonly localCounts: "available" | "unavailable"
 }
 
-const isTrue = (maybeFlag: Option.Option<boolean>): boolean => Option.contains(maybeFlag, true)
 const isMeasured = (value: number): boolean => Number.isFinite(value) && value >= 0
 
 /**

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { componentsGeneric, defineSchema, makeFunctionReference, actionGeneric, mutationGeneric, type FunctionReference } from "convex/server"
 import { v } from "convex/values"
 import { convexTest } from "convex-test"
-import { Schema } from "effect"
+import { Option, Schema } from "effect"
 import {
   activateComputeScheduler, AgentRunner, computeLauncherFunctions, computeLauncherTables, computeTakeAllowed, COMPUTE_WORKER_ENTRY, type WorkerCapability, type WorkerRequest,
   machineCommand, RESULT_GRACE_MS, problemsOf, TaskSchema, Workflow, MACHINE_BATCH, type MachineSpec,
@@ -247,13 +247,16 @@ test("compute checks each step's ordered group, skips unbound alternatives and p
     { name: "first", status: "unbound", reason: "no account" },
     { name: "backup", status: "bound", binding: { ...generation, connection: "provider:backup", instance: "account" } },
   ]
-  const options = { definition: { ...definition, graph }, registered: { graph }, requirements, mount: "compute", holdAgents: false }
+  const options = {
+    definition: { ...definition, graph }, maybeRegistered: Option.some({ graph }), requirements, mount: "compute", holdAgents: false,
+    maybeModelAvailable: Option.none(), maybeModelChoiceAvailable: Option.none(), maybeScopedPool: Option.none(),
+  }
   expect((await boundMachines(options)).available[0]?.steps).toEqual([])
-  const resolved = await boundMachines({ ...options, modelChoiceAvailable: async (group, bindings) => {
+  const resolved = await boundMachines({ ...options, maybeModelChoiceAvailable: Option.some(async (group, bindings) => {
     expect(group.choices).toEqual(choices)
     expect(bindings["first"]).toBeUndefined()
     return bindings["backup"]?.connection === "provider:backup"
-  } })
+  }) })
   expect(resolved.available[0]?.steps).toEqual(["publish"])
   const identity = resolved.byStep.get("publish")?.identity
   expect(identity).toBeDefined()
