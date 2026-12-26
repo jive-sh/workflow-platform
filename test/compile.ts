@@ -1,6 +1,7 @@
 import { Option } from "effect";
 import { join } from "node:path";
 import ts from "typescript";
+import { itemOf } from "./present";
 
 const root = join(import.meta.dir, "..");
 
@@ -46,7 +47,7 @@ export const compileErrorsOf = ({
   });
   const source = Option.getOrThrow(Option.fromUndefinedOr(program.getSourceFile(path)));
   const errors = [...program.getSyntacticDiagnostics(source), ...program.getSemanticDiagnostics(source)].map((error) => ({
-    at: Option.getOrThrow(Option.fromUndefinedOr(error.start)),
+    at: itemOf(error, "start"),
     said: ts.flattenDiagnosticMessageText(error.messageText, " "),
   }));
   /** An error is of the part of the text it starts in. */

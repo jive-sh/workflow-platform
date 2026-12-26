@@ -3,7 +3,7 @@ import { Array as Arr, Option } from "effect";
 import { alongLine } from "../../dashboard/activity-crossings";
 import { activityGraph } from "../../dashboard/activity-graph";
 import { routesAt } from "../../dashboard/activity-lines";
-import { nth } from "../present";
+import { entryOf, nth } from "../present";
 
 test("eight failure paths meet at one merge and keep separate labels and hover routes", () => {
   const steps = ["calibrate", "classify", "draft", "choose", "retire", "ab", "judge", "install"];
@@ -39,7 +39,7 @@ test("eight failure paths meet at one merge and keep separate labels and hover r
   expect(routesAt([shared], routes, { x: 70, y: 80 }, 1, [])).toEqual(routes);
   for (const edge of failures) {
     const label = "line:" + edge.id;
-    expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get(label)))).toMatchObject({ kind: "line", edge, terminal: true, unique: false });
+    expect(entryOf(nodes, label)).toMatchObject({ kind: "line", edge, terminal: true, unique: false });
     const line = Option.getOrThrow(Arr.findFirst(lines, ({ link }) => link.from === label));
     const hovered = routesAt(lines, routes, nth(line.points, 0), 1, []);
     expect(hovered).toHaveLength(1);
@@ -67,7 +67,7 @@ test("merge by end ID even when one task has multiple exits and end titles match
 
   expect(Option.fromUndefinedOr(nodes.get("merge:rejected"))).toEqual(Option.some({ kind: "merge", inputs: 2 }));
   expect(nodes.has("merge:cancelled")).toBe(false);
-  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("line:cancel")))).toMatchObject({ terminal: true, unique: true });
+  expect(entryOf(nodes, "line:cancel")).toMatchObject({ terminal: true, unique: true });
   expect(connections).toContainEqual({ from: "line:cancel", to: "node:cancelled" });
   for (const id of ["expired", "invalid"]) {
     const route = Option.getOrThrow(Arr.findFirst(routes, (path) => path.some((link) => link.to === "line:" + id)));

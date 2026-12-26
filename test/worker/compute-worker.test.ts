@@ -7,6 +7,7 @@ import * as Workflow from "../../src/definition/workflow";
 import { type ComputeWorkerEnvironment, runComputeWorker, WorkerRouteFileStore } from "../../worker/compute-worker";
 import { QuietOrganization, takenFrom } from "./fakes";
 import { type CompleteInput, type TakeInput, type TakenStep, WorkflowPlatformClient } from "../../worker/platform-client";
+import { entryOf } from "../present";
 
 const checked = Workflow.make({
   ...Workflow.WORKFLOW_DEFAULTS,
@@ -120,7 +121,7 @@ describe("a compute worker", () => {
       expect(exit).toEqual(Exit.succeed(2));
       expect(platform.takes.every((steps) => JSON.stringify(steps) === JSON.stringify([{ workflow: "checked", step: "onMachine" }]))).toBe(true);
       expect(platform.notes).toEqual([Option.some("stored run-1/result.txt"), Option.some("stored run-2/result.txt")]);
-      expect(new TextDecoder().decode(Option.getOrThrow(Option.fromUndefinedOr(site.kept.get("run-2/result.txt"))))).toBe("n=2");
+      expect(new TextDecoder().decode(entryOf(site.kept, "run-2/result.txt"))).toBe("n=2");
     } finally {
       site.stop();
     }

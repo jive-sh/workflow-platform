@@ -6,7 +6,7 @@ import { activityGraph } from "../../dashboard/activity-graph";
 import { subscriptionUsage, usageTableHtml } from "../../dashboard/activity-usage-table";
 import { accessWords, figuresOf, graphDifferences, linePanel, pieHtml, stepPanel, topSlices, type StepRun } from "../../dashboard/index";
 import { nulls } from "../nulls";
-import { nth } from "../present";
+import { entryOf, nth } from "../present";
 
 const now = Date.UTC(2026, 10, 28);
 /** What only runs when a page takes it for HTML. */
@@ -209,11 +209,7 @@ test("a line's label is its guard, else where it leads, else its id, and a line 
     ],
   };
   const { nodes } = activityGraph(workflow);
-  expect(["guarded", "empty", "untitled"].map((id) => Option.getOrThrow(Option.fromUndefinedOr(nodes.get(`line:${id}`))))).toMatchObject([
-    { label: "Yes" },
-    { label: "A" },
-    { label: "untitled" },
-  ]);
+  expect(["guarded", "empty", "untitled"].map((id) => entryOf(nodes, `line:${id}`))).toMatchObject([{ label: "Yes" }, { label: "A" }, { label: "untitled" }]);
   const nowhere = { ...workflow, edges: [{ id: "lost", from: "a", to: "gone" }] };
   expect(() => activityGraph(nowhere)).toThrow("Unknown endpoint for lost");
 });

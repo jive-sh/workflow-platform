@@ -29,7 +29,7 @@ import { computeStepsOf } from "../../worker/compute-worker";
 import { api } from "../../component/_generated/api";
 import schema from "../../component/schema";
 import { mutation } from "../../component/_generated/server";
-import { itemOf, nth } from "../present";
+import { entryOf, found, itemOf, nth } from "../present";
 import { modules } from "./modules";
 
 const workflow = "reports";
@@ -91,7 +91,7 @@ const definition = Workflow.make({
     { ...Workflow.LINE_DEFAULTS, from: { step: "legacy", endState: "done" }, to: { end: "done" } },
   ],
 });
-const declared = Option.getOrThrow(Option.fromUndefinedOr(definition.graph.resources));
+const declared = itemOf(definition.graph, "resources");
 const maybePrevious = Option.fromUndefinedOr(process.env["CONVEX_CLOUD_URL"]);
 beforeEach(() => {
   process.env["CONVEX_CLOUD_URL"] = "https://fixture.convex.cloud";
@@ -461,9 +461,9 @@ test("compute checks each step's ordered group, skips unbound alternatives and p
     }),
   });
   expect(nth(resolved.available, 0).steps).toEqual(["publish"]);
-  const { identity } = Option.getOrThrow(Option.fromUndefinedOr(resolved.byStep.get("publish")));
+  const { identity } = entryOf(resolved.byStep, "publish");
   graph.modelGroups.writing.choices = [...choices].reverse();
-  expect(Option.getOrThrow(Option.fromUndefinedOr((await boundMachines(options)).byStep.get("publish"))).identity).not.toBe(identity);
+  expect(entryOf((await boundMachines(options)).byStep, "publish").identity).not.toBe(identity);
   requirements.push({ name: "required", status: "unbound", reason: "unrelated mandatory resource" });
   expect((await boundMachines(options)).byStep.size).toBe(0);
 });
@@ -474,7 +474,7 @@ test("activation owns one recurring wake, recovers cancellation and ignores stal
   const wake = makeFunctionReference<"mutation">("launcher:wake");
   const schedule = () =>
     f.t.run(async (ctx) => {
-      const row = Option.getOrThrow(Option.fromNullOr(await ctx.db.query("computeSchedules").unique()));
+      const row = await found(ctx.db.query("computeSchedules").unique());
       const jobs = await ctx.db.system.query("_scheduled_functions").collect();
       const pending = jobs.filter((job) => job.name === "launcher:wake" && job.state.kind === "pending");
       expect(pending.map((job) => job._id)).toEqual([row.job]);
@@ -546,8 +546,8 @@ test("overlapping turns reserve once, resolve mounts, sign for the exact claim a
     permission: "run",
     binding: { provider: "compute", type: "worker", connection: "computeDigitalOcean:fixture", instance: workerScopedPool },
   });
-  expect(Option.getOrThrow(Option.fromUndefinedOr(row.receipt))).toMatchObject({ organization: "org", pool: workerScopedPool });
-  expect(Option.getOrThrow(Option.fromUndefinedOr(row.receipt))).not.toHaveProperty("createBound");
+  expect(itemOf(row, "receipt")).toMatchObject({ organization: "org", pool: workerScopedPool });
+  expect(itemOf(row, "receipt")).not.toHaveProperty("createBound");
   expect(JSON.stringify(row)).not.toContain("synthetic-token");
   expect(nth(f.created, 0).spec).not.toHaveProperty("most");
   expect(itemOf(nth(f.created, 0).spec.environment, "JIVE_WORKFLOW_MODULE")).toBe("reports/workflows");
@@ -614,9 +614,7 @@ test("a receiptless workflow row fences starts and authorizes no provider action
   };
   const id = await f.t.run((ctx) => ctx.db.insert("computeLaunches", legacy));
   const device = `compute:${legacy.worker}`;
-  const run = Option.getOrThrow(
-    Option.fromNullOr(await f.t.mutation(f.component.worker.take, { worker: device, steps: [{ workflow, step: "legacy" }], leaseMs: 60_000 })),
-  );
+  const run = await found(f.t.mutation(f.component.worker.take, { worker: device, steps: [{ workflow, step: "legacy" }], leaseMs: 60_000 }));
   await f.enqueue();
   expect(await f.take(device, "render")).toEqual(Option.none());
   await f.turn();
@@ -698,7 +696,7 @@ test("only a declared run permission can authorize a machine, while legacy graph
   expect(problemsOf(graph)).toContain("step render needs run permission on compute worker machines");
   const legacy = { ...graph, steps: graph.steps.map(({ machine: _, ...step }) => step) };
   await t.mutation(api.workflows.register, { graph: legacy });
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(api.workflows.get, { workflow }))).graph).toEqual(legacy);
+  expect((await found(t.query(api.workflows.get, { workflow }))).graph).toEqual(legacy);
   await t.mutation(api.tasks.create, { workflow, fields: { group: "a" } });
   expect(Option.fromNullOr(await t.mutation(api.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 }))).not.toEqual(
     Option.none(),
@@ -772,9 +770,7 @@ test("only runnable tasks retain idle machines, including across multiple refres
   expect(await f.take(`compute:${busy}`, "render")).not.toEqual(Option.none());
   // A managed worker consumes all but one other task between wakes.
   for (let n = 2; n < count; n++) {
-    const taken = Option.getOrThrow(
-      Option.fromNullOr(await f.t.mutation(f.component.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 })),
-    );
+    const taken = await found(f.t.mutation(f.component.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 }));
     await f.t.mutation(f.component.worker.complete, { workflow, run: taken.run, endState: "done" });
   }
   const turns = await f.launch();
@@ -809,7 +805,7 @@ test("pending machines reserve only their own waiting tasks across steps, budget
   await t.mutation(api.workflows.setBudgets, { workflow, budgets: { cpu: 1, agents: 5 } });
   expect((await demand()).start).toEqual([]);
   await t.mutation(api.workflows.setBudgets, { workflow, budgets: { cpu: 3, agents: 0 } });
-  const last = Option.getOrThrow(Option.fromNullOr(await t.run((ctx) => ctx.db.query("flows").order("desc").first())));
+  const last = await found(t.run((ctx) => ctx.db.query("flows").order("desc").first()));
   await t.run((ctx) => ctx.db.patch(last._id, { notBefore: Date.now() + 60_000 }));
   expect((await demand()).start).toEqual([]);
 });
@@ -1078,9 +1074,7 @@ test.each(["pause", "cpu", "agents", "managed take"])("a scheduled reservation l
     expect(reserved.started).toHaveLength(1);
     if (change === "pause") await ctx.runMutation(f.component.workflows.setPaused, { workflow, paused: true });
     else if (change === "managed take") {
-      const taken = Option.getOrThrow(
-        Option.fromNullOr(await ctx.runMutation(f.component.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 })),
-      );
+      const taken = await found(ctx.runMutation(f.component.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 }));
       expect(taken.task.id).toBe(task);
     } else {
       await ctx.runMutation(f.component.workflows.setBudgets, {
@@ -1172,7 +1166,7 @@ test("only a bundled worker requesting AgentRunner is refused", () => {
               ...step,
               kind: "agent" as const,
               machine: { ...spec, command: [...command] },
-              access: { ...Option.getOrThrow(Option.fromUndefinedOr(step.access)), services: needsRunner ? [AgentRunner.AgentRunner.key] : [] },
+              access: { ...itemOf(step, "access"), services: needsRunner ? [AgentRunner.AgentRunner.key] : [] },
             },
       ),
     });
@@ -1319,17 +1313,13 @@ test("delayed queue prefixes cannot hide ready work and due retries return in bo
       live: [],
     });
   expect((await demand()).start).toEqual(["render"]);
-  const taken = Option.getOrThrow(
-    Option.fromNullOr(await t.mutation(api.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 })),
-  );
+  const taken = await found(t.mutation(api.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 }));
   expect(taken.task.id).toBe(ready);
   await delay(Date.now() - 1);
   expect(await demand()).toMatchObject({ start: [], more: true });
   expect(await demand()).toMatchObject({ start: [], more: true });
   expect(await demand()).toMatchObject({ start: ["render"], more: false });
-  const retry = Option.getOrThrow(
-    Option.fromNullOr(await t.mutation(api.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 })),
-  );
+  const retry = await found(t.mutation(api.worker.take, { worker: "managed", steps: [{ workflow, step: "render" }], leaseMs: 60_000 }));
   expect(retry.task.id).toBe(nth(delayed, 0).task);
 }, 30_000);
 
@@ -1397,5 +1387,5 @@ for (const future of [0, MACHINE_BATCH + 2])
         .then((flows) => flows.filter((flow) => Option.isNone(Option.fromUndefinedOr(flow.notBefore))));
       expect(promoted).toHaveLength(count - future);
     }
-    expect(Option.getOrThrow(Option.fromNullOr(await take())).task.id).toBe(oldest);
+    expect((await found(take())).task.id).toBe(oldest);
   }, 30_000);

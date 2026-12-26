@@ -8,6 +8,7 @@ import type { Id } from "../../component/_generated/dataModel";
 import { failureDelayMs } from "../../component/engine";
 import schema from "../../component/schema";
 import { modules } from "./modules";
+import { found, itemOf } from "../present";
 
 const workflow = "refine";
 /** One code step that gives up through `failed` after 2 failed runs in a row, a minute apart. */
@@ -59,7 +60,7 @@ async function fixture() {
     fail: async (run: Id<"stepRuns">, maybeOutside: Option.Option<OutsideFailure> = Option.none()) => {
       const error = Option.match(maybeOutside, { onNone: () => "the draft did not parse", onSome: (outside) => `${outside.service}: ${outside.reason}` });
       await backend.mutation(api.worker.fail, { run, error, ...optionalField("outside", maybeOutside) });
-      return await backend.run(async (ctx) => Option.getOrThrow(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await ctx.db.get(run))).endedAt)));
+      return await backend.run(async (ctx) => itemOf(await found(ctx.db.get(run)), "endedAt"));
     },
     finish: (run: Id<"stepRuns">) => backend.mutation(api.worker.complete, { workflow, run, endState: "drafted" }),
     task: (id: Id<"tasks">) => backend.query(api.tasks.get, { task: id }),
@@ -101,7 +102,7 @@ test("outside failures never reach the step's retry limit, and wait longer each 
     waitUntil(failedAt + failureDelayMs(failures));
   }
   await f.finish(Option.getOrThrow(await f.take()).run);
-  const task = Option.getOrThrow(Option.fromNullOr(await f.task(id)));
+  const task = await found(f.task(id));
   expect(Option.fromUndefinedOr(task.endedAs)).toEqual(Option.some("drafted"));
   expect(task.stepRuns.filter((run) => run.status === "failed")).toHaveLength(5);
 });
@@ -112,6 +113,6 @@ test("a failure of the step's own still counts, and an outside failure between t
   waitUntil((await f.fail(Option.getOrThrow(await f.take()).run)) + 60_000);
   waitUntil((await f.fail(Option.getOrThrow(await f.take()).run, Option.some(limited))) + failureDelayMs(1));
   await f.fail(Option.getOrThrow(await f.take()).run);
-  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await f.task(id))).endedAs)).toEqual(Option.some("failed"));
+  expect(Option.fromUndefinedOr((await found(f.task(id))).endedAs)).toEqual(Option.some("failed"));
   expect(await f.take()).toEqual(Option.none());
 });

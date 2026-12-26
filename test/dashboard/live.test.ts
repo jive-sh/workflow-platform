@@ -170,7 +170,7 @@ test("selections before counts, live refresh, all-time stats, transcripts, close
   }
   expect(view.panel.innerHTML).toContain("Writer &lt;2&gt; via Research &amp; Editing");
   expect(view.panel.innerHTML).not.toContain("private-routing-key");
-  expect(Option.getOrThrow(Option.fromNullOr(view.panel.innerHTML.match(/Finished, try 2/g)))).toHaveLength(1);
+  expect([...view.panel.innerHTML.matchAll(/Finished, try 2/g)]).toHaveLength(1);
   view.update(counts(4));
   await Bun.sleep(0);
   expect(view.panel.innerHTML).toContain("4 tasks in this step");

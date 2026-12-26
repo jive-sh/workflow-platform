@@ -49,14 +49,14 @@ test("iconless choices keep a provider symbol per slot and on the active assignm
   const writing = { kind: "agent", choices: [opus, opus] } as const;
   const definition = { ...workflow, modelGroups: { writing } };
   const declared = modelPanelsHtml({ workflow: definition, maybeRuntime: Option.none() });
-  expect(Option.getOrThrow(Option.fromNullOr(declared.match(/data-symbol="anthropic"/g)))).toHaveLength(2);
+  expect([...declared.matchAll(/data-symbol="anthropic"/g)]).toHaveLength(2);
   expect(declared).not.toContain("aria-current");
   const choices = [
     { ...opus, connector: "Team A" },
     { ...opus, connector: "Team B" },
   ];
   const html = modelPanelsHtml({ workflow: definition, maybeRuntime: Option.some({ modelGroups: { writing: { choices, active: 1 } } }) });
-  expect(Option.getOrThrow(Option.fromNullOr(html.match(/data-symbol="anthropic"/g)))).toHaveLength(3);
+  expect([...html.matchAll(/data-symbol="anthropic"/g)]).toHaveLength(3);
   expect(visibleText(html)).toContain("Write Agentic writing claude-opus-5-5 Team B");
 });
 
@@ -70,7 +70,7 @@ test("preferences keep both connectors and the assigned steps show only the acti
   expect(groups).toContain('data-symbol="anthropic"');
   expect(groups).toContain('data-symbol="typesafe"');
   expect(groups).toContain("Subscription windows unsupported");
-  expect(Option.getOrThrow(Option.fromNullOr(groups.match(/aria-current="true"/g)))).toHaveLength(2);
+  expect([...groups.matchAll(/aria-current="true"/g)]).toHaveLength(2);
   expect(steps).toContain("Write Agentic Drafting exact-model-v2 Team B Check Decision Classification Jev Review");
   expect(steps).not.toMatch(/Team A|Save/);
   expect(html).not.toMatch(/privateStep|writing|checks/);
@@ -114,9 +114,9 @@ test("read-only regions expose headings and ordered choices without controls or 
       },
     }),
   });
-  expect(Option.getOrThrow(Option.fromNullOr(html.match(/<section aria-labelledby=/g)))).toHaveLength(2);
-  expect(Option.getOrThrow(Option.fromNullOr(html.match(/<h2 /g)))).toHaveLength(2);
-  expect(Option.getOrThrow(Option.fromNullOr(html.match(/<ol /g)))).toHaveLength(2);
+  expect([...html.matchAll(/<section aria-labelledby=/g)]).toHaveLength(2);
+  expect([...html.matchAll(/<h2 /g)]).toHaveLength(2);
+  expect([...html.matchAll(/<ol /g)]).toHaveLength(2);
   expect(html).toContain("Team &lt;A&gt;");
   expect(html).not.toMatch(/private|<A>|<(input|button|select|textarea|a)\b|tabindex|contenteditable/i);
 });
@@ -124,7 +124,7 @@ test("read-only regions expose headings and ordered choices without controls or 
 test("a step isn't assigned a group of the other kind", () => {
   const steps = workflow.steps.map((step) => (step.kind === "agent" ? { ...step, modelGroup: "checks" } : step));
   const html = modelPanelsHtml({ workflow: { ...workflow, steps }, maybeRuntime: Option.some(runtime) });
-  expect(Option.getOrThrow(Option.fromNullOr(html.match(/<li class="step-assignment">/g)))).toHaveLength(1);
+  expect([...html.matchAll(/<li class="step-assignment">/g)]).toHaveLength(1);
   expect(visibleText(html.slice(html.indexOf("Step assignments")))).not.toContain("Write");
 });
 

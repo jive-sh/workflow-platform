@@ -5,7 +5,7 @@ import { lineIdOf, type WorkflowGraph } from "../../src/graph";
 import { api, internal } from "../../component/_generated/api";
 import { optionalField } from "../../src/optional-field";
 import schema from "../../component/schema";
-import { nth } from "../present";
+import { found, nth } from "../present";
 import { modules } from "./modules";
 
 const graph: WorkflowGraph = {
@@ -31,19 +31,17 @@ test("naming the input and outcome keeps queued work, and a worker must return t
   const workflow = graph.name;
   await t.mutation(api.workflows.register, { graph });
   const task = await t.mutation(api.tasks.create, { workflow, fields: {} });
-  const before = Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task }))).places;
+  const before = (await found(t.query(api.tasks.get, { task }))).places;
   expect(before).toEqual([{ startedBy: "arrives", place: "line:event.arrives>step.reply" }]);
   await t.mutation(api.workflows.register, {
     graph: { ...graph, lines: graph.lines.map((line) => ({ ...line, guard: "event" in line.from ? "On message" : "Reply sent" })) },
   });
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task }))).places).toEqual(before);
-  const taken = Option.getOrThrow(
-    Option.fromNullOr(await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "reply" }], leaseMs: 60_000 })),
-  );
+  expect((await found(t.query(api.tasks.get, { task }))).places).toEqual(before);
+  const taken = await found(t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "reply" }], leaseMs: 60_000 }));
   const run = taken.run;
   await expect(t.mutation(api.worker.complete, { workflow, run, endState: "Reply sent" })).rejects.toThrow("has no end state Reply sent");
   await t.mutation(api.worker.complete, { workflow, run, endState: "replied" });
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task }))).places).toEqual([{ startedBy: "arrives", place: "end:answered" }]);
+  expect((await found(t.query(api.tasks.get, { task }))).places).toEqual([{ startedBy: "arrives", place: "end:answered" }]);
 });
 
 test("a legacy run can finish after a model group upgrade while the next task requires its bound model", async () => {
@@ -58,10 +56,10 @@ test("a legacy run can finish after a model group upgrade while the next task re
     });
   await t.mutation(api.workflows.register, { graph, package: answering });
   const first = await t.mutation(api.tasks.create, { workflow, fields: {} });
-  const existing = Option.getOrThrow(Option.fromNullOr(await take()));
+  const existing = await found(take());
   expect(existing.task.id).toBe(first);
   const waiting = await t.mutation(api.tasks.create, { workflow, fields: {} });
-  const { places } = Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task: waiting })));
+  const { places } = await found(t.query(api.tasks.get, { task: waiting }));
   const grouped: WorkflowGraph = {
     ...graph,
     resources: { writer: { provider: "agentic", type: "generative-inference", permissions: ["generate"] } },
@@ -71,37 +69,31 @@ test("a legacy run can finish after a model group upgrade while the next task re
   await t.mutation(api.workflows.register, { graph: grouped, package: { ...answering, version: "0.2.0" } });
   await t.mutation(api.worker.complete, { workflow, run: existing.run, endState: "replied" });
   expect(
-    Option.flatMap(Arr.get(Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task: first }))).stepRuns, 0), (found) =>
-      Option.fromUndefinedOr(found.modelChoice),
-    ),
+    Option.flatMap(Arr.get((await found(t.query(api.tasks.get, { task: first }))).stepRuns, 0), (found) => Option.fromUndefinedOr(found.modelChoice)),
   ).toEqual(Option.none());
   expect(Option.fromNullOr(await take())).toEqual(Option.none());
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task: waiting }))).places).toEqual(places);
-  const next = Option.getOrThrow(Option.fromNullOr(await take(Option.some(selected))));
+  expect((await found(t.query(api.tasks.get, { task: waiting }))).places).toEqual(places);
+  const next = await found(take(Option.some(selected)));
   expect(next.task.id).toBe(waiting);
   expect(Option.fromUndefinedOr(next.modelChoice)).toEqual(Option.some(selected));
   await t.mutation(api.worker.complete, { workflow, run: next.run, endState: "replied" });
   await t.mutation(api.workflows.register, { graph, package: answering });
-  expect(Option.fromUndefinedOr(nth(Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task: waiting }))).stepRuns, 0).modelChoice)).toEqual(
-    Option.some(selected),
-  );
+  expect(Option.fromUndefinedOr(nth((await found(t.query(api.tasks.get, { task: waiting }))).stepRuns, 0).modelChoice)).toEqual(Option.some(selected));
   const restored = await t.mutation(api.tasks.create, { workflow, fields: {} });
-  expect(Option.getOrThrow(Option.fromNullOr(await take())).task.id).toBe(restored);
+  expect((await found(take())).task.id).toBe(restored);
 });
 
 test("registering a workflow records the package it comes from, and get returns it", async () => {
   const t = convexTest(schema, modules);
   await t.mutation(api.workflows.register, { graph, package: answering });
-  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(api.workflows.get, { workflow: "answer" }))).package)).toEqual(
-    Option.some(answering),
-  );
+  expect(Option.fromUndefinedOr((await found(t.query(api.workflows.get, { workflow: "answer" }))).package)).toEqual(Option.some(answering));
 });
 
 test("registering it again from a new version of its package records the new version", async () => {
   const t = convexTest(schema, modules);
   await t.mutation(api.workflows.register, { graph, package: answering });
   await t.mutation(api.workflows.register, { graph, package: { ...answering, version: "0.2.0" } });
-  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(api.workflows.get, { workflow: "answer" }))).package)).toEqual(
+  expect(Option.fromUndefinedOr((await found(t.query(api.workflows.get, { workflow: "answer" }))).package)).toEqual(
     Option.some({ ...answering, version: "0.2.0" }),
   );
 });
@@ -109,7 +101,7 @@ test("registering it again from a new version of its package records the new ver
 test("a package whose build found no repository is recorded without one", async () => {
   const t = convexTest(schema, modules);
   await t.mutation(api.workflows.register, { graph, package: { name: answering.name, version: answering.version } });
-  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(api.workflows.get, { workflow: "answer" }))).package)).toEqual(
+  expect(Option.fromUndefinedOr((await found(t.query(api.workflows.get, { workflow: "answer" }))).package)).toEqual(
     Option.some({ name: answering.name, version: answering.version }),
   );
 });
@@ -142,17 +134,15 @@ for (const phase of ["queued", "running"] as const) {
     const create = () => t.mutation(api.tasks.create, { workflow, fields: {} });
     await t.mutation(api.workflows.register, { graph, package: answering });
     await create();
-    const maybeRunning = phase === "running" ? Option.some(Option.getOrThrow(Option.fromNullOr(await take("reply")))) : Option.none();
+    const maybeRunning = phase === "running" ? Option.some(await found(take("reply"))) : Option.none();
     await expect(t.mutation(api.workflows.register, { graph: renamed })).rejects.toThrow("reply");
-    expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(api.workflows.get, { workflow }))).package)).toEqual(
-      Option.some(answering),
-    );
-    const first = Option.isSome(maybeRunning) ? maybeRunning.value : Option.getOrThrow(Option.fromNullOr(await take("reply")));
+    expect(Option.fromUndefinedOr((await found(t.query(api.workflows.get, { workflow }))).package)).toEqual(Option.some(answering));
+    const first = Option.isSome(maybeRunning) ? maybeRunning.value : await found(take("reply"));
     await t.mutation(api.worker.complete, { workflow, run: first.run, endState: "replied" });
     expect((await t.query(api.workflows.counts, { workflow })).budgets.agents).toEqual({ inUse: 0, limit: 1 });
     await t.mutation(api.workflows.register, { graph: renamed });
     await create();
-    const next = Option.getOrThrow(Option.fromNullOr(await take("respond")));
+    const next = await found(take("respond"));
     await t.mutation(api.worker.complete, { workflow, run: next.run, endState: "replied" });
   });
 }
@@ -178,9 +168,7 @@ test("review settings must match the graph and decisions expire with the corresp
   );
   await t.mutation(api.workflows.register, { graph: definition, review });
   await t.mutation(api.tasks.create, { workflow, fields: {} });
-  const taken = Option.getOrThrow(
-    Option.fromNullOr(await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "reply" }], leaseMs: 60_000 })),
-  );
+  const taken = await found(t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "reply" }], leaseMs: 60_000 }));
   const run = taken.run;
   await expect(t.mutation(api.workflows.register, { graph })).rejects.toThrow("running work");
   await t.mutation(api.worker.complete, { workflow, run, endState: "declined" });
@@ -197,9 +185,7 @@ test("a retained worker can retry after inserting a predecessor, without repeati
   const workflow = graph.name;
   await t.mutation(api.workflows.register, { graph });
   const task = await t.mutation(api.tasks.create, { workflow, fields: {} });
-  const taken = Option.getOrThrow(
-    Option.fromNullOr(await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "reply" }], leaseMs: 60_000 })),
-  );
+  const taken = await found(t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "reply" }], leaseMs: 60_000 }));
   const replacement: WorkflowGraph = {
     ...graph,
     steps: [...graph.steps, { id: "prepare", kind: "code", endStates: ["ready"] }],
@@ -213,8 +199,6 @@ test("a retained worker can retry after inserting a predecessor, without repeati
   };
   await t.mutation(api.workflows.register, { graph: replacement });
   await t.mutation(api.worker.fail, { run: taken.run, error: "retry" });
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task }))).places).toEqual([
-    { startedBy: "arrives", place: `line:${nth(replacement.lines, 1).id}` },
-  ]);
+  expect((await found(t.query(api.tasks.get, { task }))).places).toEqual([{ startedBy: "arrives", place: `line:${nth(replacement.lines, 1).id}` }]);
   await expect(t.mutation(api.workflows.register, { graph })).rejects.toThrow("queued work");
 });

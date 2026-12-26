@@ -59,7 +59,7 @@ const resolve = ({ resource }: ModelChoice) => Option.fromUndefinedOr(bindings.g
 
 test("the definition keeps every preference and assignment without exposing bindings or balances", () => {
   const publicView = activityOfGraph(graph);
-  expect(itemOf(Option.getOrThrow(Option.fromUndefinedOr(publicView.modelGroups)), "writing")).toEqual({
+  expect(itemOf(itemOf(publicView, "modelGroups"), "writing")).toEqual({
     kind: "agent",
     title: "Writing",
     choices: [
@@ -69,7 +69,7 @@ test("the definition keeps every preference and assignment without exposing bind
   });
   expect(nth(publicView.steps, 0)).toMatchObject({
     modelGroup: "writing",
-    models: itemOf(Option.getOrThrow(Option.fromUndefinedOr(publicView.modelGroups)), "writing").choices,
+    models: itemOf(itemOf(publicView, "modelGroups"), "writing").choices,
   });
   expect(nth(publicView.steps, 1)).toMatchObject({ modelGroup: "checks", models: [{ kind: "classification", icon: "", name: "Jev" }] });
   expect(JSON.stringify(publicView)).not.toContain("private");
@@ -191,7 +191,7 @@ test("undeclared resources and inherited bindings cannot supply a connector or b
   expect(nth(itemOf(groups, "writing").choices, 0)).toEqual({ name: primary.model, icon: "", ...nulls("windows") });
   const models = { privatePrimary: { icon: "anthropic", connector: "Team B", name: primary.model } };
   Object.setPrototypeOf(models, { privateSpare: { icon: "anthropic", connector: "Team B", name: spare.model } });
-  const shown = Option.getOrThrow(Option.fromUndefinedOr(nth(activityOfGraph(incomplete, models).steps, 0).models));
+  const shown = itemOf(nth(activityOfGraph(incomplete, models).steps, 0), "models");
   expect(shown).toHaveLength(2);
   for (const model of shown) expect(model).not.toHaveProperty("connector");
 });
@@ -201,7 +201,7 @@ test("a legacy graph and report omit group data, including extra fields on class
   delete legacy.modelGroups;
   for (const step of legacy.steps) delete step.modelGroup;
   const classifier = { kind: "classification" as const, name: "Jev", icon: "typesafe", token: "secret" };
-  Option.getOrThrow(Option.fromUndefinedOr(nth(legacy.steps, 1).activity)).classifiers = [classifier];
+  itemOf(nth(legacy.steps, 1), "activity").classifiers = [classifier];
   const workflow = activityOfGraph(legacy);
   expect(workflow).not.toHaveProperty("modelGroups");
   expect(Option.fromUndefinedOr(nth(workflow.steps, 1).models)).toEqual(Option.some([{ kind: "classification", name: "Jev", icon: "typesafe" }]));
@@ -231,8 +231,8 @@ test("authorized snapshots carry the same display data in both metric modes, ind
   expect(Option.fromUndefinedOr(finishedActivityRuntime({ ...history, modelGroups }, { localCounts: "available" }).modelGroups)).toEqual(
     Option.some(modelGroups),
   );
-  expect(nth(Option.getOrThrow(Option.fromNullOr(itemOf(snapshot.steps, "write").windows[1].usage)), 0).model).toBe("old");
-  expect(JSON.stringify(Option.getOrThrow(Option.fromUndefinedOr(snapshot.modelGroups)))).not.toMatch(/secret|private|old/);
+  expect(nth(itemOf(itemOf(snapshot.steps, "write").windows[1], "usage"), 0).model).toBe("old");
+  expect(JSON.stringify(itemOf(snapshot, "modelGroups"))).not.toMatch(/secret|private|old/);
   const stale = { ...extra, choices: extra.choices.slice(1) };
   expect(
     Option.fromUndefinedOr(

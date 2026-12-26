@@ -4,7 +4,7 @@ import { convexTest } from "convex-test";
 import { api } from "../../component/_generated/api";
 import schema from "../../component/schema";
 import { lineIdOf, noSpend, nothingUsed, type WorkflowGraph } from "../../src/graph";
-import { nth } from "../present";
+import { found, nth } from "../present";
 import { modules } from "./modules";
 
 const workflow = "check";
@@ -90,7 +90,7 @@ test("the queue read preserves order and file references without returning prior
 test("an oversized upgrade read returns no partial queue", async () => {
   const { add, pending } = await fixture();
   await add(256);
-  expect(Option.getOrThrow(Option.fromNullOr(await pending()))).toHaveLength(256);
+  expect(await found(pending())).toHaveLength(256);
   await add(1);
   expect(Option.fromNullOr(await pending())).toEqual(Option.none());
   const large = await fixture();

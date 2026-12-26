@@ -49,7 +49,7 @@ test("each subscription is named once above its usage windows, in the group's or
     ["Copilot Pro", "1 month", "54%", "7d"],
   ]);
   const html = usageTableHtml({ choices, now });
-  expect(Option.getOrThrow(Option.fromNullOr(html.match(/<tbody>/g)))).toHaveLength(4);
+  expect([...html.matchAll(/<tbody>/g)]).toHaveLength(4);
   expect(html).toContain('<th scope="rowgroup" rowspan="3">Claude Max</th>');
   expect(rows([nth(choices, 1), claude]).map(Arr.head)).toEqual(
     ["Subscription", "ChatGPT Plus", "1 week", "Claude Max", "1 week", "1 week Fable"].map(Option.some),

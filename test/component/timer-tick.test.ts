@@ -8,6 +8,7 @@ import schema from "../../component/schema";
 import { type IWorkflowStore, WorkflowStore } from "../../component/store";
 import { kept, storeOfAnswers } from "../store";
 import { modules } from "./modules";
+import { found } from "../present";
 
 /** A workflow row with one 15-minute timer, in timer generation 7. */
 const workflow = {
@@ -146,12 +147,12 @@ test("a normal timer turn creates a takeable task, and a second turn skips when 
     budgets: { agents: 0, cpu: 1 },
   };
   await t.mutation(api.workflows.register, { graph });
-  const { timerGeneration: generation } = await t.run(async (ctx) => Option.getOrThrow(Option.fromNullOr(await ctx.db.query("workflows").first())));
+  const { timerGeneration: generation } = await t.run(async (ctx) => await found(ctx.db.query("workflows").first()));
   const tick = { workflow: graph.name, event, generation };
   const take = { worker: "worker", steps: [{ workflow: graph.name, step }], leaseMs: 60_000 };
 
   await t.mutation(internal.events.timerTurn, tick);
-  const taken = Option.getOrThrow(Option.fromNullOr(await t.mutation(api.worker.take, take)));
+  const taken = await found(t.mutation(api.worker.take, take));
   expect(taken.task.fields).toEqual(fields);
   expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([]);
 
@@ -164,7 +165,7 @@ test("a normal timer turn creates a takeable task, and a second turn skips when 
   await t.mutation(api.worker.complete, { workflow: graph.name, run: taken.run, endState: "done" });
   await t.mutation(internal.events.timerTurn, tick);
   expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([]);
-  expect(Option.getOrThrow(Option.fromNullOr(await t.mutation(api.worker.take, take))).task.fields).toEqual(fields);
+  expect((await found(t.mutation(api.worker.take, take))).task.fields).toEqual(fields);
 });
 
 test("with no worker taking turns, turns of a timer never pile up: one waits, and each later one is kept as skipped", async () => {
@@ -182,7 +183,7 @@ test("with no worker taking turns, turns of a timer never pile up: one waits, an
     budgets: { agents: 0, cpu: 1 },
   };
   await t.mutation(api.workflows.register, { graph });
-  const { timerGeneration: generation } = await t.run(async (ctx) => Option.getOrThrow(Option.fromNullOr(await ctx.db.query("workflows").first())));
+  const { timerGeneration: generation } = await t.run(async (ctx) => await found(ctx.db.query("workflows").first()));
   const tick = { workflow: graph.name, event, generation };
 
   await t.mutation(internal.events.timerTurn, tick);
@@ -193,9 +194,7 @@ test("with no worker taking turns, turns of a timer never pile up: one waits, an
     { event, reason: "an earlier turn still waits to be taken by check", skipped: 2, at: expect.any(Number) },
   ]);
 
-  const taken = Option.getOrThrow(
-    Option.fromNullOr(await t.mutation(api.worker.take, { worker: "worker", steps: [{ workflow: graph.name, step }], leaseMs: 60_000 })),
-  );
+  const taken = await found(t.mutation(api.worker.take, { worker: "worker", steps: [{ workflow: graph.name, step }], leaseMs: 60_000 }));
   await t.mutation(api.worker.complete, { workflow: graph.name, run: taken.run, endState: "done" });
   await t.mutation(internal.events.timerTurn, tick);
   expect(await t.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(2);

@@ -3,6 +3,7 @@ import { Option, Record } from "effect";
 import { nulls } from "../nulls";
 import type { ActivityMeasurements, ActivityRuntime, ActivityWindow } from "../../src/activity";
 import { findFinishedWindow, historicalCount } from "../../dashboard/activity-history";
+import { itemOf } from "../present";
 
 const uncounted = { count: 17, ...nulls("completed", "time", "wait", "cpu", "usage") };
 const windowOf = (completed: number): ActivityWindow => ({ ...uncounted, completed });
@@ -78,7 +79,7 @@ test("a measured zero is valid only with a measured workflow total", () => {
 
 test("round the named ends together without dropping a rare outcome", () => {
   const labels = (runtime: ActivityRuntime) =>
-    Object.keys(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends))).map((id) => historicalCount({ runtime, hours: 168, place: { kind: "end", id } }));
+    Object.keys(itemOf(runtime, "ends")).map((id) => historicalCount({ runtime, hours: 168, place: { kind: "end", id } }));
   expect(labels(snapshot(3, { approved: 1, failed: 1, expired: 1 }))).toEqual(["1 · 33.4%", "1 · 33.3%", "1 · 33.3%"]);
   expect(labels(snapshot(6, { approved: 4, failed: 1, expired: 1 }))).toEqual(["4 · 66.7%", "1 · 16.7%", "1 · 16.6%"]);
   expect(labels(snapshot(10000, { approved: 9999, failed: 1 }))).toEqual(["9999 · 99.99%", "1 · 0.01%"]);

@@ -82,7 +82,7 @@ test("the graph and runnable grant exactly the selected group's resources and ex
     );
   }
   const changed = structuredClone(graph);
-  itemOf(Option.getOrThrow(Option.fromUndefinedOr(changed.modelGroups)), "drafting").choices.reverse();
+  itemOf(itemOf(changed, "modelGroups"), "drafting").choices.reverse();
   expect(versionOf(changed)).not.toBe(versionOf(graph));
 });
 
@@ -121,7 +121,7 @@ test("untyped workflow declarations fail before a worker can run them", () => {
 
 test("registration validates group references and access while pre-group serialized workflows stay readable", () => {
   const graph = structuredClone(workflow.graph);
-  Option.getOrThrow(Option.fromUndefinedOr(nth(graph.steps, 0).access)).resources = ["primary"];
+  itemOf(nth(graph.steps, 0), "access").resources = ["primary"];
   expect(problemsOf(graph)).toContain("step draft lacks access to model resource spare");
   delete graph.modelGroups;
   expect(problemsOf(graph)).toContain("agent step draft requires a declared agent model group");

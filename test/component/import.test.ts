@@ -8,7 +8,7 @@ import type { ComponentApi } from "../../component/_generated/component";
 import schema from "../../component/schema";
 import { nulls } from "../nulls";
 import { api } from "../../component/_generated/api";
-import { itemOf, nth } from "../present";
+import { found, itemOf, nth } from "../present";
 import { modules } from "./modules";
 
 const register: ComponentRegistration<ComponentApi> = (t, name) => t.registerComponent(name, schema, modules);
@@ -117,16 +117,14 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
     await ctx.db.insert("flows", { workflow, task, startedBy: "tick", place: "line:" + timer, enteredAt: now });
   });
   const result = await t.query(api.steps.activityRuntime, { workflow, asOf: endedAt });
-  expect(Option.getOrThrow(Option.fromNullOr(itemOf(result.edges, edge).queued))).toHaveLength(3);
-  expect(Option.getOrThrow(Option.fromNullOr(itemOf(result.edges, timer).queued))).toHaveLength(1);
+  expect(itemOf(itemOf(result.edges, edge), "queued")).toHaveLength(3);
+  expect(itemOf(itemOf(result.edges, timer), "queued")).toHaveLength(1);
   expect(Option.fromNullOr(itemOf(result.steps, "check").running)).toEqual(Option.some([]));
   for (const hours of [1, 24, 168] as const) {
     expect(result.workflow.windows[hours]).toMatchObject({ count: total + 4, completed: total });
-    expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "checked").windows[hours].completed)).toEqual(Option.some(1230));
-    expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "done").windows[hours].completed)).toEqual(Option.some(950));
-    expect(
-      Option.getOrThrow(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "done").windows[hours].time)).total,
-    ).toBeGreaterThan(0);
+    expect(Option.fromNullOr(itemOf(itemOf(result, "ends"), "checked").windows[hours].completed)).toEqual(Option.some(1230));
+    expect(Option.fromNullOr(itemOf(itemOf(result, "ends"), "done").windows[hours].completed)).toEqual(Option.some(950));
+    expect(itemOf(itemOf(itemOf(result, "ends"), "done").windows[hours], "time").total).toBeGreaterThan(0);
     expect(Option.fromNullOr(itemOf(result.steps, "check").windows[hours].completed)).toEqual(Option.some(1230));
     expect(Option.fromNullOr(itemOf(result.steps, "requeueDue").windows[hours].completed)).toEqual(Option.some(950));
     expect(Option.fromNullOr(itemOf(result.edges, edge).windows[hours].count)).toEqual(Option.some(1233));
@@ -141,10 +139,10 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
     }
   });
   const limited = await t.query(api.steps.activityRuntime, { workflow, asOf: endedAt });
-  expect(Option.getOrThrow(Option.fromNullOr(itemOf(limited.edges, edge).queued))).toHaveLength(3);
-  expect(Option.getOrThrow(Option.fromNullOr(itemOf(limited.edges, timer).queued))).toHaveLength(1);
-  expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(limited.ends)), "checked").windows[168].completed)).toEqual(Option.some(1230));
-  expect(Option.getOrThrow(Option.fromNullOr(limited.workflow.windows[168].completed))).toBe(total);
+  expect(itemOf(itemOf(limited.edges, edge), "queued")).toHaveLength(3);
+  expect(itemOf(itemOf(limited.edges, timer), "queued")).toHaveLength(1);
+  expect(Option.fromNullOr(itemOf(itemOf(limited, "ends"), "checked").windows[168].completed)).toEqual(Option.some(1230));
+  expect(itemOf(limited.workflow.windows[168], "completed")).toBe(total);
   expect(Option.fromNullOr(itemOf(limited.steps, "check").windows[168].completed)).toEqual(Option.none());
   expect(Option.fromNullishOr(itemOf(limited.steps, "check").windows[168].finishedThrough)).toEqual(Option.none());
   expect(Option.fromNullishOr(itemOf(limited.edges, edge).windows[168].finishedThrough)).toEqual(Option.none());
@@ -220,15 +218,15 @@ test("Finished keeps 836 finished histories when 7,260 attempts exceed the share
   const result = await t.query(api.steps.activityRuntime, { workflow, asOf });
   expect(Option.fromUndefinedOr(result.workflow.queuedCount)).toEqual(Option.some(89));
   expect(Option.fromNullOr(result.workflow.running)).toEqual(Option.some([]));
-  expect(Option.getOrThrow(Option.fromNullOr(itemOf(result.edges, input).queued))).toHaveLength(2);
+  expect(itemOf(itemOf(result.edges, input), "queued")).toHaveLength(2);
   expect(Option.fromUndefinedOr(itemOf(result.edges, downstream).queuedCount)).toEqual(Option.some(87));
   for (const [hours, count, retries] of [
     [1, 0, 0],
     [24, 9, 9],
     [168, 836, 16],
   ] as const) {
-    expect(Option.getOrThrow(Option.fromNullOr(result.workflow.windows[hours].completed))).toBe(count);
-    expect(Option.getOrThrow(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "done").windows[hours].completed))).toBe(count);
+    expect(itemOf(result.workflow.windows[hours], "completed")).toBe(count);
+    expect(itemOf(itemOf(itemOf(result, "ends"), "done").windows[hours], "completed")).toBe(count);
     for (const place of [itemOf(result.steps, "check"), itemOf(result.edges, input)]) {
       expect(place.windows[hours]).toMatchObject({
         ...nulls("count", "completed"),
@@ -346,12 +344,12 @@ test("Finished averages metered runs in each Convex window in milliseconds, doll
     { hours: 24, count: 2, time: 4, wait: 1.5, cpu: 187.5, usd: 0.125, points: 0.25 },
     { hours: 168, count: 3, time: 36, wait: 5, cpu: 625, usd: 0.75, points: 1.5 },
   ] as const) {
-    for (const place of [runtime.workflow, itemOf(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends)), "done")]) {
+    for (const place of [runtime.workflow, itemOf(itemOf(runtime, "ends"), "done")]) {
       expect(place.windows[hours]).toMatchObject({ completed: count, time: { average: time + wait } });
     }
     expect(itemOf(runtime.steps, "check").windows[hours]).toMatchObject({ finishedThrough: count, time: { average: time } });
     expect(itemOf(runtime.edges, edge).windows[hours]).toMatchObject({ finishedThrough: count, wait: { average: wait } });
-    for (const place of [runtime.workflow, itemOf(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends)), "done"), itemOf(runtime.steps, "check")]) {
+    for (const place of [runtime.workflow, itemOf(itemOf(runtime, "ends"), "done"), itemOf(runtime.steps, "check")]) {
       expect(place.windows[hours]).toMatchObject({
         cpu: { average: cpu },
         usage: [
@@ -409,8 +407,7 @@ test("a task spanning the oldest window includes earlier attempts once in its fi
 
 test("Finished keeps a retried visit on its retired route after the same outcome changes destination", async () => {
   const t = convexTest(schema, modules);
-  const take = async (step: string) =>
-    Option.getOrThrow(Option.fromNullOr(await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step }], leaseMs: 60_000 }))).run;
+  const take = async (step: string) => (await found(t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step }], leaseMs: 60_000 }))).run;
   const choose = { id: "choose", kind: "code" as const, endStates: ["chosen"] };
   const start = { from: { event: "arrive" }, to: { step: "choose" } };
   const oldStart = { from: { event: "submit" }, to: { step: "choose" } };
@@ -434,10 +431,10 @@ test("Finished keeps a retried visit on its retired route after the same outcome
   await t.mutation(api.worker.fail, { run: first, error: "retry", measurements });
   const retry = await take("check");
   await t.mutation(api.worker.complete, { workflow, run: retry, endState: "ok", measurements });
-  const { takenFrom } = Option.getOrThrow(Option.fromNullOr(await t.run((ctx) => ctx.db.get(first))));
-  const origin = Option.getOrThrow(Option.fromNullOr(await t.run((ctx) => ctx.db.get(predecessor))));
-  expect(takenFrom.enteredAt).toBe(Option.getOrThrow(Option.fromUndefinedOr(origin.endedAt)));
-  expect(Option.getOrThrow(Option.fromNullOr(await t.run((ctx) => ctx.db.get(retry)))).takenFrom).toEqual(takenFrom);
+  const { takenFrom } = await found(t.run((ctx) => ctx.db.get(first)));
+  const origin = await found(t.run((ctx) => ctx.db.get(predecessor)));
+  expect(takenFrom.enteredAt).toBe(itemOf(origin, "endedAt"));
+  expect((await found(t.run((ctx) => ctx.db.get(retry)))).takenFrom).toEqual(takenFrom);
 
   const redirected = { from: chosen, to: { step: "draft" } };
   const inputs = ["covered", "ready"].map((endState) => ({ from: { step: "draft", endState }, to: { step: "check" } }));
@@ -454,7 +451,7 @@ test("Finished keeps a retried visit on its retired route after the same outcome
   expect(Object.keys(result.edges)).not.toContain(lineIdOf(retired));
   for (const hours of [24, 168] as const) {
     expect(Option.fromNullOr(result.workflow.windows[hours].completed)).toEqual(Option.some(1));
-    expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(result.ends)), "done").windows[hours].completed)).toEqual(Option.some(1));
+    expect(Option.fromNullOr(itemOf(itemOf(result, "ends"), "done").windows[hours].completed)).toEqual(Option.some(1));
     expect(itemOf(result.steps, "check").windows[hours]).toMatchObject({
       finishedThrough: 1,
       cpu: { total: 2000 },
@@ -490,7 +487,7 @@ test("Finished keeps a retried visit on its retired route after the same outcome
     const invalid = await read();
     for (const line of inputs) expect(Option.fromNullishOr(itemOf(invalid.edges, lineIdOf(line)).windows[24].finishedThrough)).toEqual(Option.none());
     expect(itemOf(invalid.steps, "check").windows[24]).toMatchObject({ finishedThrough: 2, cpu: { total: 3000 } });
-    expect(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(invalid.ends)), "done").windows[24].completed)).toEqual(Option.some(2));
+    expect(Option.fromNullOr(itemOf(itemOf(invalid, "ends"), "done").windows[24].completed)).toEqual(Option.some(2));
   }
   await t.run(async (ctx) => {
     await ctx.db.patch(first, { takenFrom });
@@ -514,9 +511,7 @@ test("an end-state queue reused for a different step cannot identify the old inp
     },
   });
   await t.mutation(api.tasks.create, { workflow, fields: {} });
-  const taken = Option.getOrThrow(
-    Option.fromNullOr(await t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "check" }], leaseMs: 60_000 })),
-  );
+  const taken = await found(t.mutation(api.worker.take, { worker: "test", steps: [{ workflow, step: "check" }], leaseMs: 60_000 }));
   await t.mutation(api.worker.complete, { workflow, run: taken.run, endState: "ok" });
   const reused = { from: pending, to: { step: "prepare" } };
   const next = { from: { step: "prepare", endState: "ready" }, to: { step: "check" } };
@@ -559,23 +554,19 @@ test("taking a queued task preserves its edge and arrival window until it finish
     const task = await t.mutation(load, { ...snapshot, at: { line: edge } });
     expect(Option.fromNullOr(itemOf((await read(100)).edges, edge).windows[1].count)).toEqual(Option.some(1));
     await t.mutation(component.workflows.setPaused, { workflow, paused: false });
-    const run = Option.getOrThrow(
-      Option.fromNullOr(await t.mutation(component.worker.take, { worker: "runner", steps: [{ workflow, step: "check" }], leaseMs: 60_000 })),
-    );
+    const run = await found(t.mutation(component.worker.take, { worker: "runner", steps: [{ workflow, step: "check" }], leaseMs: 60_000 }));
     const active = await read(100);
     expect(Option.fromNullOr(itemOf(active.edges, edge).windows[1].count)).toEqual(Option.some(1));
     expect(Option.fromNullOr(itemOf(active.edges, edge).queued)).toEqual(Option.some([]));
-    expect(Option.getOrThrow(Option.fromNullOr(itemOf(active.steps, "check").running))).toHaveLength(1);
+    expect(itemOf(itemOf(active.steps, "check"), "running")).toHaveLength(1);
     expect(Option.fromNullOr(itemOf((await read(3_600_080)).steps, "check").windows[1].count)).toEqual(Option.some(0));
     setSystemTime(new Date(125));
     await t.mutation(component.worker.complete, { workflow, run: run.run, endState: "ok" });
     const done = await read(Date.now());
-    const actual = nth(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task }))).stepRuns, 0);
+    const actual = nth((await found(t.query(component.tasks.get, { task }))).stepRuns, 0);
     expect(Option.fromNullOr(itemOf(done.edges, edge).windows[1].count)).toEqual(Option.some(1));
-    expect(Option.getOrThrow(Option.fromNullOr(itemOf(done.edges, edge).windows[1].wait)).total).toBe(actual.startedAt - snapshot.enteredAt);
-    expect(Option.getOrThrow(Option.fromNullOr(done.workflow.windows[1].time)).total).toBe(
-      Option.getOrThrow(Option.fromUndefinedOr(actual.endedAt)) - snapshot.createdAt,
-    );
+    expect(itemOf(itemOf(done.edges, edge).windows[1], "wait").total).toBe(actual.startedAt - snapshot.enteredAt);
+    expect(itemOf(done.workflow.windows[1], "time").total).toBe(itemOf(actual, "endedAt") - snapshot.createdAt);
   } finally {
     setSystemTime();
   }
@@ -601,7 +592,7 @@ test("exact source identity survives replay and later edits, with normal reads a
   const task = await t.mutation(load, snapshot);
   const notes = [1, 0, 2].map((i) => ({ ...nth(snapshot.notes, i), workflow }));
   expect(await t.query(component.tasks.notes, { task })).toEqual(notes);
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task })))).toMatchObject({
+  expect(await found(t.query(component.tasks.get, { task }))).toMatchObject({
     createdAt: 5,
     fields: snapshot.fields,
     endedAs: "done",
@@ -613,7 +604,7 @@ test("exact source identity survives replay and later edits, with normal reads a
   expect(nth(page.page, 0).enteredAt).toBe(30);
   await t.mutation(component.tasks.setFields, { task, fields: { changed: true } });
   expect(await t.mutation(load, snapshot)).toBe(task);
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task }))).fields).toEqual({ changed: true });
+  expect((await found(t.query(component.tasks.get, { task }))).fields).toEqual({ changed: true });
   expect(await t.query(component.tasks.notes, { task })).toEqual(notes);
   expect(await t.mutation(load, { ...snapshot, sourceId: "archive/1" })).not.toBe(task);
   await t.mutation(component.workflows.register, { graph: { ...graph, endStates: ["done", "cancelled"] } });
@@ -627,7 +618,7 @@ test("an interrupted step occupies one admission slot but has no runner until ta
   const task = await t.mutation(load, { ...snapshot, at });
   const counts = () => t.query(component.workflows.counts, { workflow });
   expect(await counts()).toMatchObject({ runLimit: { inProgress: 1 }, budgets: { cpu: { inUse: 0 } } });
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task })))).toMatchObject({
+  expect(await found(t.query(component.tasks.get, { task }))).toMatchObject({
     places: [{ startedBy: "arrive", place: "step:check" }],
     stepRuns: [],
   });
@@ -635,14 +626,14 @@ test("an interrupted step occupies one admission slot but has no runner until ta
   expect(Option.fromNullOr(await take())).toEqual(Option.none());
   await t.mutation(component.workflows.setPaused, { workflow, paused: false });
   await expect(t.mutation(load, { ...snapshot, at })).rejects.toThrow("paused");
-  const taken = Option.getOrThrow(Option.fromNullOr(await take()));
+  const taken = await found(take());
   expect(taken.task.id).toBe(task);
   expect(Option.fromNullOr(await take())).toEqual(Option.none());
   await t.mutation(component.workflows.setPaused, { workflow, paused: true });
   await expect(t.mutation(load, { ...snapshot, at })).rejects.toThrow("quiescent");
   await t.mutation(component.worker.complete, { workflow, run: taken.run, endState: "ok" });
   expect(await t.mutation(load, { ...snapshot, at })).toBe(task);
-  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task }))).endedAs)).toEqual(Option.some("done"));
+  expect(Option.fromUndefinedOr((await found(t.query(component.tasks.get, { task }))).endedAs)).toEqual(Option.some("done"));
   expect(await counts()).toMatchObject({ runLimit: { inProgress: 0 }, budgets: { cpu: { inUse: 0 } } });
   await expect(t.mutation(load, { ...snapshot, sourceId: "invalid", at: { ...at, from: "missing" } })).rejects.toThrow("place");
   expect(Option.fromNullOr(await take())).toEqual(Option.none());
@@ -714,13 +705,11 @@ test("interrupted work resumes by time across different input lines and fails ba
   const later = await t.mutation(load, { ...snapshot, sourceId: "later", at: { step: "check", from: nth(graph.lines, 0).id }, enteredAt: 2 });
   await t.mutation(component.workflows.setPaused, { workflow, paused: false });
   const take = () => t.mutation(component.worker.take, { worker: "test", steps: [{ workflow, step: "check" }], leaseMs: 60000 });
-  const taken = Option.getOrThrow(Option.fromNullOr(await take()));
+  const taken = await found(take());
   expect(taken.task.id).toBe(earlier);
   await t.mutation(component.worker.fail, { run: taken.run, error: "retry" });
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task: earlier }))).places).toEqual([
-    { startedBy: "z", place: `line:${lineIdOf(request)}` },
-  ]);
-  expect(Option.getOrThrow(Option.fromNullOr(await take())).task.id).toBe(later);
+  expect((await found(t.query(component.tasks.get, { task: earlier }))).places).toEqual([{ startedBy: "z", place: `line:${lineIdOf(request)}` }]);
+  expect((await found(take())).task.id).toBe(later);
 });
 
 test("same-clock registration invalidates even an exact replay", async () => {
@@ -734,7 +723,7 @@ test("same-clock registration invalidates even an exact replay", async () => {
     expect(current.version).toBe(binding.version);
     expect(current.generation).toBe(binding.generation + 1);
     await expect(t.mutation(load, snapshot)).rejects.toThrow("owner");
-    expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task }))).endedAs)).toEqual(Option.some("done"));
+    expect(Option.fromUndefinedOr((await found(t.query(component.tasks.get, { task }))).endedAs)).toEqual(Option.some("done"));
   } finally {
     setSystemTime();
   }
@@ -756,20 +745,18 @@ test("resuming preserves consumed traversals, prior failures and pending retry d
   await expect(t.mutation(load, { ...checkpoint, priorFailures: 2 })).rejects.toThrow("retry checkpoint");
   await t.mutation(component.workflows.setPaused, { workflow, paused: false });
   const take = () => t.mutation(component.worker.take, { worker: "fixture", steps: [{ workflow, step: "check" }], leaseMs: 60000 });
-  const first = Option.getOrThrow(Option.fromNullOr(await take()));
+  const first = await found(take());
   expect(first.task.id).toBe(retry);
   await t.mutation(component.worker.fail, { run: first.run, error: "second failure" });
-  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task: retry }))).endedAs)).toEqual(
-    Option.some("done"),
-  );
+  expect(Option.fromUndefinedOr((await found(t.query(component.tasks.get, { task: retry }))).endedAs)).toEqual(Option.some("done"));
   for (const maybeEndedAs of [Option.none(), Option.some("done")]) {
-    const taken = Option.getOrThrow(Option.fromNullOr(await take()));
+    const taken = await found(take());
     expect(taken.task.id).toBe(looping);
     await t.mutation(component.worker.complete, { workflow, run: taken.run, endState: "again" });
-    expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task: looping }))).endedAs)).toEqual(maybeEndedAs);
+    expect(Option.fromUndefinedOr((await found(t.query(component.tasks.get, { task: looping }))).endedAs)).toEqual(maybeEndedAs);
   }
   expect(Option.fromNullOr(await take())).toEqual(Option.none());
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task: delayed }))).stepRuns).toEqual([]);
+  expect((await found(t.query(component.tasks.get, { task: delayed }))).stepRuns).toEqual([]);
 });
 
 test("a paused import schedules nothing and leaves no lease, child or run, even on rejected input", async () => {
@@ -801,13 +788,11 @@ test("a resumed task keeps int64 fields through files-only completion and exact 
   const fields = { address, inputs: [{ address }], ready: false };
   const task = await t.mutation(load, { ...snapshot, fields, at: { step: "check", from: nth(graph.lines, 0).id } });
   await t.mutation(component.workflows.setPaused, { workflow, paused: false });
-  const taken = Option.getOrThrow(
-    Option.fromNullOr(await t.mutation(component.worker.take, { worker: "fixture", steps: [{ workflow, step: "check" }], leaseMs: 60000 })),
-  );
+  const taken = await found(t.mutation(component.worker.take, { worker: "fixture", steps: [{ workflow, step: "check" }], leaseMs: 60000 }));
   expect(taken.task.id).toBe(task);
   const files = [{ name: "result", ref: "fixture/result" }];
   await t.mutation(component.worker.complete, { workflow, run: taken.run, endState: "ok", files });
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(component.tasks.get, { task })))).toMatchObject({
+  expect(await found(t.query(component.tasks.get, { task }))).toMatchObject({
     fields,
     files,
     endedAs: "done",

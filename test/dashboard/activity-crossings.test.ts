@@ -69,8 +69,8 @@ test("a crowded grid spreads both rows and columns without moving the ports", ()
       if (point.via === "gap") expect(point.x - previous.x).toBe(6);
     }
     if (index % 2 === 0) {
-      expect(Option.getOrThrow(Option.fromNullOr(d.match(/A5 5 0 0 1 /g)))).toHaveLength(2);
-      expect(Option.getOrThrow(Option.fromNullOr(nth(reversed, index).d.match(/A5 5 0 0 0 /g)))).toHaveLength(2);
+      expect([...d.matchAll(/A5 5 0 0 1 /g)]).toHaveLength(2);
+      expect([...nth(reversed, index).d.matchAll(/A5 5 0 0 0 /g)]).toHaveLength(2);
       const arcs = points.filter((point) => point.via === "arc");
       expect(nth(arcs, 1).y - nth(arcs, 0).y).toBeGreaterThan(10);
     } else {

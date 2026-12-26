@@ -6,7 +6,7 @@ import { AgentRunner } from "../../src/definition/agent-runner";
 import * as TaskSchema from "../../src/definition/task-schema";
 import * as Workflow from "../../src/definition/workflow";
 import { problemsOf } from "../../src/graph";
-import { nth } from "../present";
+import { itemOf, nth } from "../present";
 
 test("the executable definition keeps package-defined inputs, effects, guards, IDs and model order", () => {
   const generation = { provider: "agentic", type: "generative-inference" };
@@ -62,7 +62,7 @@ test("the executable definition keeps package-defined inputs, effects, guards, I
       { icon: "b", name: "Second" },
     ]),
   );
-  expect(nth(Option.getOrThrow(Option.fromUndefinedOr(nth(activity.steps, 0).effects)), 0)).toEqual({
+  expect(nth(itemOf(nth(activity.steps, 0), "effects"), 0)).toEqual({
     op: "action",
     resource: "chess.match",
     name: "annotate",

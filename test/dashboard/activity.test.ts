@@ -8,7 +8,7 @@ import { activityGraph, followEntry, layoutActivity, mergeGeometry } from "../..
 import { routesAt, routesToHighlight } from "../../dashboard/activity-lines";
 import { modelProvider, stepModelReadouts } from "../../dashboard/activity-models";
 import { durationText, findTaskCount, timing, usageLine } from "../../dashboard/activity-readings";
-import { nth } from "../present";
+import { entryOf, itemOf, nth } from "../present";
 
 const workflow: ActivityWorkflow = {
   id: "reply",
@@ -32,10 +32,10 @@ const workflow: ActivityWorkflow = {
 
 test("every route including loops gets an inline label between the source and its destination", async () => {
   const { nodes, connections, routes } = activityGraph(workflow);
-  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("line:again")))).toMatchObject({ kind: "line", edge: { guard: "Revise" } });
+  expect(entryOf(nodes, "line:again")).toMatchObject({ kind: "line", edge: { guard: "Revise" } });
   expect(nodes.has("decision:review")).toBe(false);
-  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("node:review")))).toMatchObject({ kind: "step", step: { question: "Accept?" } });
-  expect(Option.getOrThrow(Option.fromUndefinedOr(nodes.get("node:draft")))).toMatchObject({
+  expect(entryOf(nodes, "node:review")).toMatchObject({ kind: "step", step: { question: "Accept?" } });
+  expect(entryOf(nodes, "node:draft")).toMatchObject({
     step: { effects: [{ op: "action", name: "counterSign", resource: "ledger" }] },
   });
   expect(connections).toContainEqual({ from: "node:review", to: "line:again" });
@@ -46,36 +46,18 @@ test("every route including loops gets an inline label between the source and it
   expect(Option.getOrThrow(Arr.last(retry)).to).toBe("node:draft");
   const boxes = Array.from(nodes.keys(), (id) => ({ id, width: 132, height: 50, exits: [] }));
   const layout = await layoutActivity({ boxes, connections });
-  expect(Option.getOrThrow(Option.fromUndefinedOr(layout.edges))).toHaveLength(connections.length);
-  const top = (id: string) =>
-    Option.getOrThrow(
-      Option.fromUndefinedOr(Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.children)), (box) => box.id === id)).y),
-    );
+  expect(itemOf(layout, "edges")).toHaveLength(connections.length);
+  const top = (id: string) => itemOf(Option.getOrThrow(Arr.findFirst(itemOf(layout, "children"), (box) => box.id === id)), "y");
   expect(top("node:in")).toBeLessThan(top("merge:draft"));
   expect(top("node:draft")).toBeLessThan(top("node:review"));
   expect(top("node:review")).toBeLessThan(top("line:accept"));
-  for (const edge of Option.getOrElse(Option.fromUndefinedOr(layout.edges), () => []))
-    expect(Option.getOrThrow(Option.fromUndefinedOr(edge.sections))).toHaveLength(1);
+  for (const edge of Option.getOrElse(Option.fromUndefinedOr(layout.edges), () => [])) expect(itemOf(edge, "sections")).toHaveLength(1);
   for (const edge of workflow.edges) {
-    const box = Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.children)), (child) => child.id === "line:" + edge.id));
-    const before = nth(
-      Option.getOrThrow(
-        Option.fromUndefinedOr(
-          Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.edges)), (line) => line.targets.includes("in:" + box.id))).sections,
-        ),
-      ),
-      0,
-    );
-    const after = nth(
-      Option.getOrThrow(
-        Option.fromUndefinedOr(
-          Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.edges)), (line) => line.sources.includes("out:" + box.id))).sections,
-        ),
-      ),
-      0,
-    );
-    expect(before.endPoint).toEqual({ x: Option.getOrThrow(Option.fromUndefinedOr(box.x)) + 66, y: Option.getOrThrow(Option.fromUndefinedOr(box.y)) });
-    expect(after.startPoint).toEqual({ x: Option.getOrThrow(Option.fromUndefinedOr(box.x)) + 66, y: Option.getOrThrow(Option.fromUndefinedOr(box.y)) + 50 });
+    const box = Option.getOrThrow(Arr.findFirst(itemOf(layout, "children"), (child) => child.id === "line:" + edge.id));
+    const before = nth(itemOf(Option.getOrThrow(Arr.findFirst(itemOf(layout, "edges"), (line) => line.targets.includes("in:" + box.id))), "sections"), 0);
+    const after = nth(itemOf(Option.getOrThrow(Arr.findFirst(itemOf(layout, "edges"), (line) => line.sources.includes("out:" + box.id))), "sections"), 0);
+    expect(before.endPoint).toEqual({ x: itemOf(box, "x") + 66, y: itemOf(box, "y") });
+    expect(after.startPoint).toEqual({ x: itemOf(box, "x") + 66, y: itemOf(box, "y") + 50 });
   }
 });
 
@@ -83,9 +65,9 @@ test("tracing a retry down a shared merge outlet keeps that retry selected", asy
   const { nodes, connections, routes } = activityGraph(workflow);
   const boxes = Array.from(nodes.keys(), (id) => ({ id, width: 132, height: 50, exits: [] }));
   const layout = await layoutActivity({ boxes, connections });
-  const lines = Option.getOrThrow(Option.fromUndefinedOr(layout.edges)).map((edge) => {
+  const lines = itemOf(layout, "edges").map((edge) => {
     const link = nth(connections, Number(edge.id.slice("path:".length)));
-    const section = nth(Option.getOrThrow(Option.fromUndefinedOr(edge.sections)), 0);
+    const section = nth(itemOf(edge, "sections"), 0);
     return { link, points: [section.startPoint, ...Option.getOrElse(Option.fromUndefinedOr(section.bendPoints), () => []), section.endPoint].map(alongLine) };
   });
   const choices = routes.filter((route) => Option.getOrThrow(Arr.last(route)).from === "merge:draft");
@@ -174,31 +156,24 @@ for (const count of [2, 3, 4, 5, 6, 8, 16]) {
     const connections = inputs.map((from) => ({ from, to: "merge:last" }));
     connections.push({ from: "merge:last", to: "node:last" });
     const layout = await layoutActivity({ boxes, connections });
-    const merge = Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.children)), (box) => box.id === "merge:last"));
+    const merge = Option.getOrThrow(Arr.findFirst(itemOf(layout, "children"), (box) => box.id === "merge:last"));
     for (const [index, input] of inputs.entries()) {
-      const arrow = nth(
-        Option.getOrThrow(
-          Option.fromUndefinedOr(
-            Option.getOrThrow(Arr.findFirst(Option.getOrThrow(Option.fromUndefinedOr(layout.edges)), (edge) => edge.sources.includes("out:" + input))).sections,
-          ),
-        ),
-        0,
-      );
+      const arrow = nth(itemOf(Option.getOrThrow(Arr.findFirst(itemOf(layout, "edges"), (edge) => edge.sources.includes("out:" + input))), "sections"), 0);
       const peak = nth(points, 2 * index + 1);
       expect(arrow.endPoint).toEqual({
-        x: Option.getOrThrow(Option.fromUndefinedOr(merge.x)) + peak.x,
-        y: Option.getOrThrow(Option.fromUndefinedOr(merge.y)) + peak.y,
+        x: itemOf(merge, "x") + peak.x,
+        y: itemOf(merge, "y") + peak.y,
       });
       const previous = Option.getOrElse(Option.flatMap(Option.fromUndefinedOr(arrow.bendPoints), Arr.last), () => arrow.startPoint);
       expect(previous.x).toBeCloseTo(arrow.endPoint.x);
       expect(previous.y).toBeLessThan(arrow.endPoint.y);
     }
-    const outlets = Option.getOrThrow(Option.fromUndefinedOr(layout.edges)).filter((edge) => edge.sources.includes("out:merge:last"));
+    const outlets = itemOf(layout, "edges").filter((edge) => edge.sources.includes("out:merge:last"));
     expect(outlets).toHaveLength(1);
-    const outlet = nth(Option.getOrThrow(Option.fromUndefinedOr(nth(outlets, 0).sections)), 0);
+    const outlet = nth(itemOf(nth(outlets, 0), "sections"), 0);
     expect(outlet.startPoint).toEqual({
-      x: Option.getOrThrow(Option.fromUndefinedOr(merge.x)) + width / 2,
-      y: Option.getOrThrow(Option.fromUndefinedOr(merge.y)) + height,
+      x: itemOf(merge, "x") + width / 2,
+      y: itemOf(merge, "y") + height,
     });
     const next = Option.getOrElse(
       Option.flatMap(Option.fromUndefinedOr(outlet.bendPoints), (found) => Option.fromUndefinedOr(found[0])),
@@ -240,7 +215,7 @@ test("a two-outcome task and merge fit a phone without horizontal scrolling", as
   };
   const connections = Object.entries(paths).flatMap(([from, targets]) => targets.map((to) => ({ from, to })));
   const layout = await layoutActivity({ boxes, connections });
-  expect(Option.getOrThrow(Option.fromUndefinedOr(layout.width))).toBeLessThanOrEqual(388);
+  expect(itemOf(layout, "width")).toBeLessThanOrEqual(388);
 });
 
 test("the package supplies each verb, destination and event name, with dedicated symbols for calls and events", () => {

@@ -8,6 +8,7 @@ import type { Doc } from "../../component/_generated/dataModel";
 import schema from "../../component/schema";
 import { nulls } from "../nulls";
 import { modules } from "./modules";
+import { found } from "../present";
 
 const workflow = "review";
 const primary = { model: "writer", resource: "primary", connector: "First" };
@@ -72,21 +73,19 @@ test("no claim or budget is consumed by a missing, mismatched or unauthorized mo
   for (const choice of [primary, judge, { ...backup, model: "other" }, { ...backup, connector: " " }, { ...backup, connector: "/private/account" }]) {
     expect(Option.fromNullOr(await take("write", choice))).toEqual(Option.none());
   }
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task }))).stepRuns).toEqual([]);
-  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await take("write", backup))).modelChoice)).toEqual(Option.some(backup));
+  expect((await found(t.query(api.tasks.get, { task }))).stepRuns).toEqual([]);
+  expect(Option.fromUndefinedOr((await found(take("write", backup))).modelChoice)).toEqual(Option.some(backup));
 });
 
 test("a retry can return to the first account, a decision uses its own group, and later edits preserve history", async () => {
   const { t, take, task } = await fixture();
-  const attempt = Option.getOrThrow(Option.fromNullOr(await take("write", backup)));
-  expect(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(await t.query(api.worker.runOf, { run: attempt.run }))).modelChoice)).toEqual(
-    Option.some(backup),
-  );
+  const attempt = await found(take("write", backup));
+  expect(Option.fromUndefinedOr((await found(t.query(api.worker.runOf, { run: attempt.run }))).modelChoice)).toEqual(Option.some(backup));
   await t.mutation(api.worker.fail, { run: attempt.run, error: "retry" });
-  const retry = Option.getOrThrow(Option.fromNullOr(await take("write", primary)));
+  const retry = await found(take("write", primary));
   await t.mutation(api.worker.complete, { workflow, run: retry.run, endState: "written" });
   expect(Option.fromNullOr(await take("check", primary))).toEqual(Option.none());
-  const check = Option.getOrThrow(Option.fromNullOr(await take("check", judge)));
+  const check = await found(take("check", judge));
   await t.mutation(api.worker.complete, { workflow, run: check.run, endState: "done" });
   await t.mutation(api.workflows.register, {
     graph: {
@@ -94,16 +93,16 @@ test("a retry can return to the first account, a decision uses its own group, an
       modelGroups: { ...modelGroups, writing: { kind: "agent", choices: [{ resource: "primary", model: "new" }] } },
     },
   });
-  expect(choicesOf(Option.getOrThrow(Option.fromNullOr(await t.query(api.tasks.get, { task }))).stepRuns)).toEqual([backup, primary, judge].map(Option.some));
+  expect(choicesOf((await found(t.query(api.tasks.get, { task }))).stepRuns)).toEqual([backup, primary, judge].map(Option.some));
   const runs = await t.query(api.steps.stepRuns, { workflow, step: "write", paginationOpts: { numItems: 5, ...nulls("cursor") } });
   expect(choicesOf(runs.page)).toEqual([primary, backup].map(Option.some));
 });
 
 test("one query reads the latest model choices across steps without exposing task or worker details", async () => {
   const { t, take } = await fixture();
-  const first = Option.getOrThrow(Option.fromNullOr(await take("write", backup)));
+  const first = await found(take("write", backup));
   await t.mutation(api.worker.fail, { run: first.run, error: "retry" });
-  const retry = Option.getOrThrow(Option.fromNullOr(await take("write", primary)));
+  const retry = await found(take("write", primary));
   await t.mutation(api.worker.complete, { workflow, run: retry.run, endState: "written" });
   await take("check", judge);
   const [writing, checking] = await t.query(async (ctx) => {
@@ -123,40 +122,36 @@ test("one query reads the latest model choices across steps without exposing tas
 
 test("expired leases cannot authorize another inference call or be revived by a late heartbeat", async () => {
   const { t, take } = await fixture();
-  const { run } = Option.getOrThrow(Option.fromNullOr(await take("write", primary)));
+  const { run } = await found(take("write", primary));
   await t.run(async (ctx) => {
-    const lease = Option.getOrThrow(
-      Option.fromNullOr(
-        await ctx.db
-          .query("leases")
-          .withIndex("by_run", (q) => q.eq("run", run))
-          .unique(),
-      ),
+    const lease = await found(
+      ctx.db
+        .query("leases")
+        .withIndex("by_run", (q) => q.eq("run", run))
+        .unique(),
     );
     await ctx.db.patch(lease._id, { expiresAt: 0 });
   });
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(api.worker.runOf, { run }))).status).toBe("expired");
+  expect((await found(t.query(api.worker.runOf, { run }))).status).toBe("expired");
   await expect(t.mutation(api.worker.heartbeat, { run, leaseMs: 60_000 })).rejects.toThrow("expired");
-  expect(Option.getOrThrow(Option.fromNullOr(await t.query(api.worker.runOf, { run }))).status).toBe("expired");
+  expect((await found(t.query(api.worker.runOf, { run }))).status).toBe("expired");
 });
 
 test("a legacy claim keeps its original heartbeat and run detail contract", async () => {
   const { modelGroups: _groups, ...legacy } = graph;
   const { t, takeWithoutChoice } = await fixture({ ...legacy, steps: legacy.steps.map(({ modelGroup: _group, ...step }) => step) });
-  const { run } = Option.getOrThrow(Option.fromNullOr(await takeWithoutChoice("write")));
+  const { run } = await found(takeWithoutChoice("write"));
   await t.run(async (ctx) => {
-    const lease = Option.getOrThrow(
-      Option.fromNullOr(
-        await ctx.db
-          .query("leases")
-          .withIndex("by_run", (q) => q.eq("run", run))
-          .unique(),
-      ),
+    const lease = await found(
+      ctx.db
+        .query("leases")
+        .withIndex("by_run", (q) => q.eq("run", run))
+        .unique(),
     );
     await ctx.db.patch(lease._id, { expiresAt: 0 });
   });
   await t.mutation(api.worker.heartbeat, { run, leaseMs: 60_000 });
-  const detail = Option.getOrThrow(Option.fromNullOr(await t.query(api.worker.runOf, { run })));
+  const detail = await found(t.query(api.worker.runOf, { run }));
   expect(detail.status).toBe("running");
   expect(detail).not.toHaveProperty("modelChoice");
   expect(await t.query(api.steps.recentRuns, { workflow, step: "write", limit: 1 })).toEqual([{ status: "running" }]);
@@ -186,29 +181,25 @@ test.each([{ throughEnd: false }, { throughEnd: true }])(
     expect(Option.fromNullOr(await drain())).toEqual(Option.none());
     const interrupted = await t.mutation(api.tasks.create, { workflow, fields: {} });
     await t.run(async (ctx) => {
-      const flow = Option.getOrThrow(
-        Option.fromNullOr(
-          await ctx.db
-            .query("flows")
-            .withIndex("by_task_started_by", (q) => q.eq("task", interrupted))
-            .unique(),
-        ),
+      const flow = await found(
+        ctx.db
+          .query("flows")
+          .withIndex("by_task_started_by", (q) => q.eq("task", interrupted))
+          .unique(),
       );
       await ctx.db.patch(flow._id, { place: "step:write", resumeFrom: { step: "write", place: flow.place } });
     });
     expect(Option.fromNullOr(await oldest())).not.toEqual(Option.none());
-    const resumed = Option.getOrThrow(Option.fromNullOr(await drain()));
+    const resumed = await found(drain());
     expect(resumed.task.id).toBe(interrupted);
     await t.mutation(api.worker.complete, { workflow, run: resumed.run, endState: "written" });
     expect(Option.fromNullOr(await oldest())).not.toEqual(Option.none());
-    const downstream = Option.getOrThrow(Option.fromNullOr(await drain()));
+    const downstream = await found(drain());
     expect(downstream).toMatchObject({ step: "check", task: { id: interrupted } });
     await t.mutation(api.worker.complete, { workflow, run: downstream.run, endState: "done" });
     expect(Option.fromNullOr(await oldest())).toEqual(Option.none());
     expect(Option.fromNullOr(await drain())).toEqual(Option.none());
-    const fresh = Option.getOrThrow(
-      Option.fromNullOr(await t.mutation(api.worker.take, { worker: "new", steps: [{ workflow, step: "write" }], leaseMs: 60_000 })),
-    );
+    const fresh = await found(t.mutation(api.worker.take, { worker: "new", steps: [{ workflow, step: "write" }], leaseMs: 60_000 }));
     expect(fresh.task.id).toBe(task);
   },
 );

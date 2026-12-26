@@ -5,7 +5,7 @@ import { activityInputTitle } from "../../../src/activity";
 import { inputPlacesOf, problemsOf } from "../../../src/graph";
 import * as TaskSchema from "../../../src/definition/task-schema";
 import * as Workflow from "../../../src/definition/workflow";
-import { nth } from "../../present";
+import { itemOf, nth } from "../../present";
 
 const task = TaskSchema.make({ fields: Schema.Struct({}) });
 const step = Workflow.stepsOf(task);
@@ -61,7 +61,7 @@ test("each outcome names its own queue, including converging paths, retries and 
   expect(check.endStates).toEqual(["yes", "skip", "retry", "failed"]);
   expect(check.outcomeLabels.has("skip")).toBe(false);
   expect(inputPlacesOf(graph, "publish")).toEqual(["line:step.check.yes>step.publish", "line:step.check.skip>step.publish"]);
-  expect(activityOfGraph(graph).edges.map((edge) => [edge.id, Option.getOrThrow(Option.fromUndefinedOr(edge.guard))])).toEqual([
+  expect(activityOfGraph(graph).edges.map((edge) => [edge.id, itemOf(edge, "guard")])).toEqual([
     ["event.manual>step.check", "Run checks"],
     ["event.push>step.check", "On push"],
     ["event.timer>step.check", "Every 5 minutes"],

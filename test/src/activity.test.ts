@@ -40,12 +40,12 @@ test("retries count once, a new run of the same task counts separately, and wait
   const step = itemOf(snapshot.steps, "write").windows[1];
   expect(Option.fromNullOr(step.count)).toEqual(Option.some(2));
   expect(Option.fromNullOr(itemOf(snapshot.edges, "queue").windows[1].count)).toEqual(Option.some(2));
-  expect(Option.getOrThrow(Option.fromNullOr(snapshot.workflow.running))).toHaveLength(1);
-  expect(Option.getOrThrow(Option.fromNullOr(step.time)).total).toBe(35);
-  expect(Option.getOrThrow(Option.fromNullOr(step.wait)).total).toBe(10);
-  expect(Option.getOrThrow(Option.fromNullOr(step.cpu)).total).toBe(4);
-  expect(nth(Option.getOrThrow(Option.fromNullOr(step.usage)), 0).stats.p99).toBe(2);
-  expect(Option.getOrThrow(Option.fromNullOr(snapshot.workflow.windows[1].time)).p50).toBe(50);
+  expect(itemOf(snapshot.workflow, "running")).toHaveLength(1);
+  expect(itemOf(step, "time").total).toBe(35);
+  expect(itemOf(step, "wait").total).toBe(10);
+  expect(itemOf(step, "cpu").total).toBe(4);
+  expect(nth(itemOf(step, "usage"), 0).stats.p99).toBe(2);
+  expect(itemOf(snapshot.workflow.windows[1], "time").p50).toBe(50);
 });
 
 test("unpriced attempts, missing CPU and incomplete attribution never become totals", () => {
@@ -74,8 +74,8 @@ test("separate subscription windows and models are ranked from each task's attri
   const snapshot = activityRuntime({ ...history, attempts, asOf: 3_600_026 });
   const windows = itemOf(snapshot.steps, "write").windows;
   expect(Option.fromNullOr(windows[1].usage)).toEqual(Option.none());
-  expect(Option.getOrThrow(Option.fromNullOr(windows[24].usage))).toHaveLength(5);
-  expect(nth(Option.getOrThrow(Option.fromNullOr(windows[168].usage)), 0).stats).toEqual({ total: 103, average: 103 / 3, p50: 2, p90: 100, p99: 100 });
+  expect(itemOf(windows[24], "usage")).toHaveLength(5);
+  expect(nth(itemOf(windows[168], "usage"), 0).stats).toEqual({ total: 103, average: 103 / 3, p50: 2, p90: 100, p99: 100 });
 });
 
 test("large queues retain exact totals with bounded task details", () => {
@@ -83,7 +83,7 @@ test("large queues retain exact totals with bounded task details", () => {
   const runtime = activityRuntime({ ...history, queued });
   for (const place of [runtime.workflow, itemOf(runtime.steps, "write"), itemOf(runtime.edges, "queue")]) {
     expect(Option.fromUndefinedOr(place.queuedCount)).toEqual(Option.some(8_000));
-    expect(Option.getOrThrow(Option.fromNullOr(place.queued))).toHaveLength(50);
+    expect(itemOf(place, "queued")).toHaveLength(50);
   }
   expect(JSON.stringify(runtime).length).toBeLessThan(65_536);
 });
@@ -128,22 +128,22 @@ test("Finished ranks visits by workflow finish, retaining local counts and group
   const local = activityRuntime(data);
   const runtime = finishedActivityRuntime(data, finished);
   expect(itemOf(local.steps, "write").windows[1]).not.toHaveProperty("finishedThrough");
-  expect(Option.getOrThrow(Option.fromNullOr(itemOf(local.steps, "write").windows[1].cpu)).total).toBe(366);
+  expect(itemOf(itemOf(local.steps, "write").windows[1], "cpu").total).toBe(366);
   for (const { hours, count, time, wait, cpu, usage } of [
     { hours: 1, count: 1, time: 50, wait: 12, cpu: 6, usage: 3 },
     { hours: 24, count: 2, time: 32.5, wait: 8.5, cpu: 4, usage: 2 },
     { hours: 168, count: 3, time: 80 / 3, wait: 22 / 3, cpu: 10 / 3, usage: 5 / 3 },
   ] as const) {
-    expect(Option.getOrThrow(Option.fromNullOr(runtime.workflow.windows[hours].completed))).toBe(count);
-    expect(Option.getOrThrow(Option.fromNullOr(itemOf(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends)), "done").windows[hours].completed))).toBe(count);
+    expect(itemOf(runtime.workflow.windows[hours], "completed")).toBe(count);
+    expect(itemOf(itemOf(itemOf(runtime, "ends"), "done").windows[hours], "completed")).toBe(count);
     for (const place of [itemOf(runtime.steps, "write"), itemOf(runtime.edges, "queue")]) {
-      expect(Option.getOrThrow(Option.fromNullishOr(place.windows[hours].finishedThrough))).toBe(count);
+      expect(itemOf(place.windows[hours], "finishedThrough")).toBe(count);
       expect(Option.fromNullOr(place.windows[hours].completed)).toEqual(Option.some(4));
       expect(Option.fromNullOr(place.windows[hours].count)).toEqual(Option.some(3));
-      expect(Option.getOrThrow(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(place.windows[hours].time)).average))).toBe(time);
-      expect(Option.getOrThrow(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(place.windows[hours].wait)).average))).toBe(wait);
-      expect(Option.getOrThrow(Option.fromUndefinedOr(Option.getOrThrow(Option.fromNullOr(place.windows[hours].cpu)).average))).toBe(cpu);
-      expect(Option.getOrThrow(Option.fromUndefinedOr(nth(Option.getOrThrow(Option.fromNullOr(place.windows[hours].usage)), 0).stats.average))).toBe(usage);
+      expect(itemOf(itemOf(place.windows[hours], "time"), "average")).toBe(time);
+      expect(itemOf(itemOf(place.windows[hours], "wait"), "average")).toBe(wait);
+      expect(itemOf(itemOf(place.windows[hours], "cpu"), "average")).toBe(cpu);
+      expect(itemOf(nth(itemOf(place.windows[hours], "usage"), 0).stats, "average")).toBe(usage);
     }
   }
   expect(itemOf(runtime.steps, "write").windows[1]).toMatchObject({
@@ -153,7 +153,7 @@ test("Finished ranks visits by workflow finish, retaining local counts and group
     usage: [{ provider: "p", model: "m", unit: "usd", stats: { total: 3 } }],
   });
   expect(Option.fromNullOr(itemOf(runtime.edges, "queue").windows[168].cpu)).toEqual(Option.some({ total: 10, average: 10 / 3, p50: 2, p90: 6, p99: 6 }));
-  expect(Option.getOrThrow(Option.fromNullOr(itemOf(runtime.steps, "review").windows[1].time)).total).toBe(5);
+  expect(itemOf(itemOf(runtime.steps, "review").windows[1], "time").total).toBe(5);
   expect(itemOf(runtime.edges, "end").windows[1]).not.toHaveProperty("finishedThrough");
   expect(JSON.stringify(runtime)).not.toContain("unfinished");
 });
@@ -198,7 +198,7 @@ test("Finished averages each account over runs with observations, including zero
   const runtime = finishedActivityRuntime(
     {
       ...history,
-      workflow: { ...review, ends: [...Option.getOrThrow(Option.fromUndefinedOr(review.ends)), { id: "other", title: "Other" }] },
+      workflow: { ...review, ends: [...itemOf(review, "ends"), { id: "other", title: "Other" }] },
       attempts: runs.map(({ runId, usage }) => ({ ...attempt, runId, usage })),
       completions: runs.map(({ runId, end }) => ({ taskId: attempt.taskId, runId, end, queuedAt: 5, endedAt: 25 })),
     },
@@ -206,19 +206,19 @@ test("Finished averages each account over runs with observations, including zero
   );
   const window = runtime.workflow.windows[1];
   expect(Option.fromNullOr(window.completed)).toEqual(Option.some(3));
-  expect(Option.getOrThrow(Option.fromNullOr(window.usage))).toMatchObject([
+  expect(itemOf(window, "usage")).toMatchObject([
     { unit: "usd", stats: { average: tiny.value, total: 2 * tiny.value, p50: 0 } },
     { unit: "percent", subscription: "one", window: "week", stats: { average: 0.0625, p50: 0 } },
     { unit: "percent", subscription: "one", window: "day", stats: { average: 3 } },
     { unit: "percent", subscription: "two", window: "week", stats: { average: 4 } },
     { unit: "usd", model: "other", stats: { average: 5 } },
   ]);
-  const done = itemOf(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends)), "done").windows[1];
-  const other = itemOf(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends)), "other").windows[1];
+  const done = itemOf(itemOf(runtime, "ends"), "done").windows[1];
+  const other = itemOf(itemOf(runtime, "ends"), "other").windows[1];
   expect(Option.fromNullOr(done.completed)).toEqual(Option.some(2));
   expect(Option.fromNullOr(other.completed)).toEqual(Option.some(1));
-  expect(Option.fromUndefinedOr(nth(Option.getOrThrow(Option.fromNullOr(done.usage)), 1).stats.average)).toEqual(Option.some(0.125));
-  expect(Option.fromUndefinedOr(nth(Option.getOrThrow(Option.fromNullOr(other.usage)), 0).stats.average)).toEqual(Option.some(0));
+  expect(Option.fromUndefinedOr(nth(itemOf(done, "usage"), 1).stats.average)).toEqual(Option.some(0.125));
+  expect(Option.fromUndefinedOr(nth(itemOf(other, "usage"), 0).stats.average)).toEqual(Option.some(0));
 });
 
 test("Finished keeps incomplete metrics unavailable while averaging other observations", () => {
@@ -234,7 +234,7 @@ test("Finished keeps incomplete metrics unavailable while averaging other observ
   );
   for (const { place, average } of [
     { place: runtime.workflow, average: 20 },
-    { place: itemOf(Option.getOrThrow(Option.fromUndefinedOr(runtime.ends)), "done"), average: 20 },
+    { place: itemOf(itemOf(runtime, "ends"), "done"), average: 20 },
     { place: itemOf(runtime.steps, "write"), average: 15 },
     { place: itemOf(runtime.edges, "queue"), average: 15 },
   ]) {
@@ -270,12 +270,7 @@ test("Finished distinguishes missing history, missing incoming queues, unvisited
   }
   const empty = finishedActivityRuntime({ ...data, completions: [] }, finished);
   expect(itemOf(empty.steps, "write").windows[24]).toMatchObject({ completed: 1, finishedThrough: 0 });
-  for (const place of [
-    empty.workflow,
-    itemOf(Option.getOrThrow(Option.fromUndefinedOr(empty.ends)), "done"),
-    itemOf(empty.steps, "write"),
-    itemOf(empty.edges, "queue"),
-  ]) {
+  for (const place of [empty.workflow, itemOf(itemOf(empty, "ends"), "done"), itemOf(empty.steps, "write"), itemOf(empty.edges, "queue")]) {
     expect(place.windows[24]).toMatchObject(nulls("time", "wait", "cpu", "usage"));
   }
 });

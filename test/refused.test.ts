@@ -4,12 +4,14 @@ import { nth } from "./present";
 
 /** What the types of this folder refuse: a mistake here never reaches a worker. What is refused when it runs too has a test of its own. */
 const PREAMBLE = `
-  import { Effect, pipe, Schema } from "effect"
+  import { Context, Effect, Option, pipe, Schema } from "effect"
   import type { ModelGroups } from "../model-groups"
   import { AgentRunner, RUN_DEFAULTS } from "./agent-runner"
   import { FileStore } from "./file-store"
   import * as TaskSchema from "./task-schema"
   import * as Workflow from "./workflow"
+  import type { WorkflowPlatformClient } from "../../worker/platform-client"
+  import { WORKER_DEFAULTS, workOnce } from "../../worker/worker"
   const Report = TaskSchema.make({ fields: Schema.Struct({
     machine: Schema.String,
     state: Schema.Literals(["open", "done"]),
@@ -37,10 +39,20 @@ const PREAMBLE = `
     yield* agents.run({ ...RUN_DEFAULTS, prompt: "hello", files: [] })
     return Workflow.outcome("done")
   }
+  const twoSteps = Workflow.make({ ...timed, task, events: {}, steps: () => ({
+    ask: Workflow.stepsOf(task).code({ ...body, access: { ...Workflow.NO_ACCESS, services: [AgentRunner] }, run: asksForAgents }),
+    file: Workflow.stepsOf(task).code({ ...body, access: { ...Workflow.NO_ACCESS, services: [FileStore] } }),
+  }) })
+  const working = { ...WORKER_DEFAULTS, worker: "w", workflows: [twoSteps], leaseMs: 1 } as const
+  declare const given: Context.Context<WorkflowPlatformClient | FileStore>
+  declare const agents: typeof AgentRunner.Service
 `;
 
 const returning = (outcome: string) => `reporting.code({ ...checking, run: function* () { return ${outcome} } })`;
 const changing = (fields: string) => returning(`pipe(Workflow.outcome("checked"), Workflow.withFields(${fields}))`);
+
+/** A worker given the organization's server and the file store, running workflows with one step that asks for an agent too. */
+const workingWith = (options: string, more: string) => `Effect.runPromise(pipe(Effect.gen(() => workOnce(${options})), ${more}Effect.provideContext(given)))`;
 
 const REFUSED = [
   { why: "the step has no such end state", code: returning('Workflow.outcome("chekced")'), says: '"chekced"' },
@@ -124,9 +136,16 @@ const REFUSED = [
     code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], access: { ...Workflow.NO_ACCESS, services: [FileStore] }, run: asksForAgents })',
     says: "AgentRunner",
   },
+  { why: "a worker isn't given the agent runner that a step of its workflow lists", code: workingWith("working", ""), says: "AgentRunner" },
+  {
+    why: "nor may it lack it when it never takes that step: which steps it takes is known only when it runs",
+    code: workingWith('{ ...working, maybeSteps: Option.some([{ workflow: "timed", step: "file" }]) }', ""),
+    says: "AgentRunner",
+  },
 ];
 
 const ACCEPTED = [
+  { why: "a worker that is given all that its workflow's steps list", code: workingWith("working", "Effect.provideService(AgentRunner, agents), ") },
   {
     why: "each end state, with some of the task's fields, all of them or none",
     code: `reporting.code({ ...checking, run: function* ({ fields }) {

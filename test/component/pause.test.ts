@@ -4,7 +4,7 @@ import { convexTest } from "convex-test";
 import { lineIdOf, type WorkflowGraph } from "../../src/graph";
 import { api, internal } from "../../component/_generated/api";
 import schema from "../../component/schema";
-import { itemOf, nth } from "../present";
+import { found, itemOf, nth } from "../present";
 import { modules } from "./modules";
 
 const workflow = "checks";
@@ -31,10 +31,10 @@ test("stop preserves waiting tasks, skips timers, and lets an in-flight step fin
   const take = { worker: "test", steps: [{ workflow, step: "check" }], leaseMs: 60_000 };
   await mutation(api.workflows.register, { graph });
   await mutation(api.tasks.create, { workflow, fields: { name: "running" } });
-  const running = Option.getOrThrow(Option.fromNullOr(await mutation(api.worker.take, take)));
+  const running = await found(mutation(api.worker.take, take));
   await mutation(api.workflows.setPaused, { workflow, paused: true });
   await mutation(api.tasks.create, { workflow, fields: { name: "queued" } });
-  const generation = await backend.run(async (ctx) => Option.getOrThrow(Option.fromNullOr(await ctx.db.query("workflows").first())).timerGeneration);
+  const generation = await backend.run(async (ctx) => (await found(ctx.db.query("workflows").first())).timerGeneration);
   await mutation(internal.events.timerTurn, { workflow, event: "tick", generation });
   expect(Option.fromNullOr(await mutation(api.worker.take, take))).toEqual(Option.none());
   await mutation(api.worker.complete, { workflow, run: running.run, endState: "done" });
@@ -43,7 +43,7 @@ test("stop preserves waiting tasks, skips timers, and lets an in-flight step fin
   ]);
   expect(await backend.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(2);
   await mutation(api.workflows.setPaused, { workflow, paused: false });
-  expect(Option.getOrThrow(Option.fromNullOr(await mutation(api.worker.take, take))).task.fields).toEqual({ name: "queued" });
+  expect((await found(mutation(api.worker.take, take))).task.fields).toEqual({ name: "queued" });
   expect((await query(api.workflows.counts, { workflow })).budgets.cpu.limit).toBe(2);
 });
 

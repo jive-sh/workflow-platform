@@ -7,6 +7,7 @@ import type { Id } from "../../component/_generated/dataModel";
 import schema from "../../component/schema";
 import { nulls } from "../nulls";
 import { modules } from "./modules";
+import { found } from "../present";
 
 const workflow = "review";
 const graph: WorkflowGraph = {
@@ -46,8 +47,8 @@ test("an owner override survives registration and lowering it admits no new task
   await f.register(definition);
   await f.create("a");
   await f.create("b");
-  const first = Option.getOrThrow(Option.fromNullOr(await f.take("prepare")));
-  const second = Option.getOrThrow(Option.fromNullOr(await f.take("prepare")));
+  const first = await found(f.take("prepare"));
+  const second = await found(f.take("prepare"));
   await f.set(1);
   await f.register(definition);
   await f.create("c");
@@ -55,11 +56,11 @@ test("an owner override survives registration and lowering it admits no new task
   expect(Option.fromNullOr(await f.take("prepare"))).toEqual(Option.none());
   await f.finish(first.run, "prepared");
   expect((await f.state()).inProgress).toBe(2);
-  await f.finish(Option.getOrThrow(Option.fromNullOr(await f.take("check"))).run, "done");
+  await f.finish((await found(f.take("check"))).run, "done");
   expect(Option.fromNullOr(await f.take("prepare"))).toEqual(Option.none());
   await f.finish(second.run, "prepared");
-  await f.finish(Option.getOrThrow(Option.fromNullOr(await f.take("check"))).run, "done");
-  expect(Option.getOrThrow(Option.fromNullOr(await f.take("prepare"))).task.fields).toEqual({ group: "c" });
+  await f.finish((await found(f.take("check"))).run, "done");
+  expect((await found(f.take("prepare"))).task.fields).toEqual({ group: "c" });
   await f.clear();
   expect(await f.state()).toEqual({ inProgress: 1, limit: 2, overridden: false, ...nulls("per") });
   await expect(f.set(0)).rejects.toThrow("whole number");
@@ -73,11 +74,11 @@ test("a workflow-wide override and a per-field definition cap both apply", async
   await f.create("a");
   await f.create("b");
   await f.create("c");
-  expect(Option.getOrThrow(Option.fromNullOr(await f.take("prepare"))).task.fields).toEqual({ group: "a" });
-  expect(Option.getOrThrow(Option.fromNullOr(await f.take("prepare"))).task.fields).toEqual({ group: "b" });
+  expect((await found(f.take("prepare"))).task.fields).toEqual({ group: "a" });
+  expect((await found(f.take("prepare"))).task.fields).toEqual({ group: "b" });
   expect(Option.fromNullOr(await f.take("prepare"))).toEqual(Option.none());
   expect(await f.state()).toEqual({ inProgress: 2, limit: 2, overridden: true, per: { field: "group", limit: 1 } });
   await f.clear();
-  expect(Option.getOrThrow(Option.fromNullOr(await f.take("prepare"))).task.fields).toEqual({ group: "c" });
+  expect((await found(f.take("prepare"))).task.fields).toEqual({ group: "c" });
   expect(Option.fromNullOr(await f.take("prepare"))).toEqual(Option.none());
 });
