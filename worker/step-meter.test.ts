@@ -18,7 +18,7 @@ test("a priced call does not erase the earlier missing provider charge", async (
   const result = await Effect.runPromise(Effect.gen(function* () {
     yield* runner.run({ prompt: "unpriced", files: [] })
     yield* runner.run({ prompt: "priced", files: [] })
-    return yield* meter.measurements({ files: [], reported: {}, fingerprint: Option.none() })
+    return yield* meter.measurements({ files: [], reported: {}, maybeFingerprint: Option.none() })
   }))
   expect(result.usage).toEqual([...usage])
   expect(result.usageIncomplete).toBe(true)
@@ -43,7 +43,7 @@ describe("a step's compiles", () => {
         yield* metered.build({ changedFunctions: [] })
         yield* metered.compileUnit({ address: 0x401000 })
         yield* metered.compileUnit({ address: 0x401200 })
-        return (yield* meter.measurements({ files: [], reported: {}, fingerprint: Option.none() })).spend.compiles
+        return (yield* meter.measurements({ files: [], reported: {}, maybeFingerprint: Option.none() })).spend.compiles
       }),
     )
     expect(compiles).toBe(5)

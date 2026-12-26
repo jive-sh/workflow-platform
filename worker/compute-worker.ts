@@ -9,11 +9,12 @@
  */
 import { ConvexHttpClient } from "convex/browser"
 import { makeFunctionReference } from "convex/server"
-import { Cause, Data, Effect, pipe, Schema } from "effect"
+import { Array as Arr, Cause, Data, Effect, Option, pipe, Predicate, Record, Schema } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http"
 import { FileStore, FileStoreError, type IFileStore } from "../src/definition/file-store"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { computeResourcesOf } from "../src/graph"
+import { optionalField } from "../src/optional-field"
 import { ConvexWorkflowPlatformClient, type TakenStep, WorkflowPlatformClient } from "./platform-client"
 import { workUntilIdle } from "./worker"
 
@@ -48,17 +49,30 @@ export class ComputeWorkerMisconfigured extends Data.TaggedError("ComputeWorkerM
 const LEASE_MS = 2 * 60_000
 
 const isWorkflowDefinition = (value: unknown): value is WorkflowDefinition<any, any, any> =>
-  typeof value === "object" && value !== null && "name" in value && "graph" in value && "runnableSteps" in value
+  Predicate.isObject(value) && "name" in value && "graph" in value && "runnableSteps" in value
 
+interface NamedWorkflow {
+  readonly exports: Readonly<Record<string, unknown>>
+  readonly workflow: string
+}
 /** The definition named `workflow` among a module's exports, whatever each export is called. */
-export const workflowOf = (input: { readonly exports: Readonly<Record<string, unknown>>; readonly workflow: string }): WorkflowDefinition<any, any, never> | null =>
-  Object.values(input.exports).find((value): value is WorkflowDefinition<any, any, never> => isWorkflowDefinition(value) && value.name === input.workflow) ?? null
+const findWorkflow = (input: NamedWorkflow): Option.Option<WorkflowDefinition<any, any, never>> =>
+  Arr.findFirst(Object.values(input.exports), (value): value is WorkflowDefinition<any, any, never> => isWorkflowDefinition(value) && value.name === input.workflow)
+/** `findWorkflow`, or null when there is none. */
+export const workflowOf = (input: NamedWorkflow) => Option.getOrNull(findWorkflow(input))
 
-/** The steps of `workflow` on its compute resource `resource`, as `workUntilIdle` takes them. */
-export const computeStepsOf = (input: { readonly workflow: WorkflowDefinition<any, any, any>; readonly resource: string; readonly step?: string }) =>
-  (computeResourcesOf(input.workflow.graph).find((one) => one.resource === input.resource)?.steps ?? [])
-    .filter((step) => input.step === undefined ? input.workflow.runnableSteps[step]?.machine === undefined : step === input.step)
-    .map((step) => ({ workflow: input.workflow.name, step }))
+/**
+ * The steps of `workflow` on its compute resource `resource`, as `workUntilIdle` takes them: the one step a machine of
+ * its own was started for, or else every step that names no machine.
+ */
+export const computeStepsOf = (input: { readonly workflow: WorkflowDefinition<any, any, any>; readonly resource: string; readonly step?: string }) => {
+  const { name, graph, runnableSteps } = input.workflow
+  const maybeResource = Arr.findFirst(computeResourcesOf(graph), (one) => one.resource === input.resource)
+  const steps = Option.match(maybeResource, { onNone: () => [], onSome: (resource) => resource.steps })
+  const namesMachine = (step: string) => Option.isSome(Option.flatMap(Record.get(runnableSteps, step), (one) => Option.fromUndefinedOr(one.machine)))
+  const isTaken = Option.match(Option.fromUndefinedOr(input.step), { onNone: () => (step: string) => !namesMachine(step), onSome: (own) => (step: string) => step === own })
+  return steps.filter(isTaken).map((step) => ({ workflow: name, step }))
+}
 
 const Receipt = Schema.Struct({ name: Schema.String, ref: Schema.String })
 
@@ -148,9 +162,10 @@ export const runComputeWorker = function* (input: {
     try: () => input.importWorkflowModule(env.JIVE_WORKFLOW_MODULE),
     catch: (cause) => new ComputeWorkerMisconfigured({ reason: `${env.JIVE_WORKFLOW_MODULE} could not be imported: ${String(cause)}` }),
   })
-  const workflow = workflowOf({ exports, workflow: env.JIVE_WORKFLOW })
-  if (workflow === null) return yield* Effect.fail(new ComputeWorkerMisconfigured({ reason: `${env.JIVE_WORKFLOW_MODULE} exports no workflow named ${env.JIVE_WORKFLOW}` }))
-  const steps = computeStepsOf({ workflow, resource: env.JIVE_COMPUTE_RESOURCE, ...(env.JIVE_COMPUTE_STEP === undefined ? {} : { step: env.JIVE_COMPUTE_STEP }) })
+  const maybeWorkflow = findWorkflow({ exports, workflow: env.JIVE_WORKFLOW })
+  if (Option.isNone(maybeWorkflow)) return yield* Effect.fail(new ComputeWorkerMisconfigured({ reason: `${env.JIVE_WORKFLOW_MODULE} exports no workflow named ${env.JIVE_WORKFLOW}` }))
+  const workflow = maybeWorkflow.value
+  const steps = computeStepsOf({ workflow, resource: env.JIVE_COMPUTE_RESOURCE, ...optionalField("step", Option.fromUndefinedOr(env.JIVE_COMPUTE_STEP)) })
   if (steps.length === 0) return yield* Effect.fail(new ComputeWorkerMisconfigured({ reason: `no step of ${env.JIVE_WORKFLOW} uses the compute resource ${env.JIVE_COMPUTE_RESOURCE}` }))
 
   const http = yield* HttpClient.HttpClient

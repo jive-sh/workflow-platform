@@ -1,4 +1,5 @@
 import { ConvexHttpClient } from "convex/browser"
+import { Option } from "effect"
 
 /**
  * A client of a deployment whose workforce functions are internal (jive-abstract-organization 0.2.0): every request
@@ -7,10 +8,12 @@ import { ConvexHttpClient } from "convex/browser"
  * read from where the deployment keeps it; it is never logged.
  */
 export const adminClient = (input: { readonly url: string; readonly adminKey: string }): ConvexHttpClient => {
-  const withKey = (request: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]) => {
-    const headers = new Headers(init?.headers)
+  const withKey = (...given: Parameters<typeof globalThis.fetch>) => {
+    const maybeInit = Option.fromUndefinedOr(given[1])
+    const maybeHeaders = Option.flatMap(maybeInit, (init) => Option.fromUndefinedOr(init.headers))
+    const headers = Option.match(maybeHeaders, { onNone: () => new Headers(), onSome: (sent) => new Headers(sent) })
     headers.set("Authorization", `Convex ${input.adminKey}`)
-    return globalThis.fetch(request, { ...init, headers })
+    return globalThis.fetch(given[0], { ...Option.getOrElse(maybeInit, () => ({})), headers })
   }
   return new ConvexHttpClient(input.url, { fetch: Object.assign(withKey, { preconnect: globalThis.fetch.preconnect }) })
 }

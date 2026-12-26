@@ -1,10 +1,12 @@
 import type { ConvexHttpClient } from "convex/browser"
 import { type FunctionReference, getFunctionName } from "convex/server"
+import type { Infer } from "convex/values"
 import { Context, Data, Effect, Option, Schema } from "effect"
-import type { FoundTask, TasksAt } from "../src/definition/tasks"
-import type { ActivityModelWindow } from "../src/activity"
-import type { SelectedModel } from "../src/model-selection"
-import type { OutsideFailure, StepMeasurements, TaskFile } from "../src/graph"
+import type { FoundTask } from "../src/definition/tasks"
+import type { StepMeasurements } from "../src/graph"
+import type { Immutable } from "../src/immutable"
+import { optionalField } from "../src/optional-field"
+import type * as Wire from "./wire-validators"
 
 export class PlatformCallFailed extends Data.TaggedError("PlatformCallFailed")<{ readonly call: string; readonly cause: unknown }> {
   override get message() {
@@ -49,35 +51,14 @@ const Found = Schema.Array(
 const decodeFound = Schema.decodeUnknownEffect(Found)
 
 /** A write to another task as a worker reports it: its files already kept in the organization's file store. */
-export interface ReportedOtherWrite {
-  readonly workflow: string
-  readonly task: string
-  readonly fields?: Readonly<Record<string, unknown>>
-  readonly files?: ReadonlyArray<TaskFile>
-  readonly note: string
-  readonly requeue?: { readonly event: string }
+export type ReportedOtherWrite = Immutable<Infer<typeof Wire.reportedOtherWrite>>
+
+export interface CompleteInput extends Immutable<Infer<typeof Wire.completion>> {
+  readonly measurements: StepMeasurements
 }
 
-export interface CompleteInput {
-  readonly run: string
-  readonly workflow: string
-  readonly endState: string
-  readonly fields?: Record<string, unknown>
-  readonly files?: ReadonlyArray<TaskFile>
+export interface FailInput extends Immutable<Infer<typeof Wire.failure>> {
   readonly measurements: StepMeasurements
-  readonly note?: string
-  /** From a step that syncs a declared item list: every item on it, as encoded task fields. */
-  readonly listed?: ReadonlyArray<unknown>
-  /** Writes to other tasks, applied with the run's own result. */
-  readonly others?: ReadonlyArray<ReportedOtherWrite>
-}
-
-export interface FailInput {
-  readonly workflow: string
-  readonly run: string
-  readonly error: string
-  readonly measurements: StepMeasurements
-  readonly outside?: OutsideFailure
 }
 
 const WorkflowBudgets = Schema.Array(
@@ -87,21 +68,9 @@ const WorkflowBudgets = Schema.Array(
 export type WorkflowBudgets = typeof WorkflowBudgets.Type
 const decodeBudgets = Schema.decodeUnknownEffect(WorkflowBudgets)
 
-export interface WorkerModelOffer extends SelectedModel {
-  readonly available: boolean
-  readonly windows?: readonly ActivityModelWindow[] | null
-  /** The public plan name, when the provider gives one. */
-  readonly plan?: string
-}
-
-export interface TakeInput {
-  readonly worker: string
-  readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>
-  readonly leaseMs: number
-  readonly modelPriority?: true
-  readonly modelGroups?: true
-  readonly modelOffers?: ReadonlyArray<WorkerModelOffer & { readonly workflow: string }>
-}
+export type WorkerModelOffer = Immutable<Infer<typeof Wire.modelOffer>>
+export type TakeInput = Immutable<Infer<typeof Wire.taking>>
+export type FindTasksInput = Immutable<Infer<typeof Wire.findingTasks>>
 
 /** What a worker asks of the workflow platform in Convex: take a task, report on it, and read other tasks for its run. */
 export interface IWorkflowPlatformClient {
@@ -125,14 +94,7 @@ export interface IWorkflowPlatformClient {
    */
   heartbeatTarget?(): Option.Option<HeartbeatTarget>
   /** Tasks of `in` that the run `run` of `workflow` asks for; Convex refuses a workflow its step may not read. */
-  findTasks(input: {
-    readonly workflow: string
-    readonly run: string
-    readonly in: string
-    readonly where?: Readonly<Record<string, unknown>>
-    readonly at?: TasksAt
-    readonly limit: number
-  }): Effect.fn.Return<ReadonlyArray<FoundTask>, PlatformCallFailed>
+  findTasks(input: FindTasksInput): Effect.fn.Return<ReadonlyArray<FoundTask>, PlatformCallFailed>
   /**
    * The organization's comment functions, called as a run (`WorkflowComments`); none when its server has none, and a
    * worker then refuses to start for a step that uses them.
@@ -168,12 +130,7 @@ export interface ICommentCalls {
  * Where a heartbeat thread sends a run's heartbeats; `adminKey` where the workforce's functions are internal, `authToken`
  * where a worker calls the organization's worker functions with its own token.
  */
-export interface HeartbeatTarget {
-  readonly url: string
-  readonly heartbeat: string
-  readonly adminKey?: string
-  readonly authToken?: string
-}
+export type HeartbeatTarget = Immutable<Infer<typeof Wire.heartbeatTarget>>
 
 export class WorkflowPlatformClient extends Context.Service<WorkflowPlatformClient, IWorkflowPlatformClient>()("WorkflowPlatformClient") {}
 
@@ -205,7 +162,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
      * The deployment's admin key, when `client` is an `adminClient`, or the worker's token, when `client` carries one
      * (`setAuth`): the heartbeat thread's own client needs it too.
      */
-    private readonly options: { readonly adminKey?: string; readonly authToken?: string } = {},
+    private readonly options: Immutable<Infer<typeof Wire.credentials>> = {},
   ) {}
 
   private call(name: Exclude<keyof WorkerFunctions, "findTasks" | "budgets" | "comments" | "resourceCall">, args: Record<string, unknown>) {
@@ -233,9 +190,6 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
   *complete(input: CompleteInput) {
     yield* this.call("complete", {
       ...input,
-      ...(input.files !== undefined ? { files: [...input.files] } : {}),
-      ...(input.listed !== undefined ? { listed: [...input.listed] } : {}),
-      ...(input.others !== undefined ? { others: input.others.map((other) => ({ ...other, ...(other.files !== undefined ? { files: [...other.files] } : {}) })) } : {}),
     })
   }
 
@@ -247,8 +201,8 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     const target: HeartbeatTarget = {
       url: this.client.url,
       heartbeat: getFunctionName(this.functions.heartbeat),
-      ...(this.options.adminKey !== undefined ? { adminKey: this.options.adminKey } : {}),
-      ...(this.options.authToken !== undefined ? { authToken: this.options.authToken } : {}),
+      ...optionalField("adminKey", Option.fromUndefinedOr(this.options.adminKey)),
+      ...optionalField("authToken", Option.fromUndefinedOr(this.options.authToken)),
     }
     return Option.some(target)
   }
@@ -257,14 +211,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     yield* this.call("heartbeat", input)
   }
 
-  *findTasks(input: {
-    readonly workflow: string
-    readonly run: string
-    readonly in: string
-    readonly where?: Readonly<Record<string, unknown>>
-    readonly at?: TasksAt
-    readonly limit: number
-  }) {
+  *findTasks(input: FindTasksInput) {
     const found = yield* Effect.tryPromise({
       try: (): Promise<unknown> => this.client.query(this.functions.findTasks, { ...input }),
       catch: (cause) => new PlatformCallFailed({ call: "findTasks", cause }),

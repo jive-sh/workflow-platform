@@ -1,5 +1,5 @@
-import { Effect } from "effect"
-import type { FromHeartbeatThread, ToHeartbeatThread } from "./heartbeat-thread"
+import { Effect, Option } from "effect"
+import type { FromHeartbeatThread, HeartbeatsOfRun, ToHeartbeatThread } from "./heartbeat-thread"
 import { PlatformCallFailed } from "./platform-client"
 
 /**
@@ -14,38 +14,47 @@ const keepsProcess = (worker: Worker, keep: boolean) => {
   if (!keep && "unref" in worker && typeof worker.unref === "function") worker.unref()
 }
 
+interface Thread {
+  readonly worker: Worker
+  readonly ready: Promise<void>
+}
+
 /**
  * The worker process's one heartbeat thread (`heartbeat-thread.ts`), started on the first run that needs it. Each run's
  * heartbeats go on there, apart from the step's own work, until the run ends.
  */
 const thread = (() => {
-  let started: { readonly worker: Worker; readonly ready: Promise<void> } | undefined
+  let maybeStarted = Option.none<Thread>()
   const lost = new Map<string, (error: string) => void>()
   const gaps = new Map<string, { last: number; longestMs: number }>()
-  const get = () => {
-    if (started !== undefined) return started
+  const start = (): Thread => {
     const worker = new Worker(new URL("./heartbeat-thread.ts", import.meta.url).href)
     let markReady = () => {}
     const ready = new Promise<void>((resolve) => (markReady = resolve))
     worker.onmessage = (event: MessageEvent<FromHeartbeatThread>) => {
       const message = event.data
       if (message.kind === "ready") markReady()
-      else if (message.kind === "lost") lost.get(message.run)?.(message.error)
-      else {
-        const gap = gaps.get(message.run)
-        if (gap !== undefined) {
+      else if (message.kind === "lost") {
+        const maybeOnLost = Option.fromUndefinedOr(lost.get(message.run))
+        if (Option.isSome(maybeOnLost)) maybeOnLost.value(message.error)
+      } else {
+        const maybeGap = Option.fromUndefinedOr(gaps.get(message.run))
+        if (Option.isSome(maybeGap)) {
+          const gap = maybeGap.value
           gap.longestMs = Math.max(gap.longestMs, message.at + message.ms - gap.last)
           gap.last = message.at + message.ms
         }
       }
     }
-    started = { worker, ready }
+    const started = { worker, ready }
+    maybeStarted = Option.some(started)
     keepsProcess(worker, true)
     return started
   }
+  const get = () => Option.getOrElse(maybeStarted, start)
   return {
     ready: () => get().ready,
-    start: (input: Omit<Extract<ToHeartbeatThread, { kind: "start" }>, "kind">, onLost: (error: string) => void) => {
+    start: (input: HeartbeatsOfRun, onLost: (error: string) => void) => {
       lost.set(input.run, onLost)
       gaps.set(input.run, { last: Date.now(), longestMs: 0 })
       keepsProcess(get().worker, true)
@@ -53,10 +62,13 @@ const thread = (() => {
     },
     stop: (run: string): number => {
       lost.delete(run)
-      const longestMs = gaps.get(run)?.longestMs ?? 0
+      const longestMs = Option.match(Option.fromUndefinedOr(gaps.get(run)), { onNone: () => 0, onSome: (gap) => gap.longestMs })
       gaps.delete(run)
-      started?.worker.postMessage({ kind: "stop", run } satisfies ToHeartbeatThread)
-      if (started !== undefined && lost.size === 0) keepsProcess(started.worker, false)
+      if (Option.isSome(maybeStarted)) {
+        const { worker } = maybeStarted.value
+        worker.postMessage({ kind: "stop", run } satisfies ToHeartbeatThread)
+        if (lost.size === 0) keepsProcess(worker, false)
+      }
       return longestMs
     },
   }
@@ -74,15 +86,7 @@ export interface RunHeartbeats {
  * Starts a run's heartbeats in the heartbeat thread, once the thread is up, before the step runs: a step that holds this
  * thread from its first moment must not hold back the thread's start or the first heartbeat.
  */
-export const startThreadedHeartbeats = (input: {
-  readonly url: string
-  readonly heartbeat: string
-  readonly adminKey?: string
-  readonly authToken?: string
-  readonly workflow: string
-  readonly run: string
-  readonly leaseMs: number
-}) =>
+export const startThreadedHeartbeats = (input: HeartbeatsOfRun) =>
   Effect.promise(async (): Promise<RunHeartbeats> => {
     await thread.ready()
     let markLost = (_error: string) => {}

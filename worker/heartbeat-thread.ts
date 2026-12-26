@@ -9,21 +9,15 @@
  * long it took) and `lost` (heartbeats that failed every try for longer than the lease still covered).
  */
 import { ConvexHttpClient } from "convex/browser"
-import { adminClient } from "./admin-client"
 import { makeFunctionReference } from "convex/server"
+import type { Infer } from "convex/values"
+import { Option } from "effect"
+import type { Immutable } from "../src/immutable"
+import { adminClient } from "./admin-client"
+import type { heartbeatsOfRun } from "./wire-validators"
 
-export interface StartHeartbeats {
-  readonly kind: "start"
-  readonly url: string
-  readonly heartbeat: string
-  readonly workflow: string
-  readonly run: string
-  readonly leaseMs: number
-  /** The deployment's admin key, where the workforce's functions are internal. */
-  readonly adminKey?: string
-  /** The worker's own token, where it calls the organization's worker functions. */
-  readonly authToken?: string
-}
+export type HeartbeatsOfRun = Immutable<Infer<typeof heartbeatsOfRun>>
+export type StartHeartbeats = HeartbeatsOfRun & { readonly kind: "start" }
 export interface StopHeartbeats {
   readonly kind: "stop"
   readonly run: string
@@ -34,15 +28,20 @@ export type FromHeartbeatThread =
   | { readonly kind: "beat"; readonly run: string; readonly at: number; readonly ms: number }
   | { readonly kind: "lost"; readonly run: string; readonly error: string }
 
-declare const self: { onmessage: ((event: { readonly data: ToHeartbeatThread }) => void) | null; postMessage: (message: FromHeartbeatThread) => void }
+declare const self: { onmessage: (event: { readonly data: ToHeartbeatThread }) => void; postMessage: (message: FromHeartbeatThread) => void }
 
 const clients = new Map<string, ConvexHttpClient>()
 const running = new Map<string, { stopped: boolean }>()
 
+/** A client for a run's heartbeats, with the deployment's admin key where the run has one. */
+const clientFor = (start: StartHeartbeats): ConvexHttpClient =>
+  Option.match(Option.fromUndefinedOr(start.adminKey), { onNone: () => new ConvexHttpClient(start.url), onSome: (adminKey) => adminClient({ url: start.url, adminKey }) })
+
 /** One run's heartbeats: one every third of the lease, each tried again until the lease it extended would run out. */
 const keepAlive = async (start: StartHeartbeats, state: { stopped: boolean }) => {
-  const client = clients.get(start.url) ?? (start.adminKey === undefined ? new ConvexHttpClient(start.url) : adminClient({ url: start.url, adminKey: start.adminKey }))
-  if (start.authToken !== undefined) client.setAuth(start.authToken)
+  const client = Option.getOrElse(Option.fromUndefinedOr(clients.get(start.url)), () => clientFor(start))
+  const maybeToken = Option.fromUndefinedOr(start.authToken)
+  if (Option.isSome(maybeToken)) client.setAuth(maybeToken.value)
   clients.set(start.url, client)
   const reference = makeFunctionReference<"mutation">(start.heartbeat)
   const every = Math.max(1, Math.floor(start.leaseMs / 3))
@@ -72,10 +71,10 @@ self.onmessage = (event) => {
   if (message.kind === "start") {
     const state = { stopped: false }
     running.set(message.run, state)
-    void keepAlive(message, state)
+    keepAlive(message, state)
   } else {
-    const state = running.get(message.run)
-    if (state !== undefined) state.stopped = true
+    const maybeState = Option.fromUndefinedOr(running.get(message.run))
+    if (Option.isSome(maybeState)) maybeState.value.stopped = true
     running.delete(message.run)
   }
 }

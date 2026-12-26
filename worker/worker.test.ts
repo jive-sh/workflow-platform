@@ -185,7 +185,7 @@ describe("asking take only where a budget can admit", () => {
 
   test("an agent step is kept by the agents' budget, and an unregistered workflow keeps its steps", () => {
     const steps = [{ workflow: "counted", step: "count" }, { workflow: "other", step: "think" }]
-    expect(admittedSteps({ steps, workflows: [counted], budgets: Option.some([{ workflow: "counted", budgets: { agents: 1, cpu: 0 } }, { workflow: "other", budgets: null }]) })).toEqual([{ workflow: "other", step: "think" }])
+    expect(admittedSteps({ steps, workflows: [counted], maybeBudgets: Option.some([{ workflow: "counted", budgets: { agents: 1, cpu: 0 } }, { workflow: "other", budgets: null }]) })).toEqual([{ workflow: "other", step: "think" }])
   })
 })
 

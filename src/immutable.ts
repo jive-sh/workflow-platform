@@ -1,2 +1,2 @@
-/** What a validator accepts, for a value that is only read. */
-export type Immutable<T> = { readonly [K in keyof T]: Immutable<T[K]> }
+/** What a validator accepts, for a value that is only read. JSON of no stated shape stays unknown. */
+export type Immutable<T> = unknown extends T ? T : { readonly [K in keyof T]: Immutable<T[K]> }

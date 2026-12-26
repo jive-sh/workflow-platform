@@ -1,4 +1,4 @@
-import { Cause, Context, Data, Duration, Effect, Exit, Option, pipe, Result, Schedule, Schema } from "effect"
+import { Array as Arr, Cause, Context, Data, Duration, Effect, Equal, Exit, Option, pipe, Record, Result, Schedule, Schema } from "effect"
 import { AgentRunner } from "../src/definition/agent-runner"
 import { FileStore, type IFileStore } from "../src/definition/file-store"
 import { ProgramBuild } from "../src/definition/program-build"
@@ -7,12 +7,13 @@ import { Tasks } from "../src/definition/tasks"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { WorkflowComments } from "../src/definition/workflow-comments"
 import { budgetOfStepKind, generativeResourceNames, nothingUsed, noSpend, type OutsideFailure, type StepMeasurements, type TaskFile } from "../src/graph"
-import { type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, type WorkerModelOffer, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
+import { optionalField } from "../src/optional-field"
+import { type IWorkflowPlatformClient, type PlatformCallFailed, type ReportedOtherWrite, type TakenStep, type WorkerModelOffer, type WorkflowBudgets, WorkflowPlatformClient } from "./platform-client"
 import { type RunHeartbeats, startThreadedHeartbeats } from "./heartbeats"
 import { StepMeter } from "./step-meter"
 import { RunWorkflowComments } from "./run-comments"
 import { RunResources } from "./run-resources"
-import { modelCapabilities, scopedResourceNames, selectedModel } from "./model-routing"
+import { type BoundModel, modelCapabilities, scopedResourceNames, selectedModel } from "./model-routing"
 import { RunTasks } from "./worker-tasks"
 
 /**
@@ -51,6 +52,20 @@ export class WorkerLacksService extends Data.TaggedError("WorkerLacksService")<{
   }
 }
 
+/** The calls a client can make for a run beyond taking and reporting, where its organization has them. */
+const commentCallsOf = (client: IWorkflowPlatformClient) => Option.flatMap(Option.fromUndefinedOr(client.commentCalls), (read) => read.call(client))
+const resourceCallsOf = (client: IWorkflowPlatformClient) => Option.flatMap(Option.fromUndefinedOr(client.resourceCalls), (read) => read.call(client))
+const heartbeatTargetOf = (client: IWorkflowPlatformClient) => Option.flatMap(Option.fromUndefinedOr(client.heartbeatTarget), (read) => read.call(client))
+
+interface OfferedStep {
+  readonly workflow: string
+  readonly step: string
+}
+const includesStep = (steps: ReadonlyArray<OfferedStep>, step: OfferedStep): boolean => steps.some((one) => one.workflow === step.workflow && one.step === step.step)
+/** Whether a worker narrowed to some steps takes this one; one narrowed to none takes every step. */
+const isTaken = (maybeSteps: Option.Option<ReadonlyArray<OfferedStep>>, step: OfferedStep): boolean =>
+  Option.match(maybeSteps, { onNone: () => true, onSome: (steps) => includesStep(steps, step) })
+
 /** What one attempt to take a task did. */
 export type WorkResult = { readonly _tag: "Idle" } | { readonly _tag: "Ran"; readonly taken: TakenStep; readonly outcome: "completed" | "failed" | "unreported" }
 
@@ -61,29 +76,30 @@ export type WorkResult = { readonly _tag: "Idle" } | { readonly _tag: "Ran"; rea
  * them lacks them.
  */
 const checkServices = function* (input: {
-  readonly hasModelOffers: boolean
-  readonly workflows: ReadonlyArray<WorkflowDefinition<any, any, any>>
-  readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }> | undefined
+  readonly options: WorkerOptions
   readonly context: Context.Context<WorkflowPlatformClient>
 }): Effect.fn.Return<void, WorkerLacksService> {
+  const { workflows, ...options } = input.options
+  const maybeSteps = Option.fromUndefinedOr(options.steps)
+  const hasModelOffers = Option.isSome(Option.fromUndefinedOr(options.modelOffers))
   const client = Context.get(input.context, WorkflowPlatformClient)
-  const hasCommentCalls = Option.isSome(Option.flatten(Option.fromUndefinedOr(client.commentCalls?.())))
-  const hasResourceCalls = Option.isSome(Option.flatten(Option.fromUndefinedOr(client.resourceCalls?.())))
+  const hasCommentCalls = Option.isSome(commentCallsOf(client))
+  const hasResourceCalls = Option.isSome(resourceCallsOf(client))
   const madePerRun = new Map<string, boolean>([[WorkflowComments.key, hasCommentCalls], [Resources.key, hasResourceCalls]])
-  for (const workflow of input.workflows) {
+  for (const workflow of workflows) {
     for (const [step, definition] of Object.entries(workflow.runnableSteps)) {
-      if (input.steps !== undefined && !input.steps.some((one) => one.workflow === workflow.name && one.step === step)) continue
-      const graphStep = workflow.graph.steps.find((candidate) => candidate.id === step)
+      if (!isTaken(maybeSteps, { workflow: workflow.name, step })) continue
       for (const service of definition.access.services) {
-        const given = madePerRun.get(service.key) ?? Option.isSome(Context.getOption(input.context, service))
-        if (!given) {
+        const isGiven = Option.getOrElse(Option.fromUndefinedOr(madePerRun.get(service.key)), () => Option.isSome(Context.getOption(input.context, service)))
+        if (!isGiven) {
           return yield* Effect.fail(new WorkerLacksService({ workflow: workflow.name, step, service: service.key }))
         }
       }
-      if (graphStep !== undefined && generativeResourceNames(workflow.graph, graphStep).length > 0 &&
-          definition.access.services.some(service => service.key === AgentRunner.key)) {
-        const runner = Context.getOption(input.context, AgentRunner)
-        if (Option.isNone(runner) || runner.value.forResource === undefined || (!hasResourceCalls && !input.hasModelOffers)) {
+      const maybeGraphStep = Arr.findFirst(workflow.graph.steps, (candidate) => candidate.id === step)
+      const generates = Option.exists(maybeGraphStep, (graphStep) => generativeResourceNames(workflow.graph, graphStep).length > 0)
+      if (generates && definition.access.services.some(service => service.key === AgentRunner.key)) {
+        const maybeForResource = Option.flatMap(Context.getOption(input.context, AgentRunner), (runner) => Option.fromUndefinedOr(runner.forResource))
+        if (Option.isNone(maybeForResource) || (!hasResourceCalls && !hasModelOffers)) {
           return yield* Effect.fail(new WorkerLacksService({ workflow: workflow.name, step, service: "a connector-backed AgentRunner" }))
         }
       }
@@ -99,16 +115,18 @@ const checkServices = function* (input: {
 export const admittedSteps = (input: {
   readonly steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>
   readonly workflows: ReadonlyArray<WorkflowDefinition<any, any, any>>
-  readonly budgets: Option.Option<WorkflowBudgets>
+  readonly maybeBudgets: Option.Option<WorkflowBudgets>
 }): ReadonlyArray<{ readonly workflow: string; readonly step: string }> => {
-  if (Option.isNone(input.budgets)) return input.steps
-  const limits = new Map(input.budgets.value.map((row) => [row.workflow, row.budgets]))
+  if (Option.isNone(input.maybeBudgets)) return input.steps
+  const limits = new Map(input.maybeBudgets.value.map((row) => [row.workflow, Option.fromNullOr(row.budgets)] as const))
   return input.steps.filter(({ workflow, step }) => {
-    const budgets = limits.get(workflow)
-    if (budgets === undefined || budgets === null) return true
-    const kind = input.workflows.find((w) => w.name === workflow)?.graph.steps.find((s) => s.id === step)?.kind
-    const budget = kind === undefined ? "none" : budgetOfStepKind(kind)
-    return budget !== "none" && budgets[budget] > 0
+    const maybeLimits = Option.flatten(Option.fromUndefinedOr(limits.get(workflow)))
+    if (Option.isNone(maybeLimits)) return true
+    const maybeStep = Option.flatMap(Arr.findFirst(input.workflows, (one) => one.name === workflow), ({ graph }) => Arr.findFirst(graph.steps, (one) => one.id === step))
+    return Option.exists(maybeStep, ({ kind }) => {
+      const budget = budgetOfStepKind(kind)
+      return budget !== "none" && maybeLimits.value[budget] > 0
+    })
   })
 }
 
@@ -121,7 +139,7 @@ export const workOnce = function* <const Workflows extends ReadonlyArray<Workflo
   options: WorkerOptions<Workflows>,
 ): Effect.fn.Return<WorkResult, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
   const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>()
-  yield* checkServices({ workflows: options.workflows, steps: options.steps, context, hasModelOffers: options.modelOffers !== undefined })
+  yield* checkServices({ options, context })
   return yield* runOnce({ options, context })
 }
 
@@ -133,73 +151,86 @@ const runOnce = function* <Services>(input: {
   const client = yield* WorkflowPlatformClient
   const all = options.workflows
     .flatMap((workflow) => Object.keys(workflow.runnableSteps).map((step) => ({ workflow: workflow.name, step })))
-    .filter((candidate) => options.steps === undefined || options.steps.some((one) => one.workflow === candidate.workflow && one.step === candidate.step))
+    .filter((candidate) => isTaken(Option.fromUndefinedOr(options.steps), candidate))
   // A budgets read that fails costs only the saving: every step is asked for, as before it existed.
   const read = yield* Effect.result(Effect.gen(() => client.budgets()))
   if (Result.isFailure(read)) yield* Effect.logWarning(`worker ${options.worker} could not read the budgets, so it asks for every step: ${read.failure.message}`)
-  const steps = admittedSteps({ steps: all, workflows: options.workflows, budgets: Result.isSuccess(read) ? read.success : Option.none() })
+  const steps = admittedSteps({ steps: all, workflows: options.workflows, maybeBudgets: Result.isSuccess(read) ? read.success : Option.none() })
   if (steps.length === 0) return { _tag: "Idle" }
   const capabilities = yield* modelCapabilities({ options, steps })
   // Workers racing for one queue head can exhaust Convex's own retries; the loser asks again after a jittered wait,
   // for about 5 seconds in all, since a loaded machine can take a second over each take.
-  const taken = yield* pipe(
+  const maybeTaken = yield* pipe(
     Effect.gen(() => client.take({ worker: options.worker, steps, leaseMs: options.leaseMs, ...capabilities })),
     Effect.retry({ schedule: Schedule.jittered(Schedule.exponential(Duration.millis(20))), times: 8 }),
+    Effect.map(Option.fromNullOr),
   )
-  if (taken === null) return { _tag: "Idle" }
+  if (Option.isNone(maybeTaken)) return { _tag: "Idle" }
+  const taken = maybeTaken.value
 
-  const workflow = options.workflows.find((candidate) => candidate.name === taken.workflow)
-  const step = workflow?.runnableSteps[taken.step]
-  const graphStep = workflow?.graph.steps.find(candidate => candidate.id === taken.step)
-  if (workflow === undefined || step === undefined || graphStep === undefined ||
-      !steps.some(offered => offered.workflow === taken.workflow && offered.step === taken.step)) {
+  const maybeServed = Option.flatMap(Arr.findFirst(options.workflows, (candidate) => candidate.name === taken.workflow), (workflow) =>
+    Option.all({
+      workflow: Option.some(workflow),
+      step: Record.get(workflow.runnableSteps, taken.step),
+      graphStep: Arr.findFirst(workflow.graph.steps, (candidate) => candidate.id === taken.step),
+    }))
+  if (Option.isNone(maybeServed) || !includesStep(steps, taken)) {
     const reported = yield* reportFailure({
       taken,
       error: `worker ${options.worker} has no code for step ${taken.step} of ${taken.workflow}`,
       measurements: { spend: noSpend, used: nothingUsed, files: [], transcripts: [] },
-      outside: Option.none(),
+      maybeOutside: Option.none(),
     })
     return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
   }
-  const fileStore = options.fileStoreOf === undefined ? yield* FileStore : options.fileStoreOf(taken)
+  const { workflow, step, graphStep } = maybeServed.value
+  const maybeOwnFileStore = Option.map(Option.fromUndefinedOr(options.fileStoreOf), (fileStoreOf) => fileStoreOf(taken))
+  const fileStore = Option.isSome(maybeOwnFileStore) ? maybeOwnFileStore.value : yield* FileStore
   const meter = yield* Effect.sync(() => new StepMeter())
 
   // The run sees only what its step declared: those services (the agent runner and program build metered), its own
   // `Tasks` when it declared tasks to read or write, and its own `WorkflowComments` and `Resources` when it declared them.
   let granted = Context.pick(...step.access.services)(input.context)
-  if (options.fileStoreOf !== undefined && Option.isSome(Context.getOption(granted, FileStore))) granted = Context.add(granted, FileStore, fileStore)
+  if (Option.isSome(maybeOwnFileStore) && Option.isSome(Context.getOption(granted, FileStore))) granted = Context.add(granted, FileStore, fileStore)
   const maybeAgentRunner = Context.getOption(granted, AgentRunner)
-  const maybeResourceCalls = Option.flatten(Option.fromUndefinedOr(client.resourceCalls?.()))
-  const selected = selectedModel({ workflow, step: graphStep, taken, offers: capabilities.modelOffers })
+  const maybeResourceCalls = resourceCallsOf(client)
+  const offers = Option.getOrElse(Option.fromUndefinedOr(capabilities.modelOffers), () => [])
+  const selected = selectedModel({ graph: workflow.graph, step: graphStep, taken, offers })
   const usesResources = step.access.services.some(service => service.key === Resources.key)
-  const runner = Option.getOrUndefined(maybeAgentRunner)
-  if (selected === "refused" || step.modelGroup !== graphStep.modelGroup ||
-      (selected !== "unselected" && (!step.access.resources?.includes(selected.resource) ||
-        (selected.binding.connection !== "worker" && (Option.isNone(maybeResourceCalls) || (!runner && !usesResources))) ||
-        (runner && (!runner.forResource || graphStep.kind !== "agent"))))) {
+  const listed: ReadonlyArray<string> = Option.getOrElse(Option.fromUndefinedOr(step.access.resources), () => [])
+  const isSameGroup = Equal.equals(Option.fromUndefinedOr(step.modelGroup), Option.fromUndefinedOr(graphStep.modelGroup))
+  /** Whether the step's code can reach the selected model: through a runner bound to it, or through its resource calls. */
+  const canReach = ({ resource, binding }: BoundModel): boolean =>
+    listed.includes(resource) &&
+    (binding.connection === "worker" || (Option.isSome(maybeResourceCalls) && (Option.isSome(maybeAgentRunner) || usesResources))) &&
+    (Option.isNone(maybeAgentRunner) || (graphStep.kind === "agent" && Option.isSome(Option.fromUndefinedOr(maybeAgentRunner.value.forResource))))
+  if (selected === "refused" || !isSameGroup || (selected !== "unselected" && !canReach(selected))) {
     const reported = yield* reportFailure({
       taken,
       error: "the organization and worker do not agree on a bound inference resource for this step",
       measurements: { spend: noSpend, used: nothingUsed, files: [], transcripts: [] },
-      outside: Option.none(),
+      maybeOutside: Option.none(),
     })
     return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
   }
-  if (runner) {
-    const bound = selected === "unselected" ? runner : runner.forResource!({
+  if (Option.isSome(maybeAgentRunner)) {
+    const runner = maybeAgentRunner.value
+    const maybeUsable = selected === "unselected" ? Option.some(runner) : Option.map(Option.fromUndefinedOr(runner.forResource), (forResource) => forResource.call(runner, {
       ...selected, resources: new RunResources(maybeResourceCalls, taken, [selected.resource]),
-      ...(taken.modelChoice && { model: taken.modelChoice.model }),
-    })
-    granted = Context.add(granted, AgentRunner, meter.meteredAgentRunner(bound))
+      ...optionalField("model", Option.map(Option.fromUndefinedOr(taken.modelChoice), ({ model }) => model)),
+    }))
+    // The check above refused a runner that can't be bound. Never run a selected model on the organization's unbound one.
+    const usable = yield* Option.match(maybeUsable, { onNone: () => Effect.die(new Error("the agent runner can't be bound to a resource")), onSome: Effect.succeed })
+    granted = Context.add(granted, AgentRunner, meter.meteredAgentRunner(usable))
   }
   const maybeProgramBuild = Context.getOption(granted, ProgramBuild)
   if (Option.isSome(maybeProgramBuild)) granted = Context.add(granted, ProgramBuild, meter.meteredProgramBuild(maybeProgramBuild.value))
-  if (step.access.tasks !== undefined) granted = Context.add(granted, Tasks, new RunTasks(client, taken))
-  const maybeCommentCalls = Option.flatten(Option.fromUndefinedOr(client.commentCalls?.()))
+  if (Option.isSome(Option.fromUndefinedOr(step.access.tasks))) granted = Context.add(granted, Tasks, new RunTasks(client, taken))
+  const maybeCommentCalls = commentCallsOf(client)
   if (step.access.services.some((service) => service.key === WorkflowComments.key) && Option.isSome(maybeCommentCalls)) {
     granted = Context.add(granted, WorkflowComments, new RunWorkflowComments(maybeCommentCalls.value, taken))
   }
-  const names = scopedResourceNames({ graph: workflow.graph, step: graphStep, taken }).filter(name => step.access.resources?.includes(name))
+  const names = scopedResourceNames({ graph: workflow.graph, step: graphStep, taken }).filter((name) => listed.includes(name))
   if (usesResources && Option.isSome(maybeResourceCalls)) {
     granted = Context.add(granted, Resources, new RunResources(maybeResourceCalls, taken, names))
   }
@@ -215,14 +246,14 @@ const runOnce = function* <Services>(input: {
     Effect.retry({ schedule: Schedule.jittered(Schedule.exponential(Duration.millis(250))), times: 5 }),
   )
   // In the heartbeat thread when the client has a deployment behind it, so a step holding this thread can't delay them.
-  const heartbeats: RunHeartbeats = yield* Option.match(Option.flatten(Option.fromUndefinedOr(client.heartbeatTarget?.())), {
+  const heartbeats: RunHeartbeats = yield* Option.match(heartbeatTargetOf(client), {
     onNone: () =>
       Effect.succeed({ lost: Effect.andThen(pipe(Effect.sleep(heartbeatEvery), Effect.andThen(heartbeat), Effect.repeat(Schedule.spaced(heartbeatEvery))), Effect.never), stop: Effect.void }),
     onSome: (target) => startThreadedHeartbeats({ ...target, workflow: taken.workflow, run: taken.run, leaseMs: options.leaseMs }),
   })
   const exit = yield* pipe(
     Effect.gen(function* () {
-      const fields = yield* Schema.decodeUnknownEffect(workflow.task.fields)(taken.task.fields)
+      const fields: Record<string, unknown> = yield* Schema.decodeUnknownEffect(workflow.task.fields)(taken.task.fields)
       const outcome = yield* pipe(
         Effect.gen(() =>
           step.run({
@@ -231,63 +262,60 @@ const runOnce = function* <Services>(input: {
             files: taken.task.files,
             notes: taken.task.notes,
             lastFingerprint: Option.fromNullishOr(taken.lastFingerprint),
-            ...(taken.modelChoice && { modelChoice: taken.modelChoice }),
-            ...(taken.resources && { resources: Object.fromEntries(Object.entries(taken.resources).filter(([name]) => names.includes(name))) }),
+            ...optionalField("modelChoice", Option.fromUndefinedOr(taken.modelChoice)),
+            ...optionalField("resources", Option.map(Option.fromUndefinedOr(taken.resources), Record.filter((_binding, name) => names.includes(name)))),
           }),
         ),
         Effect.updateContext(() => stepContext),
       )
-      const encodedFields =
-        outcome.fields === undefined ? undefined : yield* Schema.encodeUnknownEffect(workflow.task.fields)({ ...fields, ...outcome.fields })
-      const encodeItem = Schema.encodeUnknownEffect(workflow.task.fields)
-      const listed = outcome.listed === undefined ? undefined : yield* Effect.forEach(outcome.listed, (item) => encodeItem(item))
-      const written: Array<TaskFile> = []
-      for (const file of outcome.files ?? []) written.push(yield* fileStore.write(file))
-      const files =
-        written.length === 0
-          ? undefined
-          : taken.task.files.filter((file) => !written.some((newFile) => newFile.name === file.name)).concat(written)
+      const encode = Schema.encodeUnknownEffect(workflow.task.fields)
+      const maybeEncodedFields = yield* Effect.transposeOption(Option.map(Option.fromUndefinedOr(outcome.fields), (changed) => encode({ ...fields, ...changed })))
+      const maybeItems = yield* Effect.transposeOption(Option.map(Option.fromUndefinedOr(outcome.listed), Effect.forEach((item) => encode(item))))
+      /** Keeps files in the run's store, one after the other. */
+      const keep = (maybeFiles: Option.Option<ReadonlyArray<Parameters<IFileStore["write"]>[0]>>) =>
+        Effect.forEach(Option.getOrElse(maybeFiles, () => []), (file) => Effect.gen(() => fileStore.write(file)))
+      const written: ReadonlyArray<TaskFile> = yield* keep(Option.fromUndefinedOr(outcome.files))
+      const writtenToOthers: Array<TaskFile> = []
       const others: Array<ReportedOtherWrite> = []
-      for (const other of outcome.others ?? []) {
-        const otherFiles: Array<TaskFile> = []
-        for (const file of other.files ?? []) otherFiles.push(yield* fileStore.write(file))
+      for (const other of Option.getOrElse(Option.fromUndefinedOr(outcome.others), () => [])) {
+        const files = yield* keep(Option.fromUndefinedOr(other.files))
+        writtenToOthers.push(...files)
         others.push({
-          workflow: other.workflow ?? taken.workflow,
+          workflow: Option.getOrElse(Option.fromUndefinedOr(other.workflow), () => taken.workflow),
           task: other.taskId,
           note: other.note,
-          ...(other.fields !== undefined ? { fields: other.fields } : {}),
-          ...(otherFiles.length > 0 ? { files: otherFiles } : {}),
-          ...(other.requeue !== undefined ? { requeue: { event: other.requeue.event } } : {}),
+          ...optionalField("fields", Option.fromUndefinedOr(other.fields)),
+          ...(files.length > 0 ? { files } : {}),
+          ...optionalField("requeue", Option.map(Option.fromUndefinedOr(other.requeue), ({ event }) => ({ event }))),
         })
       }
       const measurements = yield* meter.measurements({
-        files: [...written, ...others.flatMap((other) => other.files ?? [])].map((file) => file.name),
-        reported: outcome.used ?? {},
-        fingerprint: Option.fromNullishOr(outcome.fingerprint),
+        files: [...written, ...writtenToOthers].map((file) => file.name),
+        reported: outcome,
+        maybeFingerprint: Option.fromNullishOr(outcome.fingerprint),
       })
-      return { endState: outcome.endState, encodedFields, files, measurements, note: outcome.note, listed, others }
+      const keptBefore = taken.task.files.filter((file) => !written.some((newFile) => newFile.name === file.name))
+      return {
+        endState: outcome.endState,
+        measurements,
+        ...optionalField("fields", maybeEncodedFields),
+        ...(written.length > 0 ? { files: [...keptBefore, ...written] } : {}),
+        ...optionalField("note", Option.fromUndefinedOr(outcome.note)),
+        ...optionalField("listed", maybeItems),
+        ...(others.length > 0 ? { others } : {}),
+      }
     }),
     Effect.raceFirst(heartbeats.lost),
     Effect.ensuring(heartbeats.stop),
     Effect.exit,
   )
   if (Exit.isFailure(exit)) {
-    const measurements = yield* meter.measurements({ files: [], reported: {}, fingerprint: Option.none() })
-    const reported = yield* reportFailure({ taken, error: Cause.pretty(exit.cause), measurements, outside: outsideFailureOf(exit.cause) })
+    const measurements = yield* meter.measurements({ files: [], reported: {}, maybeFingerprint: Option.none() })
+    const reported = yield* reportFailure({ taken, error: Cause.pretty(exit.cause), measurements, maybeOutside: outsideFailureOf(exit.cause) })
     return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
   }
   const completed = yield* reportedWithRetries(() =>
-    client.complete({
-      run: taken.run,
-      workflow: workflow.name,
-      endState: exit.value.endState,
-      measurements: exit.value.measurements,
-      ...(exit.value.encodedFields !== undefined ? { fields: exit.value.encodedFields } : {}),
-      ...(exit.value.files !== undefined ? { files: exit.value.files } : {}),
-      ...(exit.value.note !== undefined ? { note: exit.value.note } : {}),
-      ...(exit.value.listed !== undefined ? { listed: exit.value.listed } : {}),
-      ...(exit.value.others.length > 0 ? { others: exit.value.others } : {}),
-    }),
+    client.complete({ run: taken.run, workflow: workflow.name, ...exit.value }),
   )
   if (Result.isSuccess(completed)) return { _tag: "Ran", taken, outcome: "completed" }
   // Convex refused the end state, or never answered: the run fails with why, so its task is tried again.
@@ -295,7 +323,7 @@ const runOnce = function* <Services>(input: {
     taken,
     error: `its end state ${exit.value.endState} could not be reported: ${completed.failure.message}`,
     measurements: exit.value.measurements,
-    outside: Option.none(),
+    maybeOutside: Option.none(),
   })
   return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" }
 }
@@ -330,12 +358,12 @@ const outsideFailureOf = (cause: Cause.Cause<unknown>): Option.Option<OutsideFai
     Option.map((failure) => ({
       service: failure.service,
       reason: failure.reason,
-      ...(Option.isSome(failure.retryAt) ? { retryAt: failure.retryAt.value } : {}),
+      ...optionalField("retryAt", failure.retryAt),
     })),
   )
 
 /**
- * Reports a failed run, with `outside` when an outside service failed it, so it is no try. When even that cannot reach
+ * Reports a failed run, with `maybeOutside` when an outside service failed it, so it is no try. When even that cannot reach
  * Convex, the run is left to its lease, which fails it once this worker stops heartbeating, and the worker carries on
  * with other tasks. Says whether the report got through.
  */
@@ -343,7 +371,7 @@ const reportFailure = function* (input: {
   readonly taken: TakenStep
   readonly error: string
   readonly measurements: StepMeasurements
-  readonly outside: Option.Option<OutsideFailure>
+  readonly maybeOutside: Option.Option<OutsideFailure>
 }): Effect.fn.Return<boolean, never, WorkflowPlatformClient> {
   const client = yield* WorkflowPlatformClient
   const failed = yield* reportedWithRetries(() =>
@@ -352,7 +380,7 @@ const reportFailure = function* (input: {
       run: input.taken.run,
       error: input.error,
       measurements: input.measurements,
-      ...(Option.isSome(input.outside) ? { outside: input.outside.value } : {}),
+      ...optionalField("outside", input.maybeOutside),
     }),
   )
   if (Result.isSuccess(failed)) return true
@@ -365,7 +393,7 @@ export const workUntilIdle = function* <const Workflows extends ReadonlyArray<Wo
   options: WorkerOptions<Workflows>,
 ): Effect.fn.Return<ReadonlyArray<WorkResult>, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
   const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>()
-  yield* checkServices({ workflows: options.workflows, steps: options.steps, context, hasModelOffers: options.modelOffers !== undefined })
+  yield* checkServices({ options, context })
   const results: Array<WorkResult> = []
   while (true) {
     const result = yield* runOnce({ options, context })
@@ -379,7 +407,7 @@ export const workForever = function* <const Workflows extends ReadonlyArray<Work
   options: WorkerOptions<Workflows> & { readonly idleMs: number },
 ): Effect.fn.Return<never, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
   const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>()
-  yield* checkServices({ workflows: options.workflows, steps: options.steps, context, hasModelOffers: options.modelOffers !== undefined })
+  yield* checkServices({ options, context })
   while (true) {
     // Convex unreachable even after `take`'s retries: the loop waits and asks again rather than ending.
     const attempt = yield* Effect.result(Effect.gen(() => runOnce({ options, context })))

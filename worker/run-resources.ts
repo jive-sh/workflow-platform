@@ -1,6 +1,11 @@
-import { Effect, Option } from "effect"
+import { Effect, Option, Record } from "effect"
 import { type IResources, ResourceCallFailed } from "../src/definition/resources"
+import type { BoundResource } from "../src/graph"
 import type { IResourceCalls, TakenStep } from "./platform-client"
+
+/** What the organization bound a resource of a taken step to; none when the take names no such resource. */
+export const boundResource = (taken: Pick<TakenStep, "resources">, name: string): Option.Option<BoundResource> =>
+  Option.flatMap(Option.fromUndefinedOr(taken.resources), Record.get(name))
 
 /**
  * The `Resources` a worker gives one run: every call goes to the organization's server as that run's, which checks it
@@ -13,27 +18,28 @@ export class RunResources implements IResources {
     private readonly declared: ReadonlyArray<string>,
   ) {}
 
-  *call(input: { readonly resource: string; readonly module: string; readonly function: string; readonly args?: Readonly<Record<string, unknown>> }) {
+  *call(input: Parameters<IResources["call"]>[0]) {
     const call = `${input.module}.${input.function}`
+    const refusal = (cause: unknown) => new ResourceCallFailed({ resource: input.resource, call, cause })
     if (!this.declared.includes(input.resource)) {
-      return yield* Effect.fail(new ResourceCallFailed({ resource: input.resource, call, cause: `step ${this.taken.step} does not list the resource ${input.resource} in its access` }))
+      return yield* Effect.fail(refusal(`step ${this.taken.step} does not list the resource ${input.resource} in its access`))
     }
-    const calls = Option.getOrUndefined(this.maybeCalls)
-    if (!calls || this.taken.resources?.[input.resource]?.connection === "worker") {
-      return yield* Effect.fail(new ResourceCallFailed({ resource: input.resource, call, cause: "this resource has no remote connector grant" }))
+    const maybeBinding = boundResource(this.taken, input.resource)
+    if (Option.isNone(this.maybeCalls) || Option.exists(maybeBinding, ({ connection }) => connection === "worker")) {
+      return yield* Effect.fail(refusal("this resource has no remote connector grant"))
     }
-    const choice = this.taken.modelChoice
-    let args = input.args ?? {}
-    if (choice?.resource === input.resource) {
-      const generate = this.taken.resources?.[input.resource]?.type === "generative-inference"
-      if (generate ? call !== "inference.generate" : call !== "classifiers.classify") {
-        return yield* Effect.fail(new ResourceCallFailed({ resource: input.resource, call, cause: "operation does not match the selected model" }))
-      }
-      if (generate) args = { ...args, model: choice.model }
+    const calls = this.maybeCalls.value
+    const given = Option.getOrElse(Option.fromUndefinedOr(input.args), () => ({}))
+    // The model of a selected resource is the selection's, and it does only what its interface is for.
+    const maybeSelected = Option.filter(Option.fromUndefinedOr(this.taken.modelChoice), ({ resource }) => resource === input.resource)
+    const generates = Option.exists(maybeBinding, ({ type }) => type === "generative-inference")
+    if (Option.isSome(maybeSelected) && call !== (generates ? "inference.generate" : "classifiers.classify")) {
+      return yield* Effect.fail(refusal("operation does not match the selected model"))
     }
+    const args = Option.match(maybeSelected, { onNone: () => given, onSome: ({ model }) => (generates ? { ...given, model } : given) })
     return yield* Effect.mapError(
       Effect.gen(() => calls.call({ run: this.taken.run, resource: input.resource, module: input.module, function: input.function, args })),
-      (cause) => new ResourceCallFailed({ resource: input.resource, call, cause }),
+      refusal,
     )
   }
 }
