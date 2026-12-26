@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test"
 import { fileURLToPath } from "node:url"
+import { Effect } from "effect"
+import { startThreadedHeartbeats } from "./heartbeats"
 
 test("a process whose only work is one run with threaded heartbeats finishes that run, and then ends", async () => {
   const deployment = new Worker(new URL("./fake-deployment-thread.ts", import.meta.url).href)
@@ -12,3 +14,22 @@ test("a process whose only work is one run with threaded heartbeats finishes tha
     deployment.terminate()
   }
 }, 20_000)
+
+test.each([
+  { name: "the worker's token", credentials: { authToken: "a-token" }, by: "Bearer a-token" },
+  { name: "the deployment's admin key", credentials: { adminKey: "a-key" }, by: "Convex a-key" },
+  { name: "nothing where the client has neither", credentials: {}, by: "nobody" },
+])("a run's heartbeats carry $name", async ({ credentials, by }) => {
+  const deployment = new Worker(new URL("./fake-deployment-thread.ts", import.meta.url).href)
+  const message = () => new Promise<{ readonly url: string; readonly arrived: ReadonlyArray<{ readonly path: string; readonly by: string }> }>((resolve) => (deployment.onmessage = (event) => resolve(event.data)))
+  const { url } = await message()
+  const heartbeats = await Effect.runPromise(startThreadedHeartbeats({ url, heartbeat: "workers:heartbeat", workflow: "w", run: `run by ${by}`, leaseMs: 300, ...credentials }))
+  await Bun.sleep(350)
+  await Effect.runPromise(heartbeats.stop)
+  const answered = message()
+  deployment.postMessage("times")
+  const { arrived } = await answered
+  deployment.terminate()
+  expect(arrived.length).toBeGreaterThan(0)
+  expect([...new Set(arrived.map((one) => `${one.path} by ${one.by}`))]).toEqual([`workers:heartbeat by ${by}`])
+})
