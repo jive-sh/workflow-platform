@@ -3,6 +3,8 @@
 // and share, so no slice is told apart by
 // colour alone. At most six steps get their own slice; the rest are added up as "other steps".
 
+import { Array as Arr, Option } from "effect";
+
 export interface PieSlice {
   /** The graph step ID that opens its panel. Absent for "other steps". */
   readonly step?: string;
@@ -46,7 +48,9 @@ export const pieHtml = (input: { readonly title: string; readonly slices: Readon
   const total = input.slices.reduce((sum, slice) => sum + slice.value, 0);
   if (total === 0) return `<h3>${escape(input.title)}</h3><p class="jive-empty">${escape(input.empty)}</p>`;
   const mode = input.dark ? 'dark' : 'light';
-  const colourOf = (slice: PieSlice, index: number) => (slice.step === undefined ? OTHER[mode] : SLOTS[mode][index] ?? OTHER[mode]);
+  const stepOf = (slice: PieSlice) => Option.fromUndefinedOr(slice.step);
+  const colourOf = (slice: PieSlice, index: number) =>
+    Option.getOrElse(Option.flatMap(stepOf(slice), () => Arr.get(SLOTS[mode], index)), () => OTHER[mode]);
   const surface = input.dark ? '#22262a' : '#ffffff';
   const ink = input.dark ? '#e3e7e4' : '#16201a';
   let start = 0;
@@ -69,12 +73,12 @@ export const pieHtml = (input: { readonly title: string; readonly slices: Readon
       <text x="${textX}" y="${elbow.y - 2}" text-anchor="${right ? 'start' : 'end'}" fill="${ink}" font-size="11" font-weight="bold">${escape(slice.label)}</text>
       <text x="${textX}" y="${elbow.y + 11}" text-anchor="${right ? 'start' : 'end'}" fill="${ink}" font-size="11">${escape(slice.words)}</text>`;
     start = end;
-    const target = slice.step === undefined ? '' : ` data-step="${escape(slice.step)}" class="jive-slice" role="button" tabindex="0"`;
+    const target = Option.match(stepOf(slice), { onNone: () => '', onSome: (step) => ` data-step="${escape(step)}" class="jive-slice" role="button" tabindex="0"` });
     return `<g${target}><title>${escape(`${slice.label}: ${slice.words}, ${percent(slice.value / total)}`)}</title>${shape}${label}</g>`;
   });
   const rows = input.slices
     .map(
-      (slice, index) => `<li${slice.step === undefined ? '' : ` data-step="${escape(slice.step)}" class="jive-slice"`}>
+      (slice, index) => `<li${Option.match(stepOf(slice), { onNone: () => '', onSome: (step) => ` data-step="${escape(step)}" class="jive-slice"` })}>
         <span class="jive-swatch" style="background:${colourOf(slice, index)}"></span>
         <span class="jive-slice-name">${escape(slice.label)}</span>
         <span class="jive-slice-value">${escape(slice.words)}, ${percent(slice.value / total)}</span></li>`,

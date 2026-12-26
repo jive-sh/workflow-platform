@@ -1,3 +1,4 @@
+import { Option } from "effect"
 import type { WorkflowGraph } from "../src/graph"
 
 /**
@@ -11,7 +12,7 @@ export type DescriptionElement = Pick<HTMLElement, "textContent" | "hidden">
  * workflow with none, or only blank text, hides the element so no empty line takes its place.
  */
 export const showDescription = (input: { readonly element: DescriptionElement; readonly graph: WorkflowGraph }): void => {
-  const description = input.graph.description?.trim() ?? ""
+  const description = Option.match(Option.fromUndefinedOr(input.graph.description), { onNone: () => "", onSome: (text) => text.trim() })
   input.element.textContent = description
   input.element.hidden = description === ""
 }

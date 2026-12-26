@@ -1,6 +1,7 @@
 // The panel beside a workflow's diagram: the tasks at the step or line that was clicked, and for a step its access, its
 // stats and its latest finished runs with links to their transcripts. Every value is in words and numbers, never colour
 // alone.
+import { Option } from "effect"
 import { dollars, duration, millions, number } from "./words"
 
 /** The tasks at one place (a queue or a step), in queue order (oldest first). */
@@ -54,7 +55,7 @@ export interface StepRuns {
 export const escape = (text: string): string =>
   text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;")
 
-const noteOf = (lastNote: string | null): string => (lastNote === null ? "No note yet" : `Last note: ${escape(lastNote)}`)
+const noteOf = (maybeLastNote: Option.Option<string>): string => Option.match(maybeLastNote, { onNone: () => "No note yet", onSome: (note) => `Last note: ${escape(note)}` })
 
 const taskList = (place: PlaceTasks, now: number, waiting: boolean): string => {
   if (place.total === 0) return `<p class="jive-empty">No tasks ${waiting ? "waiting here" : "in this step"} now.</p>`
@@ -63,8 +64,8 @@ const taskList = (place: PlaceTasks, now: number, waiting: boolean): string => {
       (task, index) => `<li>
         <div class="jive-task-head"><span class="jive-task-name">${waiting ? `${index + 1}. ` : ""}${escape(task.name)}</span>
           <span class="jive-task-age">${waiting ? "waiting" : "running"} ${duration(now - task.enteredAt)}</span></div>
-        ${task.detail === undefined ? "" : `<div class="jive-task-note">${escape(task.detail)}</div>`}
-        <div class="jive-task-note">${noteOf(task.lastNote)}</div>
+        ${Option.match(Option.fromUndefinedOr(task.detail), { onNone: () => "", onSome: (detail) => `<div class="jive-task-note">${escape(detail)}</div>` })}
+        <div class="jive-task-note">${noteOf(Option.fromNullOr(task.lastNote))}</div>
       </li>`,
     )
     .join("")
@@ -72,16 +73,19 @@ const taskList = (place: PlaceTasks, now: number, waiting: boolean): string => {
   return `<ol class="jive-tasks">${rows}</ol>${more > 0 ? `<p class="jive-more">and ${number(more)} more, in queue order</p>` : ""}`
 }
 
+const extraLines = (maybeLines: Option.Option<ReadonlyArray<string>>): string =>
+  Option.getOrElse(maybeLines, () => []).map((line) => `<p class="jive-sub">${escape(line)}</p>`).join("")
+
 const statsBlock = (stats: StepStats): string => {
   const ended =
     stats.endStates.length === 0
       ? "<li>none yet</li>"
       : stats.endStates.map((end) => `<li>${escape(end.end)}: ${number(end.runs)} ${end.runs === 1 ? "run" : "runs"}</li>`).join("")
-  const tokens =
-    stats.tokens === null
-      ? "none (no agent)"
-      : `${millions(stats.tokens.input + stats.tokens.output)} tokens (${millions(stats.tokens.input)} in, ${millions(stats.tokens.output)} out)`
-  const notes = (stats.notes ?? []).map((note) => `<p class="jive-sub">${escape(note)}</p>`).join("")
+  const tokens = Option.match(Option.fromNullOr(stats.tokens), {
+    onNone: () => "none (no agent)",
+    onSome: ({ input, output }) => `${millions(input + output)} tokens (${millions(input)} in, ${millions(output)} out)`,
+  })
+  const notes = extraLines(Option.fromUndefinedOr(stats.notes))
   return `<h3>Stats, ${escape(stats.over)}</h3>
     <dl class="jive-stats">
       <dt>Calls</dt><dd>${number(stats.calls)}</dd>
@@ -96,30 +100,36 @@ const runsBlock = (input: StepRuns, now: number): string => {
   if (input.runs.length === 0) return `<h3>Latest finished runs</h3><p class="jive-empty">No finished run yet. ${escape(input.from)}</p>`
   const rows = input.runs
     .map((run) => {
-      const ended = run.error !== null ? `failed: ${escape(run.error)}` : run.endState === null ? "ended with no end state" : `ended "${escape(run.endState)}"`
-      const spent = run.tokens === null ? "no agent, so no tokens or cost" : `${millions(run.tokens)} tokens, ${run.costUsd === null ? "cost not recorded" : dollars(run.costUsd)}`
+      const maybeFailed = Option.map(Option.fromNullOr(run.error), (error) => `failed: ${escape(error)}`)
+      const maybeEnded = Option.map(Option.fromNullOr(run.endState), (endState) => `ended "${escape(endState)}"`)
+      const ended = Option.getOrElse(Option.orElse(maybeFailed, () => maybeEnded), () => "ended with no end state")
+      const cost = Option.match(Option.fromNullOr(run.costUsd), { onNone: () => "cost not recorded", onSome: dollars })
+      const spent = Option.match(Option.fromNullOr(run.tokens), { onNone: () => "no agent, so no tokens or cost", onSome: (tokens) => `${millions(tokens)} tokens, ${cost}` })
+      const agent = Option.match(Option.fromNullOr(run.agent), { onNone: () => "not recorded", onSome: escape })
+      const model = Option.match(Option.fromUndefinedOr(run.modelChoice), { onNone: () => "", onSome: (choice) => `<div>${escape(choice.model)} via ${escape(choice.connector)}</div>` })
       const links =
         run.transcripts.length === 0
           ? "No transcript"
           : run.transcripts
               .map((file, index) => {
                 const label = `transcript${run.transcripts.length === 1 ? "" : ` ${index + 1}`} (${escape(file.name)})`
-                return file.href === null ? `${label[0]!.toUpperCase()}${label.slice(1)}: not reachable from this page` : `<a href="${escape(file.href)}" target="_blank" rel="noopener">Open ${label}</a>`
+                return Option.match(Option.fromNullOr(file.href), {
+                  onNone: () => `${label.charAt(0).toUpperCase()}${label.slice(1)}: not reachable from this page`,
+                  onSome: (href) => `<a href="${escape(href)}" target="_blank" rel="noopener">Open ${label}</a>`,
+                })
               })
               .join(" · ")
       return `<li>
         <div class="jive-task-head"><span class="jive-task-name">${escape(run.taskName)}, try ${number(run.call)}</span>
           <span class="jive-task-age">${duration(now - run.endedAt)} ago</span></div>
-        <div>${ended}; agent: ${run.agent === null ? "not recorded" : escape(run.agent)}; ${spent}</div>
-        ${run.modelChoice ? `<div>${escape(run.modelChoice.model)} via ${escape(run.modelChoice.connector)}</div>` : ""}
+        <div>${ended}; agent: ${agent}; ${spent}</div>
+        ${model}
         <div>${links}</div>
       </li>`
     })
     .join("")
   return `<h3>Latest finished runs</h3><p class="jive-sub">${escape(input.from)}</p><ul class="jive-runs">${rows}</ul>`
 }
-
-const extraLines = (lines: ReadonlyArray<string> | undefined): string => (lines ?? []).map((line) => `<p class="jive-sub">${escape(line)}</p>`).join("")
 
 /** `extra`: more lines in words under the heading, such as the step's access, or where a sub-workflow step's tasks are inside it. */
 export const stepPanel = (input: {
@@ -132,15 +142,15 @@ export const stepPanel = (input: {
 }): string =>
   `<h2>Step: ${escape(input.name)}</h2>
    <h3>${number(input.place.total)} ${input.place.total === 1 ? "task" : "tasks"} in this step</h3>
-   ${extraLines(input.extra)}
+   ${extraLines(Option.fromUndefinedOr(input.extra))}
    ${taskList(input.place, input.now, false)}
-   ${input.stats === undefined ? '<p class="jive-empty">No stats recorded for this step yet.</p>' : statsBlock(input.stats)}
-   ${input.runs === undefined ? "" : runsBlock(input.runs, input.now)}`
+   ${Option.match(Option.fromUndefinedOr(input.stats), { onNone: () => '<p class="jive-empty">No stats recorded for this step yet.</p>', onSome: statsBlock })}
+   ${Option.match(Option.fromUndefinedOr(input.runs), { onNone: () => "", onSome: (runs) => runsBlock(runs, input.now) })}`
 
 /** `extra` describes the line's guard and any limit on how often a task can take it. */
 export const linePanel = (input: { readonly into: string; readonly from: string; readonly place: PlaceTasks; readonly now: number; readonly extra?: ReadonlyArray<string> }): string =>
   `<h2>Queue into ${escape(input.into)}</h2>
    <p class="jive-sub">The line from ${escape(input.from)}</p>
-   ${extraLines(input.extra)}
+   ${extraLines(Option.fromUndefinedOr(input.extra))}
    <h3>${number(input.place.total)} ${input.place.total === 1 ? "task" : "tasks"} waiting, oldest first</h3>
    ${taskList(input.place, input.now, true)}`

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { WorkflowGraph } from "../src/graph"
-import { figuresOf, type FiguresInput, type StepStatsResult, waitsOf } from "./figures"
+import { Option } from "effect"
+import { figuresOf, type FiguresInput, type StepStatsResult, findWaits } from "./figures"
 
 /** A workflow shaped like Match a function: a sub-workflow step with an agent inside, an agent step and a code step. */
 const graph: WorkflowGraph = {
@@ -122,7 +123,9 @@ describe("the figures of each metric", () => {
 
 describe("how long a queue has waited", () => {
   test("the median and the longest wait, or nothing for an empty queue", () => {
-    expect(waitsOf([1_000, 4_000, 9_000], 10_000)).toEqual({ median: 6_000, longest: 9_000 })
-    expect(waitsOf([], 10_000)).toBeUndefined()
+    expect(findWaits([1_000, 4_000, 9_000], 10_000)).toEqual(Option.some({ median: 6_000, longest: 9_000 }))
+    // Of an even number, the shorter of the two in the middle.
+    expect(findWaits([1_000, 4_000, 7_000, 9_000], 10_000)).toEqual(Option.some({ median: 3_000, longest: 9_000 }))
+    expect(findWaits([], 10_000)).toEqual(Option.none())
   })
 })

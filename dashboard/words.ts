@@ -1,5 +1,6 @@
-// Every figure and name the workflow views show, in words with its unit. Alex reads the views without telling colours
-// apart, so each badge, slice and panel line says what it means in words.
+// Every figure and name the workflow views show, in words with its unit. No meaning rests on colour
+// alone, so each badge, slice and panel line says what it means in words.
+import { Option, Record } from "effect"
 import type { GraphStep } from "../src/graph"
 
 const number = (value: number): string => value.toLocaleString("en-US")
@@ -48,14 +49,19 @@ export const PLATFORM_SERVICE_WORDS: Readonly<Record<string, string>> = {
 
 /** A step's declared access in words: what its code can use, and whose tasks it can read and change. */
 export const accessWords = (step: GraphStep, serviceWords: Readonly<Record<string, string>> = {}): ReadonlyArray<string> => {
-  if (step.workflow !== undefined)
-    return [`Access: this step's code runs inside the ${workflowWords(step.workflow.name)} workflow, and each of its steps declares its own.`]
-  const access = step.access
-  if (access === undefined) return ["Access: not declared."]
+  const maybeSubWorkflow = Option.fromUndefinedOr(step.workflow)
+  if (Option.isSome(maybeSubWorkflow))
+    return [`Access: this step's code runs inside the ${workflowWords(maybeSubWorkflow.value.name)} workflow, and each of its steps declares its own.`]
+  const maybeAccess = Option.fromUndefinedOr(step.access)
+  if (Option.isNone(maybeAccess)) return ["Access: not declared."]
+  const access = maybeAccess.value
+  const tasks = Option.getOrElse(Option.fromUndefinedOr(access.tasks), () => ({ read: [], write: [] }))
+  const serviceName = (service: string) =>
+    Option.getOrElse(Option.orElse(Record.get(serviceWords, service), () => Record.get(PLATFORM_SERVICE_WORDS, service)), () => service)
   const list = (items: ReadonlyArray<string>) => (items.length === 0 ? "nothing" : items.join(", "))
   return [
-    `Can use: ${list(access.services.map((service) => serviceWords[service] ?? PLATFORM_SERVICE_WORDS[service] ?? service))}.`,
-    `Can read tasks of: ${list((access.tasks?.read ?? []).map(workflowWords))}.`,
-    `Can change tasks of: ${list((access.tasks?.write ?? []).map(workflowWords))}.`,
+    `Can use: ${list(access.services.map(serviceName))}.`,
+    `Can read tasks of: ${list(tasks.read.map(workflowWords))}.`,
+    `Can change tasks of: ${list(tasks.write.map(workflowWords))}.`,
   ]
 }

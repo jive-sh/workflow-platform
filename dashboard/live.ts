@@ -1,25 +1,25 @@
 import type { ConvexClient } from "convex/browser"
 import type { DefaultFunctionArgs, FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server"
-import { Effect, Result, Schedule } from "effect"
+import type { Infer } from "convex/values"
+import { Array as Arr, Effect, Option, Result, Schedule, Schema } from "effect"
 import { generativeResourceNames, type GraphLine, type GraphStep, type TaskFile, type WorkflowGraph } from "../src/graph"
+import { modelGroupOf } from "../src/graph-reads"
+import type { Immutable } from "../src/immutable"
+import { optionalField } from "../src/optional-field"
 import type { ActivityData, ActivitySelection } from "./activity"
 import { differenceWords } from "./compare"
 import { figuresOf, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksOnLine, tokensOf, type WorkflowCounts } from "./figures"
 import { escape, linePanel, type PlaceTasks, type StepRuns, stepPanel } from "./panel"
+import type * as Wire from "./query-validators"
 import { accessWords, dollars, workflowWords } from "./words"
 
 type Query<Args extends DefaultFunctionArgs, Result> = FunctionReference<"query", "public", Args, Result>
 
-type Place = { readonly line: string } | { readonly step: string } | { readonly inFrontOf: string } | { readonly end: string }
+type Place = Immutable<Infer<typeof Wire.place>>
+type Paging = Infer<typeof Wire.paging>
 
 /** A task at a place, as the workforce's `tasksAt` returns it. */
-export interface TaskRow {
-  readonly task: string
-  readonly fields: Readonly<Record<string, unknown>>
-  readonly enteredAt: number
-  readonly note?: string
-  readonly run?: { readonly worker?: string; readonly call: number }
-}
+export type TaskRow = Immutable<Infer<typeof Wire.taskRow>>
 
 interface Page<Row> {
   readonly page: ReadonlyArray<Row>
@@ -28,26 +28,16 @@ interface Page<Row> {
 }
 
 /** One run from the workforce's `stepRuns`, newest started first. */
-export interface StepRunRow {
-  readonly task: string
-  readonly call: number
-  readonly endedAt?: number
-  readonly endState?: string
-  readonly error?: string
-  readonly agent?: string
-  readonly modelChoice?: { readonly model: string; readonly connector: string }
-  readonly spend: StepStatsResult["spend"]
-  readonly transcripts: ReadonlyArray<TaskFile>
-}
+export type StepRunRow = Immutable<Infer<typeof Wire.stepRunRow>>
 
 /** The workforce's public queries the view reads, as the app exports them (`api.workforce` in a Convex app). */
 export interface WorkforceQueries {
-  readonly workflow: Query<{ workflow: string }, { readonly graph: WorkflowGraph; readonly version: string } | null>
+  readonly workflow: Query<{ workflow: string }, Readonly<Infer<typeof Wire.registered>>>
   readonly counts: Query<{ workflow: string }, WorkflowCounts>
-  readonly tasksAt: Query<{ workflow: string; place: Place; paginationOpts: { numItems: number; cursor: string | null } }, Page<TaskRow>>
+  readonly tasksAt: Query<{ workflow: string; place: Place; paginationOpts: Paging }, Page<TaskRow>>
   readonly stepStats: Query<{ workflow: string; step: string; since: number }, StepStatsResult>
-  readonly stepRuns: Query<{ workflow: string; step: string; paginationOpts: { numItems: number; cursor: string | null } }, Page<StepRunRow>>
-  readonly task: Query<{ workflow: string; task: string }, { readonly fields: Readonly<Record<string, unknown>> } | null>
+  readonly stepRuns: Query<{ workflow: string; step: string; paginationOpts: Paging }, Page<StepRunRow>>
+  readonly task: Query<{ workflow: string; task: string }, Immutable<Infer<typeof Wire.taskFields>>>
 }
 
 export interface WorkflowInspectionOptions {
@@ -78,6 +68,9 @@ export interface WorkflowInspection {
 
 const PAGE = 20
 const RUNS = 6
+/** The first page of a query, whose cursor is null. */
+const firstPage = (numItems: number) => encodePage({ numItems, cursor: Option.none() })
+const encodePage = Schema.encodeSync(Schema.Struct({ numItems: Schema.Number, cursor: Schema.OptionFromNullOr(Schema.String) }))
 
 const readings = (client: ConvexClient, queries: WorkforceQueries, graph: WorkflowGraph) => {
   const workflow = graph.name
@@ -89,17 +82,18 @@ const readings = (client: ConvexClient, queries: WorkforceQueries, graph: Workfl
     }), { times: 3, schedule: Schedule.exponential(400) })
 
   const children = new Map<string, WorkflowGraph>()
+  /** The graph of a workflow a step runs, read once; none when it isn't registered. */
   const child = Effect.fn(function* (name: string) {
-    const known = children.get(name)
-    if (known) return known
-    const registered = yield* query(queries.workflow, { workflow: name })
-    if (registered) children.set(name, registered.graph)
-    return registered?.graph
+    const maybeKnown = Option.fromUndefinedOr(children.get(name))
+    if (Option.isSome(maybeKnown)) return maybeKnown
+    const maybeRegistered = Option.fromNullOr(yield* query(queries.workflow, { workflow: name }))
+    if (Option.isSome(maybeRegistered)) children.set(name, maybeRegistered.value.graph)
+    return Option.map(maybeRegistered, ({ graph }) => graph)
   })
   const stats = (step: string) => query(queries.stepStats, { workflow, step, since: 0 })
-  const tasks = (place: Place) => query(queries.tasksAt, { workflow, place, paginationOpts: { numItems: PAGE, cursor: null } })
+  const tasks = (place: Place) => query(queries.tasksAt, { workflow, place, paginationOpts: firstPage(PAGE) })
   const runs = (workflow: string, step: string) =>
-    query(queries.stepRuns, { workflow, step, paginationOpts: { numItems: RUNS * 3, cursor: null } })
+    query(queries.stepRuns, { workflow, step, paginationOpts: firstPage(RUNS * 3) })
   return {
     child, children, stats, tasks, runs,
     counts: (workflow: string) => query(queries.counts, { workflow }),
@@ -109,63 +103,88 @@ const readings = (client: ConvexClient, queries: WorkforceQueries, graph: Workfl
 
 type Readings = ReturnType<typeof readings>
 
-const nameOf = (graph: WorkflowGraph, id: string) => graph.steps.find(step => step.id === id)?.activity?.title ?? workflowWords(id)
+const activityOf = (step: GraphStep) => Option.fromUndefinedOr(step.activity)
+const nameOf = (graph: WorkflowGraph, id: string) =>
+  Option.match(Option.flatMap(Arr.findFirst(graph.steps, (step) => step.id === id), activityOf), { onNone: () => workflowWords(id), onSome: ({ title }) => title })
+/** The name of the workflow a step runs; none for a step of its own. */
+const subWorkflowOf = (step: GraphStep) => Option.map(Option.fromUndefinedOr(step.workflow), ({ name }) => name)
+const isDark = (options: WorkflowInspectionOptions) => Option.contains(Option.fromUndefinedOr(options.dark), true)
 
 const chart = Effect.fn(function* (options: WorkflowInspectionOptions, reader: Readings, counts: WorkflowCounts, metric: Metric) {
   const { graph } = options
   const stats = new Map<string, StepStatsResult>()
   if (metric !== "tasks") {
     yield* Effect.forEach(graph.steps, step => Effect.gen(function* () {
-      if (step.workflow && metric !== "time") yield* reader.child(step.workflow.name)
+      const maybeName = subWorkflowOf(step)
+      if (Option.isSome(maybeName) && metric !== "time") yield* reader.child(maybeName.value)
       stats.set(step.id, yield* reader.stats(step.id))
     }), { concurrency: "unbounded", discard: true })
   }
   return figuresOf({
     metric, graph, counts, stats, innerGraphs: reader.children, waits: new Map(),
-    dark: options.dark ?? false, stepName: id => nameOf(graph, id),
+    dark: isDark(options), stepName: id => nameOf(graph, id),
   }).pie
 })
 
-const taskName = (options: WorkflowInspectionOptions, fields: TaskRow["fields"], id: string) => options.taskName?.(fields) ?? id
+const taskName = (options: WorkflowInspectionOptions, fields: TaskRow["fields"], id: string) =>
+  Option.getOrElse(Option.flatMap(Option.fromUndefinedOr(options.taskName), (nameTask) => Option.fromNullishOr(nameTask(fields))), () => id)
+/** What a panel is told of a task and a run, with null for what isn't recorded. */
+const encodeNote = Schema.encodeSync(Schema.Struct({ lastNote: Schema.OptionFromNullOr(Schema.String) }))
+const encodeRun = Schema.encodeSync(Schema.Struct({
+  endState: Schema.OptionFromNullOr(Schema.String), error: Schema.OptionFromNullOr(Schema.String), agent: Schema.OptionFromNullOr(Schema.String),
+  tokens: Schema.OptionFromNullOr(Schema.Number), costUsd: Schema.OptionFromNullOr(Schema.Number),
+}))
+const encodeLink = Schema.encodeSync(Schema.Struct({ name: Schema.String, href: Schema.OptionFromNullOr(Schema.String) }))
+const encodeTokens = Schema.encodeSync(Schema.Struct({ tokens: Schema.OptionFromNullOr(Schema.Struct({ input: Schema.Number, output: Schema.Number })) }))
+
+const runBy = ({ call, ...run }: Option.Option.Value<ReturnType<typeof runOf>>) =>
+  `${Option.match(Option.fromUndefinedOr(run.worker), { onNone: () => "run by the workforce", onSome: (worker) => `run by ${worker}` })}, try ${call}`
+const runOf = (row: TaskRow) => Option.fromUndefinedOr(row.run)
 
 const placeTasks = (options: WorkflowInspectionOptions, total: number, rows: ReadonlyArray<TaskRow>): PlaceTasks => ({
   total,
   tasks: rows.map(row => ({
     name: taskName(options, row.fields, row.task),
     enteredAt: row.enteredAt,
-    lastNote: row.note ?? null,
-    ...(row.run === undefined ? {} : { detail: `${row.run.worker === undefined ? "run by the workforce" : `run by ${row.run.worker}`}, try ${row.run.call}` }),
+    ...encodeNote({ lastNote: Option.fromUndefinedOr(row.note) }),
+    ...optionalField("detail", Option.map(runOf(row), runBy)),
   })),
 })
 
 const finishedRuns = Effect.fn(function* (options: WorkflowInspectionOptions, reader: Readings, workflow: string, step: GraphStep) {
   // The query gives newest starts first, including runs that haven't finished.
   const page = yield* reader.runs(workflow, step.id)
-  const finished = page.page.flatMap(run => run.endedAt === undefined ? [] : [{ ...run, endedAt: run.endedAt }]).slice(0, RUNS)
+  const finished = page.page.flatMap((run) => Option.toArray(Option.map(Option.fromUndefinedOr(run.endedAt), (endedAt) => ({ ...run, endedAt })))).slice(0, RUNS)
   return yield* Effect.forEach(finished, run => Effect.gen(function* () {
-    const record = yield* reader.task(workflow, run.task)
+    const maybeRecord = Option.fromNullOr(yield* reader.task(workflow, run.task))
+    const maybeSpend = step.kind === "agent" ? Option.some(run.spend) : Option.none()
+    const maybeLink = Option.fromUndefinedOr(options.fileHref)
     return {
-      taskName: record === null ? run.task : taskName(options, record.fields, run.task),
+      taskName: Option.match(maybeRecord, { onNone: () => run.task, onSome: ({ fields }) => taskName(options, fields, run.task) }),
       call: run.call,
       endedAt: run.endedAt,
-      endState: run.endState ?? null,
-      error: run.error ?? null,
-      agent: run.agent ?? null,
-      ...(run.modelChoice && { modelChoice: { model: run.modelChoice.model, connector: run.modelChoice.connector } }),
-      tokens: step.kind === "agent" ? tokensOf(run.spend) : null,
-      costUsd: step.kind === "agent" ? run.spend.costUsd : null,
-      transcripts: run.transcripts.map(file => ({ name: file.name, href: options.fileHref?.(file) ?? null })),
+      ...encodeRun({
+        endState: Option.fromUndefinedOr(run.endState),
+        error: Option.fromUndefinedOr(run.error),
+        agent: Option.fromUndefinedOr(run.agent),
+        tokens: Option.map(maybeSpend, tokensOf),
+        costUsd: Option.map(maybeSpend, ({ costUsd }) => costUsd),
+      }),
+      ...optionalField("modelChoice", Option.map(Option.fromUndefinedOr(run.modelChoice), ({ model, connector }) => ({ model, connector }))),
+      transcripts: run.transcripts.map((file) => encodeLink({ name: file.name, href: Option.flatMap(maybeLink, (link) => Option.fromNullishOr(link(file))) })),
     }
   }))
 })
 
-const runsOf = Effect.fn(function* (options: WorkflowInspectionOptions, reader: Readings, step: GraphStep, inner?: WorkflowGraph): Effect.fn.Return<StepRuns, string> {
-  if (!step.workflow) return {
+const runsOf = Effect.fn(function* (options: WorkflowInspectionOptions, reader: Readings, step: GraphStep, maybeInner: Option.Option<WorkflowGraph>): Effect.fn.Return<StepRuns, string> {
+  const maybeSubWorkflow = subWorkflowOf(step)
+  if (Option.isNone(maybeSubWorkflow)) return {
     runs: yield* finishedRuns(options, reader, options.graph.name, step),
     from: "The step's latest runs that have finished, newest first.",
   }
-  const name = workflowWords(step.workflow.name)
-  if (!inner) return { runs: [], from: `The ${name} workflow is not registered.` }
+  const name = workflowWords(maybeSubWorkflow.value)
+  if (Option.isNone(maybeInner)) return { runs: [], from: `The ${name} workflow is not registered.` }
+  const inner = maybeInner.value
   const agents = inner.steps.filter(each => each.kind === "agent")
   const runs = yield* Effect.forEach(agents, agent => finishedRuns(options, reader, inner.name, agent), { concurrency: "unbounded" })
   return {
@@ -179,28 +198,32 @@ interface Live {
   readonly counts: WorkflowCounts
 }
 
-const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, step: GraphStep, name: string, live?: Live) {
-  const extra = [...accessWords(step, options.serviceWords)]
-  const count = live?.counts.steps.find(each => each.step === step.id)
-  const models = step.modelGroup === undefined
-    ? live ? count?.modelPriority ?? [] : generativeResourceNames(options.graph, step)
-    : options.graph.modelGroups?.[step.modelGroup]?.choices.map(choice => choice.model) ?? []
+const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, step: GraphStep, name: string, maybeLive: Option.Option<Live>) {
+  const extra = [...accessWords(step, Option.getOrElse(Option.fromUndefinedOr(options.serviceWords), () => ({})))]
+  const maybeCount = Option.flatMap(maybeLive, ({ counts }) => Arr.findFirst(counts.steps, (each) => each.step === step.id))
+  // An older step has no group: the workforce says which models it tries, and a version that isn't running which it may.
+  const priority = Option.getOrElse(Option.flatMap(maybeCount, (count) => Option.fromUndefinedOr(count.modelPriority)), () => [])
+  const ungrouped = Option.isSome(maybeLive) ? priority : generativeResourceNames(options.graph, step)
+  const models = Option.isNone(Option.fromUndefinedOr(step.modelGroup)) ? ungrouped
+    : Option.match(modelGroupOf(options.graph, step), { onNone: () => [], onSome: ({ choices }) => choices.map((choice) => choice.model) })
   if (models.length) extra.push(`Model priority: ${models.join(" → ")}`)
-  if (step.activity?.description) extra.unshift(step.activity.description)
-  if (!live) {
-    const kind = step.workflow ? `Runs the ${workflowWords(step.workflow.name)} workflow` : step.kind === "agent" ? "An agent step" : "A code step"
+  extra.unshift(...Option.toArray(Option.filter(Option.map(activityOf(step), ({ description }) => description), (description) => description.length > 0)))
+  const maybeSubWorkflow = subWorkflowOf(step)
+  if (Option.isNone(maybeLive)) {
+    const own = step.kind === "agent" ? "An agent step" : "A code step"
+    const kind = Option.match(maybeSubWorkflow, { onNone: () => own, onSome: (workflow) => `Runs the ${workflowWords(workflow)} workflow` })
     return `<h2>Step: ${escape(name)}</h2>
       <p class="jive-sub">${escape(kind)}. This version isn't running, so it has no tasks or runs.</p>
       <h3>End states</h3><ul class="jive-ends">${step.endStates.map(end => `<li>${escape(end)}</li>`).join("")}</ul>
       ${extra.map(line => `<p class="jive-sub">${escape(line)}</p>`).join("")}`
   }
-  const { reader } = live
+  const { reader } = maybeLive.value
   const [page, stats] = yield* Effect.all([reader.tasks({ step: step.id }), reader.stats(step.id)], { concurrency: "unbounded" })
-  if (count?.blockedReason !== undefined) extra.unshift(`Blocked: ${count.blockedReason}`)
+  extra.unshift(...Option.toArray(Option.map(Option.flatMap(maybeCount, (count) => Option.fromUndefinedOr(count.blockedReason)), (reason) => `Blocked: ${reason}`)))
   const notes: string[] = []
-  const inner = step.workflow ? yield* reader.child(step.workflow.name) : undefined
-  if (inner) {
-    const counts = yield* reader.counts(inner.name)
+  const maybeInner = Option.isSome(maybeSubWorkflow) ? yield* reader.child(maybeSubWorkflow.value) : Option.none()
+  if (Option.isSome(maybeInner)) {
+    const counts = yield* reader.counts(maybeInner.value.name)
     const waiting = counts.lines.reduce((sum, line) => sum + line.tasks, 0)
     const working = counts.steps.reduce((sum, each) => sum + each.tasks, 0)
     extra.push(`Inside the ${name} workflow: ${waiting} waiting on its lines, ${working} being worked on in its steps.`)
@@ -208,13 +231,13 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
   }
   const spends = spendsTokens(step, reader.children)
   const spend = stats.spend
-  const runs = yield* Effect.result(runsOf(options, reader, step, inner))
+  const runs = yield* Effect.result(runsOf(options, reader, step, maybeInner))
   return stepPanel({
     name,
-    place: placeTasks(options, count?.tasks ?? page.page.length, page.page),
+    place: placeTasks(options, Option.match(maybeCount, { onNone: () => page.page.length, onSome: ({ tasks }) => tasks }), page.page),
     stats: {
       calls: stats.calls,
-      tokens: spends ? { input: spend.fresh + spend.cacheWrite + spend.cacheRead, output: spend.output } : null,
+      ...encodeTokens({ tokens: spends ? Option.some({ input: spend.fresh + spend.cacheWrite + spend.cacheRead, output: spend.output }) : Option.none() }),
       timePerTaskMs: { median: stats.perTask.wallSeconds.median * 1000, p90: stats.perTask.wallSeconds.p90 * 1000 },
       endStates: stats.endStates.map(end => ({ end: end.endState, runs: end.runs })),
       over: "all runs so far",
@@ -226,39 +249,44 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
   })
 })
 
-const inspectLine = Effect.fn(function* (options: WorkflowInspectionOptions, line: GraphLine, live?: Live) {
+const inspectLine = Effect.fn(function* (options: WorkflowInspectionOptions, line: GraphLine, maybeLive: Option.Option<Live>) {
   const { graph } = options
   const from = "event" in line.from ? `the event ${line.from.event}`
     : "step" in line.from ? `${nameOf(graph, line.from.step)} ending "${line.from.endState}"`
     : `the end state "${line.from.end}"`
   const into = "step" in line.to ? nameOf(graph, line.to.step) : `the end state "${line.to.end}"`
-  const extra = []
-  if (line.guard) extra.push(line.guard)
-  if (line.limit) extra.push(`At most ${line.limit.times} times, then "${line.limit.giveUp}".`)
-  if (!live || "end" in line.to) {
-    if (!live) extra.push("This version isn't running, so nothing waits on it.")
+  const extra = [
+    ...Option.toArray(Option.filter(Option.fromUndefinedOr(line.guard), (guard) => guard.length > 0)),
+    ...Option.toArray(Option.map(Option.fromUndefinedOr(line.limit), ({ times, giveUp }) => `At most ${times} times, then "${giveUp}".`)),
+  ]
+  if (Option.isNone(maybeLive) || "end" in line.to) {
+    if (Option.isNone(maybeLive)) extra.push("This version isn't running, so nothing waits on it.")
     return `<h2>Line into ${escape(into)}</h2><p class="jive-sub">From ${escape(from)}.</p>${extra.map(text => `<p class="jive-sub">${escape(text)}</p>`).join("")}`
   }
-  const page = yield* live.reader.tasks({ line: line.id })
-  return linePanel({ into, from, place: placeTasks(options, tasksOnLine(live.counts, line.id), page.page), now: Date.now(), extra })
+  const { reader, counts } = maybeLive.value
+  const page = yield* reader.tasks({ line: line.id })
+  return linePanel({ into, from, place: placeTasks(options, tasksOnLine(counts, line.id), page.page), now: Date.now(), extra })
 })
 
-const inspect = Effect.fn(function* (options: WorkflowInspectionOptions, selection: ActivitySelection, live?: Live) {
+const inspect = Effect.fn(function* (options: WorkflowInspectionOptions, selection: ActivitySelection, maybeLive: Option.Option<Live>) {
   const { key, label } = selection
-  const difference = options.compare?.differences.get(key)
-  const [head, ...rest] = difference ? differenceWords(difference) : []
-  const changes = head ? `<div class="jive-difference"><strong>${escape(head)}</strong>${rest.map(line => `<p>${escape(line)}</p>`).join("")}</div>` : ""
-  const step = options.graph.steps.find(each => key === `step:${each.id}`)
-  if (step) return changes + (yield* inspectStep(options, step, label, live))
-  const line = options.graph.lines.find(each => key === `line:${each.id}`)
-  if (line) return changes + (yield* inspectLine(options, line, live))
+  const maybeDifference = Option.flatMap(Option.fromUndefinedOr(options.compare), ({ differences }) => Option.fromUndefinedOr(differences.get(key)))
+  const words = Option.match(maybeDifference, { onNone: () => [], onSome: differenceWords })
+  const changes = Arr.match(words, {
+    onEmpty: () => "",
+    onNonEmpty: ([head, ...rest]) => `<div class="jive-difference"><strong>${escape(head)}</strong>${rest.map(line => `<p>${escape(line)}</p>`).join("")}</div>`,
+  })
+  const maybeStep = Arr.findFirst(options.graph.steps, (each) => key === `step:${each.id}`)
+  if (Option.isSome(maybeStep)) return changes + (yield* inspectStep(options, maybeStep.value, label, maybeLive))
+  const maybeLine = Arr.findFirst(options.graph.lines, (each) => key === `line:${each.id}`)
+  if (Option.isSome(maybeLine)) return changes + (yield* inspectLine(options, maybeLine.value, maybeLive))
   return changes ? `<h2>${escape(label)}</h2>${changes}` : ""
 })
 
 /** A new selection or count supersedes an unfinished read in the same element. */
 const latestRead = (show: (html: string) => void) => {
-  let pending: AbortController | undefined
-  const cancel = () => pending?.abort()
+  let pending = new AbortController()
+  const cancel = () => pending.abort()
   const start = (read: Effect.Effect<string, string>) => {
     cancel()
     pending = new AbortController()
@@ -272,22 +300,26 @@ const latestRead = (show: (html: string) => void) => {
 
 /** Inspect one graph using its original element keys. The host handles navigation and comments. */
 export const mountWorkflowInspection = (options: WorkflowInspectionOptions): WorkflowInspection => {
-  const { client, queries, graph, elements: { panel, picker, pie } } = options
-  if ((client === undefined) !== (queries === undefined)) throw new Error("Live inspection needs both client and queries")
+  const { graph, elements: { panel, picker, pie } } = options
+  const maybeClient = Option.fromUndefinedOr(options.client)
+  const maybeQueries = Option.fromUndefinedOr(options.queries)
+  if (Option.isSome(maybeClient) !== Option.isSome(maybeQueries)) throw new Error("Live inspection needs both client and queries")
+  const maybeSource = Option.all({ client: maybeClient, queries: maybeQueries })
   let destroyed = false
-  let live: Live | undefined
-  let selected: ActivitySelection | undefined
+  /** The newest counts. None until the first come, and for a definition that is only shown. */
+  let maybeLive = Option.none<Live>()
+  let maybeSelected = Option.none<ActivitySelection>()
   let metric: Metric = "tasks"
   panel.classList.add("jive-panel")
-  panel.classList.toggle("jive-dark", options.dark ?? false)
+  panel.classList.toggle("jive-dark", isDark(options))
   panel.hidden = true
   pie.classList.add("jive-pie-box")
-  pie.hidden = picker.hidden = client === undefined
+  pie.hidden = picker.hidden = Option.isNone(maybeSource)
   pie.innerHTML = ""
-  picker.innerHTML = client ? METRICS.map(each => `<option value="${each.metric}">${each.label}</option>`).join("") : ""
+  picker.innerHTML = Option.isSome(maybeSource) ? METRICS.map(each => `<option value="${each.metric}">${each.label}</option>`).join("") : ""
 
   const close = () => {
-    selected = undefined
+    maybeSelected = Option.none()
     details.cancel()
     panel.hidden = true
     panel.innerHTML = ""
@@ -295,41 +327,46 @@ export const mountWorkflowInspection = (options: WorkflowInspectionOptions): Wor
   const details = latestRead(html => {
     panel.hidden = !html
     panel.innerHTML = html ? `<button type="button" class="jive-close" aria-label="Close">Close</button>${html}` : ""
-    panel.querySelector(".jive-close")?.addEventListener("click", close)
+    for (const button of Option.toArray(Option.fromNullOr(panel.querySelector(".jive-close")))) button.addEventListener("click", close)
   })
   const breakdown = latestRead(html => { pie.innerHTML = html })
   const refreshPanel = () => {
-    if (selected && (!client || live)) details.start(inspect(options, selected, live))
+    const isReady = Option.isNone(maybeSource) || Option.isSome(maybeLive)
+    if (Option.isSome(maybeSelected) && isReady) details.start(inspect(options, maybeSelected.value, maybeLive))
   }
   const select = (selection: ActivitySelection) => {
     if (destroyed || selection.workflow !== graph.name) return
     panel.hidden = true
-    selected = selection
+    maybeSelected = Option.some(selection)
     refreshPanel()
   }
   const refreshPie = () => {
-    if (live) breakdown.start(chart(options, live.reader, live.counts, metric))
+    if (Option.isSome(maybeLive)) breakdown.start(chart(options, maybeLive.value.reader, maybeLive.value.counts, metric))
   }
   const onPick = () => {
-    metric = METRICS.find(each => each.metric === picker.value)?.metric ?? "tasks"
+    metric = Option.match(Arr.findFirst(METRICS, (each) => each.metric === picker.value), { onNone: () => "tasks", onSome: (picked) => picked.metric })
     pie.innerHTML = ""
     refreshPie()
   }
   const onSlice = (event: Event) => {
-    const step = (event.target as Element | null)?.closest("[data-step]")?.getAttribute("data-step")
-    if (step) select({ workflow: graph.name, key: `step:${step}`, label: nameOf(graph, step) })
+    // The pie may be in another window's page, whose elements aren't instances of this one's Element.
+    const maybeTarget = Option.filter(Option.fromNullOr(event.target), (target): target is Element => "closest" in target)
+    const maybeSlice = Option.flatMap(maybeTarget, (target) => Option.fromNullOr(target.closest("[data-step]")))
+    const maybeStep = Option.filter(Option.flatMap(maybeSlice, (slice) => Option.fromNullOr(slice.getAttribute("data-step"))), (step) => step.length > 0)
+    if (Option.isSome(maybeStep)) select({ workflow: graph.name, key: `step:${maybeStep.value}`, label: nameOf(graph, maybeStep.value) })
   }
-  let unsubscribe: (() => void) | undefined
-  if (client && queries) {
+  let unsubscribe = () => {}
+  if (Option.isSome(maybeSource)) {
+    const { client, queries } = maybeSource.value
     const reader = readings(client, queries, graph)
     unsubscribe = client.onUpdate(queries.counts, { workflow: graph.name }, counts => {
       if (destroyed) return
-      live = { reader, counts }
+      maybeLive = Option.some({ reader, counts })
       refreshPie()
       refreshPanel()
     }, error => {
       if (destroyed) return
-      live = undefined
+      maybeLive = Option.none()
       breakdown.cancel()
       details.cancel()
       panel.hidden = true
@@ -343,7 +380,7 @@ export const mountWorkflowInspection = (options: WorkflowInspectionOptions): Wor
     destroy: () => {
       if (destroyed) return
       destroyed = true
-      unsubscribe?.()
+      unsubscribe()
       picker.removeEventListener("change", onPick)
       pie.removeEventListener("click", onSlice)
       close()

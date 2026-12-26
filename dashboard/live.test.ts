@@ -89,7 +89,7 @@ const liveInspection = (definition = graph) => {
   const updates = spyOn(client, "onUpdate").mockReturnValue(Object.assign(stop, {
     unsubscribe: stop, getCurrentValue: () => undefined, getQueryLogs: () => undefined,
   }))
-  const read = mock(async (ref: WorkforceQueries[keyof WorkforceQueries]) => {
+  const read = mock(async (ref: WorkforceQueries[keyof WorkforceQueries]): Promise<unknown> => {
     if (ref === queries.tasksAt) return page
     if (ref === queries.stepStats) return stats
     if (ref === queries.stepRuns) return { ...page, page: [{ ...run, endedAt: undefined }, run] }
@@ -179,6 +179,79 @@ test("a newer selection wins and disposal prevents reads and late writes to reus
   expect(view.read).toHaveBeenCalledTimes(reads)
   expect(view.panel.innerHTML).toBe("reused")
   expect(view.pie.innerHTML).toBe("reused")
+})
+
+test("live inspection needs both a client and its queries", () => {
+  const client = new ConvexClient("https://test.convex.cloud", { disabled: true })
+  const refused = "Live inspection needs both client and queries"
+  expect(() => mountWorkflowInspection({ graph, elements: elementsOf(), client })).toThrow(refused)
+  expect(() => mountWorkflowInspection({ graph, elements: elementsOf(), queries })).toThrow(refused)
+})
+
+test("a selection is read once the counts are there, and what fails is said as text", async () => {
+  const view = liveInspection()
+  view.select(step)
+  await Bun.sleep(0)
+  expect(view.read).not.toHaveBeenCalled()
+  expect(view.panel.hidden).toBe(true)
+  view.read.mockRejectedValue(new Error("<broken>"))
+  view.update(counts(1))
+  // A read is tried again three times, each time after a longer wait.
+  for (let tries = 0; tries < 80 && !view.panel.innerHTML; tries++) await Bun.sleep(100)
+  expect(view.panel.innerHTML).toContain("Could not read this from the workflow platform: ")
+  expect(view.panel.innerHTML).toContain("&lt;broken&gt;")
+  expect(view.panel.innerHTML).not.toContain("<broken>")
+  view.destroy()
+}, 20_000)
+
+test("a slice that stands for no step opens nothing", async () => {
+  const view = liveInspection()
+  view.update(counts(1))
+  for (const slice of [{ closest: () => null }, { closest: () => ({ getAttribute: () => null }) }, { closest: () => ({ getAttribute: () => "" }) }]) {
+    Object.assign(view.pie, slice)
+    view.pie.dispatchEvent(new Event("click"))
+    await Bun.sleep(0)
+    expect(view.panel.innerHTML).toBe("")
+  }
+  view.destroy()
+})
+
+test("a code step in a group shows its group's models, no cost, and the id of a task that is gone", async () => {
+  const grouped = {
+    ...graph, modelGroups: { judges: { kind: "decision" as const, choices: [{ resource: "model", model: "Judge" }] } },
+    steps: [{ ...graph.steps[0]!, kind: "code" as const, modelGroup: "judges" }],
+  }
+  const view = liveInspection(grouped)
+  const answer = view.read.getMockImplementation()!
+  view.read.mockImplementation(async (ref) => ref === queries.task ? null : answer(ref))
+  view.update(counts(1))
+  view.select(step)
+  await Bun.sleep(0)
+  expect(view.panel.innerHTML).toContain("Model priority: Judge<")
+  expect(view.panel.innerHTML).toContain("first, try 2")
+  expect(view.panel.innerHTML).toContain("no agent, so no tokens or cost")
+  expect(view.panel.innerHTML).not.toContain("$1.25")
+  view.destroy()
+})
+
+test("a step whose workflow isn't registered says so", async () => {
+  const view = liveInspection({ ...graph, steps: [{ id: "review", endStates: ["done"], kind: "workflow", workflow: { name: "gone" } }] })
+  const answer = view.read.getMockImplementation()!
+  view.read.mockImplementation(async (ref) => ref === queries.workflow ? null : answer(ref))
+  view.update(counts(1))
+  view.select(step)
+  await Bun.sleep(0)
+  expect(view.panel.innerHTML).toContain("No finished run yet. The Gone workflow is not registered.")
+  view.destroy()
+})
+
+test("a difference in an element's panel is text", async () => {
+  const elements = elementsOf()
+  const differences = new Map([[step.key, { status: "changed" as const, changes: ["It <changes>."] }]])
+  const inspection = mountWorkflowInspection({ graph, elements, compare: { side: "current", differences } })
+  inspection.select(step)
+  expect(elements.panel.innerHTML).toContain("<strong>Changed in the proposed version:</strong><p>It &lt;changes&gt;.</p>")
+  inspection.destroy()
 })
 
 test("child inspection uses the child workflow for agent runs and the parent for step totals", async () => {
