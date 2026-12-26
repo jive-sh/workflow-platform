@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import { jev, type ActivityStep } from "../src/activity"
 import { badgeLabel } from "./activity-details"
-import { allowanceText, modelProvider, resolveModelGroup, stepModelReadouts } from "./activity-models"
+import { allowanceText, findModelGroup, modelProvider, stepModelReadouts } from "./activity-models"
 
 const opus = { icon: "", name: "claude-opus-4-6" }
 const choices = [
@@ -14,6 +15,7 @@ const workflow = { modelGroups: {
   review: { kind: "decision", choices: [jev] },
 } } as const
 const step = { id: "draft", title: "Draft", description: "", kind: "agent", modelGroup: "writing" } as const
+const now = Date.UTC(2026, 11, 25)
 
 test.each([
   { name: "claude-opus-5-5", icon: "", symbol: "anthropic", provider: "Anthropic" },
@@ -31,7 +33,7 @@ test.each([
 
 test("each declared slot has its own connector, position and allowance for new tasks", () => {
   const runtime = { modelGroups: { writing: { active: 1, choices } } }
-  const badges = stepModelReadouts({ step, workflow, runtime })
+  const badges = stepModelReadouts({ step, workflow, maybeRuntime: Option.some(runtime), now })
   expect(badges.map(badge => badge.group)).toEqual(["Drafting", "Drafting", "Drafting"])
   expect(badges.map(({ symbol, active }) => ({ symbol, active }))).toEqual([
     { symbol: "anthropic", active: false }, { symbol: "anthropic", active: true }, { symbol: "openai", active: false },
@@ -49,7 +51,7 @@ test("each declared slot has its own connector, position and allowance for new t
 test("a decision group uses its declaration, including the first position and unsupported subscriptions", () => {
   const decision: ActivityStep = { ...step, kind: "decision", modelGroup: "review", models: [jev] }
   const runtime = { modelGroups: { review: { active: 0, choices: [{ ...jev, connector: "Judge", windows: [] }] } } }
-  const badges = stepModelReadouts({ step: decision, workflow, runtime })
+  const badges = stepModelReadouts({ step: decision, workflow, maybeRuntime: Option.some(runtime), now })
   expect(badges).toHaveLength(1)
   expect(badges[0]).toMatchObject({
     group: "review", active: true, symbol: "typesafe", detail: { title: "Jev", description: "Judge\nreview · 1 of 1\nActive for new tasks\nNo usage windows" },
@@ -57,41 +59,64 @@ test("a decision group uses its declaration, including the first position and un
 })
 
 test("missing routing and an explicit lack of eligible choices are different", () => {
-  const unknown = stepModelReadouts({ step, workflow, runtime: undefined })
+  const unknown = stepModelReadouts({ step, workflow, maybeRuntime: Option.none(), now })
   expect(unknown.map(badge => badge.symbol)).toEqual(["anthropic", "anthropic", "openai"])
   expect(unknown[0]!.detail.description).toContain("Connector unavailable\nDrafting · 1 of 3\nActive choice unknown")
   expect(unknown.some(badge => badge.active)).toBe(false)
   const runtime = { modelGroups: { writing: { choices, active: null } } }
-  const none = stepModelReadouts({ step, workflow, runtime })
+  const none = stepModelReadouts({ step, workflow, maybeRuntime: Option.some(runtime), now })
   expect(none.every(badge => !badge.active && badge.detail.description.includes("No eligible model for new tasks"))).toBe(true)
   expect(allowanceText(opus)).toBe("Subscription unavailable")
 })
 
 test("a different or stale group cannot supply a slot's account or eligibility", () => {
   const runtime = { modelGroups: { writing: { choices: choices.slice().reverse(), active: 0 } } }
-  expect(resolveModelGroup({ workflow, runtime, id: "writing" })).toMatchObject({ choices: workflow.modelGroups.writing.choices })
-  expect(resolveModelGroup({ workflow, runtime, id: "writing" })!.active).toBeUndefined()
-  expect(resolveModelGroup({ workflow, runtime, id: "constructor" })).toBeUndefined()
-  expect(stepModelReadouts({ workflow, runtime, step: { ...step, modelGroup: "review" } })).toEqual([])
+  const maybeRuntime = Option.some(runtime)
+  expect(findModelGroup({ workflow, maybeRuntime, id: "writing" })).toEqual(Option.some({
+    kind: "agent", title: "Drafting", choices: workflow.modelGroups.writing.choices, active: { _tag: "Unknown" },
+  }))
+  expect(findModelGroup({ workflow, maybeRuntime, id: "constructor" })).toEqual(Option.none())
+  expect(stepModelReadouts({ workflow, maybeRuntime, now, step: { ...step, modelGroup: "review" } })).toEqual([])
+})
+
+test("a reading of another length, a choice outside the group and a group that is gone say nothing about who is active", () => {
+  const active = (reported: { choices: typeof choices; active: number | null }) =>
+    stepModelReadouts({ step, workflow, maybeRuntime: Option.some({ modelGroups: { writing: reported } }), now }).map(badge => badge.detail.description)
+  for (const reported of [{ choices: choices.slice(0, 2), active: 0 }, { choices, active: 3 }, { choices, active: -1 }, { choices, active: 0.5 }]) {
+    const said = active(reported)
+    expect(said).toHaveLength(3)
+    expect(said.every(description => description.includes("Active choice unknown"))).toBe(true)
+  }
+  expect(active({ choices, active: 2 })[2]).toContain("Active for new tasks")
+  const gone = stepModelReadouts({ step: { ...step, modelGroup: "gone", models: [opus] }, workflow, maybeRuntime: Option.none(), now })
+  expect(gone.map(badge => badge.detail.description)).toEqual(["Connector unavailable\ngone · 1 of 1\nActive choice unknown\nSubscription unavailable"])
+  const old = stepModelReadouts({ step: { ...step, modelGroup: "", models: [opus] }, workflow, maybeRuntime: Option.none(), now })
+  expect(old.map(badge => badge.detail.description)).toEqual(["Anthropic · First choice"])
+})
+
+test("a model without a connector shows no account's plan", () => {
+  const unbound = { ...opus, subscription: { id: 0, plan: "Claude Max" } }
+  const writing = { choices: [unbound, ...choices.slice(1)], active: 1 }
+  const [first] = stepModelReadouts({ step, workflow, maybeRuntime: Option.some({ modelGroups: { writing } }), now })
+  expect(first!.detail.description).not.toContain("Claude Max")
 })
 
 test("accessible labels identify the exact choice without using private metadata as a fallback", () => {
   const unbound = { ...opus, resource: "privateKey", account: "/private/account" }
   const runtime = { modelGroups: { writing: { choices: [unbound, ...choices.slice(1)], active: 1 } } }
-  const labels = stepModelReadouts({ workflow, runtime, step }).map(badge => badgeLabel(badge.detail))
+  const labels = stepModelReadouts({ workflow, maybeRuntime: Option.some(runtime), step, now }).map(badge => badgeLabel(badge.detail))
   expect(labels[0]).toBe("claude-opus-4-6. Connector unavailable. Drafting · 1 of 3. Not selected for new tasks. Subscription unavailable")
   expect(labels[1]).toBe("claude-opus-4-6. Studio. Drafting · 2 of 3. Active for new tasks. 5 hr · 92.5% used · Reset time unknown. 1 week · Use unknown · Reset time unknown")
 })
 
 test("the accessible label reads the plan, use and time left that the table shows", () => {
-  const now = Date.UTC(2026, 11, 25)
   const hour = 3_600_000
   const windows = [
     { window: "5-hour", remainingPercent: 28, resetsAt: now + 1.5 * hour }, { window: "weekly Fable", remainingPercent: 12, resetsAt: now },
   ]
   const live = [{ ...choices[0]!, subscription: { id: 0, plan: "Claude Max" }, windows }, ...choices.slice(1)]
   const runtime = { modelGroups: { writing: { choices: live, active: 0 } } }
-  const [first] = stepModelReadouts({ workflow, runtime, step, now }).map(badge => badgeLabel(badge.detail))
+  const [first] = stepModelReadouts({ workflow, maybeRuntime: Option.some(runtime), step, now }).map(badge => badgeLabel(badge.detail))
   expect(first).toBe("claude-opus-4-6. Personal. Drafting · 1 of 3. Active for new tasks. Claude Max. "
     + "5 hr · 72% used · Resets in 1h 30m. 1 week Fable · Use unknown · Reset time passed")
 })
@@ -99,7 +124,7 @@ test("the accessible label reads the plan, use and time left that the table show
 test("a reordered pair of the same model cannot inherit the other connector's reading", () => {
   const writing = { ...workflow.modelGroups.writing, choices: choices.map(({ name, icon, connector }) => ({ name, icon, connector })) }
   const runtime = { modelGroups: { writing: { choices: [choices[1]!, choices[0]!, choices[2]!], active: 1 } } }
-  const badges = stepModelReadouts({ workflow: { modelGroups: { writing } }, runtime, step })
+  const badges = stepModelReadouts({ workflow: { modelGroups: { writing } }, maybeRuntime: Option.some(runtime), step, now })
   expect(badges.map(badge => badge.model.connector)).toEqual(["Personal", "Studio", "Team"])
   expect(badges.some(badge => badge.active || badge.detail.description.includes("% used"))).toBe(false)
 })

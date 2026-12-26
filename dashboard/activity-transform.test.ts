@@ -1,31 +1,32 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import { centerOnSymbol, entryView, gridOrigin, gridSpacing, panView, revealBox, zoomView } from "./activity-transform"
 
-const initial = entryView({ width: 390, entry: 510.25 })
+const initial = entryView({ width: 390, entry: 510.25, maybePrevious: Option.none() })
 
 test("redraws follow the start until a pan on either axis or a zoom", () => {
   expect(initial.x).toBe(-315.25)
   const layout = { width: 390, entry: 50 }
-  expect(entryView({ ...layout, previous: initial }).x).toBe(145)
+  expect(entryView({ ...layout, maybePrevious: Option.some(initial) }).x).toBe(145)
   for (const previous of [
     panView({ view: initial, dx: 0, dy: 0.25 }),
     panView({ view: initial, dx: -1, dy: 0 }),
-    zoomView({ view: initial, requested: 2, from: { x: 10, y: 15 } }),
+    zoomView({ view: initial, requested: 2, from: { x: 10, y: 15 }, to: { x: 10, y: 15 } }),
   ]) {
-    expect(entryView({ ...layout, previous })).toEqual(previous)
+    expect(entryView({ ...layout, maybePrevious: Option.some(previous) })).toEqual(previous)
   }
-  expect(entryView(layout)).toMatchObject({ x: 145, y: 0, scale: 1 })
+  expect(entryView({ ...layout, maybePrevious: Option.none() })).toMatchObject({ x: 145, y: 0, scale: 1 })
 })
 
 test("reset uses the latest entry at 100% and resumes following layout changes", () => {
   const panned = panView({ view: initial, dx: -10_000, dy: 10_000 })
-  const zoomed = zoomView({ view: panned, requested: 2, from: { x: 80, y: 120 } })
+  const zoomed = zoomView({ view: panned, requested: 2, from: { x: 80, y: 120 }, to: { x: 80, y: 120 } })
   const snapshot = { width: 320, entry: 580.5 }
-  expect(entryView({ ...snapshot, previous: zoomed })).toEqual(zoomed)
+  expect(entryView({ ...snapshot, maybePrevious: Option.some(zoomed) })).toEqual(zoomed)
 
-  const centered = entryView(snapshot)
+  const centered = entryView({ ...snapshot, maybePrevious: Option.none() })
   expect(centered).toMatchObject({ x: -420.5, y: 0, scale: 1 })
-  expect(entryView({ width: 320, entry: 110, previous: centered })).toMatchObject({ x: 50, y: 0, scale: 1 })
+  expect(entryView({ width: 320, entry: 110, maybePrevious: Option.some(centered) })).toMatchObject({ x: 50, y: 0, scale: 1 })
 })
 
 test("start and end symbols land at the visible center without changing zoom after a pan", () => {
@@ -40,7 +41,7 @@ test("start and end symbols land at the visible center without changing zoom aft
       expect(next.scale).toBe(scale)
       expect(left + next.x + symbol.width / 2).toBeCloseTo(208)
       expect(top + next.y + symbol.height / 2).toBeCloseTo(375)
-      expect(entryView({ width: 390, entry: 42, previous: next })).toEqual(next)
+      expect(entryView({ width: 390, entry: 42, maybePrevious: Option.some(next) })).toEqual(next)
     }
   }
 })
@@ -78,7 +79,7 @@ test("a moving pinch midpoint stays over the same graph point even at both zoom 
   const view = panView({ view: initial, dx: 125, dy: -421 })
   const enlarged = zoomView({ view, from, to, requested: 20 })
   expect(enlarged.scale).toBe(4)
-  const reduced = zoomView({ view: enlarged, from: to, requested: 0.01 })
+  const reduced = zoomView({ view: enlarged, from: to, to, requested: 0.01 })
   expect(reduced.scale).toBe(0.2)
   for (const next of [enlarged, reduced]) {
     expect((to.x - next.x) / next.scale).toBeCloseTo(from.x - view.x, 8)
@@ -90,8 +91,8 @@ test("repeated cursor zooms and their inverses return to the same position", () 
   const from = { x: 212.3, y: 183.8 }
   let view = initial
   for (let i = 0; i < 100; i++) {
-    view = zoomView({ view, from, requested: 1.234 })
-    view = zoomView({ view, from, requested: 1 })
+    view = zoomView({ view, from, to: from, requested: 1.234 })
+    view = zoomView({ view, from, to: from, requested: 1 })
   }
   expect(view.x).toBeCloseTo(initial.x, 8)
   expect(view.y).toBeCloseTo(initial.y, 8)

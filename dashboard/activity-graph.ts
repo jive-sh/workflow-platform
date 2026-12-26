@@ -1,3 +1,4 @@
+import { Array as Arr, Option } from "effect"
 import ELK, { type ElkNode } from "elkjs/lib/elk.bundled.js"
 import {
   activityInputTitle, type ActivityEdge, type ActivityInput, type ActivityNode, type ActivityStep, type ActivityWorkflow,
@@ -14,6 +15,8 @@ export type ActivityShape =
 
 export interface Connection { from: string; to: string }
 
+const listAt = <Item>(groups: ReadonlyMap<string, readonly Item[]>, key: string): readonly Item[] => Option.getOrElse(Option.fromUndefinedOr(groups.get(key)), () => [])
+
 /** Labels occupy their own measured box in the path. ELK routes both halves and keeps other lines off the label. */
 export const activityGraph = (workflow: ActivityWorkflow) => {
   const nodes = new Map<string, ActivityShape>()
@@ -22,23 +25,30 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
   const joins = new Map<string, Connection>()
   const incoming = Map.groupBy(workflow.edges, edge => edge.to)
   const outgoing = Map.groupBy(workflow.edges, edge => edge.from)
-  const destinations = new Map([...workflow.steps, ...workflow.ends ?? []].map(node => [node.id, node]))
-  const ends = new Set(workflow.ends?.map(end => end.id))
+  const allEnds = Option.getOrElse(Option.fromUndefinedOr(workflow.ends), () => [])
+  const destinations = new Map([...workflow.steps, ...allEnds].map(node => [node.id, node]))
+  const ends = new Set(allEnds.map(end => end.id))
   const inputs = new Map(workflow.inputs.map(input => [input.id, input]))
   // A task's exit and the label on its path always have the same name.
   // Older snapshots can omit both trigger names and single-output guards.
+  const named = (maybeName: Option.Option<string>) => Option.filter(maybeName, (name) => name.length > 0)
   const labels = new Map(workflow.edges.map(edge => {
-    const input = inputs.get(edge.from)
-    const label = edge.guard || (input ? activityInputTitle(input) : destinations.get(edge.to)?.title || edge.id)
+    const maybeInput = Option.fromUndefinedOr(inputs.get(edge.from))
+    const maybeSource = Option.match(maybeInput, {
+      onNone: () => named(Option.map(Option.fromUndefinedOr(destinations.get(edge.to)), ({ title }) => title)),
+      onSome: (input) => Option.some(activityInputTitle(input)),
+    })
+    const label = Option.getOrElse(Option.orElse(named(Option.fromUndefinedOr(edge.guard)), () => maybeSource), () => edge.id)
     return [edge.id, label] as const
   }))
+  const labelOf = (edge: ActivityEdge) => Option.getOrElse(Option.fromUndefinedOr(labels.get(edge.id)), () => edge.id)
   const link = (from: string, to: string) => {
     const connection = { from, to }
     connections.push(connection)
     return connection
   }
   const joinArrivals = (id: string) => {
-    const arrivals = incoming.get(id) ?? []
+    const arrivals = listAt(incoming, id)
     if (arrivals.length > 1) {
       const merge = "merge:" + id
       nodes.set(merge, { kind: "merge", inputs: arrivals.length })
@@ -50,27 +60,27 @@ export const activityGraph = (workflow: ActivityWorkflow) => {
   for (const input of workflow.inputs) nodes.set("node:" + input.id, { kind: "start", input })
   for (const step of workflow.steps) {
     const arrivals = joinArrivals(step.id)
-    const branch = arrivals.some(edge => (outgoing.get(edge.from)?.length ?? 0) > 1)
-    const outcomes = (outgoing.get(step.id) ?? []).map(edge => ({ id: edge.id, label: labels.get(edge.id)! }))
+    const branch = arrivals.some(edge => listAt(outgoing, edge.from).length > 1)
+    const outcomes = listAt(outgoing, step.id).map(edge => ({ id: edge.id, label: labelOf(edge) }))
     nodes.set("node:" + step.id, { kind: "step", step, branch, outcomes })
   }
-  for (const end of workflow.ends ?? []) {
+  for (const end of allEnds) {
     joinArrivals(end.id)
     nodes.set("node:" + end.id, { kind: "end", end })
   }
   for (const edge of workflow.edges) {
-    const destination = destinations.get(edge.to)
-    if (!destination || !nodes.has("node:" + edge.from)) throw new Error("Unknown endpoint for " + edge.id)
+    const maybeDestination = Option.fromUndefinedOr(destinations.get(edge.to))
+    if (Option.isNone(maybeDestination) || !nodes.has("node:" + edge.from)) throw new Error("Unknown endpoint for " + edge.id)
     const label = "line:" + edge.id
     nodes.set(label, {
-      kind: "line", edge, destination, terminal: ends.has(edge.to), unique: incoming.get(edge.to)?.length === 1,
-      label: labels.get(edge.id)!,
+      kind: "line", edge, destination: maybeDestination.value, terminal: ends.has(edge.to), unique: listAt(incoming, edge.to).length === 1,
+      label: labelOf(edge),
     })
-    const join = joins.get(edge.to)
+    const maybeJoin = Option.fromUndefinedOr(joins.get(edge.to))
     routes.push([
       link("node:" + edge.from, label),
-      link(label, join?.from ?? "node:" + edge.to),
-      ...(join ? [join] : []),
+      link(label, Option.match(maybeJoin, { onNone: () => "node:" + edge.to, onSome: (join) => join.from })),
+      ...Option.toArray(maybeJoin),
     ])
   }
   const leaves = workflow.steps.filter(step => !outgoing.has(step.id))
@@ -95,7 +105,7 @@ export interface ActivityBox {
   width: number
   height: number
   /** Horizontal distances from the card's left edge to its measured outcome tips, in route order. */
-  exits?: number[]
+  exits: number[]
 }
 
 const peakX = (width: number, count: number, index: number) => width * (index + 0.5) / count
@@ -123,16 +133,16 @@ export function mergeGeometry(inputs: number) {
 }
 
 /** A redraw follows the start until the reader moves the viewport away from the position we set. */
-export const followEntry = ({ previous, current }: { previous: number | undefined; current: number }) =>
-  previous === undefined || Math.abs(current - previous) < 1
+export const followEntry = ({ maybePrevious, current }: { maybePrevious: Option.Option<number>; current: number }) =>
+  Option.getOrElse(Option.map(maybePrevious, (previous) => Math.abs(current - previous) < 1), () => true)
 
 export const layoutActivity = ({ boxes, connections }: { boxes: ActivityBox[]; connections: Connection[] }) => {
   const incoming = Map.groupBy(connections, link => link.to)
   const outgoing = Map.groupBy(connections, link => link.from)
   const target = (link: Connection) => link.to.startsWith("merge:") ? "merge-in:" + link.from : "in:" + link.to
-  const source = (link: Connection) => (outgoing.get(link.from)?.length ?? 0) > 1 ? "exit:" + link.to : "out:" + link.from
+  const source = (link: Connection) => listAt(outgoing, link.from).length > 1 ? "exit:" + link.to : "out:" + link.from
   const inputs = (box: ActivityBox) => {
-    const links = incoming.get(box.id) ?? []
+    const links = listAt(incoming, box.id)
     const north = { width: 0, height: 0, layoutOptions: { "elk.port.side": "NORTH" } }
     if (!box.id.startsWith("merge:")) return [{ ...north, id: "in:" + box.id, x: box.width / 2, y: 0 }]
     return links.map((link, index) => ({
@@ -141,9 +151,9 @@ export const layoutActivity = ({ boxes, connections }: { boxes: ActivityBox[]; c
   }
   const outputs = (box: ActivityBox) => {
     const south = { width: 0, height: 0, y: box.height, layoutOptions: { "elk.port.side": "SOUTH" } }
-    const links = outgoing.get(box.id) ?? []
+    const links = listAt(outgoing, box.id)
     return links.map((link, index) => ({
-      ...south, id: source(link), x: box.exits?.[index] ?? peakX(box.width, links.length, index),
+      ...south, id: source(link), x: Option.getOrElse(Arr.get(box.exits, index), () => peakX(box.width, links.length, index)),
     }))
   }
   const graph: ElkNode = {

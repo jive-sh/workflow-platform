@@ -1,8 +1,13 @@
+import { Array as Arr, Option } from "effect"
 import type { ElkPoint } from "elkjs/lib/elk-api"
 
 export interface WirePoint extends ElkPoint {
-  via?: "arc" | "gap"
+  /** How the wire gets here from the point before: along a line, over a crossing in an arc, or with a gap under one. */
+  via: "line" | "arc" | "gap"
 }
+export const alongLine = (point: ElkPoint): WirePoint => ({ ...point, via: "line" })
+/** An item its caller knows is there. */
+const at = <Item>(items: readonly Item[], index: number): Item => Option.getOrThrow(Arr.get(items, index))
 
 interface Section {
   points: ElkPoint[]
@@ -28,13 +33,14 @@ interface Segment {
 function segments({ points }: Section) {
   const result: Segment[] = []
   for (const end of points.slice(1)) {
-    const previous = result.at(-1)
-    const start = previous?.end ?? points[0]!
+    const maybePrevious = Arr.last(result)
+    const start = Option.match(maybePrevious, { onNone: () => at(points, 0), onSome: (previous) => previous.end })
     if (start.x === end.x && start.y === end.y) continue
     const axis = start.x === end.x ? "y" : "x"
     // A redundant collinear bend is still a through stroke.
-    if (previous?.axis === axis && (start[axis] - previous.start[axis]) * (end[axis] - start[axis]) > 0) {
-      previous.end = end
+    const maybeStraight = Option.filter(maybePrevious, (previous) => previous.axis === axis && (start[axis] - previous.start[axis]) * (end[axis] - start[axis]) > 0)
+    if (Option.isSome(maybeStraight)) {
+      maybeStraight.value.end = end
     } else {
       result.push({ start, end, axis, sites: new Map() })
     }
@@ -110,13 +116,13 @@ function reserveSpace(runs: Span[]) {
     })
     let low = min
     for (const [i, point] of crossings.entries()) {
-      low = Math.max(low, desired[i]!)
+      low = Math.max(low, at(desired, i))
       point[axis] = low
     }
     let high = max
     for (let i = crossings.length - 1; i >= 0; i--) {
-      high = Math.min(high, desired[i]!)
-      const point = crossings[i]!
+      high = Math.min(high, at(desired, i))
+      const point = at(crossings, i)
       point[axis] = (point[axis] + high) / 2 + i * spacing
     }
   }
@@ -128,7 +134,7 @@ function appendSegment(points: WirePoint[], segment: Segment) {
   const ordered = [...sites].filter(([value]) => value !== start[axis] && contains(segment, value))
     .sort(([a], [b]) => direction * (a - b))
   const other = axis === "x" ? "y" : "x"
-  let previous = sites.get(start[axis])!
+  let previous = Option.getOrThrow(Option.fromUndefinedOr(sites.get(start[axis])))
   for (const [, site] of ordered) {
     const { point, fixed } = site
     const { x, y } = point
@@ -139,13 +145,13 @@ function appendSegment(points: WirePoint[], segment: Segment) {
       const to = point[axis] + (fixed ? 0 : offset[axis] - direction * radius)
       const turn = direction * (to - from) > 0 ? (from + to) / 2
         : fixed ? from + direction : to - direction
-      points.push({ ...previous.point, [axis]: turn }, { ...point, [axis]: turn })
+      points.push(alongLine({ ...previous.point, [axis]: turn }), alongLine({ ...point, [axis]: turn }))
     }
-    if (fixed) points.push(point)
+    if (fixed) points.push(alongLine(point))
     else if (axis === "y") {
-      points.push({ x, y: y - direction * radius }, { x, y: y + direction * radius, via: "arc" })
+      points.push({ x, y: y - direction * radius, via: "line" }, { x, y: y + direction * radius, via: "arc" })
     } else {
-      points.push({ x: x + radius - direction * halfGap, y }, { x: x + radius + direction * halfGap, y, via: "gap" })
+      points.push({ x: x + radius - direction * halfGap, y, via: "line" }, { x: x + radius + direction * halfGap, y, via: "gap" })
     }
     previous = site
   }
@@ -156,7 +162,7 @@ function pathData(points: WirePoint[]) {
     const position = x + " " + y
     if (!index || via === "gap") return "M" + position
     if (via !== "arc") return "L" + position
-    const dy = y - points[index - 1]!.y
+    const dy = y - at(points, index - 1).y
     return `A${radius} ${radius} 0 0 ${dy > 0 ? 1 : 0} ${position}`
   }).join(" ")
 }
@@ -175,15 +181,16 @@ export function crossingPaths(sections: Section[]) {
     for (const across of horizontal) {
       const y = across.start.y
       if (!contains(down, y) || !contains(across, x)) continue
-      const site = down.sites.get(y) ?? across.sites.get(x) ?? { point: { x, y }, fixed: false }
+      const maybeSite = Option.orElse(Option.fromUndefinedOr(down.sites.get(y)), () => Option.fromUndefinedOr(across.sites.get(x)))
+      const site = Option.getOrElse(maybeSite, () => ({ point: { x, y }, fixed: false }))
       down.sites.set(y, site)
       across.sites.set(x, site)
     }
   }
-  reserveSpace([...rows.values(), ...columns.values()].flatMap(group => spans(group[0]!)))
+  reserveSpace([...rows.values(), ...columns.values()].flatMap(group => spans(at(group, 0))))
 
   return wires.map((wire, index) => {
-    const points: WirePoint[] = [sections[index]!.points[0]!]
+    const points: WirePoint[] = [alongLine(at(at(sections, index).points, 0))]
     for (const segment of wire) appendSegment(points, segment)
     return { points, d: pathData(points) }
   })

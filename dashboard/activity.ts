@@ -1,4 +1,6 @@
+import { Option, Struct } from "effect"
 import type { ActivityRuntime, ActivityWorkflow } from "../src/activity"
+import { readVisibleRange } from "./activity-data"
 import { renderActivity } from "./activity-view"
 import type { ComparedSide, Differences } from "./compare"
 import type { ElementKey } from "./element-keys"
@@ -49,8 +51,16 @@ export interface ActivityView {
 }
 
 /** Mount one independent activity diagram in a dedicated container. */
-export const mountActivity = ({ element, panGroup, getVisibleRange, fullscreen, overlay, onFullscreenChange, ...data }: ActivityOptions): ActivityView => {
+export const mountActivity = (options: ActivityOptions): ActivityView => {
   const host = document.createElement("div")
-  element.replaceChildren(host)
-  return renderActivity({ host, data, panGroup, getVisibleRange, fullscreen, overlay, onFullscreenChange })
+  options.element.replaceChildren(host)
+  return renderActivity({
+    host,
+    data: Struct.omit(options, ["element", "panGroup", "getVisibleRange", "fullscreen", "overlay", "onFullscreenChange"]),
+    panGroup: Option.getOrElse(Option.fromUndefinedOr(options.panGroup), () => new Set()),
+    maybeVisibleRange: readVisibleRange(options),
+    startsFullscreen: Option.contains(Option.fromUndefinedOr(options.fullscreen), true),
+    maybeOverlay: Option.fromUndefinedOr(options.overlay),
+    maybeOnFullscreenChange: Option.fromUndefinedOr(options.onFullscreenChange),
+  })
 }

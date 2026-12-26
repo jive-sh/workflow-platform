@@ -1,3 +1,5 @@
+import { Option } from "effect"
+
 export interface Point { readonly x: number; readonly y: number }
 
 interface View extends Point {
@@ -17,9 +19,8 @@ export function gridOrigin({ x, y, scale }: Point & { scale: number }): Point {
 }
 
 /** Layout may move the entry when the first snapshot arrives. Only follow it until the reader moves. */
-export function entryView({ width, entry, previous }: { width: number; entry: number; previous?: View }): View {
-  if (previous && !previous.followStart) return previous
-  return { x: width / 2 - entry, y: 0, scale: 1, followStart: true }
+export function entryView({ width, entry, maybePrevious }: { width: number; entry: number; maybePrevious: Option.Option<View> }): View {
+  return Option.getOrElse(Option.filter(maybePrevious, (previous) => !previous.followStart), () => ({ x: width / 2 - entry, y: 0, scale: 1, followStart: true }))
 }
 
 export function panView({ view, dx, dy }: { view: View; dx: number; dy: number }): View {
@@ -66,8 +67,8 @@ export function revealBox({ view, canvas, box, visible, margin }: {
 }
 
 /** Map the graph point under the cursor (or old pinch midpoint) to the new midpoint. */
-export function zoomView({ view, requested, from, to = from }: {
-  view: View; requested: number; from: Point; to?: Point
+export function zoomView({ view, requested, from, to }: {
+  view: View; requested: number; from: Point; to: Point
 }): View {
   const scale = Math.max(minScale, Math.min(maxScale, requested))
   const ratio = scale / view.scale

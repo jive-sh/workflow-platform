@@ -1,25 +1,30 @@
+import { Array as Arr, Option } from "effect"
 import type { ActivityMeasurements } from "../src/activity"
 import { element, type Detail } from "./activity-legend"
 import type { ModelReadout } from "./activity-models"
-import { durationText, taskCount, taskCountText, taskStatusLabel, type TaskStatus } from "./activity-readings"
+import { durationText, findTaskCount, taskCountText, taskStatusLabel, type TaskStatus } from "./activity-readings"
 import { icon, type SymbolName } from "./activity-icons"
 import { usageTableHtml } from "./activity-usage-table"
-import { reconcileChildren } from "./activity-reconcile"
+import { adoptNothing, reconcileChildren } from "./activity-reconcile"
 import { placeTooltip, positionTooltip, type TooltipPlacement, type TooltipSide } from "./activity-tooltip"
 import type { activityViewport } from "./activity-viewport"
+import { isOn, isSame } from "./dom"
 
 interface TaskList {
   label: string
-  data: ActivityMeasurements | undefined
+  maybeData: Option.Option<ActivityMeasurements>
   status: TaskStatus
   asOf: number
 }
 
 export const badgeLabel = ({ title, description }: Detail) => title + ". " + description.replaceAll("\n", ". ")
 
+/** What a list of a group's choices is called. */
+const groupOf = (choices: readonly ModelReadout[]) => Option.getOrThrow(Arr.head(choices)).group
+
 function modelTable(choices: readonly ModelReadout[]) {
   const table = element("table")
-  table.setAttribute("aria-label", choices[0]!.group)
+  table.setAttribute("aria-label", groupOf(choices))
   table.innerHTML = usageTableHtml({ choices: choices.map(({ model }) => model), now: Date.now() })
   return table
 }
@@ -31,7 +36,7 @@ interface Tooltip {
 }
 
 export function activityDetails({ editor, signal, viewport }: {
-  editor: HTMLElement; signal: AbortSignal; viewport: Pick<ReturnType<typeof activityViewport>, "stage" | "region" | "reveal">
+  editor: HTMLElement; signal: AbortSignal; viewport: Pick<ReturnType<typeof activityViewport>, "stage" | "region" | "canvasRegion" | "reveal">
 }) {
   const { stage } = viewport
   const hint = element("div")
@@ -48,16 +53,22 @@ export function activityDetails({ editor, signal, viewport }: {
   editor.append(dialog)
   const tooltips = new WeakMap<Element, Tooltip>()
   const taskLists = new WeakMap<Element, TaskList>()
-  let active: HTMLElement | undefined
+  /** The element whose tooltip is open, and where the tooltip went when it opened. */
+  let maybeActive = Option.none<HTMLElement>()
+  let maybePlacement = Option.none<TooltipPlacement>()
   let pinned = false
-  let placement: TooltipPlacement | undefined
-  let listed: HTMLElement | undefined
+  /** The element whose tasks are listed. */
+  let maybeListed = Option.none<HTMLElement>()
+  const isActive = (element: Element) => isSame(maybeActive, element)
+  const tooltipOf = (element: Element) => Option.getOrThrow(Option.fromUndefinedOr(tooltips.get(element)))
+  const tasksOf = (element: Element) => Option.getOrThrow(Option.fromUndefinedOr(taskLists.get(element)))
 
   /** Close the tooltip. The result says whether one was open. */
   function dismiss() {
-    if (!active) return false
-    active.removeAttribute("aria-describedby")
-    active = placement = undefined
+    if (Option.isNone(maybeActive)) return false
+    maybeActive.value.removeAttribute("aria-describedby")
+    maybeActive = Option.none()
+    maybePlacement = Option.none()
     pinned = false
     hint.hidden = true
     hint.style.removeProperty("max-width")
@@ -67,12 +78,14 @@ export function activityDetails({ editor, signal, viewport }: {
   }
 
   function place() {
-    if (!active) return
+    if (Option.isNone(maybeActive)) return
+    const active = maybeActive.value
     const target = viewport.region(active.getBoundingClientRect())
     // offsetWidth rounds to whole pixels, which would shift the triangle off its element.
     const { width, height } = viewport.region(hint.getBoundingClientRect())
     const size = { width, height }
-    placement ??= placeTooltip({ target, size, view: viewport.region(), side: tooltips.get(active)!.side })
+    const placement = Option.getOrElse(maybePlacement, () => placeTooltip({ target, size, view: viewport.canvasRegion(), side: tooltipOf(active).side }))
+    maybePlacement = Option.some(placement)
     const { x, y, pointer } = positionTooltip({ target, size, placement })
     hint.dataset["side"] = placement.side
     hint.style.left = x + "px"
@@ -81,10 +94,10 @@ export function activityDetails({ editor, signal, viewport }: {
   }
 
   function show(button: HTMLElement) {
-    if (active === button) return
+    if (isActive(button)) return
     dismiss()
-    active = button
-    const { title, content, side } = tooltips.get(button)!
+    maybeActive = Option.some(button)
+    const { title, content, side } = tooltipOf(button)
     button.setAttribute("aria-describedby", hint.id)
     // The width limit follows the side, so set it before measuring.
     hint.dataset["side"] = side
@@ -96,19 +109,20 @@ export function activityDetails({ editor, signal, viewport }: {
   }
 
   // The handlers find their button through the event, so a live update can move them onto the button already shown.
-  const buttonOf = (event: Event) => event.currentTarget as HTMLElement
-  function withTooltip(button: HTMLButtonElement, detail: Detail, { side = "vertical", content }: {
-    side?: TooltipSide; content?: () => HTMLElement
-  } = {}) {
+  const buttonOf = (event: Event) =>
+    Option.getOrThrow(Option.filter(Option.fromNullOr(event.currentTarget), (one): one is HTMLElement => one instanceof HTMLElement))
+  function withTooltip(button: HTMLButtonElement, detail: Detail, { side, content }: Omit<Tooltip, "title"> = {
+    side: "vertical", content: () => element("span", "", detail.description),
+  }) {
     button.type = "button"
     button.setAttribute("aria-label", badgeLabel(detail))
-    tooltips.set(button, { title: detail.title, side, content: content ?? (() => element("span", "", detail.description)) })
+    tooltips.set(button, { title: detail.title, side, content })
     button.onpointerenter = event => {
       if (event.pointerType === "mouse" && !pinned) show(buttonOf(event))
     }
     button.onpointerleave = event => {
       const target = buttonOf(event)
-      if (active === target && !pinned && !target.matches(":focus-visible")) dismiss()
+      if (isActive(target) && !pinned && !target.matches(":focus-visible")) dismiss()
     }
     button.onfocus = event => {
       const target = buttonOf(event)
@@ -116,10 +130,13 @@ export function activityDetails({ editor, signal, viewport }: {
       show(target)
       viewport.reveal(hint)
     }
-    button.onblur = event => { if (active === buttonOf(event) && !pinned) dismiss() }
+    button.onblur = event => { if (isActive(buttonOf(event)) && !pinned) dismiss() }
     button.onclick = event => {
       const target = buttonOf(event)
-      if (active === target && pinned) return void dismiss()
+      if (isActive(target) && pinned) {
+        dismiss()
+        return
+      }
       show(target)
       pinned = true
       hint.classList.add("pinned")
@@ -144,7 +161,7 @@ export function activityDetails({ editor, signal, viewport }: {
       logo.append(icon(symbol))
       button.append(logo)
     }
-    const title = choices[0]!.group
+    const title = groupOf(choices)
     const description = choices.map(({ detail }) => badgeLabel(detail)).join(". ")
     return withTooltip(button, { title, description }, { side: "left", content: () => modelTable(choices) })
   }
@@ -156,11 +173,11 @@ export function activityDetails({ editor, signal, viewport }: {
   }
   dialog.oncancel = event => { event.preventDefault(); clearTasks() }
   dialog.onclose = () => { if (!dialog.open) dialog.replaceChildren() }
-  function taskList({ label, data, status, asOf }: TaskList) {
+  function taskList({ label, maybeData, status, asOf }: TaskList) {
     const contents = element("dialog")
-    const count = taskCount({ data, status })
-    const tasks = data?.[status]
-    const title = element("h2", "", taskCountText({ status, value: count }) + " now")
+    const maybeCount = findTaskCount({ maybeData, status })
+    const tasks = Option.getOrElse(Option.flatMap(maybeData, (data) => Option.fromNullishOr(data[status])), () => [])
+    const title = element("h2", "", taskCountText({ status, maybeValue: maybeCount }) + " now")
     title.id = "task-title"
     const path = element("div")
     path.append(element("span", "task-path", label), title)
@@ -172,35 +189,38 @@ export function activityDetails({ editor, signal, viewport }: {
     header.append(path, close)
     const list = element("ul")
     contents.append(header, list)
-    for (const task of tasks ?? []) {
+    for (const task of tasks) {
       const row = element("li")
       const description = element("div")
       description.append(element("strong", "", task.title))
       if (task.title !== task.id) description.append(element("span", "task-id", task.id))
-      if (task.details) description.append(element("span", "task-path", task.details))
+      const maybeDetails = Option.filter(Option.fromUndefinedOr(task.details), (text) => text.length > 0)
+      if (Option.isSome(maybeDetails)) description.append(element("span", "task-path", maybeDetails.value))
       const age = element("span", "age", (status === "queued" ? "Waiting " : "Running ") + durationText(Math.max(0, asOf - task.since)))
       age.append(element("span", "", new Date(task.since).toLocaleString()))
       row.append(description, age)
       list.append(row)
     }
-    if (count === 0) contents.append(element("p", "empty", "No tasks are " + taskStatusLabel[status] + "."))
-    else if (!tasks?.length) contents.append(element("p", "empty", "Task details unavailable"))
-    else if (count !== tasks.length) contents.append(element("p", "empty", "Showing " + tasks.length + " of " + count))
+    if (Option.contains(maybeCount, 0)) contents.append(element("p", "empty", "No tasks are " + taskStatusLabel[status] + "."))
+    else if (tasks.length === 0) contents.append(element("p", "empty", "Task details unavailable"))
+    else for (const count of Option.toArray(maybeCount)) {
+      if (count !== tasks.length) contents.append(element("p", "empty", "Showing " + tasks.length + " of " + count))
+    }
     return contents
   }
   function open(button: HTMLElement) {
     dismiss()
-    listed = button
-    dialog.replaceChildren(...Array.from(taskList(taskLists.get(button)!).childNodes))
+    maybeListed = Option.some(button)
+    dialog.replaceChildren(...Array.from(taskList(tasksOf(button)).childNodes))
     dialog.showModal()
   }
 
   const count = (input: TaskList, className: string = input.status) => {
-    const value = taskCount(input)
-    const text = taskCountText({ status: input.status, value })
+    const maybeValue = findTaskCount(input)
+    const text = taskCountText({ status: input.status, maybeValue })
     const button = element("button", className, text)
-    button.classList.toggle("zero", value === 0)
-    button.disabled = value === undefined
+    button.classList.toggle("zero", Option.contains(maybeValue, 0))
+    button.disabled = Option.isNone(maybeValue)
     button.setAttribute("aria-label", input.label + " · In progress · " + text)
     button.setAttribute("aria-haspopup", "dialog")
     taskLists.set(button, input)
@@ -209,31 +229,32 @@ export function activityDetails({ editor, signal, viewport }: {
   }
 
   dialog.onclick = event => {
-    if (event.target !== dialog) return
+    if (!isOn(event, dialog)) return
     const box = dialog.getBoundingClientRect()
     if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) clearTasks()
   }
   /** Hand a redrawn element's details to the one it updates. */
   function adopt(current: Element, next: Element) {
-    const tooltip = tooltips.get(next)
-    if (tooltip) tooltips.set(current, tooltip)
-    const tasks = taskLists.get(next)
-    if (tasks) taskLists.set(current, tasks)
-    if (current === active) next.setAttribute("aria-describedby", hint.id)
+    const maybeTooltip = Option.fromUndefinedOr(tooltips.get(next))
+    if (Option.isSome(maybeTooltip)) tooltips.set(current, maybeTooltip.value)
+    const maybeTasks = Option.fromUndefinedOr(taskLists.get(next))
+    if (Option.isSome(maybeTasks)) taskLists.set(current, maybeTasks.value)
+    if (isActive(current)) next.setAttribute("aria-describedby", hint.id)
   }
 
   /** Show the latest readings in whatever is open, once the diagram has its new positions. */
   function refresh() {
-    if (active && !stage.contains(active)) dismiss()
-    if (active) {
-      const { title, content } = tooltips.get(active)!
+    if (Option.exists(maybeActive, (active) => !stage.contains(active))) dismiss()
+    if (Option.isSome(maybeActive)) {
+      const { title, content } = tooltipOf(maybeActive.value)
       const next = element("div")
       next.append(element("strong", "", title), content())
-      reconcileChildren({ current: hint, next })
+      reconcileChildren({ current: hint, next, adopt: adoptNothing })
       place()
     }
-    if (!dialog.open || !listed) return
-    if (editor.contains(listed)) reconcileChildren({ current: dialog, next: taskList(taskLists.get(listed)!) })
+    if (!dialog.open || Option.isNone(maybeListed)) return
+    const listed = maybeListed.value
+    if (editor.contains(listed)) reconcileChildren({ current: dialog, next: taskList(tasksOf(listed)), adopt: adoptNothing })
     else clearTasks()
   }
 
@@ -247,9 +268,10 @@ export function activityDetails({ editor, signal, viewport }: {
     if (!pinned) return
     const path = event.composedPath()
     const inside = (selector: string) => path.some(node => node instanceof Element && node.matches(selector))
-    if (!path.includes(active!) && !path.includes(hint) && !inside(".toolbar")) dismiss()
+    const onActive = Option.exists(maybeActive, (active) => path.includes(active))
+    if (!onActive && !path.includes(hint) && !inside(".toolbar")) dismiss()
   }, { signal })
   /** The element whose tooltip the reader opened. */
-  const openedBy = () => pinned ? active : undefined
+  const openedBy = () => Option.filter(maybeActive, () => pinned)
   return { badge, modelStack, count, dismiss, clearTasks, adopt, refresh, openedBy }
 }

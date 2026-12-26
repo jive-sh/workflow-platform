@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { alongLine } from "./activity-crossings"
 import { activityGraph, layoutActivity } from "./activity-graph"
 import { routesAt } from "./activity-lines"
 
@@ -23,9 +24,9 @@ for (const outputs of [1, 2, 3, 4, 5, 6, 8, 16]) {
     const width = exits.at(-1)! + (outputs === 1 ? 74 : 40)
     const boxes = Array.from(nodes.keys(), id => {
       if (id === "node:review") return { id, width, height: 159.5, exits }
-      if (id === "merge:closed") return { id, width: 16 * outputs, height: 24 }
-      if (id === "line:answer0") return { id, width: 132, height: 84 }
-      return { id, width: 78, height: 24 }
+      if (id === "merge:closed") return { id, width: 16 * outputs, height: 24, exits: [] }
+      if (id === "line:answer0") return { id, width: 132, height: 84, exits: [] }
+      return { id, width: 78, height: 24, exits: [] }
     })
     const layout = await layoutActivity({ boxes, connections })
     const task = layout.children!.find(box => box.id === "node:review")!
@@ -33,7 +34,7 @@ for (const outputs of [1, 2, 3, 4, 5, 6, 8, 16]) {
       const link = connections[Number(edge.id.slice("path:".length))]!
       if (link.from !== task.id) return []
       const section = edge.sections![0]!
-      return { link, points: [section.startPoint, ...section.bendPoints ?? [], section.endPoint] }
+      return { link, points: [section.startPoint, ...section.bendPoints ?? [], section.endPoint].map(alongLine) }
     })
     expect(wires).toHaveLength(outputs)
     for (const [index, edge] of edges.entries()) {
@@ -105,8 +106,8 @@ test("a legacy step's implicit finish leaves from its bottom label", async () =>
   })
   const boxes = [
     { id: "node:single", width: 308, height: 140, exits: [250] },
-    { id: "finished", width: 65, height: 24 },
-    { id: "stop", width: 23, height: 23 },
+    { id: "finished", width: 65, height: 24, exits: [] },
+    { id: "stop", width: 23, height: 23, exits: [] },
   ]
   const layout = await layoutActivity({ boxes, connections })
   const task = layout.children!.find(box => box.id === "node:single")!

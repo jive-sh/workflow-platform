@@ -1,14 +1,16 @@
-import type { ActivityOptions } from "./activity"
+import { Array as Arr, Option } from "effect"
+import type { VisibleRange } from "./activity-data"
 import { tooltipMargin, type Box } from "./activity-tooltip"
 import { centerOnSymbol, entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, revealBox, zoomView, type Point } from "./activity-transform"
 import { element } from "./activity-legend"
-import { linkDiagramPanning } from "./linked-panning"
+import { findIn, isOn, isSame, targetOf } from "./dom"
+import { type DiagramPanGroup, linkDiagramPanning } from "./linked-panning"
 
 type Visible = Pick<DOMRectReadOnly, "top" | "bottom" | "left" | "right">
 
-export function activityViewport({ canvas, signal, group, getVisibleRange }: {
+export function activityViewport({ canvas, signal, group, maybeVisibleRange }: {
   canvas: HTMLElement; signal: AbortSignal
-  group: ActivityOptions["panGroup"]; getVisibleRange: ActivityOptions["getVisibleRange"]
+  group: DiagramPanGroup; maybeVisibleRange: Option.Option<VisibleRange>
 }) {
   const stage = element("div", "stage")
   const controls = element("div", "viewport-controls")
@@ -37,13 +39,13 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
   canvas.setAttribute("aria-description", "Drag or use arrow keys to pan. Scroll or pinch to zoom. Next start and Next end center each symbol at the current zoom. Press Home or 0 to return to the start at 100% zoom.")
   let entry = 0
   let stageTop = 0
-  let view = entryView({ width: 0, entry })
+  let view = entryView({ width: 0, entry, maybePrevious: Option.none() })
   let revision = 0
   let notify = () => {}
   showScale(view.scale)
 
   const link = linkDiagramPanning({
-    group: group ?? new Set(),
+    group,
     viewport: () => view,
     scroll: pan,
     onViewportChange(listener) {
@@ -54,9 +56,10 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
   signal.addEventListener("abort", link.destroy)
 
   function showScale(scale: number) {
+    const text = Math.round(scale * 100) + "%"
     canvas.style.setProperty("--grid-scale", String(scale))
-    reset.textContent = Math.round(scale * 100) + "%"
-    reset.setAttribute("aria-description", reset.textContent)
+    reset.textContent = text
+    reset.setAttribute("aria-description", text)
     out.disabled = scale <= minScale
     plus.disabled = scale >= maxScale
   }
@@ -78,38 +81,42 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
 
   function start() {
     for (const destination of destinations) destination.next = 0
-    link.locally(() => apply(entryView({ width: canvas.clientWidth, entry })))
+    link.locally(() => apply(entryView({ width: canvas.clientWidth, entry, maybePrevious: Option.none() })))
   }
+
+  const isChild = (child: Element, parent: Element) => isSame(Option.fromNullOr(child.parentElement), parent)
+  const removeFlow = () => { for (const flow of Option.toArray(findIn(stage, ":scope > .flow"))) flow.remove() }
 
   /** Keep the reader's view. Only one that has never moved follows the start to its new position. */
   function show(flow: HTMLElement) {
     const bounds = flow.getBoundingClientRect()
     // A layout updated in place already has the current zoom. A new one is still at its natural size.
     const scale = bounds.width / flow.offsetWidth || 1
-    const dot = flow.querySelector(".start")?.getBoundingClientRect()
-    for (const { button, selector } of destinations) button.disabled = !flow.querySelector(selector)
-    entry = (dot ? dot.left + dot.width / 2 - bounds.left : bounds.width / 2) / scale
-    if (flow.parentElement !== stage) {
-      stage.querySelector(":scope > .flow")?.remove()
+    const maybeDot = Option.map(findIn(flow, ".start"), (start) => start.getBoundingClientRect())
+    for (const { button, selector } of destinations) button.disabled = Option.isNone(findIn(flow, selector))
+    entry = Option.match(maybeDot, { onNone: () => bounds.width / 2, onSome: (dot) => dot.left + dot.width / 2 - bounds.left }) / scale
+    if (!isChild(flow, stage)) {
+      removeFlow()
       stage.prepend(flow)
     }
     flow.classList.remove("measuring")
-    if (stage.parentElement !== canvas) canvas.replaceChildren(stage)
+    if (!isChild(stage, canvas)) canvas.replaceChildren(stage)
     stageTop = stage.offsetTop
-    const next = entryView({ width: canvas.clientWidth, entry, previous: view })
+    const next = entryView({ width: canvas.clientWidth, entry, maybePrevious: Option.some(view) })
     if (next.x !== view.x || next.y !== view.y || !stage.style.transform) link.locally(() => apply(next))
   }
 
   /** Change the layout around an element, which stays where it is on the canvas. */
-  function hold({ target, change }: { target: Element | undefined; change: () => void }) {
+  function hold({ maybeTarget, change }: { maybeTarget: Option.Option<Element>; change: () => void }) {
     const place = (element: Element) => {
       const box = element.getBoundingClientRect()
       const frame = canvas.getBoundingClientRect()
       return { x: box.left - frame.left, y: box.top - frame.top }
     }
-    const before = target && place(target)
+    const maybeHeld = Option.map(maybeTarget, (target) => ({ target, before: place(target) }))
     change()
-    if (!target?.isConnected || !before) return
+    if (Option.isNone(maybeHeld) || !maybeHeld.value.target.isConnected) return
+    const { target, before } = maybeHeld.value
     const after = place(target)
     if (Math.hypot(before.x - after.x, before.y - after.y) < 0.5) return
     const current = revision
@@ -118,14 +125,16 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
     revision = current
   }
 
-  /** Where a box on screen, or the part of the canvas in view, sits in the diagram's own coordinates. */
-  function region(box?: Pick<DOMRectReadOnly, "left" | "top" | "width" | "height">): Box {
+  /** The part of the canvas in view, in the diagram's own coordinates. */
+  function canvasRegion(): Box {
+    const { left, top, right, bottom } = canvas.getBoundingClientRect()
+    const start = { left: Math.max(0, left), top: Math.max(0, top) }
+    return region({ ...start, width: Math.min(innerWidth, right) - start.left, height: Math.min(innerHeight, bottom) - start.top })
+  }
+
+  /** Where a box on screen sits in the diagram's own coordinates. */
+  function region(box: Pick<DOMRectReadOnly, "left" | "top" | "width" | "height">): Box {
     const origin = stage.getBoundingClientRect()
-    if (!box) {
-      const { left, top, right, bottom } = canvas.getBoundingClientRect()
-      const start = { left: Math.max(0, left), top: Math.max(0, top) }
-      box = { ...start, width: Math.min(innerWidth, right) - start.left, height: Math.min(innerHeight, bottom) - start.top }
-    }
     return {
       x: (box.left - origin.left) / view.scale, y: (box.top - origin.top) / view.scale,
       width: box.width / view.scale, height: box.height / view.scale,
@@ -134,25 +143,27 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
 
   function clear() {
     for (const { button } of destinations) button.disabled = true
-    stage.querySelector(":scope > .flow")?.remove()
+    removeFlow()
     canvas.replaceChildren()
     entry = 0
     start()
   }
 
-  function zoom({ requested, from, to = from }: { requested: number; from: Point; to?: Point }) {
+  /** Zooms about a point, which a pinch may move at the same time. */
+  function zoom({ requested, from, to }: { requested: number; from: Point; to: Point }) {
     if (!stage.isConnected) return
     const bounds = canvas.getBoundingClientRect()
     const top = bounds.top + stageTop
     const local = (point: Point) => ({ x: point.x - bounds.left, y: point.y - top })
     link.locally(() => apply(zoomView({ view, requested, from: local(from), to: local(to) })))
   }
+  const zoomAt = (requested: number, point: Point) => zoom({ requested, from: point, to: point })
   const centre = () => {
     const rect = canvas.getBoundingClientRect()
     return { x: rect.left + canvas.clientWidth / 2, y: rect.top + canvas.clientHeight / 2 }
   }
-  const zoomIn = () => zoom({ requested: view.scale * 1.25, from: centre() })
-  const zoomOut = () => zoom({ requested: view.scale / 1.25, from: centre() })
+  const zoomIn = () => zoomAt(view.scale * 1.25, centre())
+  const zoomOut = () => zoomAt(view.scale / 1.25, centre())
   plus.onclick = zoomIn
   out.onclick = zoomOut
   reset.onclick = start
@@ -164,16 +175,16 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
       const next = viewFor({ canvas: canvas.getBoundingClientRect(), target: target.getBoundingClientRect(), visible })
       if (next !== view) link.locally(() => apply(next))
     }
-    if (getVisibleRange) {
-      void getVisibleRange(window.innerHeight).catch(() => null).then(range => {
-        settle(range ? { ...range, left: 0, right: window.innerWidth } : canvas.getBoundingClientRect())
+    if (Option.isSome(maybeVisibleRange)) {
+      maybeVisibleRange.value(window.innerHeight).then((maybeRange) => {
+        settle(Option.match(maybeRange, { onNone: () => canvas.getBoundingClientRect(), onSome: (range) => ({ ...range, left: 0, right: window.innerWidth }) }))
       })
       return
     }
     // The page may clip the canvas inside a nested scroll container.
     const observer = new IntersectionObserver(entries => {
       observer.disconnect()
-      settle(entries[0]!.intersectionRect)
+      settle(Option.getOrThrow(Arr.head(entries)).intersectionRect)
     })
     observer.observe(canvas)
   }
@@ -182,11 +193,11 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
   for (const destination of destinations) {
     destination.button.onclick = () => {
       // The stage contains only the displayed layout, in workflow order. A merge shares one end symbol.
-      const symbols = stage.querySelectorAll(destination.selector)
-      if (!symbols.length) return
+      const symbols = Array.from(stage.querySelectorAll(destination.selector))
+      if (symbols.length === 0) return
       const index = destination.next % symbols.length
       destination.next = index + 1
-      moveTo(symbols[index]!, ({ target, ...boxes }) => centerOnSymbol({ view, symbol: target, ...boxes }))
+      moveTo(Option.getOrThrow(Arr.get(symbols, index)), ({ target, ...boxes }) => centerOnSymbol({ view, symbol: target, ...boxes }))
     }
   }
   canvas.addEventListener("wheel", event => {
@@ -195,7 +206,7 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1
     if (!event.deltaY) return pan({ dx: -event.deltaX * unit, dy: 0 })
     const rate = event.ctrlKey ? 0.01 : 0.002
-    zoom({ requested: view.scale * Math.exp(-event.deltaY * unit * rate), from: { x: event.clientX, y: event.clientY } })
+    zoomAt(view.scale * Math.exp(-event.deltaY * unit * rate), { x: event.clientX, y: event.clientY })
   }, { passive: false, signal })
 
   canvas.addEventListener("keydown", event => {
@@ -211,7 +222,7 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
         link.locally(() => pan({ dx: 0, dy: canvas.clientHeight - stageTop - stage.offsetHeight * view.scale - view.y }))
         break
       case " ":
-        if (event.target !== canvas) return
+        if (!isOn(event, canvas)) return
         pan({ dx: 0, dy: (event.shiftKey ? 1 : -1) * canvas.clientHeight })
         break
       case "+": case "=": zoomIn(); break
@@ -225,9 +236,9 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
   // A clipped canvas cannot scroll a newly focused button into view. Reveal it for a keyboard, before its tooltip opens.
   // A tap also focuses what it touches, and moving that away would lose the tap.
   canvas.addEventListener("focus", event => {
-    const target = event.target
-    if (!(target instanceof HTMLElement) || !stage.contains(target) || !target.matches(":focus-visible")) return
-    const box = target.getBoundingClientRect()
+    const maybeFocused = Option.filter(targetOf(event), (target) => target instanceof HTMLElement && stage.contains(target) && target.matches(":focus-visible"))
+    if (Option.isNone(maybeFocused)) return
+    const box = maybeFocused.value.getBoundingClientRect()
     const bounds = canvas.getBoundingClientRect()
     const dx = box.left < bounds.left || box.right > bounds.right ? (bounds.left + bounds.right - box.left - box.right) / 2 : 0
     const dy = box.top < bounds.top || box.bottom > bounds.bottom ? (bounds.top + bounds.bottom - box.top - box.bottom) / 2 : 0
@@ -237,23 +248,28 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
   const pointers = new Map<number, Point>()
   let dragged = false
   function gesture() {
-    const [a, b] = pointers.values()
-    if (!b) return { point: a!, distance: 0 }
-    return {
-      point: { x: (a!.x + b.x) / 2, y: (a!.y + b.y) / 2 },
-      distance: Math.hypot(a!.x - b.x, a!.y - b.y),
-    }
+    const [maybeFirst, maybeSecond] = [Arr.get([...pointers.values()], 0), Arr.get([...pointers.values()], 1)]
+    const first = Option.getOrThrow(maybeFirst)
+    return Option.match(maybeSecond, {
+      onNone: () => ({ point: first, distance: 0 }),
+      onSome: (second) => ({
+        point: { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 },
+        distance: Math.hypot(first.x - second.x, first.y - second.y),
+      }),
+    })
   }
   canvas.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || pointers.size >= 2 || !(event.target instanceof Element)) return
+    const maybeTarget = targetOf(event)
+    if (event.button !== 0 || pointers.size >= 2 || Option.isNone(maybeTarget)) return
     if (!pointers.size) dragged = false
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
-    event.target.setPointerCapture(event.pointerId)
+    maybeTarget.value.setPointerCapture(event.pointerId)
     if (pointers.size === 2) dragged = true
   }, { signal })
   function move(event: PointerEvent) {
-    const last = pointers.get(event.pointerId)
-    if (!last || (event.clientX === last.x && event.clientY === last.y)) return
+    const maybeLast = Option.fromUndefinedOr(pointers.get(event.pointerId))
+    if (Option.isNone(maybeLast) || (event.clientX === maybeLast.value.x && event.clientY === maybeLast.value.y)) return
+    const last = maybeLast.value
     if (!dragged && Math.hypot(event.clientX - last.x, event.clientY - last.y) < 5) return
     dragged = true
     canvas.classList.add("dragging")
@@ -282,5 +298,5 @@ export function activityViewport({ canvas, signal, group, getVisibleRange }: {
     event.preventDefault()
     event.stopImmediatePropagation()
   }, { capture: true, signal })
-  return { controls, stage, region, reveal, show, hold, clear }
+  return { controls, stage, region, canvasRegion, reveal, show, hold, clear }
 }

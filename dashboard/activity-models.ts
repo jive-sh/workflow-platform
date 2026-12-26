@@ -1,48 +1,56 @@
-import type { ActivityModel, ActivityRuntime, ActivityRuntimeModelGroup, ActivityStep, ActivityWorkflow } from "../src/activity"
+import { Array as Arr, Option, Record } from "effect"
+import type { ActivityModel, ActivityModelGroup, ActivityRuntime, ActivityStep, ActivityWorkflow } from "../src/activity"
 import type { SymbolName } from "./activity-icons"
 import type { Detail } from "./activity-legend"
-import { usageNote, windowUsage } from "./activity-usage-table"
+import { connectorOf, findUsageNote, planOf, windowsOf, windowUsage } from "./activity-usage-table"
 
 interface ModelData {
   workflow: Pick<ActivityWorkflow, "modelGroups">
-  runtime: Pick<ActivityRuntime, "modelGroups"> | undefined
+  maybeRuntime: Option.Option<Pick<ActivityRuntime, "modelGroups">>
+}
+
+/** Which of a group's choices new tasks go to: a choice by its place, none that is eligible, or not known. */
+export type ActiveChoice = { readonly _tag: "Choice"; readonly index: number } | { readonly _tag: "NoneEligible" } | { readonly _tag: "Unknown" }
+const UNKNOWN: ActiveChoice = { _tag: "Unknown" }
+
+interface ModelGroup {
+  readonly kind: ActivityModelGroup["kind"]
+  readonly title: string
+  readonly choices: readonly ActivityModel[]
+  readonly active: ActiveChoice
 }
 
 /** Runtime choices address declaration slots, including repeated names on different accounts. */
-export function resolveModelGroup({ id, workflow, runtime }: ModelData & { id: string }) {
-  const groups = workflow.modelGroups
-  if (!groups || !Object.hasOwn(groups, id)) return
-  const { kind, title = id, choices } = groups[id]!
-  const readings = runtime?.modelGroups
-  const current = readings && Object.hasOwn(readings, id) ? readings[id] : undefined
-  const declared = { kind, title, choices, active: undefined }
-  if (!current || current.choices.length !== choices.length) return declared
-  const aligned = choices.every((model, index) => {
-    const live = current.choices[index]!
-    return model.name === live.name && (!model.connector || !live.connector || model.connector === live.connector)
+export function findModelGroup({ id, workflow, maybeRuntime }: ModelData & { id: string }): Option.Option<ModelGroup> {
+  return Option.map(Option.flatMap(Option.fromUndefinedOr(workflow.modelGroups), Record.get(id)), (group) => {
+    const { kind, choices } = group
+    const title = Option.getOrElse(Option.fromUndefinedOr(group.title), () => id)
+    const maybeReadings = Option.flatMap(maybeRuntime, (runtime) => Option.fromUndefinedOr(runtime.modelGroups))
+    const isSame = (model: ActivityModel, live: ActivityModel) => model.name === live.name &&
+      Option.getOrElse(Option.map(Option.all([connectorOf(model), connectorOf(live)]), ([declared, reported]) => declared === reported), () => true)
+    const maybeCurrent = Option.filter(Option.flatMap(maybeReadings, Record.get(id)), (current) =>
+      current.choices.length === choices.length && Arr.zip(choices, current.choices).every(([model, live]) => isSame(model, live)))
+    if (Option.isNone(maybeCurrent)) return { kind, title, choices, active: UNKNOWN }
+    const active = Option.match(Option.fromNullOr(maybeCurrent.value.active), {
+      onNone: (): ActiveChoice => ({ _tag: "NoneEligible" }),
+      onSome: (index): ActiveChoice => Number.isInteger(index) && index >= 0 && index < choices.length ? { _tag: "Choice", index } : UNKNOWN,
+    })
+    return { kind, title, choices: maybeCurrent.value.choices, active }
   })
-  if (!aligned) return declared
-  const { active } = current
-  return {
-    kind, title,
-    choices: current.choices,
-    active: active === null || (Number.isInteger(active) && active >= 0 && active < choices.length) ? active : undefined,
-  }
 }
 
-const usageText = (model: ActivityModel, now: number) => usageNote(model) ?? model.windows!.map(reading => {
+const usageText = (model: ActivityModel, now: number) => Option.getOrElse(findUsageNote(model), () => Option.getOrElse(windowsOf(model), () => []).map(reading => {
   const { window, used, resets } = windowUsage(reading, now)
   return window + " · " + (used === "Unknown" ? "Use unknown" : used + " used")
     + " · " + (resets === "Unknown" ? "Reset time unknown" : resets === "Passed" ? "Reset time passed" : "Resets in " + resets)
-}).join("\n")
+}).join("\n"))
 
-export function allowanceText({ windows }: ActivityModel) {
-  if (!windows) return "Subscription unavailable"
-  if (!windows.length) return "Subscription windows unsupported"
-  return windows.map(({ window, remainingPercent }) =>
-    window + " · " + (remainingPercent === null ? "Unavailable" : remainingPercent + "% remaining")
-  ).join("\n")
-}
+export const allowanceText = (model: ActivityModel) => Option.match(windowsOf(model), {
+  onNone: () => "Subscription unavailable",
+  onSome: (windows) => windows.length === 0 ? "Subscription windows unsupported" : windows.map((reading) =>
+    reading.window + " · " + Option.match(Option.fromNullOr(reading.remainingPercent), { onNone: () => "Unavailable", onSome: (percent) => percent + "% remaining" })
+  ).join("\n"),
+})
 
 const providers = [
   { family: "gpt", symbol: "openai", provider: "OpenAI" },
@@ -51,9 +59,12 @@ const providers = [
 ] as const
 
 export function modelProvider({ icon, name }: ActivityModel): { symbol: SymbolName; provider: string } {
-  const family = !icon && /^([a-z]+)(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/i.exec(name)?.[1]?.toLowerCase()
-  const known = providers.find(entry => icon ? entry.symbol === icon : entry.family === family)
-  return known ? { symbol: known.symbol, provider: known.provider } : { symbol: "model", provider: icon }
+  const maybeName = Option.filter(Option.some(name), (one) => /^[a-z]+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/i.test(one))
+  const maybeFamily = Option.map(maybeName, (one) => one.replace(/-.*$/, "").toLowerCase())
+  return Option.match(Arr.findFirst(providers, (entry) => icon ? entry.symbol === icon : Option.contains(maybeFamily, entry.family)), {
+    onNone: () => ({ symbol: "model", provider: icon }),
+    onSome: ({ symbol, provider }) => ({ symbol, provider }),
+  })
 }
 
 export interface ModelReadout {
@@ -67,41 +78,49 @@ export interface ModelReadout {
 interface ModelPreferences {
   group: string
   choices: readonly ActivityModel[]
-  active: ActivityRuntimeModelGroup["active"] | undefined
-  now?: number
+  active: ActiveChoice
+  now: number
 }
 
-export function modelReadouts({ group, choices, active, now = Date.now() }: ModelPreferences): ModelReadout[] {
+export function modelReadouts({ group, choices, active, now }: ModelPreferences): ModelReadout[] {
   return choices.map((model, index) => {
-    const status = active === undefined ? "Active choice unknown"
-      : active === null ? "No eligible model for new tasks"
-      : active === index ? "Active for new tasks" : "Not selected for new tasks"
+    const isActive = active._tag === "Choice" && active.index === index
+    const status = active._tag === "Unknown" ? "Active choice unknown"
+      : active._tag === "NoneEligible" ? "No eligible model for new tasks"
+      : isActive ? "Active for new tasks" : "Not selected for new tasks"
+    const maybeConnector = connectorOf(model)
     const description = [
-      model.connector || "Connector unavailable",
+      Option.getOrElse(maybeConnector, () => "Connector unavailable"),
       group + " · " + (index + 1) + " of " + choices.length,
       status,
-      ...(model.connector && model.subscription?.plan ? [model.subscription.plan] : []),
+      ...Option.toArray(Option.filter(Option.flatMap(maybeConnector, () => planOf(model)), (plan) => plan.length > 0)),
       usageText(model, now),
     ].join("\n")
-    return { group, model, symbol: modelProvider(model).symbol, active: active === index, detail: { title: model.name, description } }
+    return { group, model, symbol: modelProvider(model).symbol, active: isActive, detail: { title: model.name, description } }
   })
 }
 
-export function stepModelReadouts({ step, workflow, runtime, now }: ModelData & { step: ActivityStep; now?: number }): ModelReadout[] {
+/** The models a step's own record names, as older snapshots have them. */
+export const modelsOf = (step: ActivityStep): readonly ActivityModel[] => Option.getOrElse(Option.fromUndefinedOr(step.models), () => [])
+
+export function stepModelReadouts({ step, workflow, maybeRuntime, now }: ModelData & { step: ActivityStep; now: number }): ModelReadout[] {
   if (step.kind !== "agent" && step.kind !== "decision") return []
-  const id = step.modelGroup
-  const group = id && resolveModelGroup({ id, workflow, runtime })
-  if (group) {
-    if (group.kind !== step.kind) return []
-    return modelReadouts({ group: group.title, choices: group.choices, active: group.active, ...(now === undefined ? {} : { now }) })
+  const maybeId = Option.fromUndefinedOr(step.modelGroup)
+  const maybeNamed = Option.filter(maybeId, (id) => id.length > 0)
+  const maybeGroup = Option.flatMap(maybeNamed, (id) => findModelGroup({ id, workflow, maybeRuntime }))
+  if (Option.isSome(maybeGroup)) {
+    const { kind, title, choices, active } = maybeGroup.value
+    return kind === step.kind ? modelReadouts({ group: title, choices, active, now }) : []
   }
+  const models = modelsOf(step)
+  const isOldReport = (model: ActivityModel) => Option.isNone(connectorOf(model)) && Option.isNone(Option.fromUndefinedOr(model.windows))
   // Older snapshots supply only the provider and configured priority, with no live routing.
-  if (!id && step.models?.every(model => !model.connector && model.windows === undefined)) {
-    return step.models.map((model, index) => {
+  if (Option.isNone(maybeNamed) && models.every(isOldReport)) {
+    return models.map((model, index) => {
       const { symbol, provider } = modelProvider(model)
       const role = step.kind === "decision" ? "Decision model" : index === 0 ? "First choice" : "Fallback " + index
       return { group: "Group unavailable", model, symbol, active: false, detail: { title: model.name, description: provider + " · " + role } }
     })
   }
-  return modelReadouts({ group: id ?? "Group unavailable", choices: step.models ?? [], active: undefined })
+  return modelReadouts({ group: Option.getOrElse(maybeId, () => "Group unavailable"), choices: models, active: UNKNOWN, now })
 }

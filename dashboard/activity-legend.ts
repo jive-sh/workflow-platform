@@ -1,8 +1,9 @@
+import { Option, Record } from "effect"
 import type { ActivityStep } from "../src/activity"
-import type { ActivityOptions } from "./activity"
+import type { VisibleRange } from "./activity-data"
 import { crossingPaths } from "./activity-crossings"
 import { mergeGeometry } from "./activity-graph"
-import { icon, type SymbolName } from "./activity-icons"
+import { icon } from "./activity-icons"
 import { activityStyles } from "./activity-styles"
 
 export const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = "") => {
@@ -38,7 +39,7 @@ function crossingIcon() {
   return symbol
 }
 
-export const kinds: Record<ActivityStep["kind"], Detail> = {
+export const kinds: { readonly [Kind in ActivityStep["kind"]]: Detail } = {
   code: { title: "Deterministic work", description: "Code follows fixed rules." },
   agent: { title: "Agentic work", description: "An agent chooses how to complete the task." },
   decision: { title: "Decision model", description: "A model evaluates the input and returns a verdict." },
@@ -59,17 +60,19 @@ export function diagramFrame(host: HTMLElement) {
   const editor = element("section", "editor")
   root.append(element("style", "", activityStyles), editor)
   const preference = matchMedia("(prefers-color-scheme: dark)")
-  let dark: boolean | undefined
-  const apply = () => editor.classList.toggle("light", !(dark ?? preference.matches))
+  // The host's choice. None follows the device.
+  let maybeDark = Option.none<boolean>()
+  const apply = () => editor.classList.toggle("light", !Option.getOrElse(maybeDark, () => preference.matches))
   preference.addEventListener("change", apply)
   return {
     editor,
-    theme(value: boolean | undefined) { dark = value; apply() },
+    theme(maybeChosen: Option.Option<boolean>) { maybeDark = maybeChosen; apply() },
     destroy() { preference.removeEventListener("change", apply); host.remove() },
   }
 }
 
-export function activityLegend(overlay?: { signal: AbortSignal; getVisibleRange: ActivityOptions["getVisibleRange"] }) {
+/** The key of a diagram. Over a diagram it closes by itself, and stays within the part of the page that shows. */
+export function activityLegend(maybeOverlay: Option.Option<{ signal: AbortSignal; maybeVisibleRange: Option.Option<VisibleRange> }>) {
   const toolbar = element("div", "toolbar")
   const title = element("strong")
   const toggle = element("button", "key-toggle", "Key")
@@ -80,13 +83,15 @@ export function activityLegend(overlay?: { signal: AbortSignal; getVisibleRange:
   key.setAttribute("aria-label", "Diagram key")
   toggle.setAttribute("aria-expanded", "false")
   toggle.setAttribute("aria-controls", key.id)
+  const maybeSizing = Option.flatMap(maybeOverlay, ({ signal, maybeVisibleRange }) => Option.map(maybeVisibleRange, (visibleRange) => ({ signal, visibleRange })))
   function sizeOverlay() {
-    if (!overlay?.getVisibleRange || key.hidden) return
+    if (Option.isNone(maybeSizing) || key.hidden) return
+    const { signal, visibleRange } = maybeSizing.value
     // The native page may show only the top of this WebView. Scroll the key within that slice.
     key.style.removeProperty("--key-room")
-    void overlay.getVisibleRange(innerHeight).catch(() => null).then(range => {
-      if (!range || key.hidden || overlay.signal.aborted) return
-      const room = range.bottom - key.getBoundingClientRect().top
+    visibleRange(innerHeight).then((maybeRange) => {
+      if (Option.isNone(maybeRange) || key.hidden || signal.aborted) return
+      const room = maybeRange.value.bottom - key.getBoundingClientRect().top
       key.style.setProperty("--key-room", Math.max(0, room) + "px")
     })
   }
@@ -96,8 +101,8 @@ export function activityLegend(overlay?: { signal: AbortSignal; getVisibleRange:
     if (open) sizeOverlay()
   }
   toggle.onclick = () => show(Boolean(key.hidden))
-  if (overlay) {
-    const { signal } = overlay
+  if (Option.isSome(maybeOverlay)) {
+    const { signal } = maybeOverlay.value
     key.tabIndex = 0
     window.addEventListener("resize", sizeOverlay, { signal })
     const dismissOutside = (event: Event) => {
@@ -123,13 +128,13 @@ export function activityLegend(overlay?: { signal: AbortSignal; getVisibleRange:
     row.append(symbol, copy)
     key.append(row)
   }
-  for (const [name, detail] of Object.entries(kinds)) item(icon(name as SymbolName), detail)
+  for (const [name, detail] of Record.toEntries(kinds)) item(icon(name), detail)
   const outcome = element("div", "outcome", "Yes")
   outcome.insertAdjacentHTML("beforeend", outcomeTip)
   item(outcome, { title: "Outcome", description: "Follow the line from a task’s bottom label to its matching queue or end." })
   item(mergeIcon(2), { title: "Merge", description: "A task follows any one of the incoming paths and continues along the single line." })
   item(crossingIcon(), { title: "Crossing", description: "A semicircle shows where two paths cross without joining." })
-  for (const [name, detail] of Object.entries(operations)) item(icon(name as SymbolName), detail)
+  for (const [name, detail] of Record.toEntries(operations)) item(icon(name), detail)
   key.append(
     element("p", "", "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos run down the left in preference order. A green dot marks the active model for new tasks. Select the stack to see its connectors and remaining subscriptions."),
     element("p", "", "In progress shows tasks waiting on paths and running in steps, regardless of when they started. Select a count to inspect the tasks."),
@@ -142,8 +147,8 @@ export function mountActivityLegend({ element: container, dark }: { element: HTM
   const host = element("div")
   container.replaceChildren(host)
   const frame = diagramFrame(host)
-  frame.theme(dark)
-  const legend = activityLegend()
+  frame.theme(Option.fromUndefinedOr(dark))
+  const legend = activityLegend(Option.none())
   legend.title.textContent = "Activity diagram"
   frame.editor.append(legend.toolbar, legend.key)
   return { destroy: frame.destroy }

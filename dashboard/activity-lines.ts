@@ -1,6 +1,8 @@
+import { Array as Arr, Option } from "effect"
 import type { ElkPoint } from "elkjs/lib/elk-api"
 import { crossingPaths, type WirePoint } from "./activity-crossings"
 import type { activityGraph, Connection, layoutActivity } from "./activity-graph"
+import { findIn, isSame, isWithin, targetOf } from "./dom"
 
 interface Wire {
   link: Connection
@@ -15,7 +17,7 @@ const clamp = (value: number, a: number, b: number) => Math.max(Math.min(a, b), 
 export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connection[][],
   point: ElkPoint, scale: number, active: Connection[][]) {
   let nearest = Infinity
-  let hit: ElkPoint | undefined
+  let maybeHit = Option.none<ElkPoint>()
   const matches = new Set<Connection>()
   for (const { link, points } of lines) {
     // Allow one pixel of jitter while following a single branch through a crossing.
@@ -26,15 +28,13 @@ export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connect
       const score = distance - (following ? 1 : 0)
       if (score < nearest) {
         nearest = score
-        hit = { x, y }
+        maybeHit = Option.some({ x, y })
         matches.clear()
       }
-      if (score === nearest && hit?.x === x && hit.y === y) matches.add(link)
+      if (score === nearest && Option.exists(maybeHit, (hit) => hit.x === x && hit.y === y)) matches.add(link)
     }
-    for (let i = 1; i < points.length; i++) {
-      const a = points[i - 1]!
-      const b = points[i]!
-      const following = selected && (active.length === 1 || b.via !== undefined)
+    for (const [a, b] of Arr.zip(points, points.slice(1))) {
+      const following = selected && (active.length === 1 || b.via !== "line")
       if (b.via === "arc" && point.x > a.x) {
         // Project radially onto the right semicircle. The adjacent straight
         // segments already cover both ends for a pointer to its left.
@@ -46,7 +46,7 @@ export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connect
       }
       // A new trace picks the visible stroke. An existing trace can also
       // continue straight through the gap or across the chord of the bend.
-      if (!b.via || following) consider(clamp(point.x, a.x, b.x), clamp(point.y, a.y, b.y), following)
+      if (b.via === "line" || following) consider(clamp(point.x, a.x, b.x), clamp(point.y, a.y, b.y), following)
     }
   }
   return routes.filter(route => route.some(link => matches.has(link)))
@@ -54,13 +54,13 @@ export function routesAt(lines: Pick<Wire, "link" | "points">[], routes: Connect
 
 /** Keep the chosen branch on a shared stem. Entering the stem directly shows every route. */
 export const routesToHighlight = (matches: Connection[][], active: Connection[][]) =>
-  active.length === 1 && matches.includes(active[0]!) ? active : matches
+  active.length === 1 && active.every((route) => matches.includes(route)) ? active : matches
 
 /** Layout rebuilds every connection. An implicit Finished route has no queue, only its source step. */
 export function routeSelection() {
   const key = (route: Connection[]) => {
-    const first = route[0]!
-    return first.to.startsWith("line:") ? first.to : first.from
+    const { from, to } = Option.getOrThrow(Arr.head(route))
+    return to.startsWith("line:") ? to : from
   }
   let keys = new Set<string>()
   const select = (paths: Connection[][]) => {
@@ -76,17 +76,20 @@ export function traceRoutes(routes: Connection[][]) {
   for (const route of routes) {
     const ids = new Set(route.flatMap(link => [link.from, link.to]))
     for (const id of ids) {
-      const paths = index.get(id)
-      if (paths) paths.push(route)
+      const maybePaths = Option.fromUndefinedOr(index.get(id))
+      if (Option.isSome(maybePaths)) maybePaths.value.push(route)
       else index.set(id, [route])
     }
   }
-  const at = (id: string) => index.get(id) ?? []
+  const at = (id: string) => Option.getOrElse(Option.fromUndefinedOr(index.get(id)), () => [])
   return {
     at,
-    outcome({ source, edge }: { source: string; edge: string | undefined }) {
-      // A legacy Finished outlet has no queue ID and can share its tail with other tasks.
-      return edge === undefined ? at(source).filter(route => route[0]?.from === source) : at("line:" + edge)
+    outcome({ source, maybeEdge }: { source: string; maybeEdge: Option.Option<string> }) {
+      return Option.match(maybeEdge, {
+        // A legacy Finished outlet has no queue ID and can share its tail with other tasks.
+        onNone: () => at(source).filter((route) => Option.exists(Arr.head(route), ({ from }) => from === source)),
+        onSome: (edge) => at("line:" + edge),
+      })
     },
   }
 }
@@ -108,14 +111,13 @@ export function drawLines({ canvas, flow, boxes, layout, graph, selection, signa
   const wires = svg("svg")
   wires.setAttribute("class", "wires")
   wires.setAttribute("aria-hidden", "true")
-  const sections = (layout.edges ?? []).flatMap(edge => {
-    const link = connections[Number(edge.id.slice("path:".length))]!
-    return (edge.sections ?? []).map(section => ({
-      link, points: [section.startPoint, ...section.bendPoints ?? [], section.endPoint],
+  const sections = Option.getOrElse(Option.fromUndefinedOr(layout.edges), () => []).flatMap(edge => {
+    const link = Option.getOrThrow(Arr.get(connections, Number(edge.id.slice("path:".length))))
+    return Option.getOrElse(Option.fromUndefinedOr(edge.sections), () => []).map(section => ({
+      link, points: [section.startPoint, ...Option.getOrElse(Option.fromUndefinedOr(section.bendPoints), () => []), section.endPoint],
     }))
   })
-  const lines: Wire[] = crossingPaths(sections).map(({ points, d }, index) => {
-    const { link } = sections[index]!
+  const lines: Wire[] = Arr.zip(crossingPaths(sections), sections).map(([{ points, d }, { link }]) => {
     const path = svg("path")
     path.setAttribute("d", d)
     path.dataset["from"] = link.from
@@ -123,16 +125,16 @@ export function drawLines({ canvas, flow, boxes, layout, graph, selection, signa
     wires.append(path)
     return { link, points, path }
   })
-  flow.querySelector(":scope > .wires")?.remove()
+  Option.map(findIn(flow, ":scope > .wires"), (drawn) => drawn.remove())
   flow.prepend(wires)
 
   const index = traceRoutes(routes)
   const targets = new Map<Element, { paths: Connection[][]; task: boolean }>()
   for (const [id, box] of boxes) {
-    const task = nodes.get(id)?.kind === "step"
+    const task = Option.exists(Option.fromUndefinedOr(nodes.get(id)), ({ kind }) => kind === "step")
     targets.set(box, { paths: index.at(id), task })
     if (task) box.querySelectorAll<HTMLElement>(".outcome").forEach(outcome => {
-      const paths = index.outcome({ source: id, edge: outcome.dataset["outcome"] })
+      const paths = index.outcome({ source: id, maybeEdge: Option.fromUndefinedOr(outcome.dataset["outcome"]) })
       targets.set(outcome, { paths, task: false })
     })
   }
@@ -140,7 +142,7 @@ export function drawLines({ canvas, flow, boxes, layout, graph, selection, signa
   let focused: Connection[][] = []
   let pinned = selection.restore(routes)
   function trace(next: Connection[][]) {
-    if (next.length === active.length && next.every((route, i) => active[i] === route)) return
+    if (next.length === active.length && next.every((route, i) => isSame(Arr.get(active, i), route))) return
     active = next
     const links = new Set(active.flat())
     for (const { link, path } of lines) {
@@ -153,15 +155,15 @@ export function drawLines({ canvas, flow, boxes, layout, graph, selection, signa
   }
 
   function routesOf(target: Element) {
-    const label = target.closest(".outcome, .badge, .comment, .flow > *")
-    const match = label && targets.get(label)
-    return match && !match.task ? match.paths : []
+    const maybeLabel = Option.fromNullOr(target.closest(".outcome, .badge, .comment, .flow > *"))
+    const maybeMatch = Option.filter(Option.flatMap(maybeLabel, (label) => Option.fromUndefinedOr(targets.get(label))), ({ task }) => !task)
+    return Option.match(maybeMatch, { onNone: () => [], onSome: ({ paths }) => paths })
   }
-  function hit(event: MouseEvent) {
-    if (!(event.target instanceof Element)) return []
-    if (event.target !== flow) return routesOf(event.target)
+  /** The routes under the pointer, on an element of the diagram. */
+  function hit(event: MouseEvent, target: Element) {
+    if (target !== flow) return routesOf(target)
     const bounds = flow.getBoundingClientRect()
-    const scale = bounds.width / layout.width!
+    const scale = bounds.width / Option.getOrThrow(Option.fromUndefinedOr(layout.width))
     const point = { x: (event.clientX - bounds.left) / scale, y: (event.clientY - bounds.top) / scale }
     return routesAt(lines, routes, point, scale, active)
   }
@@ -169,24 +171,28 @@ export function drawLines({ canvas, flow, boxes, layout, graph, selection, signa
   restore()
   // The viewport suppresses clicks after a drag or pinch before they reach this handler.
   canvas.onclick = event => {
-    const target = event.target
-    if (!(target instanceof Element) || target.closest("button:not(.outcome)")) return
-    const background = target === canvas || target === flow.parentElement || target === flow
-    if (!background && !target.closest(".outcome, [data-edge], .merge, .line-handle, .final")) return
-    pinned = selection.select(routesToHighlight(hit(event), active))
+    const maybeTarget = Option.filter(targetOf(event), (one) => !isWithin(one, "button:not(.outcome)"))
+    if (Option.isNone(maybeTarget)) return
+    const target = maybeTarget.value
+    // A diagram taken off the page has no parent, and its canvas can still be clicked.
+    const background = target === canvas || target === flow || isSame(Option.fromNullOr(flow.parentElement), target)
+    if (!background && !isWithin(target, ".outcome, [data-edge], .merge, .line-handle, .final")) return
+    pinned = selection.select(routesToHighlight(hit(event, target), active))
     trace(pinned)
   }
   flow.addEventListener("focusin", event => {
-    focused = event.target instanceof Element && event.target.matches(":focus-visible") ? routesOf(event.target) : []
+    focused = Option.match(Option.filter(targetOf(event), (target) => target.matches(":focus-visible")), { onNone: () => [], onSome: routesOf })
     restore()
   }, { signal })
   flow.addEventListener("focusout", () => { focused = []; restore() }, { signal })
   flow.onpointerleave = restore
   flow.onpointermove = event => {
-    if (event.pointerType === "touch" || event.buttons || !(event.target instanceof Element)) return
-    if (event.target.closest(".badge, .comment")) return trace(pinned)
-    if (event.target.closest(".traced > .activity") && !event.target.closest(".outcome")) return
-    const matches = hit(event)
+    const maybeTarget = targetOf(event)
+    if (event.pointerType === "touch" || event.buttons || Option.isNone(maybeTarget)) return
+    const target = maybeTarget.value
+    if (isWithin(target, ".badge, .comment")) return trace(pinned)
+    if (isWithin(target, ".traced > .activity") && !isWithin(target, ".outcome")) return
+    const matches = hit(event, target)
     if (matches.length) trace(routesToHighlight(matches, active))
     else restore()
   }

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import type { ActivitySelection } from "./activity"
-import { commentControl, taskIntake, taskOutline } from "./activity-card"
+import { findCommentControl, taskIntake, taskOutline } from "./activity-card"
 import { layoutActivity } from "./activity-graph"
 
 test.each([
@@ -9,7 +10,7 @@ test.each([
   { name: "wrapped description and effects", width: 308, height: 213.5 },
 ])("the incoming wire ends on the $name border peak", async ({ width, height }) => {
   const layout = await layoutActivity({
-    boxes: [{ id: "line:input", width: 90, height: 30 }, { id: "node:task", width, height: height + taskIntake }],
+    boxes: [{ id: "line:input", width: 90, height: 30, exits: [] }, { id: "node:task", width, height: height + taskIntake, exits: [] }],
     connections: [{ from: "line:input", to: "node:task" }],
   })
   const task = layout.children!.find(box => box.id === "node:task")!
@@ -30,19 +31,20 @@ test.each([
   { count: 126, text: "126", label: "Review · 126 comments" },
 ])("the task bubble opens the original selection with $count comments", ({ count, text, label }) => {
   const opened: ActivitySelection[] = []
-  const control = commentControl({
-    selection, commentCounts: new Map([[selection.key, count]]), onComment: item => opened.push(item),
-  })
+  const control = Option.getOrThrow(findCommentControl({
+    selection, commentCounts: new Map([[selection.key, count]]), maybeOnComment: Option.some(item => opened.push(item)),
+  }))
   expect(control).toMatchObject({ text, label })
   expect(opened).toHaveLength(0)
-  control!.open()
+  control.open()
   expect(opened).toEqual([selection])
 })
 
 test("only tasks offer a new discussion and read-only views have no comment button", () => {
-  expect(commentControl({ selection, commentCounts: new Map([[selection.key, 2]]) })).toBeUndefined()
+  expect(findCommentControl({ selection, commentCounts: new Map([[selection.key, 2]]), maybeOnComment: Option.none() })).toEqual(Option.none())
   const line = { ...selection, key: "line:input" } as const
-  const onComment = () => {}
-  expect(commentControl({ selection: line, onComment })).toBeUndefined()
-  expect(commentControl({ selection: line, onComment, commentCounts: new Map([[line.key, 4]]) })?.text).toBe("4")
+  const maybeOnComment = Option.some(() => {})
+  expect(findCommentControl({ selection: line, maybeOnComment, commentCounts: new Map() })).toEqual(Option.none())
+  const maybeControl = findCommentControl({ selection: line, maybeOnComment, commentCounts: new Map([[line.key, 4]]) })
+  expect(Option.map(maybeControl, control => control.text)).toEqual(Option.some("4"))
 })

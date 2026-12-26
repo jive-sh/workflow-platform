@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { crossingPaths } from "./activity-crossings"
+import { alongLine, crossingPaths } from "./activity-crossings"
 import { drawLines, routeSelection, routesAt } from "./activity-lines"
 
 const vertical = (x: number) => ({ points: [{ x, y: 0 }, { x, y: 80 }] })
@@ -30,7 +30,7 @@ test("corners, endpoints, junctions and coincident strokes stay connected", () =
     [vertical(20), horizontal(80)],
   ]) {
     for (const path of crossingPaths(sections)) {
-      expect(path.points.some(point => point.via)).toBe(false)
+      expect(path.points.some(point => point.via !== "line")).toBe(false)
     }
   }
 })
@@ -40,8 +40,8 @@ test("a crowded grid spreads both rows and columns without moving the ports", ()
   const paths = crossingPaths(sections)
   const reversed = crossingPaths(sections.toReversed().map(({ points }) => ({ points: points.toReversed() }))).toReversed()
   for (const [index, { points, d }] of paths.entries()) {
-    expect(points[0]).toEqual(sections[index]!.points[0]!)
-    expect(points.at(-1)).toEqual(sections[index]!.points.at(-1)!)
+    expect(points[0]).toEqual(alongLine(sections[index]!.points[0]!))
+    expect(points.at(-1)).toEqual(alongLine(sections[index]!.points.at(-1)!))
     expect(reversed[index]!.points.toReversed().map(({ x, y }) => ({ x, y })))
       .toEqual(points.map(({ x, y }) => ({ x, y })))
     for (const [i, point] of points.entries()) {
@@ -114,10 +114,10 @@ test("a crossing next to a port and a bend stays traceable on the rerouted lines
     const paths = crossingPaths(input)
     const wires = [down, across].map((link, i) => ({ link, ...paths[i]! }))
     for (const [i, { points }] of wires.entries()) {
-      expect(points[0]).toEqual(input[i]!.points[0]!)
-      expect(points.at(-1)).toEqual(input[i]!.points.at(-1)!)
+      expect(points[0]).toEqual(alongLine(input[i]!.points[0]!))
+      expect(points.at(-1)).toEqual(alongLine(input[i]!.points.at(-1)!))
     }
-    expect(wires[1]!.points).toContainEqual(bend)
+    expect(wires[1]!.points).toContainEqual(alongLine(bend))
     const arc = wires[0]!.points.findIndex(point => point.via === "arc")
     const gap = wires[1]!.points.findIndex(point => point.via === "gap")
     const a = wires[0]!.points[arc - 1]!
@@ -150,8 +150,8 @@ test("a short span turns outside the crossing and keeps the same geometry on a s
   expect(end.y - start.y).toBe(10)
   expect(points[arc - 2]!.y).toBeLessThan(start.y)
   expect(points[arc + 1]!.y).toBeGreaterThan(end.y)
-  expect(points[0]).toEqual(short[0]!)
-  expect(points.at(-1)).toEqual(short[1]!)
+  expect(points[0]).toEqual(alongLine(short[0]!))
+  expect(points.at(-1)).toEqual(alongLine(short[1]!))
   expect(paths[1]!.points.toReversed().map(({ x, y }) => ({ x, y })))
     .toEqual(points.map(({ x, y }) => ({ x, y })))
   expect(paths[2]!.points.filter(point => point.via === "gap")).toEqual([

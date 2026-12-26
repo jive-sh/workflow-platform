@@ -1,12 +1,15 @@
-import type { ActivityEffect, ActivityInput, ActivityModel, ActivityWindow } from "../src/activity"
-import type { ActivityData, ActivitySelection } from "./activity"
+import { Option, Record } from "effect"
+import type { ActivityEffect, ActivityInput, ActivityMeasurements, ActivityModel, ActivityNode, ActivityWindow } from "../src/activity"
+import type { ActivitySelection } from "./activity"
+import type { ReadData } from "./activity-data"
 import type { ActivityShape } from "./activity-graph"
 import type { activityDetails } from "./activity-details"
-import { finishedWindow, historicalCount } from "./activity-history"
+import { findFinishedWindow, historicalCount } from "./activity-history"
 import { element, kinds, mergeIcon, outcomeTip, type Detail } from "./activity-legend"
-import { modelProvider, stepModelReadouts } from "./activity-models"
-import { timing, usageLine, type Filters } from "./activity-readings"
-import { differenceMark } from "./compare"
+import { modelProvider, modelsOf, stepModelReadouts } from "./activity-models"
+import { figureOf, timing, usageLine, type Filters } from "./activity-readings"
+import { findDifferenceMark } from "./compare"
+import { isOn, isWithin, targetOf } from "./dom"
 
 const inputDetail = (input: ActivityInput): Detail => {
   switch (input.name) {
@@ -24,28 +27,31 @@ export const effectDetail = (effect: ActivityEffect) => {
   return { symbol: effect.op, label: effect.name, target: effect.resource, description: effect.op === "action" ? "Resource action" : "Resource event" }
 }
 
-export function reading(filters: Filters, window: ActivityWindow | undefined, configured: readonly ActivityModel[] = []) {
+const measurementClass = (maybeFigure: Option.Option<number>) => Option.isSome(maybeFigure) ? "measurement" : "measurement missing"
+
+export function reading(filters: Filters, maybeWindow: Option.Option<ActivityWindow>, configured: readonly ActivityModel[] = []) {
   const { metric, stat } = filters
   if (metric !== "usage") {
-    const stats = window?.[metric]
-    return element("span", stats?.[stat] == null ? "measurement missing" : "measurement", timing({ stats, stat }))
+    const maybeStats = Option.flatMap(maybeWindow, (window) => Option.fromNullishOr(window[metric]))
+    return element("span", measurementClass(Option.flatMap(maybeStats, (stats) => figureOf(stats, stat))), timing({ maybeStats, stat }))
   }
   const usage = element("div", "usage")
-  if (!window?.usage?.length) {
-    if (configured.length && !window?.usage) {
-      for (const model of configured) {
-        const { provider } = modelProvider(model)
-        usage.append(element("span", "usage-row missing", "Configured · " + provider + " · " + model.name + " · Not measured"))
-      }
-    } else usage.append(element("span", "missing", window?.usage ? "No usage" : "Usage not measured"))
+  const maybeRows = Option.flatMap(maybeWindow, (window) => Option.fromNullishOr(window.usage))
+  if (Option.isNone(maybeRows) && configured.length > 0) {
+    for (const model of configured) {
+      const { provider } = modelProvider(model)
+      usage.append(element("span", "usage-row missing", "Configured · " + provider + " · " + model.name + " · Not measured"))
+    }
     return usage
   }
-  for (const row of window.usage) {
+  const rows = Option.getOrElse(maybeRows, () => [])
+  if (rows.length === 0) usage.append(element("span", "missing", Option.isSome(maybeRows) ? "No usage" : "Usage not measured"))
+  for (const row of rows) {
     const { model, account, amount } = usageLine({ row, stat })
     const item = element("div", "usage-row")
     const label = element("div", "", model)
     if (account) label.append(element("span", "account", account))
-    item.append(label, element("span", row.stats[stat] == null ? "measurement missing" : "measurement", amount))
+    item.append(label, element("span", measurementClass(figureOf(row.stats, stat)), amount))
     usage.append(item)
   }
   return usage
@@ -64,47 +70,53 @@ export function taskOutline({ width, height }: { width: number; height: number }
 
 const commentBubble = '<svg aria-hidden="true" width="20" height="20" viewBox="-10 -10 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M-6 -6h12a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-7l-5 3v-3a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2Z"/></svg>'
 
-export function commentControl({ selection, commentCounts, onComment }: Pick<ActivityData, "commentCounts" | "onComment"> & {
+/** The comments of an element: where the host takes comments, each step has a control, and any other element that has some. */
+export const findCommentControl = ({ selection, commentCounts, maybeOnComment }: Pick<ReadData, "commentCounts" | "maybeOnComment"> & {
   selection: ActivitySelection
-}) {
-  const count = commentCounts?.get(selection.key) ?? 0
-  if (!onComment || (!count && !selection.key.startsWith("step:"))) return
-  return {
+}) => {
+  const count = Option.getOrElse(Option.fromUndefinedOr(commentCounts.get(selection.key)), () => 0)
+  return Option.map(Option.filter(maybeOnComment, () => count > 0 || selection.key.startsWith("step:")), (onComment) => ({
     text: count ? String(count) : "",
     label: selection.label + " · " + count + (count === 1 ? " comment" : " comments"),
     open: () => onComment(selection),
-  }
+  }))
 }
 
 interface Scene {
-  data: ActivityData
+  data: ReadData
   filters: Filters
   details: ReturnType<typeof activityDetails>
   selected: string
   select: (selection: ActivitySelection) => void
 }
 
+/** An element's id in its graph, which the diagram may have had to change to tell two apart. */
+const idOf = (node: Pick<ActivityNode, "id" | "originalId">) => Option.getOrElse(Option.fromUndefinedOr(node.originalId), () => node.id)
+
 export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
   const { data, filters, details } = scene
-  const { workflow, runtime } = data
+  const { workflow, maybeRuntime } = data
   const { hours, stat, metric, mode } = filters
-  const asOf = runtime?.asOf ?? 0
+  /** A place's tasks, as a snapshot has them. */
+  const measuredAt = (places: Readonly<Record<string, ActivityMeasurements>>, id: string) => Record.get(places, id)
   const annotate = (node: HTMLElement, target: HTMLElement, key: ActivitySelection["key"], label: string) => {
     const selection = { workflow: workflow.id, key, label }
     node.dataset["key"] = key
     const task = key.startsWith("step:")
-    const difference = data.compare?.differences.get(key)
-    const mark = data.compare && difference ? differenceMark({ difference, side: data.compare.side }) : undefined
-    const custom = data.differences?.get(key)
+    const maybeCompared = Option.flatMap(data.maybeCompare, ({ differences, side }) =>
+      Option.flatMap(Option.fromUndefinedOr(differences.get(key)), (difference) => findDifferenceMark({ difference, side })))
+    const maybeOwn = Option.map(Option.fromUndefinedOr(data.differences.get(key)), (own) => ({ tag: own.toUpperCase(), marker: "jive-" + (own === "new" ? "added" : own) }))
+    const maybeMark = Option.orElse(maybeCompared, () => maybeOwn)
     const annotation = element("div", "annotation")
-    if (mark || custom) {
-      node.classList.add(mark?.marker ?? "jive-" + (custom === "new" ? "added" : custom))
-      const tag = element("span", "mark", mark?.tag ?? custom?.toUpperCase())
+    if (Option.isSome(maybeMark)) {
+      node.classList.add(maybeMark.value.marker)
+      const tag = element("span", "mark", maybeMark.value.tag)
       if (task) target.after(tag)
       else annotation.append(tag)
     }
-    const control = commentControl({ ...data, selection })
-    if (control) {
+    const maybeControl = findCommentControl({ ...data, selection })
+    if (Option.isSome(maybeControl)) {
+      const control = maybeControl.value
       const comments = element("button", "comment", control.text)
       comments.setAttribute("aria-label", control.label)
       comments.onclick = control.open
@@ -117,21 +129,22 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
     if (task) wrapper.style.paddingTop = taskIntake + "px"
     wrapper.append(node)
     if (annotation.childElementCount) wrapper.append(annotation)
-    if (data.onSelect || data.onComment || target.classList.contains("copy")) {
+    if (Option.isSome(data.maybeOnSelect) || Option.isSome(data.maybeOnComment) || target.classList.contains("copy")) {
       if (!(target instanceof HTMLButtonElement)) {
         target.tabIndex = 0
         target.setAttribute("role", "button")
         target.onkeydown = event => {
-          if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+          if (isOn(event, target) && (event.key === "Enter" || event.key === " ")) {
             event.preventDefault()
-            if (event.target instanceof HTMLElement) event.target.click()
+            target.click()
           }
         }
       }
       target.setAttribute("aria-label", label)
       target.classList.add("inspect")
       target.onclick = event => {
-        if (event.target instanceof Element && event.target.closest("button") && !(target instanceof HTMLButtonElement)) return
+        const isOnButton = Option.exists(targetOf(event), (one) => isWithin(one, "button"))
+        if (isOnButton && !(target instanceof HTMLButtonElement)) return
         scene.select(selection)
       }
     }
@@ -148,40 +161,43 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       const input = inputDetail(shape.input)
       triggers.append(details.badge(shape.input.name, "trigger", input))
       area.append(triggers, dot)
-      return annotate(area, dot, `event:${shape.input.originalId ?? shape.input.id}`, input.title)
+      return annotate(area, dot, `event:${idOf(shape.input)}`, input.title)
     }
     case "step": {
       const { step } = shape
       const node = element("div", shape.branch ? "activity branch" : "activity")
       node.dataset["step"] = step.id
       const badges = element("div", "badges")
-      badges.append(details.badge(step.kind, "kind", step.workflow
-        ? { title: "Run " + step.workflow, description: "Wait for this workflow to finish before continuing." }
-        : kinds[step.kind]))
-      const models = stepModelReadouts({ step, workflow, runtime })
+      badges.append(details.badge(step.kind, "kind", Option.match(Option.filter(Option.fromUndefinedOr(step.workflow), (name) => name.length > 0), {
+        onNone: () => kinds[step.kind],
+        onSome: (name) => ({ title: "Run " + name, description: "Wait for this workflow to finish before continuing." }),
+      })))
+      const models = stepModelReadouts({ step, workflow, maybeRuntime, now: Date.now() })
       if (models.length) badges.append(details.modelStack(models))
       node.append(badges)
       const copy = element("button", "copy")
-      if (runtime) {
+      if (Option.isSome(maybeRuntime)) {
+        const runtime = maybeRuntime.value
         if (mode === "now") {
           node.append(details.count({
-            label: workflow.title + " › " + step.title, data: runtime.steps[step.id], asOf, status: "running",
+            label: workflow.title + " › " + step.title, maybeData: measuredAt(runtime.steps, step.id), asOf: runtime.asOf, status: "running",
           }, "step-count running"))
         } else {
           const selection = { runtime, hours, place: { kind: "step", id: step.id } } as const
           const count = historicalCount(selection)
           const badge = element("div", "step-count finished")
-          const measurement = reading(filters, finishedWindow(selection), step.models)
+          const measurement = reading(filters, findFinishedWindow(selection), modelsOf(step))
           measurement.classList.add("step-metric")
           badge.append(element("span", "visits", count), measurement)
           node.append(badge)
           copy.setAttribute("aria-description", "Finished tasks through this step: " + count)
         }
       }
-      copy.setAttribute("aria-pressed", String(scene.selected === "step:" + (step.originalId ?? step.id)))
+      const id = idOf(step)
+      copy.setAttribute("aria-pressed", String(scene.selected === "step:" + id))
       copy.append(element("strong", "name", step.title), element("span", "description", step.description))
       const effects = element("div", "effects")
-      for (const effect of step.effects ?? []) {
+      for (const effect of Option.getOrElse(Option.fromUndefinedOr(step.effects), () => [])) {
         const { symbol, label, target, description } = effectDetail(effect)
         const button = details.badge(symbol, "effect", { title: label + " · " + target, description })
         button.dataset["operation"] = effect.op
@@ -189,12 +205,13 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         effects.append(button)
       }
       node.append(copy, effects)
-      const id = step.originalId ?? step.id
       const decisionKey = `decision:${id}` as const
+      const maybeQuestion = Option.filter(Option.fromUndefinedOr(step.question), (text) => text.length > 0)
       // Keep existing reviews attached to the original question, inside the task.
-      if (shape.outcomes.length > 1 && (step.question || data.commentCounts?.has(decisionKey)
-        || data.compare?.differences.has(decisionKey) || data.differences?.has(decisionKey))) {
-        const question = step.question || "Outcomes"
+      const isReviewed = data.commentCounts.has(decisionKey) || data.differences.has(decisionKey) ||
+        Option.exists(data.maybeCompare, ({ differences }) => differences.has(decisionKey))
+      if (shape.outcomes.length > 1 && (Option.isSome(maybeQuestion) || isReviewed)) {
+        const question = Option.getOrElse(maybeQuestion, () => "Outcomes")
         const text = element("div", "question", question)
         node.append(annotate(text, text, decisionKey, question))
       }
@@ -227,35 +244,37 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
       node.setAttribute("aria-label", label + " · To " + destination.title)
       node.dataset["edge"] = edge.id
       node.append(element("span", "guard", label))
-      if (!runtime || shape.terminal) {
+      if (Option.isNone(maybeRuntime) || shape.terminal) {
         return annotate(node, node, `line:${edge.id}`, label)
       }
+      const runtime = maybeRuntime.value
       if (mode === "now") {
-        const line = runtime.edges[edge.id] ?? (shape.unique ? runtime.steps[edge.to] : undefined)
-        node.append(details.count({ label: workflow.title + " › " + destination.title, data: line, status: "queued", asOf }))
+        const maybeData = Option.orElse(measuredAt(runtime.edges, edge.id), () => shape.unique ? measuredAt(runtime.steps, edge.to) : Option.none())
+        node.append(details.count({ label: workflow.title + " › " + destination.title, maybeData, status: "queued", asOf: runtime.asOf }))
       } else {
         const place = { kind: "edge", id: edge.id } as const
         const count = historicalCount({ runtime, hours, place })
         node.append(element("span", "queue-count", count))
-        const wait = metric === "time" ? timing({ stats: finishedWindow({ runtime, hours, place })?.wait, stat }) : undefined
-        if (wait) node.append(element("span", "wait", wait))
-        node.setAttribute("aria-description", "Finished tasks through this queue: " + count + (wait ? ". Wait " + wait : ""))
+        const maybeStats = Option.flatMap(findFinishedWindow({ runtime, hours, place }), (window) => Option.fromNullishOr(window.wait))
+        const wait = timing({ maybeStats, stat })
+        if (metric === "time") node.append(element("span", "wait", wait))
+        node.setAttribute("aria-description", "Finished tasks through this queue: " + count + (metric === "time" ? ". Wait " + wait : ""))
       }
       return annotate(node, node, `line:${edge.id}`, label)
     }
     case "end": {
       const node = element("div", "terminal")
       node.append(element("div", "end"), element("strong", "", shape.end.title))
-      if (runtime && mode === "finished") {
-        const count = historicalCount({ runtime, hours, place: { kind: "end", id: shape.end.id } })
+      if (Option.isSome(maybeRuntime) && mode === "finished") {
+        const count = historicalCount({ runtime: maybeRuntime.value, hours, place: { kind: "end", id: shape.end.id } })
         node.append(element("span", "count", count))
         node.setAttribute("aria-description", "Tasks that finished here: " + count)
       }
-      return annotate(node, node, `end:${shape.end.originalId ?? shape.end.id}`, shape.end.title)
+      return annotate(node, node, `end:${idOf(shape.end)}`, shape.end.title)
     }
     case "finished": {
-      if (!runtime || mode === "now") return element("div", "line-handle")
-      const count = historicalCount({ runtime, hours, place: { kind: "finished" } })
+      if (Option.isNone(maybeRuntime) || mode === "now") return element("div", "line-handle")
+      const count = historicalCount({ runtime: maybeRuntime.value, hours, place: { kind: "finished" } })
       const node = element("div", "count movement final", count)
       node.setAttribute("aria-description", "Tasks that finished here: " + count)
       return node

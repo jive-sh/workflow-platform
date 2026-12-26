@@ -1,11 +1,13 @@
+import { Array as Arr, Option } from "effect"
 import type { ActivityRuntime, ActivityWorkflow } from "../src/activity"
 import { iconContent, type SymbolName } from "./activity-icons"
-import { allowanceText, modelReadouts, resolveModelGroup } from "./activity-models"
+import { allowanceText, findModelGroup, modelReadouts } from "./activity-models"
+import { connectorOf } from "./activity-usage-table"
 import { escape } from "./panel"
 
 interface ModelPanelsData {
   readonly workflow: Pick<ActivityWorkflow, "modelGroups" | "steps">
-  readonly runtime?: Pick<ActivityRuntime, "modelGroups">
+  readonly maybeRuntime: Option.Option<Pick<ActivityRuntime, "modelGroups">>
 }
 
 type Readout = ReturnType<typeof modelReadouts>[number]
@@ -16,7 +18,7 @@ const glyph = (symbol: SymbolName) =>
 const modelIdentity = ({ symbol, model }: Readout) =>
   `<div class="model-identity">${glyph(symbol)}
     <div><span class="model-name">${escape(model.name)}</span>
-      <span class="model-connector">${escape(model.connector || "Connector unavailable")}</span></div>
+      <span class="model-connector">${escape(Option.getOrElse(connectorOf(model), () => "Connector unavailable"))}</span></div>
   </div>`
 
 const preference = (choice: Readout, index: number) =>
@@ -27,32 +29,33 @@ const preference = (choice: Readout, index: number) =>
     <span class="model-allowance">${escape(allowanceText(choice.model))}</span>
   </li>`
 
-function groupPanel(group: NonNullable<ReturnType<typeof resolveModelGroup>>) {
+function groupPanel(group: Option.Option.Value<ReturnType<typeof findModelGroup>>, now: number) {
   const { kind, title, choices, active } = group
-  const readouts = modelReadouts({ group: title, choices, active })
-  const selected = readouts.find(choice => choice.active)
-  const status = active === null ? "No eligible model" : "Active model unknown"
+  const readouts = modelReadouts({ group: title, choices, active, now })
+  const maybeSelected = Arr.findFirst(readouts, (choice) => choice.active)
+  const status = `<span class="model-status">${active._tag === "NoneEligible" ? "No eligible model" : "Active model unknown"}</span>`
   const label = escape(title)
   const row = `<div class="model-group">
     <div><span class="group-kind">${kind === "agent" ? "Agent" : "Decision"} model group</span>
-      <h3>${label}</h3>${selected ? "" : `<span class="model-status">${status}</span>`}</div>
+      <h3>${label}</h3>${Option.isSome(maybeSelected) ? "" : status}</div>
     <ol role="list" aria-label="${label} priority for new tasks">${readouts.map(preference).join("")}</ol>
   </div>`
-  return { row, label, kind, selection: selected ? modelIdentity(selected) : `<span class="model-status">${status}</span>` }
+  return { row, label, kind, selection: Option.match(maybeSelected, { onNone: () => status, onSome: modelIdentity }) }
 }
 
-export function modelPanelsHtml({ workflow, runtime }: ModelPanelsData): string {
+export function modelPanelsHtml({ workflow, maybeRuntime }: ModelPanelsData): string {
   const groups = new Map<string, ReturnType<typeof groupPanel>>()
-  for (const id of Object.keys(workflow.modelGroups ?? {})) {
-    const group = resolveModelGroup({ id, workflow, runtime })
-    if (group) groups.set(id, groupPanel(group))
+  for (const id of Object.keys(Option.getOrElse(Option.fromUndefinedOr(workflow.modelGroups), () => ({})))) {
+    const maybeGroup = findModelGroup({ id, workflow, maybeRuntime })
+    if (Option.isSome(maybeGroup)) groups.set(id, groupPanel(maybeGroup.value, Date.now()))
   }
   if (!groups.size) return ""
 
   const assignments = workflow.steps.flatMap(step => {
-    if ((step.kind !== "agent" && step.kind !== "decision") || step.modelGroup === undefined) return []
-    const group = groups.get(step.modelGroup)
-    if (!group || group.kind !== step.kind) return []
+    if (step.kind !== "agent" && step.kind !== "decision") return []
+    const maybeGroup = Option.flatMap(Option.fromUndefinedOr(step.modelGroup), (id) => Option.fromUndefinedOr(groups.get(id)))
+    if (Option.isNone(maybeGroup) || maybeGroup.value.kind !== step.kind) return []
+    const group = maybeGroup.value
     return [`<li class="step-assignment">
       <div class="model-identity">${glyph(step.kind)}
         <div><span class="step-name">${escape(step.title)}</span>

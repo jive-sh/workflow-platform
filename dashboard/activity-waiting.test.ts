@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import type { ActivityMeasurements } from "../src/activity"
-import { taskCount, taskCountText, timing } from "./activity-readings"
+import { findTaskCount, taskCountText, timing } from "./activity-readings"
 import { showActivityControls } from "./activity-view"
 
 const wait = { total: 9_120_000, average: 2_280_000, p50: 0, p90: 9_120_000, p99: 9_120_000 }
@@ -8,13 +9,13 @@ const wait = { total: 9_120_000, average: 2_280_000, p50: 0, p90: 9_120_000, p99
 test("only Finished exposes metric and time controls, and a definition alone hides both views", () => {
   const controls = { context: { hidden: false }, settings: { hidden: false }, units: { hidden: false } }
   const hidden = () => [controls.context.hidden, controls.settings.hidden, controls.units.hidden]
-  showActivityControls(controls, "now")
+  showActivityControls(controls, Option.some("now"))
   expect(hidden()).toEqual([false, true, true])
-  showActivityControls(controls, "finished")
+  showActivityControls(controls, Option.some("finished"))
   expect(hidden()).toEqual([false, false, false])
-  showActivityControls(controls, undefined)
+  showActivityControls(controls, Option.none())
   expect(hidden()).toEqual([true, true, true])
-  showActivityControls(controls, "now")
+  showActivityControls(controls, Option.some("now"))
   expect(hidden()).toEqual([false, true, true])
 })
 
@@ -24,21 +25,21 @@ test("In progress uses live totals even when the task list is partial or history
     queued: [{ id: "retry", title: "Retry", since: 0 }], queuedCount: 51, running: [],
     windows: { 1: unavailable, 24: unavailable, 168: unavailable },
   }
-  expect(taskCount({ data, status: "queued" })).toBe(51)
-  expect(taskCount({ data, status: "running" })).toBe(0)
-  expect(taskCount({ data: { ...data, running: null }, status: "running" })).toBeUndefined()
-  expect(taskCount({ data: { ...data, running: null, runningCount: 61 }, status: "running" })).toBe(61)
+  expect(findTaskCount({ maybeData: Option.some(data), status: "queued" })).toEqual(Option.some(51))
+  expect(findTaskCount({ maybeData: Option.some(data), status: "running" })).toEqual(Option.some(0))
+  expect(findTaskCount({ maybeData: Option.some({ ...data, running: null }), status: "running" })).toEqual(Option.none())
+  expect(findTaskCount({ maybeData: Option.some({ ...data, running: null, runningCount: 61 }), status: "running" })).toEqual(Option.some(61))
 })
 
 test("In progress labels waiting tasks and Finished labels wait times by statistic", () => {
-  expect(taskCountText({ status: "queued", value: 0 })).toBe("0 waiting")
-  expect(timing({ stats: wait, stat: "p90" })).toBe("p90: 2h 32m")
-  expect(taskCountText({ status: "queued", value: 4 })).toBe("4 waiting")
-  expect(timing({ stats: wait, stat: "average" })).toBe("Average: 38m")
+  expect(taskCountText({ status: "queued", maybeValue: Option.some(0) })).toBe("0 waiting")
+  expect(timing({ maybeStats: Option.some(wait), stat: "p90" })).toBe("p90: 2h 32m")
+  expect(taskCountText({ status: "queued", maybeValue: Option.some(4) })).toBe("4 waiting")
+  expect(timing({ maybeStats: Option.some(wait), stat: "average" })).toBe("Average: 38m")
 })
 
 test("missing counts stay unavailable and running tasks keep their own label", () => {
-  expect(taskCountText({ status: "queued", value: undefined })).toBe("waiting unavailable")
-  expect(taskCountText({ status: "running", value: undefined })).toBe("running unavailable")
-  expect(taskCountText({ status: "running", value: 4 })).toBe("4 running")
+  expect(taskCountText({ status: "queued", maybeValue: Option.none() })).toBe("waiting unavailable")
+  expect(taskCountText({ status: "running", maybeValue: Option.none() })).toBe("running unavailable")
+  expect(taskCountText({ status: "running", maybeValue: Option.some(4) })).toBe("4 running")
 })

@@ -94,8 +94,8 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
     for (const step of input.graph.steps) {
       const running = tasksIn(Arr.findFirst(input.counts.steps, (each) => each.step === step.id))
       const waiting = linesInto(input.graph, step.id).reduce((total, line) => total + tasksOnLine(input.counts, line.id), 0)
-      steps[step.id] = taskCountText({ status: "running", value: running })
-      queues[step.id] = taskCountText({ status: "queued", value: waiting })
+      steps[step.id] = taskCountText({ status: "running", maybeValue: Option.some(running) })
+      queues[step.id] = taskCountText({ status: "queued", maybeValue: Option.some(waiting) })
       slices.push({ step: step.id, label: input.stepName(step.id), value: running, words: `${running} ${running === 1 ? "task" : "tasks"}` })
     }
     for (const end of input.counts.ends) ends[end.end] = `${end.tasks}`

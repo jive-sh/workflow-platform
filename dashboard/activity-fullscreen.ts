@@ -1,20 +1,21 @@
-import type { ActivityOptions } from "./activity"
+import { Option } from "effect"
 import { element } from "./activity-legend"
+import { isOn } from "./dom"
 
 interface FullscreenOptions {
   host: HTMLElement
   editor: HTMLElement
   toolbar: HTMLElement
   signal: AbortSignal
-  fullscreen: ActivityOptions["fullscreen"]
-  overlay: ActivityOptions["overlay"]
-  onFullscreenChange: ActivityOptions["onFullscreenChange"]
+  startsFullscreen: boolean
+  maybeOverlay: Option.Option<HTMLElement>
+  maybeOnFullscreenChange: Option.Option<(expanded: boolean) => Promise<void>>
 }
 
 const overlaySlot = "overlay"
 
 /** Only the exit button leaves fullscreen. */
-export function activityFullscreen({ host, editor, toolbar, signal, fullscreen, overlay, onFullscreenChange }: FullscreenOptions) {
+export function activityFullscreen({ host, editor, toolbar, signal, startsFullscreen, maybeOverlay, maybeOnFullscreenChange }: FullscreenOptions) {
   const dialog = element("dialog", "fullscreen")
   dialog.setAttribute("aria-label", "Workflow diagram")
   dialog.setAttribute("closedby", "none")
@@ -23,7 +24,8 @@ export function activityFullscreen({ host, editor, toolbar, signal, fullscreen, 
   slot.name = overlaySlot
   dialog.append(slot)
   editor.after(dialog)
-  if (overlay) {
+  if (Option.isSome(maybeOverlay)) {
+    const overlay = maybeOverlay.value
     overlay.slot = overlaySlot
     host.append(overlay)
   }
@@ -42,6 +44,7 @@ export function activityFullscreen({ host, editor, toolbar, signal, fullscreen, 
   toolbar.append(expand, exit)
 
   let expanded = false
+  const tellHost = () => { if (Option.isSome(maybeOnFullscreenChange)) maybeOnFullscreenChange.value(expanded) }
 
   function enterFullscreen() {
     // Keep the page's scroll range while the same editor occupies the browser's top layer.
@@ -51,7 +54,7 @@ export function activityFullscreen({ host, editor, toolbar, signal, fullscreen, 
     exit.hidden = false
     expanded = true
     dialog.showModal()
-    void onFullscreenChange?.(true)
+    tellHost()
   }
   expand.onclick = enterFullscreen
   exit.onclick = () => {
@@ -62,12 +65,12 @@ export function activityFullscreen({ host, editor, toolbar, signal, fullscreen, 
     exit.hidden = true
     expand.hidden = false
     expand.focus({ preventScroll: true })
-    void onFullscreenChange?.(false)
+    tellHost()
   }
   // Without `closedby`, Escape asks to cancel the dialog. Some browsers then close it on the second press regardless.
-  dialog.oncancel = event => { if (event.target === dialog) event.preventDefault() }
-  dialog.onclose = event => { if (event.target === dialog && expanded && dialog.isConnected) dialog.showModal() }
+  dialog.oncancel = event => { if (isOn(event, dialog)) event.preventDefault() }
+  dialog.onclose = event => { if (isOn(event, dialog) && expanded && dialog.isConnected) dialog.showModal() }
   // A host that replaces the diagram decides whether the next one starts in fullscreen, so it hears nothing here.
   signal.addEventListener("abort", () => { expanded = false; dialog.close() })
-  if (fullscreen) enterFullscreen()
+  if (startsFullscreen) enterFullscreen()
 }

@@ -84,9 +84,8 @@ export type StepAccessGraph = Infer<typeof stepAccessValidator>
  * How long a workflow keeps its records, set on the workflow and overridden on a step. A step run of a task that has
  * ended goes once it ended more than `days` ago, unless it is one of its step's newest `keepAtLeastRuns`; a turn task (one
  * a timer made) goes the same way, its runs and notes with it, unless it is one of the newest that many at its end state.
- * An item's task, made by a request, a list or `createTask`, is the work's state, not its history, and never goes. Alex,
- * 2026-11-21: "time based retention is a good idea. it should be configurable at the highest level with allowed step
- * level overrides ... i think 7 days sounds reasonable"; 2026-11-22: "10k runs".
+ * An item's task, made by a request, a list or `createTask`, is the work's state, not its history, and never goes.
+ * `defaultRetention` holds where neither the step nor the workflow says.
  */
 export const retentionValidator = v.object({ days: v.optional(v.number()), keepAtLeastRuns: v.optional(v.number()) })
 export type Retention = Infer<typeof retentionValidator>

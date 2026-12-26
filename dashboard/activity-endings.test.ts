@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { alongLine } from "./activity-crossings"
 import { activityGraph } from "./activity-graph"
 import { routesAt } from "./activity-lines"
 
@@ -18,9 +19,9 @@ test("eight failure paths meet at one merge and keep separate labels and hover r
   const arrivals = connections.filter(link => link.to === "merge:failed")
   expect(arrivals).toHaveLength(failures.length)
   const lines = arrivals.map((link, index) => ({
-    link, points: [{ x: index * 20, y: 0 }, { x: index * 20, y: 40 }],
+    link, points: [{ x: index * 20, y: 0 }, { x: index * 20, y: 40 }].map(alongLine),
   }))
-  const shared = { link: stem[0]!, points: [{ x: 70, y: 60 }, { x: 70, y: 100 }] }
+  const shared = { link: stem[0]!, points: [{ x: 70, y: 60 }, { x: 70, y: 100 }].map(alongLine) }
   expect(routesAt([shared], routes, { x: 70, y: 80 }, 1, [])).toEqual(routes)
   for (const edge of failures) {
     const label = "line:" + edge.id

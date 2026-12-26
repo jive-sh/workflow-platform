@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
+import { alongLine } from "./activity-crossings"
 import { activityGraph } from "./activity-graph"
 import { routeSelection, routesAt, routesToHighlight, traceRoutes } from "./activity-lines"
 
@@ -35,14 +37,14 @@ test("neighboring outcomes with the same text and destination trace only their o
   })
   const index = traceRoutes(routes)
   const source = "node:check"
-  const first = index.outcome({ source, edge: "a>b" })
-  const second = index.outcome({ source, edge: "a:b" })
+  const first = index.outcome({ source, maybeEdge: Option.some("a>b") })
+  const second = index.outcome({ source, maybeEdge: Option.some("a:b") })
   expect(first).toEqual([routes[0]!])
   expect(second).toEqual([routes[1]!])
   expect(first).toBe(index.at("line:a>b"))
   expect(second).toBe(index.at("line:a:b"))
   expect(index.at(source)).toEqual(routes)
-  expect(index.outcome({ source, edge: "again" })).toEqual([routes[2]!])
+  expect(index.outcome({ source, maybeEdge: Option.some("again") })).toEqual([routes[2]!])
   const shared = index.at("merge:done")
   expect(shared).toEqual([...first, ...second])
   expect(index.at("node:done")).toEqual(shared)
@@ -50,7 +52,7 @@ test("neighboring outcomes with the same text and destination trace only their o
   expect(routesToHighlight(second, first)).toEqual(second)
 
   const wires = [first, second].map(([route], i) => ({
-    link: route![0]!, points: [{ x: i * 20, y: 0 }, { x: i * 20, y: 50 }],
+    link: route![0]!, points: [{ x: i * 20, y: 0 }, { x: i * 20, y: 50 }].map(alongLine),
   }))
   for (const scale of [0.2, 1, 4]) {
     expect(routesAt(wires, routes, { x: 0, y: 12 }, scale, shared)).toEqual(first)
@@ -65,8 +67,8 @@ test("each implicit Finished outcome selects its own exit even when two leaves s
     edges: [{ id: "entry", from: "start", to: "one" }],
   })
   const index = traceRoutes(routes)
-  const one = index.outcome({ source: "node:one", edge: undefined })
-  const two = index.outcome({ source: "node:two", edge: undefined })
+  const one = index.outcome({ source: "node:one", maybeEdge: Option.none() })
+  const two = index.outcome({ source: "node:two", maybeEdge: Option.none() })
   expect(one).toHaveLength(1)
   expect(two).toHaveLength(1)
   expect(one[0]![0]!.from).toBe("node:one")

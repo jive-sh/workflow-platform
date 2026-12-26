@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import type { ActivityMeasurements, ActivityRuntime, ActivityWindow } from "../src/activity"
-import { finishedWindow, historicalCount } from "./activity-history"
+import { findFinishedWindow, historicalCount } from "./activity-history"
 
 const windowOf = (completed: number | null): ActivityWindow =>
   ({ count: 17, completed, time: null, wait: null, cpu: null, usage: null })
@@ -23,8 +24,8 @@ test("steps and queues use visits by finished runs from the selected window, nev
     steps: { review: visits }, edges: { enter: visits },
   }
   for (const place of [{ kind: "step", id: "review" }, { kind: "edge", id: "enter" }] as const) {
-    expect(finishedWindow({ runtime, hours: 1, place })).toBe(visits.windows[1])
-    expect(finishedWindow({ runtime, hours: 24, place })).toBe(visits.windows[24])
+    expect(Option.getOrThrow(findFinishedWindow({ runtime, hours: 1, place }))).toBe(visits.windows[1])
+    expect(Option.getOrThrow(findFinishedWindow({ runtime, hours: 24, place }))).toBe(visits.windows[24])
     expect(historicalCount({ runtime, hours: 1, place })).toBe(place.kind === "step" ? "1 ran · 25%" : "1 · 25%")
     expect(historicalCount({ runtime, hours: 24, place })).toBe(place.kind === "step" ? "6 ran · 75%" : "6 · 75%")
   }
@@ -35,7 +36,7 @@ test("invalid visit counts hide local metrics as well as percentages", () => {
   for (const window of [old, ...[null, -1, 0.5, 3].map(finishedThrough => ({ ...old, finishedThrough }))]) {
     const runtime = { ...snapshot(2), steps: { review: readings(window) }, edges: { enter: readings(window) } }
     for (const place of [{ kind: "step", id: "review" }, { kind: "edge", id: "enter" }, { kind: "edge", id: "missing" }] as const) {
-      expect(finishedWindow({ runtime, hours: 1, place })).toBeUndefined()
+      expect(findFinishedWindow({ runtime, hours: 1, place })).toEqual(Option.none())
       expect(historicalCount({ runtime, hours: 1, place })).toBe("Unavailable")
     }
   }
@@ -52,8 +53,8 @@ test("a measured zero is valid only with a measured workflow total", () => {
   expect(stepCount(4)).toBe("0 ran · 0%")
   expect(stepCount(null)).toBe("Unavailable")
   const place = { kind: "edge", id: "enter" } as const
-  expect(finishedWindow({ runtime: { ...snapshot(0), edges }, hours: 1, place })).toBe(window)
-  expect(finishedWindow({ runtime: { ...snapshot(null), edges }, hours: 1, place })).toBeUndefined()
+  expect(Option.getOrThrow(findFinishedWindow({ runtime: { ...snapshot(0), edges }, hours: 1, place }))).toBe(window)
+  expect(findFinishedWindow({ runtime: { ...snapshot(null), edges }, hours: 1, place })).toEqual(Option.none())
 })
 
 test("round the named ends together without dropping a rare outcome", () => {

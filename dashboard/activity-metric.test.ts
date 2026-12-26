@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { Option } from "effect"
 import type { ActivityStats, ActivityUsageStats } from "../src/activity"
 import { statistics, statisticLabel, timing, usageLine } from "./activity-readings"
 
@@ -7,11 +8,11 @@ const stats: ActivityStats = { ...legacy, average: 3 }
 
 test("Finished offers the mean and three percentiles for the same measurements", () => {
   expect(statistics.map(statisticLabel)).toEqual(["Average", "p50", "p90", "p99"])
-  expect(statistics.map(stat => timing({ stats, stat }))).toEqual([
+  expect(statistics.map(stat => timing({ maybeStats: Option.some(stats), stat }))).toEqual([
     "Average: 3ms", "p50: 0ms", "p90: 12ms", "p99: 12ms",
   ])
-  expect(timing({ stats: { ...stats, average: 0 }, stat: "average" })).toBe("Average: 0ms")
-  expect(timing({ stats: null, stat: "average" })).toBe("Average: Not measured")
+  expect(timing({ maybeStats: Option.some({ ...stats, average: 0 }), stat: "average" })).toBe("Average: 0ms")
+  expect(timing({ maybeStats: Option.none(), stat: "average" })).toBe("Average: Not measured")
 })
 
 test("each usage row retains its account and uses its own mean, including zero and tiny charges", () => {
