@@ -551,5 +551,9 @@ reading measures, and what records it, is not built yet: [MIGRATION.md](MIGRATIO
 
 `bun run typecheck` checks `src`, `component` and `worker` (`tsconfig.json`), and `dashboard` with the DOM
 (`dashboard/tsconfig.json`). The build emits only `src`.
-`bun run test` runs the unit tests of `src`, `worker` and `dashboard`. The end-to-end tests run in an organization
-package against a local anonymous Convex deployment.
+`bun run test` runs every test. The end-to-end tests run in an organization package against a local anonymous Convex
+deployment.
+
+`test/wire` plays every kind of run against the component on an in-memory Convex and compares each reply and each stored
+document with `transcript.json`, which 4.3.0 wrote. Organizations hold those documents, and workers of other versions read
+those replies, so a difference there needs a migration. `WRITE_TRANSCRIPT=true bun test test/wire` writes the file again.

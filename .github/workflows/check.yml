@@ -1,0 +1,25 @@
+name: Code quality check
+on: push
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [{"number":0,"command":"bun test test/wire"},{"number":1,"command":"TZ=Pacific/Auckland LANG=de_DE.UTF-8 bun test test/wire"},{"number":2,"command":"sudo date -s 2031-03-04T05:06:07 && date && bun test test/wire"},{"number":3,"command":"bun test test/wire --rerun-each 10"},{"number":4,"command":"sed -i 's/    admittedAt: v.optional(v.number()),/    admittedAt: v.optional(v.number()), movedAt: v.optional(v.number()),/' component/schema.ts && sed -i 's/enteredAt: this.now, admittedAt: this.now/enteredAt: this.now, admittedAt: this.now, movedAt: this.now/' component/store.ts && git diff --stat && ! bun test test/wire"},{"number":5,"command":"bun run jive:cicd:audit"}]
+    name: "${{ matrix.job.number }}"
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.5.0 }
+      # What --with brought is no part of the repository, so no audit reads it.
+      - run: test ! -d .ci || (echo .ci >> .git/info/exclude && git rm -r --quiet --cached .ci)
+      - run: bun install --frozen-lockfile
+      - run: |
+          bash -c "$COMMAND"
+        env:
+          COMMAND: "${{ matrix.job.command }}"
