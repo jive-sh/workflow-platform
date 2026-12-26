@@ -437,8 +437,28 @@ an unpackaged workflow. Set `machine.most` to preserve a lower resource cap. All
 worker resource must agree on that cap. Without a cap the workflow budgets apply. The provider receives neither field.
 
 The organization supplies installed workflows and components, active bindings, a spending check and a worker
-token signer to `computeLauncherFunctions`. Spread `computeLauncherTables` into the app schema. Export
-`wake`, `launch`, `worker`, `launched`, `claim` and `settle` as internal functions from the same module.
+token signer to `computeLauncherFunctions` (or `computeHostLauncherFunctions`, which adds `prepareCompute`,
+`requireActiveCompute` gating, and bound-worker capability resolution). Spread `computeLauncherTables`
+(`computePreparation`, `computeSchedules`, `computeLaunches`) into the app schema. Export
+`wake`, `launch`, `worker`, `launched`, `claim` and `settle` (plus `prepare` when using
+`computeHostLauncherFunctions` or `prepareCompute`) as internal functions from the same module.
+
+For organization-server compute host integration, the package also exports:
+
+- `computeHostLauncherFunctions`: wraps `computeLauncherFunctions` with single-connector mount validation,
+  `requireActiveCompute` gating, bound-worker capability resolution from workflow declarations and bindings, and
+  `prepareCompute`.
+- `prepareCompute`, `requireActiveCompute`, and `migrateLegacyVolumeBindings`: prepare and activate a compute
+  installation in `computePreparation`, optionally migrating legacy `volume` rows in `resourceBindings` to
+  `filesystem`, and scheduling the recurring wake atomically on activation.
+- `provisionComputeFilesystem` and `findSourceRepositoryIdOfEnv`: internal deploy action that ensures declared
+  compute filesystems exist using only the source repository's existing connector grants.
+- `computeFunctions`, `workerReportPath`, and `COMPUTE_PROVIDER`: public/CI compute worker and filesystem
+  dispatch actions, owner-only `allow`, and the single-use `workerReport` HTTP action, decoupled from
+  organization auth via `authorizeCaller`.
+- `findLiveLaunch`, `isLiveComputeLaunch`, `machineLaunchUses`, `findLatestMachineLaunchUse`, `workflowHolder`,
+  `validComputeInstance`, and `parseComputeFilesystemId`: live launch verification (including for pluggable
+  key/passkey worker authorization), failed-launch inspection, and compute resource ID validation.
 
 After binding the resources and registering the graphs, call the platform helper in the mutation that
 activates the installation. For an app with `computeLauncher.ts`, the call is

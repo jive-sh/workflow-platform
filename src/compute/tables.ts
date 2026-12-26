@@ -1,4 +1,4 @@
-import { defineTable, type DataModelFromSchemaDefinition, type GenericDatabaseReader, type SchemaDefinition } from "convex/server";
+import { defineTable, type DataModelFromSchemaDefinition, type GenericDatabaseReader, type QueryInitializer, type SchemaDefinition } from "convex/server";
 import { v } from "convex/values";
 import { Option } from "effect";
 import type { AnyWorkflow } from "../definition/workflow";
@@ -7,8 +7,15 @@ import { isAssigned } from "./assignment";
 import { boundMachines, type Registration, type Requirement } from "./bindings";
 import { providerMachineValidator } from "./machine";
 
-/** The table the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
+/** The tables the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
 export const computeLauncherTables = {
+  /** Tracks whether this deployment's compute installation has been prepared and activated for its connector mount and pool. */
+  computePreparation: defineTable({
+    organization: v.string(),
+    mount: v.string(),
+    active: v.boolean(),
+    workerScopedPool: v.optional(v.string()),
+  }),
   /** One recurring wake per installed launcher module. A stale wake cannot start another chain. */
   computeSchedules: defineTable({
     module: v.string(),
@@ -64,8 +71,122 @@ export const computeLauncherTables = {
 
 export type LauncherModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof computeLauncherTables, true>>;
 export type Launch = LauncherModel["computeLaunches"]["document"];
+export type ComputePreparation = LauncherModel["computePreparation"]["document"];
+
+/** The one table a launch is read from, of whatever tables an app's schema has. */
+export interface LaunchReader {
+  query(table: "computeLaunches"): QueryInitializer<LauncherModel["computeLaunches"]>;
+}
+
+/** The one table compute preparation state is read from, of whatever tables an app's schema has. */
+export interface PreparationReader {
+  query(table: "computePreparation"): {
+    unique(): Promise<unknown>;
+  };
+}
+
+/** The holder a workflow's grants name at its connectors: what its runs and its launcher's machines act as. */
+export const workflowHolder = (workflow: string): string => `workflow:${workflow}`;
 
 export const RESULT_GRACE_MS = 10 * 60_000;
+
+/**
+ * The launch of a compute worker (`compute:<worker>`) that still runs for the one workflow its token names, or none. A
+ * legacy launch has no step. It keeps the original one-workflow scope until its deadline.
+ */
+export const findLiveLaunch = async (db: LaunchReader, device: string, workflows: ReadonlyArray<string>): Promise<Option.Option<Launch>> => {
+  if (!device.startsWith("compute:")) return Option.none();
+  const maybeRow = Option.fromNullOr(
+    await db
+      .query("computeLaunches")
+      .withIndex("by_worker", (q) => q.eq("worker", device.slice("compute:".length)))
+      .unique(),
+  );
+  return Option.filter(
+    maybeRow,
+    (row) =>
+      Option.exists(Option.fromNullOr(row.workflow), (name) => workflows.length === 1 && workflows.includes(name) && row.holder === workflowHolder(name)) &&
+      row.state !== "ended" &&
+      Option.isNone(Option.fromUndefinedOr(row.result)) &&
+      row.deadline > Date.now(),
+  );
+};
+
+/**
+ * Checks whether an organization-signed `compute:` worker still has a live launch row for `organization`. Fails closed
+ * when the organization does not install `computeLauncherTables` or when the launch is missing, ended, expired or
+ * belongs to another organization.
+ */
+export const isLiveComputeLaunch = async (db: LaunchReader, organization: string, device: string, workflows: ReadonlyArray<string>): Promise<boolean> => {
+  try {
+    const maybeLaunch = await findLiveLaunch(db, device, workflows);
+    // A launch from before receipts names no organization: this server's own is the only one it can be of.
+    return Option.exists(maybeLaunch, (launch) =>
+      Option.match(Option.fromUndefinedOr(launch.receipt), { onNone: () => true, onSome: (one) => one.organization === organization }),
+    );
+  } catch {
+    return false;
+  }
+};
+
+/** A failed machine launch record surfaced alongside step-run uses of a workflow's compute resource. */
+export interface FailedMachineLaunchUse {
+  readonly status: "failed";
+  readonly at: number;
+  readonly by: "machine";
+  readonly name: string;
+  readonly reason: string;
+}
+
+/** How a launched machine ended that says nothing about its resource: the launcher removed it, or it exited cleanly. */
+const NEUTRAL_ENDS: ReadonlySet<string> = new Set(["removed", "succeeded"]);
+
+/**
+ * The newest machine started for `input.workflow`'s `input.resource` that ended in a way that means the resource failed
+ * (never started, failed, timed out, past its deadline, missing at the connector). A machine that worked shows in the
+ * step runs it took, so it is omitted here.
+ */
+export const findLatestMachineLaunchUse = async (
+  db: LaunchReader,
+  input: { readonly workflow: string; readonly resource: string },
+): Promise<Option.Option<FailedMachineLaunchUse>> => {
+  const rows = await db
+    .query("computeLaunches")
+    .withIndex("by_holder", (q) => q.eq("holder", workflowHolder(input.workflow)))
+    .collect();
+  let maybeLatest = Option.none<FailedMachineLaunchUse>();
+  for (const row of rows) {
+    const maybeEndedAt = Option.fromUndefinedOr(row.endedAt);
+    const maybeResult = Option.fromUndefinedOr(row.result);
+    if (
+      !Option.contains(Option.fromNullOr(row.resource), input.resource) ||
+      row.state !== "ended" ||
+      Option.isNone(maybeEndedAt) ||
+      NEUTRAL_ENDS.has(Option.getOrElse(maybeResult, () => ""))
+    ) {
+      continue;
+    }
+    if (Option.exists(maybeLatest, ({ at }) => maybeEndedAt.value <= at)) continue;
+    const exit = Option.match(Option.fromNullishOr(row.exitCode), {
+      onNone: () => "",
+      onSome: (code) => ` (exit ${code})`,
+    });
+    const reason = `${Option.getOrElse(maybeResult, () => "unknown")}${exit}`;
+    maybeLatest = Option.some({ status: "failed", at: maybeEndedAt.value, by: "machine", name: row.worker, reason });
+  }
+  return maybeLatest;
+};
+
+/**
+ * The launcher's record of failed machine launches for a workflow's compute resource, for wiring into workflow resource
+ * requirement inspection (`otherUses`).
+ */
+export const machineLaunchUses = {
+  findLatest: async (
+    ctx: { readonly db: LaunchReader },
+    input: { readonly workflow: string; readonly resource: string },
+  ): Promise<Option.Option<FailedMachineLaunchUse>> => findLatestMachineLaunchUse(ctx.db, input),
+};
 
 /**
  * Run inside the organization's take mutation after authenticating the compute device.
