@@ -1,4 +1,4 @@
-import { modelPanelStyles } from "./activity-model-panel-styles"
+import { modelPanelStyles } from "./activity-model-panel-styles";
 
 export const activityStyles = `
 ${modelPanelStyles}
@@ -375,4 +375,4 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .light .count .queued.zero { color:var(--muted); background:var(--panel); border-color:var(--outline) }
 .light .running:enabled:not(.zero) { background:#daf8ed; color:#175a44 }
 .light :is(#tasks li,#hint li,#hint::after,.wait,#key p) { border-color:var(--border) }
-`
+`;

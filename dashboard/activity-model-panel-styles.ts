@@ -56,4 +56,4 @@ export const modelPanelStyles = `
   .model-choice { grid-template-columns: 16px minmax(0,1fr) }
   .model-active { grid-column: 2; margin-left: 28px }
 }
-`
+`;

@@ -1,7 +1,7 @@
-import { migrationArgs, migrationOwnerValidator, type TaskSnapshot } from "../src/migration"
-import { compareValues, ConvexError, convexToJson, type Value, v } from "convex/values"
-import { Array as Arr, Option, Predicate, Struct } from "effect"
-import { modelChoiceValidator } from "../src/model-selection"
+import { migrationArgs, migrationOwnerValidator, type TaskSnapshot } from "../src/migration";
+import { compareValues, ConvexError, convexToJson, type Value, v } from "convex/values";
+import { Array as Arr, Option, Predicate, Struct } from "effect";
+import { modelChoiceValidator } from "../src/model-selection";
 import {
   createsTasks,
   lineFrom,
@@ -16,14 +16,14 @@ import {
   taskFileValidator,
   taskNoteValidator,
   type WorkflowGraph,
-} from "../src/graph"
-import type { Doc } from "./_generated/dataModel"
-import { internalMutation, mutation, query, type QueryCtx } from "./_generated/server"
-import * as Engine from "./engine"
-import { runEngine } from "./runEngine"
-import { notesOf } from "./notes"
-import { optionalField } from "../src/optional-field"
-import { findWorkflow } from "./store"
+} from "../src/graph";
+import type { Doc } from "./_generated/dataModel";
+import { internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
+import * as Engine from "./engine";
+import { runEngine } from "./runEngine";
+import { notesOf } from "./notes";
+import { optionalField } from "../src/optional-field";
+import { findWorkflow } from "./store";
 
 /** A task arrives: through the workflow's task event, or through a named request event. Fields are already encoded by the task schema. */
 export const create = mutation({
@@ -46,16 +46,16 @@ export const create = mutation({
         maybeParent: Option.fromUndefinedOr(args.parent),
       }),
     ),
-})
+});
 
 /** Replaces a task's fields (and files, when given); every change event watching a field that changed starts a flow. */
 export const setFields = mutation({
   args: { task: v.id("tasks"), fields: v.any(), files: v.optional(v.array(taskFileValidator)) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.setTaskFields({ task: args.task, fields: args.fields, maybeFiles: Option.fromUndefinedOr(args.files) }))
+    await runEngine(ctx, Engine.setTaskFields({ task: args.task, fields: args.fields, maybeFiles: Option.fromUndefinedOr(args.files) }));
   },
-})
+});
 
 const stepRunValidator = v.object({
   step: v.string(),
@@ -75,7 +75,7 @@ const stepRunValidator = v.object({
   note: v.optional(v.string()),
   transcripts: v.array(taskFileValidator),
   skippedOthers: v.optional(v.array(skippedOtherValidator)),
-})
+});
 
 /** A task as it is now: its fields, files, every place its flows are, and the record of every step it went through. */
 export const get = query({
@@ -96,13 +96,19 @@ export const get = query({
     }),
   ),
   handler: async (ctx, args) => {
-    const maybeId = Option.fromNullOr(ctx.db.normalizeId("tasks", args.task))
-    const maybeTask = Option.isNone(maybeId) ? Option.none() : Option.fromNullOr(await ctx.db.get(maybeId.value))
-    if (Option.isNone(maybeTask)) return
-    const task = maybeTask.value
-    const fields: unknown = task.fields
-    const flows = await ctx.db.query("flows").withIndex("by_task_started_by", (q) => q.eq("task", task._id)).collect()
-    const runs = await ctx.db.query("stepRuns").withIndex("by_task", (q) => q.eq("task", task._id)).collect()
+    const maybeId = Option.fromNullOr(ctx.db.normalizeId("tasks", args.task));
+    const maybeTask = Option.isNone(maybeId) ? Option.none() : Option.fromNullOr(await ctx.db.get(maybeId.value));
+    if (Option.isNone(maybeTask)) return;
+    const task = maybeTask.value;
+    const fields: unknown = task.fields;
+    const flows = await ctx.db
+      .query("flows")
+      .withIndex("by_task_started_by", (q) => q.eq("task", task._id))
+      .collect();
+    const runs = await ctx.db
+      .query("stepRuns")
+      .withIndex("by_task", (q) => q.eq("task", task._id))
+      .collect();
     return {
       id: task._id,
       ...optionalField("createdAt", Option.fromUndefinedOr(task.createdAt)),
@@ -131,28 +137,36 @@ export const get = query({
         ...optionalField("note", Option.fromUndefinedOr(run.note)),
         ...optionalField("skippedOthers", Option.fromUndefinedOr(run.skippedOthers)),
       })),
-    }
+    };
   },
-})
+});
 
 /** The tasks a flow of this task waits on in a sub-workflow step, by list entry; their fields live in the sub-workflow's component. */
 export const subWorkflowTasks = query({
   args: { task: v.id("tasks") },
   returns: v.array(v.object({ entryIndex: v.number(), workflow: v.string(), task: v.optional(v.string()), endedAs: v.optional(v.string()) })),
   handler: async (ctx, args) => {
-    const flows = await ctx.db.query("flows").withIndex("by_task_started_by", (q) => q.eq("task", args.task)).collect()
-    const rows = []
+    const flows = await ctx.db
+      .query("flows")
+      .withIndex("by_task_started_by", (q) => q.eq("task", args.task))
+      .collect();
+    const rows = [];
     for (const flow of flows) {
-      rows.push(...(await ctx.db.query("subWorkflowTasks").withIndex("by_flow_entry", (q) => q.eq("flow", flow._id)).collect()))
+      rows.push(
+        ...(await ctx.db
+          .query("subWorkflowTasks")
+          .withIndex("by_flow_entry", (q) => q.eq("flow", flow._id))
+          .collect()),
+      );
     }
     return rows.map((row) => ({
       entryIndex: row.entryIndex,
       workflow: row.workflow,
       ...optionalField("task", Option.fromUndefinedOr(row.task)),
       ...optionalField("endedAs", Option.fromUndefinedOr(row.endedAs)),
-    }))
+    }));
   },
-})
+});
 
 /**
  * One entry a flow waiting here waits on: nothing once the flow has left the step, `task` once its task was made. The
@@ -162,40 +176,43 @@ export const subWorkflowTaskOf = query({
   args: { flow: v.string(), entryIndex: v.number() },
   returns: v.union(v.null(), v.object({ task: v.optional(v.string()) })),
   handler: async (ctx, args) => {
-    const maybeFlow = Option.fromNullOr(ctx.db.normalizeId("flows", args.flow))
-    if (Option.isNone(maybeFlow)) return
+    const maybeFlow = Option.fromNullOr(ctx.db.normalizeId("flows", args.flow));
+    if (Option.isNone(maybeFlow)) return;
     const maybeRow = Option.fromNullOr(
-      await ctx.db.query("subWorkflowTasks").withIndex("by_flow_entry", (q) => q.eq("flow", maybeFlow.value).eq("entryIndex", args.entryIndex)).unique(),
-    )
-    if (Option.isNone(maybeRow)) return
-    return optionalField("task", Option.fromUndefinedOr(maybeRow.value.task))
+      await ctx.db
+        .query("subWorkflowTasks")
+        .withIndex("by_flow_entry", (q) => q.eq("flow", maybeFlow.value).eq("entryIndex", args.entryIndex))
+        .unique(),
+    );
+    if (Option.isNone(maybeRow)) return;
+    return optionalField("task", Option.fromUndefinedOr(maybeRow.value.task));
   },
-})
+});
 
 /** Sends again what a sub-workflow step lost (`Engine.sweepSubWorkflowSteps`): the workforce's sweep runs it per workflow. */
 export const sweepSubWorkflowSteps = mutation({
   args: { workflow: v.string(), olderThanMs: v.number(), upTo: v.number() },
   returns: v.object({ restarted: v.number(), continued: v.number() }),
   handler: (ctx, args) => runEngine(ctx, Engine.sweepSubWorkflowSteps(args)),
-})
+});
 
 /** The workforce created the sub-workflow task for one entry of a flow waiting here. */
 export const recordSubWorkflowTask = mutation({
   args: { flow: v.id("flows"), entryIndex: v.number(), task: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.recordSubWorkflowTask(args))
+    await runEngine(ctx, Engine.recordSubWorkflowTask(args));
   },
-})
+});
 
 /** The workforce relays that a sub-workflow task of a flow waiting here ended, with that task's fields. */
 export const subWorkflowTaskEnded = mutation({
   args: { flow: v.id("flows"), entryIndex: v.number(), endState: v.string(), fields: v.any(), task: v.string(), workflow: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.subWorkflowTaskEnded(args))
+    await runEngine(ctx, Engine.subWorkflowTaskEnded(args));
   },
-})
+});
 
 /**
  * Sends a task back through a task or request event of its workflow, with new fields when given and `note` kept as
@@ -205,38 +222,46 @@ export const requeue = mutation({
   args: { task: v.id("tasks"), event: v.string(), fields: v.optional(v.any()), note: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.requeue({ task: args.task, event: args.event, maybeFields: Option.fromNullishOr(args.fields), note: args.note }))
+    await runEngine(ctx, Engine.requeue({ task: args.task, event: args.event, maybeFields: Option.fromNullishOr(args.fields), note: args.note }));
   },
-})
+});
 
 /** Everything said about a task, oldest first: its step runs' notes and the reasons calls sent it back. */
 export const notes = query({
   args: { task: v.id("tasks") },
   returns: v.array(taskNoteValidator),
   handler: async (ctx, args) => {
-    const maybeTask = Option.fromNullOr(await ctx.db.get(args.task))
-    return Option.isNone(maybeTask) ? [] : await notesOfTask(ctx, maybeTask.value)
+    const maybeTask = Option.fromNullOr(await ctx.db.get(args.task));
+    return Option.isNone(maybeTask) ? [] : await notesOfTask(ctx, maybeTask.value);
   },
-})
+});
 
 const notesOfTask = async (ctx: QueryCtx, task: Doc<"tasks">) => {
-  const runs = await ctx.db.query("stepRuns").withIndex("by_task", (q) => q.eq("task", task._id)).collect()
-  const left = await ctx.db.query("taskNotes").withIndex("by_task", (q) => q.eq("task", task._id)).collect()
-  return notesOf({ task, runs, left })
-}
+  const runs = await ctx.db
+    .query("stepRuns")
+    .withIndex("by_task", (q) => q.eq("task", task._id))
+    .collect();
+  const left = await ctx.db
+    .query("taskNotes")
+    .withIndex("by_task", (q) => q.eq("task", task._id))
+    .collect();
+  return notesOf({ task, runs, left });
+};
 
 /** An object of values Convex can hold, as everything it stores and every argument is. */
-const isStoredObject = (value: unknown): value is Record<string, Value> => Predicate.isObject(value)
+const isStoredObject = (value: unknown): value is Record<string, Value> => Predicate.isObject(value);
 
 /** Whether a task's fields equal every value of `where`; anything but an object asks for nothing, which every task matches. */
-const matching = (where: unknown) => (fields: unknown): boolean => {
-  if (!isStoredObject(where)) return true
-  const wanted = Object.keys(where)
-  return isStoredObject(fields) && compareValues(Struct.pick(fields, wanted), where) === 0
-}
+const matching =
+  (where: unknown) =>
+  (fields: unknown): boolean => {
+    if (!isStoredObject(where)) return true;
+    const wanted = Object.keys(where);
+    return isStoredObject(fields) && compareValues(Struct.pick(fields, wanted), where) === 0;
+  };
 
 /** Where a task is, as `find` reports it: the place of the flow that brought it in. */
-const taskPlaceValidator = v.union(v.object({ line: v.string() }), v.object({ step: v.string() }), v.object({ end: v.string() }))
+const taskPlaceValidator = v.union(v.object({ line: v.string() }), v.object({ step: v.string() }), v.object({ end: v.string() }));
 
 /**
  * Tasks of the workflow whose fields equal every value of `where` (compared as stored), narrowed by `at` to those
@@ -249,11 +274,11 @@ export const find = query({
     v.object({ taskId: v.id("tasks"), fields: v.any(), files: v.array(taskFileValidator), notes: v.array(taskNoteValidator), at: taskPlaceValidator }),
   ),
   handler: async (ctx, args) => {
-    const maybeWorkflow = await findWorkflow(ctx.db, args.workflow)
-    if (Option.isNone(maybeWorkflow)) return []
-    const { graph } = maybeWorkflow.value
-    const arrivalEvents = new Set(graph.events.filter(createsTasks).map((event) => event.id))
-    const matches = matching(args.where)
+    const maybeWorkflow = await findWorkflow(ctx.db, args.workflow);
+    if (Option.isNone(maybeWorkflow)) return [];
+    const { graph } = maybeWorkflow.value;
+    const arrivalEvents = new Set(graph.events.filter(createsTasks).map((event) => event.id));
+    const matches = matching(args.where);
     const maybePlaces = Option.map(Option.fromUndefinedOr(args.at), (at) =>
       "inFrontOf" in at
         ? inputPlacesOf(graph, at.inFrontOf)
@@ -261,38 +286,50 @@ export const find = query({
           ? [`step:${at.step}`]
           : "end" in at
             ? [`end:${at.end}`]
-            : graph.lines.filter((line) => line.id === at.line).map(placeAtStartOf))
-    const candidates: Array<Doc<"tasks">> = []
+            : graph.lines.filter((line) => line.id === at.line).map(placeAtStartOf),
+    );
+    const candidates: Array<Doc<"tasks">> = [];
     if (Option.isNone(maybePlaces)) {
-      candidates.push(...(await ctx.db.query("tasks").withIndex("by_workflow", (q) => q.eq("workflow", args.workflow)).collect()))
+      candidates.push(
+        ...(await ctx.db
+          .query("tasks")
+          .withIndex("by_workflow", (q) => q.eq("workflow", args.workflow))
+          .collect()),
+      );
     } else {
       for (const place of maybePlaces.value) {
-        const flows = await ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", args.workflow).eq("place", place)).collect()
+        const flows = await ctx.db
+          .query("flows")
+          .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", args.workflow).eq("place", place))
+          .collect();
         for (const flow of flows.filter((candidate) => arrivalEvents.has(candidate.startedBy))) {
-          candidates.push(...Option.toArray(Option.fromNullOr(await ctx.db.get(flow.task))))
+          candidates.push(...Option.toArray(Option.fromNullOr(await ctx.db.get(flow.task))));
         }
       }
     }
-    const found = []
+    const found = [];
     for (const task of candidates) {
-      if (found.length >= args.limit) break
-      const fields: unknown = task.fields
-      if (!matches(fields)) continue
-      const flows = await ctx.db.query("flows").withIndex("by_task_started_by", (q) => q.eq("task", task._id)).collect()
-      const maybeArrival = Arr.findFirst(flows, (flow) => arrivalEvents.has(flow.startedBy))
-      if (Option.isNone(maybeArrival)) continue
-      const { place } = maybeArrival.value
+      if (found.length >= args.limit) break;
+      const fields: unknown = task.fields;
+      if (!matches(fields)) continue;
+      const flows = await ctx.db
+        .query("flows")
+        .withIndex("by_task_started_by", (q) => q.eq("task", task._id))
+        .collect();
+      const maybeArrival = Arr.findFirst(flows, (flow) => arrivalEvents.has(flow.startedBy));
+      if (Option.isNone(maybeArrival)) continue;
+      const { place } = maybeArrival.value;
       found.push({
         taskId: task._id,
         fields,
         files: task.files,
         notes: await notesOfTask(ctx, task),
         at: place.startsWith("step:") ? { step: place.slice(5) } : place.startsWith("end:") ? { end: place.slice(4) } : { line: place.slice(5) },
-      })
+      });
     }
-    return found
+    return found;
   },
-})
+});
 
 /**
  * Another task's run writes to one of this workflow's tasks, inside the workforce mutation completing that run. Returns
@@ -309,19 +346,23 @@ export const writeOther = mutation({
   },
   returns: v.union(v.null(), v.string()),
   handler: async (ctx, args) => {
-    const maybeTask = Option.fromNullOr(ctx.db.normalizeId("tasks", args.task))
-    if (Option.isNone(maybeTask)) return "there is no such task"
+    const maybeTask = Option.fromNullOr(ctx.db.normalizeId("tasks", args.task));
+    if (Option.isNone(maybeTask)) return "there is no such task";
     const maybeSkipped = await runEngine(
       ctx,
       Engine.writeOther({
-        task: maybeTask.value, maybeFields: Option.fromNullishOr(args.fields), maybeFiles: Option.fromUndefinedOr(args.files), note: args.note, by: args.by,
+        task: maybeTask.value,
+        maybeFields: Option.fromNullishOr(args.fields),
+        maybeFiles: Option.fromUndefinedOr(args.files),
+        note: args.note,
+        by: args.by,
         maybeRequeue: Option.map(Option.fromUndefinedOr(args.requeue), ({ event }) => event),
       }),
-    )
-    if (Option.isNone(maybeSkipped)) return
-    return maybeSkipped.value
+    );
+    if (Option.isNone(maybeSkipped)) return;
+    return maybeSkipped.value;
   },
-})
+});
 
 /**
  * Moves these tasks to the front of the queues they wait in, in this order, with `note` as why (`Engine.moveToFront`):
@@ -331,157 +372,197 @@ export const moveToFront = mutation({
   args: { workflow: v.string(), tasks: v.array(v.string()), note: v.string() },
   returns: v.object({ moved: v.array(v.string()), notWaiting: v.array(v.string()) }),
   handler: async (ctx, args) => {
-    const tasks = args.tasks.map((id) => ({ id, maybeTask: Option.fromNullOr(ctx.db.normalizeId("tasks", id)) }))
-    const result = await runEngine(ctx, Engine.moveToFront({ workflow: args.workflow, tasks, note: args.note }))
-    return { moved: [...result.moved], notWaiting: [...result.notWaiting] }
+    const tasks = args.tasks.map((id) => ({ id, maybeTask: Option.fromNullOr(ctx.db.normalizeId("tasks", id)) }));
+    const result = await runEngine(ctx, Engine.moveToFront({ workflow: args.workflow, tasks, note: args.note }));
+    return { moved: [...result.moved], notWaiting: [...result.notWaiting] };
   },
-})
+});
 
 /** The next batch of a sub-workflow step's entries (`Engine.continueSubWorkflowEntries`), scheduled by the one before. */
 export const continueSubWorkflowEntries = internalMutation({
   args: { flow: v.id("flows"), from: v.number() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.continueSubWorkflowEntries(args))
+    await runEngine(ctx, Engine.continueSubWorkflowEntries(args));
   },
-})
+});
 
 /** The next positions of a list sync (`Engine.continueListSync`), scheduled by the batch before. */
 export const continueListSync = internalMutation({
-  args: { workflow: v.string(), event: v.string(), step: v.string(), task: v.id("tasks"), listed: v.array(v.any()), from: v.number(), afterKey: v.optional(v.string()) },
+  args: {
+    workflow: v.string(),
+    event: v.string(),
+    step: v.string(),
+    task: v.id("tasks"),
+    listed: v.array(v.any()),
+    from: v.number(),
+    afterKey: v.optional(v.string()),
+  },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const { workflow, event, step, task, listed, from } = args
-    await runEngine(ctx, Engine.continueListSync({ workflow, event, step, task, listed, from, maybeAfterKey: Option.fromUndefinedOr(args.afterKey) }))
+    const { workflow, event, step, task, listed, from } = args;
+    await runEngine(ctx, Engine.continueListSync({ workflow, event, step, task, listed, from, maybeAfterKey: Option.fromUndefinedOr(args.afterKey) }));
   },
-})
+});
 
 /** Only the installing deployment can call component functions. Pin this binding in its internal migration. */
 export const migrationOwner = query({
   args: { workflow: v.string() },
   returns: migrationOwnerValidator,
   handler: async (ctx, { workflow }) => {
-    const maybeRow = await findWorkflow(ctx.db, workflow)
-    if (Option.isNone(maybeRow)) throw new ConvexError("Missing migration owner")
-    const row = maybeRow.value
-    return { workflow, id: row._id, version: row.version, generation: row.timerGeneration }
+    const maybeRow = await findWorkflow(ctx.db, workflow);
+    if (Option.isNone(maybeRow)) throw new ConvexError("Missing migration owner");
+    const row = maybeRow.value;
+    return { workflow, id: row._id, version: row.version, generation: row.timerGeneration };
   },
-})
+});
 
 /** Where an imported task's flow is put: at an end state, on a line, or back in a step it was interrupted in, to retry from a line. */
 const placeOfImport = (graph: WorkflowGraph, at: TaskSnapshot["at"]) => {
   if ("end" in at) {
-    if (!graph.endStates.includes(at.end)) throw new ConvexError("Invalid migration end place")
-    const hasEnded = Option.isNone(lineFrom(graph, { end: at.end }))
-    return { place: `end:${at.end}`, maybeResumeFrom: Option.none(), maybeEndedAs: hasEnded ? Option.some(at.end) : Option.none() }
+    if (!graph.endStates.includes(at.end)) throw new ConvexError("Invalid migration end place");
+    const hasEnded = Option.isNone(lineFrom(graph, { end: at.end }));
+    return { place: `end:${at.end}`, maybeResumeFrom: Option.none(), maybeEndedAs: hasEnded ? Option.some(at.end) : Option.none() };
   }
-  const maybeLine = Arr.findFirst(graph.lines, (candidate) => candidate.id === ("step" in at ? at.from : at.line))
-  if (Option.isNone(maybeLine) || !("step" in maybeLine.value.to)) throw new ConvexError("Invalid migration input place")
-  const place = placeAtStartOf(maybeLine.value)
-  if (!("step" in at)) return { place, maybeResumeFrom: Option.none(), maybeEndedAs: Option.none() }
-  const { step } = at
+  const maybeLine = Arr.findFirst(graph.lines, (candidate) => candidate.id === ("step" in at ? at.from : at.line));
+  if (Option.isNone(maybeLine) || !("step" in maybeLine.value.to)) throw new ConvexError("Invalid migration input place");
+  const place = placeAtStartOf(maybeLine.value);
+  if (!("step" in at)) return { place, maybeResumeFrom: Option.none(), maybeEndedAs: Option.none() };
+  const { step } = at;
   if (maybeLine.value.to.step !== step || !graph.steps.some((candidate) => candidate.id === step && candidate.kind !== "workflow")) {
-    throw new ConvexError("Invalid migration step place")
+    throw new ConvexError("Invalid migration step place");
   }
-  return { place: `step:${step}`, maybeResumeFrom: Option.some({ step, place }), maybeEndedAs: Option.none() }
-}
+  return { place: `step:${step}`, maybeResumeFrom: Option.some({ step, place }), maybeEndedAs: Option.none() };
+};
 
 /** Insert a snapshot atomically, without replaying events or starting any work. */
 export const importTask = mutation({
   args: { ...migrationArgs, owner: migrationOwnerValidator },
   returns: v.id("tasks"),
   handler: async (ctx, args) => {
-    const { owner, ...snapshot } = args
-    const { workflow, sourceId, startedBy, at, enteredAt, notes } = snapshot
-    const key = Option.getOrElse(Option.fromUndefinedOr(snapshot.key), () => sourceId)
-    const maybeCreatedAt = Option.fromUndefinedOr(snapshot.createdAt)
-    const fields: unknown = args.fields
-    const maybeRow = Option.filter(await findWorkflow(ctx.db, workflow), (row) =>
-      row._id === owner.id && row.version === owner.version && row.timerGeneration === owner.generation)
+    const { owner, ...snapshot } = args;
+    const { workflow, sourceId, startedBy, at, enteredAt, notes } = snapshot;
+    const key = Option.getOrElse(Option.fromUndefinedOr(snapshot.key), () => sourceId);
+    const maybeCreatedAt = Option.fromUndefinedOr(snapshot.createdAt);
+    const fields: unknown = args.fields;
+    const maybeRow = Option.filter(
+      await findWorkflow(ctx.db, workflow),
+      (row) => row._id === owner.id && row.version === owner.version && row.timerGeneration === owner.generation,
+    );
     if (Option.isNone(maybeRow) || !workflow.trim() || workflow !== owner.workflow) {
-      throw new ConvexError("Invalid or stale migration owner")
+      throw new ConvexError("Invalid or stale migration owner");
     }
-    const row = maybeRow.value
-    if (!Option.contains(Option.fromUndefinedOr(row.paused), true)) throw new ConvexError("Migration requires a paused workflow")
+    const row = maybeRow.value;
+    if (!Option.contains(Option.fromUndefinedOr(row.paused), true)) throw new ConvexError("Migration requires a paused workflow");
     for (const budget of ["agents", "cpu", "none"] as const) {
-      const running = await ctx.db.query("stepRuns").withIndex("by_workflow_budget_status", (q) =>
-        q.eq("workflow", workflow).eq("budget", budget).eq("status", "running"),
-      ).take(1)
-      if (running.length > 0) throw new ConvexError("Migration requires a quiescent workflow")
+      const running = await ctx.db
+        .query("stepRuns")
+        .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", workflow).eq("budget", budget).eq("status", "running"))
+        .take(1);
+      if (running.length > 0) throw new ConvexError("Migration requires a quiescent workflow");
     }
     // Components are installed once per workflow. Even an orphan lease makes this destination unsafe.
-    if ((await ctx.db.query("leases").take(1)).length > 0) throw new ConvexError("Migration requires a lease-free component")
-    const sources = [sourceId, ...Option.getOrElse(Option.fromUndefinedOr(snapshot.sourceKeys), () => [])]
+    if ((await ctx.db.query("leases").take(1)).length > 0) throw new ConvexError("Migration requires a lease-free component");
+    const sources = [sourceId, ...Option.getOrElse(Option.fromUndefinedOr(snapshot.sourceKeys), () => [])];
     if (!key.trim() || sources.some((id) => !id.trim()) || new Set(sources).size !== sources.length) {
-      throw new ConvexError("Invalid migration source identity")
+      throw new ConvexError("Invalid migration source identity");
     }
     // A snapshot is an object, never the null that JSON can also be.
-    const canonical = JSON.stringify(Option.getOrThrow(Option.fromNullOr(convexToJson(snapshot))))
-    const maybeReceipt = Option.fromNullOr(await ctx.db.query("taskImports").withIndex("by_key", (q) => q.eq("workflow", workflow).eq("key", key)).unique())
+    const canonical = JSON.stringify(Option.getOrThrow(Option.fromNullOr(convexToJson(snapshot))));
+    const maybeReceipt = Option.fromNullOr(
+      await ctx.db
+        .query("taskImports")
+        .withIndex("by_key", (q) => q.eq("workflow", workflow).eq("key", key))
+        .unique(),
+    );
     if (Option.isSome(maybeReceipt)) {
-      const { task, snapshot: imported } = maybeReceipt.value
-      const isHere = Option.exists(Option.fromNullOr(await ctx.db.get(task)), (one) => one.workflow === workflow)
-      if (!isHere || imported !== canonical) throw new ConvexError("Conflicting migration snapshot")
-      return task
+      const { task, snapshot: imported } = maybeReceipt.value;
+      const isHere = Option.exists(Option.fromNullOr(await ctx.db.get(task)), (one) => one.workflow === workflow);
+      if (!isHere || imported !== canonical) throw new ConvexError("Conflicting migration snapshot");
+      return task;
     }
     for (const id of sources) {
-      const prior = await ctx.db.query("importSources").withIndex("by_source", (q) => q.eq("workflow", workflow).eq("sourceId", id)).take(1)
-      if (prior.length > 0) throw new ConvexError("Conflicting migration source identity")
+      const prior = await ctx.db
+        .query("importSources")
+        .withIndex("by_source", (q) => q.eq("workflow", workflow).eq("sourceId", id))
+        .take(1);
+      if (prior.length > 0) throw new ConvexError("Conflicting migration source identity");
     }
 
-    const graph = row.graph
-    const maybeEvent = Arr.findFirst(graph.events, (candidate) => candidate.id === startedBy)
-    if (Option.isNone(maybeEvent) || !["task", "request", "list"].includes(maybeEvent.value.kind)) throw new ConvexError("Invalid migration arrival event")
-    const event = maybeEvent.value
+    const graph = row.graph;
+    const maybeEvent = Arr.findFirst(graph.events, (candidate) => candidate.id === startedBy);
+    if (Option.isNone(maybeEvent) || !["task", "request", "list"].includes(maybeEvent.value.kind)) throw new ConvexError("Invalid migration arrival event");
+    const event = maybeEvent.value;
     if (event.kind === "list") {
-      if (!Predicate.hasProperty(fields, event.key) || fields[event.key] !== key) throw new ConvexError("Invalid migration list key")
-      const listed = await ctx.db.query("tasks").withIndex("by_listed", (q) =>
-        q.eq("workflow", workflow).eq("listedAs.event", startedBy).eq("listedAs.key", key),
-      ).take(1)
-      if (listed.length > 0) throw new ConvexError("Existing list task")
+      if (!Predicate.hasProperty(fields, event.key) || fields[event.key] !== key) throw new ConvexError("Invalid migration list key");
+      const listed = await ctx.db
+        .query("tasks")
+        .withIndex("by_listed", (q) => q.eq("workflow", workflow).eq("listedAs.event", startedBy).eq("listedAs.key", key))
+        .take(1);
+      if (listed.length > 0) throw new ConvexError("Existing list task");
     }
-    const times = [enteredAt, ...Option.toArray(maybeCreatedAt), ...notes.map((note) => note.at)]
-    if (!times.every(Number.isFinite)) throw new ConvexError("Invalid migration timestamp")
-    const { place, maybeResumeFrom, maybeEndedAs } = placeOfImport(graph, at)
-    const travelled = Option.getOrElse(Option.fromUndefinedOr(snapshot.travelled), () => [])
-    const priorFailures = Option.getOrElse(Option.fromUndefinedOr(snapshot.priorFailures), () => 0)
-    const maybeNotBefore = Option.fromUndefinedOr(snapshot.notBefore)
-    if (new Set(travelled.map((entry) => entry.line)).size !== travelled.length) throw new ConvexError("Duplicate migration traversal")
+    const times = [enteredAt, ...Option.toArray(maybeCreatedAt), ...notes.map((note) => note.at)];
+    if (!times.every(Number.isFinite)) throw new ConvexError("Invalid migration timestamp");
+    const { place, maybeResumeFrom, maybeEndedAs } = placeOfImport(graph, at);
+    const travelled = Option.getOrElse(Option.fromUndefinedOr(snapshot.travelled), () => []);
+    const priorFailures = Option.getOrElse(Option.fromUndefinedOr(snapshot.priorFailures), () => 0);
+    const maybeNotBefore = Option.fromUndefinedOr(snapshot.notBefore);
+    if (new Set(travelled.map((entry) => entry.line)).size !== travelled.length) throw new ConvexError("Duplicate migration traversal");
     for (const { line, times } of travelled) {
-      const maybeLimit = Option.flatMap(Arr.findFirst(graph.lines, (candidate) => candidate.id === line), (found) => Option.fromUndefinedOr(found.limit))
-      if (!Number.isSafeInteger(times) || times < 0 || !Option.exists(maybeLimit, (limit) => times <= limit.times)) throw new ConvexError("Invalid migration traversal")
+      const maybeLimit = Option.flatMap(
+        Arr.findFirst(graph.lines, (candidate) => candidate.id === line),
+        (found) => Option.fromUndefinedOr(found.limit),
+      );
+      if (!Number.isSafeInteger(times) || times < 0 || !Option.exists(maybeLimit, (limit) => times <= limit.times))
+        throw new ConvexError("Invalid migration traversal");
     }
     if (priorFailures !== 0 || Option.isSome(maybeNotBefore)) {
-      const maybeNext = Arr.findFirst(graph.steps, (step) =>
-        Option.exists(maybeResumeFrom, (resumeFrom) => resumeFrom.step === step.id) || inputPlacesOf(graph, step.id).includes(place))
-      const mayTryAgain = Option.exists(maybeNext, (next) => next.kind !== "workflow" &&
-        !Option.exists(Option.fromUndefinedOr(next.retries), (retries) => priorFailures >= retries.limit))
-      if (!mayTryAgain || !Number.isSafeInteger(priorFailures) || priorFailures < 0 || Option.exists(maybeNotBefore, (notBefore) => !Number.isFinite(notBefore))) {
-        throw new ConvexError("Invalid migration retry checkpoint")
+      const maybeNext = Arr.findFirst(
+        graph.steps,
+        (step) => Option.exists(maybeResumeFrom, (resumeFrom) => resumeFrom.step === step.id) || inputPlacesOf(graph, step.id).includes(place),
+      );
+      const mayTryAgain = Option.exists(
+        maybeNext,
+        (next) => next.kind !== "workflow" && !Option.exists(Option.fromUndefinedOr(next.retries), (retries) => priorFailures >= retries.limit),
+      );
+      if (
+        !mayTryAgain ||
+        !Number.isSafeInteger(priorFailures) ||
+        priorFailures < 0 ||
+        Option.exists(maybeNotBefore, (notBefore) => !Number.isFinite(notBefore))
+      ) {
+        throw new ConvexError("Invalid migration retry checkpoint");
       }
     }
     const ordered = notes.map((given, index) => ({
-      ordinal: Option.getOrElse(Option.fromUndefinedOr(given.ordinal), () => index), note: Struct.omit(given, ["ordinal"]),
-    }))
-    if (ordered.some(({ ordinal }) => !Number.isSafeInteger(ordinal) || ordinal < 0)) throw new ConvexError("Invalid note ordinal")
-    ordered.sort((a, b) => a.note.at - b.note.at || a.ordinal - b.ordinal)
+      ordinal: Option.getOrElse(Option.fromUndefinedOr(given.ordinal), () => index),
+      note: Struct.omit(given, ["ordinal"]),
+    }));
+    if (ordered.some(({ ordinal }) => !Number.isSafeInteger(ordinal) || ordinal < 0)) throw new ConvexError("Invalid note ordinal");
+    ordered.sort((a, b) => a.note.at - b.note.at || a.ordinal - b.ordinal);
     const task = await ctx.db.insert("tasks", {
-      workflow, fields, files: Option.getOrElse(Option.fromUndefinedOr(args.files), () => []),
+      workflow,
+      fields,
+      files: Option.getOrElse(Option.fromUndefinedOr(args.files), () => []),
       ...(event.kind === "list" ? { listedAs: { event: startedBy, key } } : {}),
       ...optionalField("createdAt", maybeCreatedAt),
       ...optionalField("endedAs", maybeEndedAs),
-    })
+    });
     await ctx.db.insert("flows", {
-      workflow, task, startedBy, place, enteredAt,
+      workflow,
+      task,
+      startedBy,
+      place,
+      enteredAt,
       ...optionalField("admittedAt", maybeCreatedAt),
       ...optionalField("resumeFrom", maybeResumeFrom),
       ...(travelled.length === 0 ? {} : { travelled }),
       ...(priorFailures === 0 ? {} : { priorFailures }),
       ...optionalField("notBefore", maybeNotBefore),
-    })
-    for (const { note } of ordered) await ctx.db.insert("taskNotes", { task, ...note })
-    await ctx.db.insert("taskImports", { workflow, key, task, snapshot: canonical })
-    for (const id of sources) await ctx.db.insert("importSources", { workflow, sourceId: id, task })
-    return task
+    });
+    for (const { note } of ordered) await ctx.db.insert("taskNotes", { task, ...note });
+    await ctx.db.insert("taskImports", { workflow, key, task, snapshot: canonical });
+    for (const id of sources) await ctx.db.insert("importSources", { workflow, sourceId: id, task });
+    return task;
   },
-})
+});

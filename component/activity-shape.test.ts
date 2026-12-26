@@ -40,7 +40,13 @@ const graph: WorkflowGraph = {
 // Convex checks what a function answers against its validator, and refuses a field the validator doesn't name.
 test("what the page of a workflow gets is what the activity validators state", async () => {
   const definition = activityOfGraph(graph, { writer: { name: "writer", icon: "typesafe", connector: "Primary" } });
-  const choice = { name: "writer", icon: "typesafe", connector: "Primary", subscription: { id: 0, plan: "Max" }, windows: [{ window: "5h", remainingPercent: 40, resetsAt: 5 }] };
+  const choice = {
+    name: "writer",
+    icon: "typesafe",
+    connector: "Primary",
+    subscription: { id: 0, plan: "Max" },
+    windows: [{ window: "5h", remainingPercent: 40, resetsAt: 5 }],
+  };
   const history = { workflow: definition, asOf: 0, running: [], queued: [], attempts: [], completions: [], arrivals: [] };
   const answering = (returns: GenericValidator, answer: (ctx: QueryCtx) => unknown) => query({ args: {}, returns, handler: answer });
   const backend = convexTest(schema, {
@@ -55,6 +61,8 @@ test("what the page of a workflow gets is what the activity validators state", a
   await backend.mutation(api.workflows.register, { graph });
   await backend.mutation(api.tasks.create, { workflow, fields: {} });
   expect(await read("drawn")).toMatchObject({ id: workflow, ends: [{ id: "done" }, { id: "end:check", originalId: "check" }] });
-  expect(await read("measured")).toMatchObject({ edges: { [lineIdOf({ from: { event: "arrive" }, to: { step: "check" } })]: { queued: [{ details: "arrive" }] } } });
+  expect(await read("measured")).toMatchObject({
+    edges: { [lineIdOf({ from: { event: "arrive" }, to: { step: "check" } })]: { queued: [{ details: "arrive" }] } },
+  });
   expect(await read("reported")).toMatchObject({ modelGroups: { writing: { active: 0 } } });
 });

@@ -1,4 +1,4 @@
-import { v } from "convex/values"
+import { v } from "convex/values";
 
 /**
  * What an activity diagram draws and measures, as JSON: an organization's query answers with it, and a machine sends it over
@@ -7,24 +7,24 @@ import { v } from "convex/values"
  */
 
 /** A property only another member of a union has. */
-export const absent = v.optional(v.union())
-export const texts = v.array(v.string())
+export const absent = v.optional(v.union());
+export const texts = v.array(v.string());
 /** What a source may not know: null says so, and an empty list or a zero is a reading. */
-export const orNull = v.null()
+export const orNull = v.null();
 
 /** A name kept as it was where the diagram had to change it to tell two elements apart. */
-export const originalId = v.optional(v.string())
+export const originalId = v.optional(v.string());
 
 export const input = v.union(
   v.object({ originalId, id: v.string(), name: v.literal("event"), resource: v.string(), eventTypes: texts }),
   v.object({ originalId, id: v.string(), name: v.literal("timer"), schedule: v.string() }),
   v.object({ originalId, id: v.string(), name: v.literal("enqueue") }),
-)
+);
 
 export const effect = v.union(
   v.object({ op: v.union(v.literal("action"), v.literal("event")), resource: v.string(), name: v.string() }),
   v.object({ op: v.literal("enqueue"), target: v.string() }),
-)
+);
 
 export const modelWindow = v.object({
   window: v.string(),
@@ -32,14 +32,14 @@ export const modelWindow = v.object({
   remainingPercent: v.union(v.number(), orNull),
   /** When the window starts over, in Unix milliseconds. Omitted when the provider does not say. */
   resetsAt: v.optional(v.number()),
-})
+});
 
 export const subscription = v.object({
   /** A position in this report, never an account, resource or connection ID. */
   id: v.number(),
   /** The public plan name, such as Claude Max. Omitted when the provider does not say. */
   plan: v.optional(v.string()),
-})
+});
 
 export const modelFields = {
   icon: v.string(),
@@ -50,40 +50,40 @@ export const modelFields = {
   windows: v.optional(v.union(v.array(modelWindow), orNull)),
   /** Authorized snapshots only. Omitted by older reports and when no connector is bound. */
   subscription: v.optional(subscription),
-}
-export const model = v.object(modelFields)
+};
+export const model = v.object(modelFields);
 
-export const modelGroup = v.object({ kind: v.union(v.literal("agent"), v.literal("decision")), title: v.optional(v.string()), choices: v.array(model) })
+export const modelGroup = v.object({ kind: v.union(v.literal("agent"), v.literal("decision")), title: v.optional(v.string()), choices: v.array(model) });
 
 export const runtimeModelGroup = v.object({
   choices: v.array(model),
   /** Zero-based preference for new work. Null means no eligible choice. */
   active: v.union(v.number(), orNull),
-})
+});
 
-export const classifier = v.object({ ...modelFields, kind: v.literal("classification") })
+export const classifier = v.object({ ...modelFields, kind: v.literal("classification") });
 
-export const nodeFields = { originalId, id: v.string(), title: v.string() }
-export const node = v.object(nodeFields)
+export const nodeFields = { originalId, id: v.string(), title: v.string() };
+export const node = v.object(nodeFields);
 
-export const descriptionFields = { title: v.string(), description: v.string(), effects: v.optional(v.array(effect)), question: v.optional(v.string()) }
-export const description = v.object(descriptionFields)
+export const descriptionFields = { title: v.string(), description: v.string(), effects: v.optional(v.array(effect)), question: v.optional(v.string()) };
+export const description = v.object(descriptionFields);
 
 export const runnableActivity = v.union(
   v.object({ ...descriptionFields, kind: v.literal("decision"), classifiers: v.optional(v.array(classifier)) }),
   v.object({ ...descriptionFields, kind: v.optional(v.literal("human")), classifiers: absent }),
-)
+);
 
-export const stepFields = { ...nodeFields, ...descriptionFields }
+export const stepFields = { ...nodeFields, ...descriptionFields };
 export const step = v.union(
   v.object({ ...stepFields, kind: v.union(v.literal("code"), v.literal("human")), modelGroup: absent, models: absent, workflow: absent }),
   v.object({ ...stepFields, kind: v.literal("agent"), modelGroup: v.optional(v.string()), models: v.optional(v.array(model)), workflow: absent }),
   v.object({ ...stepFields, kind: v.literal("decision"), modelGroup: v.optional(v.string()), models: v.array(classifier), workflow: absent }),
   /** A call waits for this child to finish. An independent enqueue is an effect. */
   v.object({ ...stepFields, kind: v.literal("subworkflow"), workflow: v.string(), modelGroup: absent, models: absent }),
-)
+);
 
-export const edge = v.object({ id: v.string(), from: v.string(), to: v.string(), guard: v.optional(v.string()) })
+export const edge = v.object({ id: v.string(), from: v.string(), to: v.string(), guard: v.optional(v.string()) });
 
 export const workflow = v.object({
   ...nodeFields,
@@ -92,10 +92,10 @@ export const workflow = v.object({
   steps: v.array(step),
   edges: v.array(edge),
   ends: v.optional(v.array(node)),
-})
+});
 
-export const taskFields = { ...nodeFields, runId: v.optional(v.string()), since: v.number(), details: v.optional(v.string()) }
-export const task = v.object(taskFields)
+export const taskFields = { ...nodeFields, runId: v.optional(v.string()), since: v.number(), details: v.optional(v.string()) };
+export const task = v.object(taskFields);
 
 export const stats = v.object({
   /** Retained for older readers that require the sum. */
@@ -105,19 +105,19 @@ export const stats = v.object({
   p50: v.number(),
   p90: v.number(),
   p99: v.number(),
-})
+});
 
-export const accountFields = <Unit extends "usd" | "percent">(unit: Unit) => ({ provider: v.string(), model: v.string(), unit: v.literal(unit) })
+export const accountFields = <Unit extends "usd" | "percent">(unit: Unit) => ({ provider: v.string(), model: v.string(), unit: v.literal(unit) });
 /** Attributable consumption, in percentage points of this subscription and quota window. */
-export const percentFields = { ...accountFields("percent"), subscription: v.string(), window: v.string() }
-export const usdFields = { ...accountFields("usd"), subscription: absent, window: absent }
-export const account = v.union(v.object(usdFields), v.object(percentFields))
+export const percentFields = { ...accountFields("percent"), subscription: v.string(), window: v.string() };
+export const usdFields = { ...accountFields("usd"), subscription: absent, window: absent };
+export const account = v.union(v.object(usdFields), v.object(percentFields));
 
-export const usage = v.union(v.object({ ...usdFields, value: v.number() }), v.object({ ...percentFields, value: v.number() }))
-export const usageStats = v.union(v.object({ ...usdFields, stats }), v.object({ ...percentFields, stats }))
+export const usage = v.union(v.object({ ...usdFields, value: v.number() }), v.object({ ...percentFields, value: v.number() }));
+export const usageStats = v.union(v.object({ ...usdFields, stats }), v.object({ ...percentFields, stats }));
 
-export const count = v.union(v.number(), orNull)
-export const measured = v.union(stats, orNull)
+export const count = v.union(v.number(), orNull);
+export const measured = v.union(stats, orNull);
 export const window = v.object({
   count,
   completed: count,
@@ -127,7 +127,7 @@ export const window = v.object({
   wait: measured,
   cpu: measured,
   usage: v.union(v.array(usageStats), orNull),
-})
+});
 
 export const measurements = v.object({
   running: v.union(v.array(task), orNull),
@@ -135,10 +135,10 @@ export const measurements = v.object({
   runningCount: v.optional(v.number()),
   queuedCount: v.optional(v.number()),
   windows: v.object({ 1: window, 24: window, 168: window }),
-})
+});
 
-export const runtimeModelGroups = v.record(v.string(), runtimeModelGroup)
-export const places = v.record(v.string(), measurements)
+export const runtimeModelGroups = v.record(v.string(), runtimeModelGroup);
+export const places = v.record(v.string(), measurements);
 export const runtime = v.object({
   asOf: v.number(),
   /** Omitted groups have no current routing report. Past invocations keep their recorded choice. */
@@ -147,7 +147,7 @@ export const runtime = v.object({
   steps: places,
   edges: places,
   ends: v.optional(places),
-})
+});
 
 export const attempt = v.object({
   runId: v.string(),
@@ -164,7 +164,7 @@ export const attempt = v.object({
   usageIncomplete: v.optional(v.boolean()),
   /** False on an attempt that returns to the queue for retry. */
   settled: v.optional(v.boolean()),
-})
+});
 
 export const completion = v.object({
   runId: v.string(),
@@ -173,7 +173,7 @@ export const completion = v.object({
   startedAt: v.optional(v.number()),
   endedAt: v.number(),
   end: v.optional(v.string()),
-})
+});
 
 export const history = v.object({
   workflow,
@@ -185,4 +185,4 @@ export const history = v.object({
   queued: v.union(v.array(v.union(v.object({ ...taskFields, edge: v.string() }), v.object({ ...taskFields, step: v.string() }))), orNull),
   /** First admission per workflow run, including unfinished runs. Omit if the source does not record arrivals. */
   arrivals: v.optional(v.array(v.number())),
-})
+});

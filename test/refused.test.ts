@@ -50,46 +50,106 @@ const REFUSED = [
   { why: "the field has no such value", code: changing('{ state: "gone" }'), says: '"gone"' },
   { why: "part of a field is missing", code: changing("{ size: { files: 1 } }"), says: "note" },
   { why: "a field set to nothing is no way to leave it as it was", code: changing("{ machine: undefined }"), says: "undefined" },
-  { why: "a wrong field stays wrong when a right one follows it", code: returning('pipe(Workflow.outcome("checked"), Workflow.withFields({ machine: 1 }), Workflow.withFields({ names: [] }))'), says: "'string'" },
+  {
+    why: "a wrong field stays wrong when a right one follows it",
+    code: returning('pipe(Workflow.outcome("checked"), Workflow.withFields({ machine: 1 }), Workflow.withFields({ names: [] }))'),
+    says: "'string'",
+  },
   { why: "fields nobody named can't be checked", code: `const some: Record<string, unknown> = {}; ${changing("some")}`, says: "never" },
   { why: "nor can fields that may be missing", code: `const some: Partial<typeof Report.fields.Type> = {}; ${changing("some")}`, says: "undefined" },
-  { why: "an item of the list lacks fields its task needs", code: returning('pipe(Workflow.outcome("checked"), Workflow.withListed([{ machine: "a" }]))'), says: "state, names, size" },
-  { why: "a timer's turn names a field the task hasn't", code: 'Workflow.make({ ...timed, events: { tick: { ...tick, turnFields: Workflow.turnWith({ machin: "a" }) } } })', says: "machin" },
-  { why: "a timer's turn gives a field another type", code: "Workflow.make({ ...timed, events: { tick: { ...tick, turnFields: Workflow.turnWith({ machine: 1 }) } } })", says: "'string'" },
-  { why: "the step has no such outcome to label", code: 'Workflow.withOutcomeLabels(reporting.code({ ...checking, run: function* () { return Workflow.outcome("checked") } }), { gone: "Gone" })', says: "never" },
-  { why: "a step without outcomes has no route, even on failure", code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: [], run: function* () { return Workflow.outcome("wrong") } })', says: "Source has 0 element" },
-  { why: "the return value can't widen the outcome's name", code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: [{ id: "only", label: "Only outcome" }], run: function* () { return Workflow.outcome("wrong") } })', says: '"wrong"' },
+  {
+    why: "an item of the list lacks fields its task needs",
+    code: returning('pipe(Workflow.outcome("checked"), Workflow.withListed([{ machine: "a" }]))'),
+    says: "state, names, size",
+  },
+  {
+    why: "a timer's turn names a field the task hasn't",
+    code: 'Workflow.make({ ...timed, events: { tick: { ...tick, turnFields: Workflow.turnWith({ machin: "a" }) } } })',
+    says: "machin",
+  },
+  {
+    why: "a timer's turn gives a field another type",
+    code: "Workflow.make({ ...timed, events: { tick: { ...tick, turnFields: Workflow.turnWith({ machine: 1 }) } } })",
+    says: "'string'",
+  },
+  {
+    why: "the step has no such outcome to label",
+    code: 'Workflow.withOutcomeLabels(reporting.code({ ...checking, run: function* () { return Workflow.outcome("checked") } }), { gone: "Gone" })',
+    says: "never",
+  },
+  {
+    why: "a step without outcomes has no route, even on failure",
+    code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: [], run: function* () { return Workflow.outcome("wrong") } })',
+    says: "Source has 0 element",
+  },
+  {
+    why: "the return value can't widen the outcome's name",
+    code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: [{ id: "only", label: "Only outcome" }], run: function* () { return Workflow.outcome("wrong") } })',
+    says: '"wrong"',
+  },
   { why: "an agent step names its group", code: "step.agent(agent)", says: "modelGroup" },
   { why: "a decision names its group", code: "step.decision({ ...body, activity })", says: "modelGroup" },
   { why: "a decision can't run on a generation group", code: 'step.decision({ ...body, activity, modelGroup: "revision" })', says: '"revision"' },
   { why: "an agent can't run on a classifier", code: 'step.agent({ ...agent, modelGroup: "checking" })', says: '"checking"' },
   { why: "a group nobody declared", code: 'step.agent({ ...agent, modelGroup: "other" })', says: '"other"' },
   { why: "ordinary code can't choose a decision group", code: 'step.code({ ...body, modelGroup: "checking" })', says: "modelGroup" },
-  { why: "a step without a declared group list has no agent to build", code: 'Workflow.stepsOf(task).agent({ ...agent, modelGroup: "drafting" })', says: "never" },
+  {
+    why: "a step without a declared group list has no agent to build",
+    code: 'Workflow.stepsOf(task).agent({ ...agent, modelGroup: "drafting" })',
+    says: "never",
+  },
   { why: "a group has at least one choice", code: 'Workflow.stepsWithModelsOf(task, { empty: { kind: "agent", choices: [] } })', says: "Source has 0 element" },
-  { why: "a classifier is no generation resource", code: 'const wrong = { wrong: { kind: "agent", choices: [{ resource: "judge", model: "jev" }] } } satisfies ModelGroups<typeof resources>; return wrong', says: '"judge"' },
+  {
+    why: "a classifier is no generation resource",
+    code: 'const wrong = { wrong: { kind: "agent", choices: [{ resource: "judge", model: "jev" }] } } satisfies ModelGroups<typeof resources>; return wrong',
+    says: '"judge"',
+  },
   {
     why: "a step brought in names a group the workflow lacks",
     code: 'Workflow.make({ ...timed, task, resources, modelGroups: { revision: groups.revision }, events: {}, steps: () => ({ draft: step.agent({ ...agent, modelGroup: "drafting" }) }) })',
     says: '"drafting"',
   },
-  { why: "a step that lists no services may not use the agent runner", code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], run: asksForAgents })', says: "AgentRunner" },
-  { why: "nor may an agent's step that lists none", code: 'step.agent({ ...Workflow.STEP_DEFAULTS, modelGroup: "drafting", endStates: ["done"], run: asksForAgents })', says: "AgentRunner" },
-  { why: "a step that lists the file store may not use the agent runner", code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], access: { ...Workflow.NO_ACCESS, services: [FileStore] }, run: asksForAgents })', says: "AgentRunner" },
+  {
+    why: "a step that lists no services may not use the agent runner",
+    code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], run: asksForAgents })',
+    says: "AgentRunner",
+  },
+  {
+    why: "nor may an agent's step that lists none",
+    code: 'step.agent({ ...Workflow.STEP_DEFAULTS, modelGroup: "drafting", endStates: ["done"], run: asksForAgents })',
+    says: "AgentRunner",
+  },
+  {
+    why: "a step that lists the file store may not use the agent runner",
+    code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], access: { ...Workflow.NO_ACCESS, services: [FileStore] }, run: asksForAgents })',
+    says: "AgentRunner",
+  },
 ];
 
 const ACCEPTED = [
-  { why: "each end state, with some of the task's fields, all of them or none", code: `reporting.code({ ...checking, run: function* ({ fields }) {
+  {
+    why: "each end state, with some of the task's fields, all of them or none",
+    code: `reporting.code({ ...checking, run: function* ({ fields }) {
     if (fields.machine === "a") return Workflow.outcome("failed")
     if (fields.machine === "b") return pipe(Workflow.outcome("checked"), Workflow.withFields({ state: "done", tries: 1 }))
     if (fields.machine === "c") return pipe(Workflow.outcome("checked"), Workflow.withFields({ ...fields, size: { files: 1, note: null } }))
     return pipe(Workflow.outcome(fields.state === "open" ? "failed" : "checked"), Workflow.withNote("ok"), Workflow.withFields({ names: [...fields.names, "d"] }))
-  } })` },
-  { why: "an outcome a helper made", code: `
+  } })`,
+  },
+  {
+    why: "an outcome a helper made",
+    code: `
     const helper = function* (): Effect.fn.Return<Workflow.StepOutcome<"checked", typeof Report.fields.Type>> { return Workflow.outcome("checked") }
-    reporting.code({ ...checking, run: function* () { return pipe(yield* Effect.gen(helper), Workflow.withFields({ machine: "a" })) } })` },
-  { why: "a timer's turn that names some of the fields", code: 'Workflow.make({ ...timed, events: { tick: { ...tick, turnFields: Workflow.turnWith({ machine: "a", tries: 1 }) } } })' },
-  { why: "a step that lists the agent runner uses it", code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], access: { ...Workflow.NO_ACCESS, services: [AgentRunner] }, run: asksForAgents })' },
+    reporting.code({ ...checking, run: function* () { return pipe(yield* Effect.gen(helper), Workflow.withFields({ machine: "a" })) } })`,
+  },
+  {
+    why: "a timer's turn that names some of the fields",
+    code: 'Workflow.make({ ...timed, events: { tick: { ...tick, turnFields: Workflow.turnWith({ machine: "a", tries: 1 }) } } })',
+  },
+  {
+    why: "a step that lists the agent runner uses it",
+    code: 'step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], access: { ...Workflow.NO_ACCESS, services: [AgentRunner] }, run: asksForAgents })',
+  },
 ];
 
 describe("the compiler", () => {

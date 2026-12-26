@@ -8,76 +8,79 @@
  * Messages in: `start` (a run to keep alive) and `stop`. Messages out: `beat` (each heartbeat that got through, with how
  * long it took) and `lost` (heartbeats that failed every try for longer than the lease still covered).
  */
-import { ConvexHttpClient } from "convex/browser"
-import { makeFunctionReference } from "convex/server"
-import type { Infer } from "convex/values"
-import { Option } from "effect"
-import type { Immutable } from "../src/immutable"
-import { adminClient } from "./admin-client"
-import type { heartbeatsOfRun } from "./wire-validators"
+import { ConvexHttpClient } from "convex/browser";
+import { makeFunctionReference } from "convex/server";
+import type { Infer } from "convex/values";
+import { Option } from "effect";
+import type { Immutable } from "../src/immutable";
+import { adminClient } from "./admin-client";
+import type { heartbeatsOfRun } from "./wire-validators";
 
-export type HeartbeatsOfRun = Immutable<Infer<typeof heartbeatsOfRun>>
-export type StartHeartbeats = HeartbeatsOfRun & { readonly kind: "start" }
+export type HeartbeatsOfRun = Immutable<Infer<typeof heartbeatsOfRun>>;
+export type StartHeartbeats = HeartbeatsOfRun & { readonly kind: "start" };
 export interface StopHeartbeats {
-  readonly kind: "stop"
-  readonly run: string
+  readonly kind: "stop";
+  readonly run: string;
 }
-export type ToHeartbeatThread = StartHeartbeats | StopHeartbeats
+export type ToHeartbeatThread = StartHeartbeats | StopHeartbeats;
 export type FromHeartbeatThread =
   | { readonly kind: "ready" }
   | { readonly kind: "beat"; readonly run: string; readonly at: number; readonly ms: number }
-  | { readonly kind: "lost"; readonly run: string; readonly error: string }
+  | { readonly kind: "lost"; readonly run: string; readonly error: string };
 
-declare const self: { onmessage: (event: { readonly data: ToHeartbeatThread }) => void; postMessage: (message: FromHeartbeatThread) => void }
+declare const self: { onmessage: (event: { readonly data: ToHeartbeatThread }) => void; postMessage: (message: FromHeartbeatThread) => void };
 
-const clients = new Map<string, ConvexHttpClient>()
-const running = new Map<string, { stopped: boolean }>()
+const clients = new Map<string, ConvexHttpClient>();
+const running = new Map<string, { stopped: boolean }>();
 
 /** A client for a run's heartbeats, with the deployment's admin key where the run has one. */
 const clientFor = (start: StartHeartbeats): ConvexHttpClient =>
-  Option.match(Option.fromUndefinedOr(start.adminKey), { onNone: () => new ConvexHttpClient(start.url), onSome: (adminKey) => adminClient({ url: start.url, adminKey }) })
+  Option.match(Option.fromUndefinedOr(start.adminKey), {
+    onNone: () => new ConvexHttpClient(start.url),
+    onSome: (adminKey) => adminClient({ url: start.url, adminKey }),
+  });
 
 /** One run's heartbeats: one every third of the lease, each tried again until the lease it extended would run out. */
 const keepAlive = async (start: StartHeartbeats, state: { stopped: boolean }) => {
-  const client = Option.getOrElse(Option.fromUndefinedOr(clients.get(start.url)), () => clientFor(start))
-  const maybeToken = Option.fromUndefinedOr(start.authToken)
-  if (Option.isSome(maybeToken)) client.setAuth(maybeToken.value)
-  clients.set(start.url, client)
-  const reference = makeFunctionReference<"mutation">(start.heartbeat)
-  const every = Math.max(1, Math.floor(start.leaseMs / 3))
-  let covered = Date.now() + start.leaseMs
+  const client = Option.getOrElse(Option.fromUndefinedOr(clients.get(start.url)), () => clientFor(start));
+  const maybeToken = Option.fromUndefinedOr(start.authToken);
+  if (Option.isSome(maybeToken)) client.setAuth(maybeToken.value);
+  clients.set(start.url, client);
+  const reference = makeFunctionReference<"mutation">(start.heartbeat);
+  const every = Math.max(1, Math.floor(start.leaseMs / 3));
+  let covered = Date.now() + start.leaseMs;
   while (!state.stopped) {
-    await Bun.sleep(every)
+    await Bun.sleep(every);
     for (let wait = 250; !state.stopped; wait = Math.min(wait * 2, every)) {
-      const sent = Date.now()
+      const sent = Date.now();
       try {
-        await client.mutation(reference, { workflow: start.workflow, run: start.run, leaseMs: start.leaseMs })
-        covered = Date.now() + start.leaseMs
-        self.postMessage({ kind: "beat", run: start.run, at: sent, ms: Date.now() - sent })
-        break
+        await client.mutation(reference, { workflow: start.workflow, run: start.run, leaseMs: start.leaseMs });
+        covered = Date.now() + start.leaseMs;
+        self.postMessage({ kind: "beat", run: start.run, at: sent, ms: Date.now() - sent });
+        break;
       } catch (cause) {
         if (Date.now() + wait >= covered) {
-          self.postMessage({ kind: "lost", run: start.run, error: `heartbeat failed until the lease ran out: ${String(cause)}` })
-          return
+          self.postMessage({ kind: "lost", run: start.run, error: `heartbeat failed until the lease ran out: ${String(cause)}` });
+          return;
         }
-        await Bun.sleep(wait)
+        await Bun.sleep(wait);
       }
     }
   }
-}
+};
 
 self.onmessage = (event) => {
-  const message = event.data
+  const message = event.data;
   if (message.kind === "start") {
-    const state = { stopped: false }
-    running.set(message.run, state)
-    keepAlive(message, state)
+    const state = { stopped: false };
+    running.set(message.run, state);
+    keepAlive(message, state);
   } else {
-    const maybeState = Option.fromUndefinedOr(running.get(message.run))
-    if (Option.isSome(maybeState)) maybeState.value.stopped = true
-    running.delete(message.run)
+    const maybeState = Option.fromUndefinedOr(running.get(message.run));
+    if (Option.isSome(maybeState)) maybeState.value.stopped = true;
+    running.delete(message.run);
   }
-}
+};
 
 // Loaded: the worker waits for this before it starts a run's heartbeats.
-self.postMessage({ kind: "ready" })
+self.postMessage({ kind: "ready" });

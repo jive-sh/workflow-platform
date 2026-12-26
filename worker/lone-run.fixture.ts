@@ -3,13 +3,13 @@
  * from an in-memory platform, whose heartbeats go to the deployment at `FAKE_DEPLOYMENT_URL`, and prints how the run
  * ended. `heartbeats.test.ts` runs it as a process of its own, since the bug it shows is the process ending early.
  */
-import { Effect, Option, pipe, Schema } from "effect"
-import { FileStore, FileStoreError } from "../src/definition/file-store"
-import * as TaskSchema from "../src/definition/task-schema"
-import * as Workflow from "../src/definition/workflow"
-import { QuietOrganization, takenFrom } from "./fakes"
-import { WorkflowPlatformClient } from "./platform-client"
-import { workOnce, WORKER_DEFAULTS } from "./worker"
+import { Effect, Option, pipe, Schema } from "effect";
+import { FileStore, FileStoreError } from "../src/definition/file-store";
+import * as TaskSchema from "../src/definition/task-schema";
+import * as Workflow from "../src/definition/workflow";
+import { QuietOrganization, takenFrom } from "./fakes";
+import { WorkflowPlatformClient } from "./platform-client";
+import { workOnce, WORKER_DEFAULTS } from "./worker";
 
 const lone = Workflow.make({
   ...Workflow.WORKFLOW_DEFAULTS,
@@ -18,30 +18,38 @@ const lone = Workflow.make({
   endStates: ["done"],
   budgets: { agents: 0, cpu: 1 },
   events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
-  steps: (step) => ({ only: step.code({ ...Workflow.STEP_DEFAULTS, endStates: ["done"], run: function* () { return Workflow.outcome("done") } }) }),
+  steps: (step) => ({
+    only: step.code({
+      ...Workflow.STEP_DEFAULTS,
+      endStates: ["done"],
+      run: function* () {
+        return Workflow.outcome("done");
+      },
+    }),
+  }),
   lines: [
     { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "only" } },
     { ...Workflow.LINE_DEFAULTS, from: { step: "only", endState: "done" }, to: { end: "done" } },
   ],
-})
+});
 
 class OneRun extends QuietOrganization {
   override *takeNext() {
-    return Option.some(takenFrom({ run: "run-1", workflow: "lone", step: "only", task: { id: "task-1", fields: {}, files: [], notes: [] } }))
+    return Option.some(takenFrom({ run: "run-1", workflow: "lone", step: "only", task: { id: "task-1", fields: {}, files: [], notes: [] } }));
   }
   override heartbeatTarget() {
-    return Option.map(Option.fromUndefinedOr(process.env["FAKE_DEPLOYMENT_URL"]), (url) => ({ url, heartbeat: "workers:heartbeat" }))
+    return Option.map(Option.fromUndefinedOr(process.env["FAKE_DEPLOYMENT_URL"]), (url) => ({ url, heartbeat: "workers:heartbeat" }));
   }
 }
 
 const noFiles = {
   *write(input: { readonly name: string }) {
-    return yield* Effect.fail(new FileStoreError({ file: input.name, cause: "unused" }))
+    return yield* Effect.fail(new FileStoreError({ file: input.name, cause: "unused" }));
   },
   *read(file: { readonly name: string }) {
-    return yield* Effect.fail(new FileStoreError({ file: file.name, cause: "unused" }))
+    return yield* Effect.fail(new FileStoreError({ file: file.name, cause: "unused" }));
   },
-}
+};
 
 Effect.runPromise(
   pipe(
@@ -49,4 +57,4 @@ Effect.runPromise(
     Effect.provideService(WorkflowPlatformClient, new OneRun()),
     Effect.provideService(FileStore, noFiles),
   ),
-).then((result) => process.stdout.write(`ran: ${result._tag === "Ran" ? result.outcome : result._tag}\n`))
+).then((result) => process.stdout.write(`ran: ${result._tag === "Ran" ? result.outcome : result._tag}\n`));

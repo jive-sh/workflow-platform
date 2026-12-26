@@ -1,17 +1,19 @@
-import { defineTable, type DataModelFromSchemaDefinition, type GenericDatabaseReader, type SchemaDefinition } from "convex/server"
-import { v } from "convex/values"
-import { Option } from "effect"
-import type { AnyWorkflow } from "../definition/workflow"
-import { isTrue } from "../optional-field"
-import { isAssigned } from "./assignment"
-import { boundMachines, type Registration, type Requirement } from "./bindings"
-import { providerMachineValidator } from "./machine"
+import { defineTable, type DataModelFromSchemaDefinition, type GenericDatabaseReader, type SchemaDefinition } from "convex/server";
+import { v } from "convex/values";
+import { Option } from "effect";
+import type { AnyWorkflow } from "../definition/workflow";
+import { isTrue } from "../optional-field";
+import { isAssigned } from "./assignment";
+import { boundMachines, type Registration, type Requirement } from "./bindings";
+import { providerMachineValidator } from "./machine";
 
 /** The table the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
 export const computeLauncherTables = {
   /** One recurring wake per installed launcher module. A stale wake cannot start another chain. */
   computeSchedules: defineTable({
-    module: v.string(), generation: v.string(), job: v.id("_scheduled_functions"),
+    module: v.string(),
+    generation: v.string(),
+    job: v.id("_scheduled_functions"),
   }).index("by_module", ["module"]),
   /**
    * Durable receipts for workflow machines. Null workflow/resource values are
@@ -29,9 +31,14 @@ export const computeLauncherTables = {
     resource: v.union(v.string(), v.null()),
     step: v.optional(v.string()),
     /** Immutable create arguments, excluding credentials. Absent on pre-cutover rows. */
-    assignment: v.optional(v.object({
-      mount: v.string(), module: v.string(), machine: providerMachineValidator, identity: v.optional(v.string()),
-    })),
+    assignment: v.optional(
+      v.object({
+        mount: v.string(),
+        module: v.string(),
+        machine: providerMachineValidator,
+        identity: v.optional(v.string()),
+      }),
+    ),
     /** Cleared in the transaction that authorizes exactly one provider dispatch. */
     awaitingCreate: v.optional(v.boolean()),
     draining: v.optional(v.boolean()),
@@ -53,12 +60,12 @@ export const computeLauncherTables = {
     .index("by_workflow_state_worker", ["workflow", "state", "worker"])
     .index("by_state_workflow", ["state", "workflow"])
     .index("by_holder", ["holder"]),
-}
+};
 
-export type LauncherModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof computeLauncherTables, true>>
-export type Launch = LauncherModel["computeLaunches"]["document"]
+export type LauncherModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof computeLauncherTables, true>>;
+export type Launch = LauncherModel["computeLaunches"]["document"];
 
-export const RESULT_GRACE_MS = 10 * 60_000
+export const RESULT_GRACE_MS = 10 * 60_000;
 
 /**
  * Run inside the organization's take mutation after authenticating the compute device.
@@ -66,37 +73,48 @@ export const RESULT_GRACE_MS = 10 * 60_000
  * separate heartbeat and completion paths, but cannot claim another task.
  */
 export async function computeTakeAllowed(input: {
-  db: GenericDatabaseReader<LauncherModel>
-  device: string
+  db: GenericDatabaseReader<LauncherModel>;
+  device: string;
   /** The connector mount's trusted pool setting, for a deployment that is scoped to one pool. */
-  maybeWorkerScopedPool: Option.Option<string>
-  definition: AnyWorkflow
+  maybeWorkerScopedPool: Option.Option<string>;
+  definition: AnyWorkflow;
   /** The workflow as its component has it registered. With none, no machine takes for it. */
-  maybeRegistered: Option.Option<Registration>
-  requirements: ReadonlyArray<Requirement>
-  steps: ReadonlyArray<{ workflow: string; step: string }>
+  maybeRegistered: Option.Option<Registration>;
+  requirements: ReadonlyArray<Requirement>;
+  steps: ReadonlyArray<{ workflow: string; step: string }>;
 }): Promise<boolean> {
-  if (!input.device.startsWith("compute:") || !input.steps.length) return false
-  const worker = input.device.slice("compute:".length)
-  const maybeScopedPool = input.maybeWorkerScopedPool
-  if (Option.exists(maybeScopedPool, (pool) => !worker.startsWith(pool + "/"))) return false
-  const maybeRow = Option.fromNullOr(await input.db.query("computeLaunches").withIndex("by_worker", (q) => q.eq("worker", worker)).unique())
-  if (Option.isNone(maybeRow)) return false
-  const row = maybeRow.value
+  if (!input.device.startsWith("compute:") || !input.steps.length) return false;
+  const worker = input.device.slice("compute:".length);
+  const maybeScopedPool = input.maybeWorkerScopedPool;
+  if (Option.exists(maybeScopedPool, (pool) => !worker.startsWith(pool + "/"))) return false;
+  const maybeRow = Option.fromNullOr(
+    await input.db
+      .query("computeLaunches")
+      .withIndex("by_worker", (q) => q.eq("worker", worker))
+      .unique(),
+  );
+  if (Option.isNone(maybeRow)) return false;
+  const row = maybeRow.value;
   const maybeAssigned = Option.all({
     assignment: Option.fromUndefinedOr(row.assignment),
     receipt: Option.fromUndefinedOr(row.receipt),
     step: Option.filter(Option.fromUndefinedOr(row.step), (step) => step.length > 0),
-  })
-  const isOver = row.state === "ended" || isTrue(Option.fromUndefinedOr(row.draining)) || Option.isSome(Option.fromUndefinedOr(row.result))
-    || row.deadline <= Date.now()
-  if (Option.isNone(maybeAssigned) || isTrue(Option.fromUndefinedOr(row.awaitingCreate)) || isOver) return false
-  const { assignment, step } = maybeAssigned.value
-  const { name } = input.definition
-  if (!Option.contains(Option.fromNullOr(row.workflow), name) || !input.steps.every((asked) => asked.workflow === name && asked.step === step)) return false
+  });
+  const isOver =
+    row.state === "ended" || isTrue(Option.fromUndefinedOr(row.draining)) || Option.isSome(Option.fromUndefinedOr(row.result)) || row.deadline <= Date.now();
+  if (Option.isNone(maybeAssigned) || isTrue(Option.fromUndefinedOr(row.awaitingCreate)) || isOver) return false;
+  const { assignment, step } = maybeAssigned.value;
+  const { name } = input.definition;
+  if (!Option.contains(Option.fromNullOr(row.workflow), name) || !input.steps.every((asked) => asked.workflow === name && asked.step === step)) return false;
   const { byStep } = await boundMachines({
-    definition: input.definition, maybeRegistered: input.maybeRegistered, requirements: input.requirements,
-    mount: assignment.mount, maybeScopedPool, holdAgents: false, maybeModelAvailable: Option.none(), maybeModelChoiceAvailable: Option.none(),
-  })
-  return isAssigned(row, assignment.mount, Option.fromUndefinedOr(byStep.get(step)))
+    definition: input.definition,
+    maybeRegistered: input.maybeRegistered,
+    requirements: input.requirements,
+    mount: assignment.mount,
+    maybeScopedPool,
+    holdAgents: false,
+    maybeModelAvailable: Option.none(),
+    maybeModelChoiceAvailable: Option.none(),
+  });
+  return isAssigned(row, assignment.mount, Option.fromUndefinedOr(byStep.get(step)));
 }

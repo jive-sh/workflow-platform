@@ -79,7 +79,13 @@ describe("what isn't recorded is said, and is never nought", () => {
   test("a run that failed says why, and one without an end state, an agent, a cost or a page says that", () => {
     expect(panelOf([{ ...run, maybeEndState: Option.some("done"), maybeError: Option.some("it broke") }])).toContain("failed: it broke");
     const html = panelOf([
-      { ...run, maybeEndState: Option.none(), maybeAgent: Option.none(), maybeCostUsd: Option.none(), transcripts: [{ name: "log", maybeHref: Option.none() }] },
+      {
+        ...run,
+        maybeEndState: Option.none(),
+        maybeAgent: Option.none(),
+        maybeCostUsd: Option.none(),
+        transcripts: [{ name: "log", maybeHref: Option.none() }],
+      },
       { ...run, maybeTokens: Option.none(), transcripts: [] },
     ]);
     for (const words of [
@@ -203,7 +209,11 @@ test("a line's label is its guard, else where it leads, else its id, and a line 
     ],
   };
   const { nodes } = activityGraph(workflow);
-  expect(["guarded", "empty", "untitled"].map((id) => Option.getOrThrow(Option.fromUndefinedOr(nodes.get(`line:${id}`))))).toMatchObject([{ label: "Yes" }, { label: "A" }, { label: "untitled" }]);
+  expect(["guarded", "empty", "untitled"].map((id) => Option.getOrThrow(Option.fromUndefinedOr(nodes.get(`line:${id}`))))).toMatchObject([
+    { label: "Yes" },
+    { label: "A" },
+    { label: "untitled" },
+  ]);
   const nowhere = { ...workflow, edges: [{ id: "lost", from: "a", to: "gone" }] };
   expect(() => activityGraph(nowhere)).toThrow("Unknown endpoint for lost");
 });

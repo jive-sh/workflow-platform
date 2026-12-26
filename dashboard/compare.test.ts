@@ -1,10 +1,10 @@
-import { describe, expect, test } from "bun:test"
-import { Option } from "effect"
-import { lineIdOf, type GraphLine, type WorkflowGraph } from "../src/graph"
-import { type Difference, findDifferenceMark, graphDifferences } from "./compare"
-import { nth } from "../src/testing/present"
+import { describe, expect, test } from "bun:test";
+import { Option } from "effect";
+import { lineIdOf, type GraphLine, type WorkflowGraph } from "../src/graph";
+import { type Difference, findDifferenceMark, graphDifferences } from "./compare";
+import { nth } from "../src/testing/present";
 
-const line = (from: GraphLine["from"], to: GraphLine["to"]): GraphLine => ({ id: lineIdOf({ from, to }), from, to })
+const line = (from: GraphLine["from"], to: GraphLine["to"]): GraphLine => ({ id: lineIdOf({ from, to }), from, to });
 
 /**
  * Review drafts an item, then a judge decides: a winner is installed, a loser is drafted again at most twice, and an
@@ -35,7 +35,7 @@ const reviewGraph: WorkflowGraph = {
     line({ step: "judge", endState: "gave up" }, { end: "gave up" }),
     line({ step: "install", endState: "installed" }, { end: "installed" }),
   ],
-}
+};
 
 describe("graphDifferences", () => {
   /** The proposal: Verify case checks each draft before the judge, and Install's failure gets its own end state. */
@@ -55,27 +55,27 @@ describe("graphDifferences", () => {
       line({ step: "verifyCase", endState: "invalid" }, { end: "case invalid" }),
       line({ step: "install", endState: "failed" }, { end: "failed" }),
     ],
-  }
+  };
 
   test("finds what a proposal adds, removes and changes, each change in words", () => {
-    const differences = graphDifferences({ current: reviewGraph, proposed })
-    expect(Option.fromUndefinedOr(differences.get("step:verifyCase"))).toEqual(Option.some({ status: "added" }))
-    expect(Option.fromUndefinedOr(differences.get("decision:verifyCase"))).toEqual(Option.some({ status: "added" }))
-    expect(Option.fromUndefinedOr(differences.get("end:case invalid"))).toEqual(Option.some({ status: "added" }))
-    expect(Option.fromUndefinedOr(differences.get("line:step.draftChange.drafted>step.judge"))).toEqual(Option.some({ status: "removed" }))
-    expect(Option.fromUndefinedOr(differences.get("step:install"))).toEqual(Option.some({ status: "changed", changes: ['New end states: "failed".'] }))
+    const differences = graphDifferences({ current: reviewGraph, proposed });
+    expect(Option.fromUndefinedOr(differences.get("step:verifyCase"))).toEqual(Option.some({ status: "added" }));
+    expect(Option.fromUndefinedOr(differences.get("decision:verifyCase"))).toEqual(Option.some({ status: "added" }));
+    expect(Option.fromUndefinedOr(differences.get("end:case invalid"))).toEqual(Option.some({ status: "added" }));
+    expect(Option.fromUndefinedOr(differences.get("line:step.draftChange.drafted>step.judge"))).toEqual(Option.some({ status: "removed" }));
+    expect(Option.fromUndefinedOr(differences.get("step:install"))).toEqual(Option.some({ status: "changed", changes: ['New end states: "failed".'] }));
     // Install now has two end states, so it gets a decision.
-    expect(Option.fromUndefinedOr(differences.get("decision:install"))).toEqual(Option.some({ status: "added" }))
-    expect(differences.has("step:judge")).toBe(false)
-  })
+    expect(Option.fromUndefinedOr(differences.get("decision:install"))).toEqual(Option.some({ status: "added" }));
+    expect(differences.has("step:judge")).toBe(false);
+  });
 
   test("marks additions only on the proposed side, removals only on the current side, changes on both", () => {
-    const maybeTag = (difference: Difference, side: "current" | "proposed") => Option.map(findDifferenceMark({ difference, side }), ({ tag }) => tag)
-    expect(maybeTag({ status: "added" }, "proposed")).toEqual(Option.some("NEW"))
-    expect(maybeTag({ status: "added" }, "current")).toEqual(Option.none())
-    expect(maybeTag({ status: "removed" }, "current")).toEqual(Option.some("REMOVED"))
-    expect(maybeTag({ status: "removed" }, "proposed")).toEqual(Option.none())
-    expect(maybeTag({ status: "changed", changes: [] }, "current")).toEqual(Option.some("CHANGED"))
-    expect(maybeTag({ status: "changed", changes: [] }, "proposed")).toEqual(Option.some("CHANGED"))
-  })
-})
+    const maybeTag = (difference: Difference, side: "current" | "proposed") => Option.map(findDifferenceMark({ difference, side }), ({ tag }) => tag);
+    expect(maybeTag({ status: "added" }, "proposed")).toEqual(Option.some("NEW"));
+    expect(maybeTag({ status: "added" }, "current")).toEqual(Option.none());
+    expect(maybeTag({ status: "removed" }, "current")).toEqual(Option.some("REMOVED"));
+    expect(maybeTag({ status: "removed" }, "proposed")).toEqual(Option.none());
+    expect(maybeTag({ status: "changed", changes: [] }, "current")).toEqual(Option.some("CHANGED"));
+    expect(maybeTag({ status: "changed", changes: [] }, "proposed")).toEqual(Option.some("CHANGED"));
+  });
+});

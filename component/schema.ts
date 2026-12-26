@@ -1,6 +1,6 @@
-import { defineSchema, defineTable } from "convex/server"
-import { v } from "convex/values"
-import { modelChoiceValidator } from "../src/model-selection"
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+import { modelChoiceValidator } from "../src/model-selection";
 import {
   activityUsageValidator,
   budgetsValidator,
@@ -16,17 +16,19 @@ import {
   travelledValidator,
   workforceHooksValidator,
   workflowPackageValidator,
-} from "../src/graph"
+} from "../src/graph";
 
-export const stepRunStatusValidator = v.union(v.literal("running"), v.literal("ended"), v.literal("failed"))
-export const budgetNameValidator = v.union(v.literal("agents"), v.literal("cpu"), v.literal("none"))
+export const stepRunStatusValidator = v.union(v.literal("running"), v.literal("ended"), v.literal("failed"));
+export const budgetNameValidator = v.union(v.literal("agents"), v.literal("cpu"), v.literal("none"));
 
 export default defineSchema({
   reviews: defineTable({
     run: v.id("stepRuns"),
     state: v.union(
-      v.object({ kind: v.literal("reviewing") }), v.object({ kind: v.literal("revision") }),
-      v.object({ kind: v.literal("approval") }), v.object({ kind: v.literal("rejection") }),
+      v.object({ kind: v.literal("reviewing") }),
+      v.object({ kind: v.literal("revision") }),
+      v.object({ kind: v.literal("approval") }),
+      v.object({ kind: v.literal("rejection") }),
       v.object({ kind: v.literal("failure") }),
     ),
   }).index("by_run", ["run"]),
@@ -54,10 +56,15 @@ export default defineSchema({
 
   /** Immutable input and one binding per source operation, independent of subsequent live task edits. */
   taskImports: defineTable({
-    workflow: v.string(), key: v.string(), task: v.id("tasks"), snapshot: v.string(),
+    workflow: v.string(),
+    key: v.string(),
+    task: v.id("tasks"),
+    snapshot: v.string(),
   }).index("by_key", ["workflow", "key"]),
   importSources: defineTable({
-    workflow: v.string(), sourceId: v.string(), task: v.id("tasks"),
+    workflow: v.string(),
+    sourceId: v.string(),
+    task: v.id("tasks"),
   }).index("by_source", ["workflow", "sourceId"]),
 
   /** A task's data: its attribute fields (encoded by the workflow's task schema) and references to its files. */
@@ -185,8 +192,8 @@ export default defineSchema({
    * The newest timer turn of each timer event that started no task, and why: its budgets could take nothing, or the
    * workforce refused it (`timerTurnDue`). `skipped` counts the turns skipped in a row; a turn that starts a task clears it.
    */
-  skippedTimerTurns: defineTable({ workflow: v.string(), event: v.string(), reason: v.string(), at: v.number(), skipped: v.number() }).index("by_workflow_event", [
-    "workflow",
-    "event",
-  ]),
-})
+  skippedTimerTurns: defineTable({ workflow: v.string(), event: v.string(), reason: v.string(), at: v.number(), skipped: v.number() }).index(
+    "by_workflow_event",
+    ["workflow", "event"],
+  ),
+});

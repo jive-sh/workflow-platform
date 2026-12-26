@@ -58,12 +58,27 @@ const refused: ReadonlyArray<{ readonly name: string; readonly step: GraphStep; 
   { name: "a connector's path for its name", step: write, choice: { ...primary, connector: "/private/account" }, of: graph },
   { name: "a group the workflow doesn't declare", step: { ...write, modelGroup: "gone" }, choice: primary, of: graph },
   { name: "a resource declared without permissions", step: write, choice: primary, of: { ...graph, resources: { primary: undeclared } } },
-  { name: "a resource declared with another permission", step: write, choice: primary, of: { ...graph, resources: { primary: { ...generation, permissions: ["read"] } } } },
+  {
+    name: "a resource declared with another permission",
+    step: write,
+    choice: primary,
+    of: { ...graph, resources: { primary: { ...generation, permissions: ["read"] } } },
+  },
   { name: "a resource of another provider", step: write, choice: primary, of: { ...graph, resources: { primary: { ...generation, provider: "other" } } } },
   { name: "a resource that isn't declared", step: write, choice: primary, of: { ...graph, resources: {} } },
   { name: "an agent's group on a code step", step: { ...write, kind: "code" }, choice: primary, of: graph },
-  { name: "a decision's group on a step that makes none", step: { ...judge, activity: { title: "Judge", description: "Judges" } }, choice: reviewer, of: graph },
-  { name: "a classifier without its permission", step: judge, choice: reviewer, of: { ...graph, resources: { judge: { ...classifier, permissions: ["read"] } } } },
+  {
+    name: "a decision's group on a step that makes none",
+    step: { ...judge, activity: { title: "Judge", description: "Judges" } },
+    choice: reviewer,
+    of: graph,
+  },
+  {
+    name: "a classifier without its permission",
+    step: judge,
+    choice: reviewer,
+    of: { ...graph, resources: { judge: { ...classifier, permissions: ["read"] } } },
+  },
 ];
 test.each([...refused])("a claim is refused for $name", ({ step, choice, of }) => {
   expect(accepts(step, choice, of)).toBe(false);

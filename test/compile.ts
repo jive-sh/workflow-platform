@@ -13,14 +13,24 @@ export interface Snippet {
  * The compiler's errors in each snippet, checked with this package's own options as if they stood after `preamble` in a file of
  * `folder`. A type test says with it which code must not compile, and why the compiler refuses it.
  */
-export const compileErrorsOf = ({ folder, preamble, snippets }: { readonly folder: string; readonly preamble: string; readonly snippets: ReadonlyArray<Snippet> }) => {
+export const compileErrorsOf = ({
+  folder,
+  preamble,
+  snippets,
+}: {
+  readonly folder: string;
+  readonly preamble: string;
+  readonly snippets: ReadonlyArray<Snippet>;
+}) => {
   const path = join(root, folder, "snippets.virtual.ts");
   const parts = [preamble, ...snippets.map(({ code }, index) => `export const snippet${index} = function* () {\n${code}\n};\n`)];
   const text = parts.join("");
   const refuse = (problem: ts.Diagnostic) => {
     throw new Error(ts.flattenDiagnosticMessageText(problem.messageText, " "));
   };
-  const maybeConfig = Option.fromUndefinedOr(ts.getParsedCommandLineOfConfigFile(join(root, "tsconfig.json"), {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: refuse }));
+  const maybeConfig = Option.fromUndefinedOr(
+    ts.getParsedCommandLineOfConfigFile(join(root, "tsconfig.json"), {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: refuse }),
+  );
   const { options } = Option.getOrThrow(maybeConfig);
   const host = ts.createCompilerHost(options);
   const program = ts.createProgram({

@@ -1,8 +1,8 @@
-import { Context, Data, type Effect } from "effect"
+import { Context, Data, type Effect } from "effect";
 
 export class ResourceCallFailed extends Data.TaggedError("ResourceCallFailed")<{ readonly resource: string; readonly call: string; readonly cause: unknown }> {
   override get message() {
-    return `the call ${this.call} on resource ${this.resource} failed: ${String(this.cause)}`
+    return `the call ${this.call} on resource ${this.resource} failed: ${String(this.cause)}`;
   }
 }
 
@@ -16,12 +16,12 @@ export class ResourceCallFailed extends Data.TaggedError("ResourceCallFailed")<{
  */
 export interface IResources {
   call(input: {
-    readonly resource: string
-    readonly module: string
-    readonly function: string
+    readonly resource: string;
+    readonly module: string;
+    readonly function: string;
     /** The function's own arguments; never the connection or the caller, which the organization's server names. */
-    readonly args: Readonly<Record<string, unknown>>
-  }): Effect.fn.Return<unknown, ResourceCallFailed>
+    readonly args: Readonly<Record<string, unknown>>;
+  }): Effect.fn.Return<unknown, ResourceCallFailed>;
 }
 
 export class Resources extends Context.Service<Resources, IResources>()("Resources") {}

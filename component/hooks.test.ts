@@ -36,5 +36,7 @@ test.each([
   await backend.mutation(api.workflows.register, { graph, hooks: { startSubWorkflowTasks: hook, subWorkflowTaskEnded: hook } });
   await backend.mutation(api.tasks.create, { workflow, fields: { name: "one" } });
   await backend.finishAllScheduledFunctions(() => {});
-  expect(called).toMatchObject([{ workflow: "child", parent: { workflow, step: "delegate" }, entries: [{ entryIndex: 0, fields: { name: "one" }, files: [] }] }]);
+  expect(called).toMatchObject([
+    { workflow: "child", parent: { workflow, step: "delegate" }, entries: [{ entryIndex: 0, fields: { name: "one" }, files: [] }] },
+  ]);
 });

@@ -1,42 +1,42 @@
-import type { MachineSpec } from "../compute/machine"
-import type { ActivityClassifier, ActivityEffect } from "../activity"
-import type { Context, Effect, Option } from "effect"
-import type { BoundResource, Retention, Retries, SubWorkflow, TaskFile, TaskNote } from "../graph"
-import type { StepOutcome, StepReport } from "./outcome"
-import type { Tasks } from "./tasks"
-import type { SelectedModel } from "../model-selection"
+import type { MachineSpec } from "../compute/machine";
+import type { ActivityClassifier, ActivityEffect } from "../activity";
+import type { Context, Effect, Option } from "effect";
+import type { BoundResource, Retention, Retries, SubWorkflow, TaskFile, TaskNote } from "../graph";
+import type { StepOutcome, StepReport } from "./outcome";
+import type { Tasks } from "./tasks";
+import type { SelectedModel } from "../model-selection";
 
 export interface StepInput<Fields> {
-  readonly taskId: string
+  readonly taskId: string;
   /** The routing decision for this claim, for a step with a model group. Credential material stays in the connector. */
-  readonly maybeModelChoice: Option.Option<Readonly<SelectedModel>>
-  readonly fields: Fields
-  readonly files: ReadonlyArray<TaskFile>
+  readonly maybeModelChoice: Option.Option<Readonly<SelectedModel>>;
+  readonly fields: Fields;
+  readonly files: ReadonlyArray<TaskFile>;
   /**
    * Everything said about the task so far, oldest first: its own step runs' notes, the reasons calls sent it back, and
    * the notes on the tasks above it whose sub-workflow steps made it. An agent step puts what it needs of them in its
    * prompt.
    */
-  readonly notes: ReadonlyArray<TaskNote>
+  readonly notes: ReadonlyArray<TaskNote>;
   /** For an inputs gate (`inputsChanged`): the fingerprint its last settled turn recorded. */
-  readonly lastFingerprint: Option.Option<string>
+  readonly lastFingerprint: Option.Option<string>;
   /** What the organization bound the resources in the step's `access.resources` to, by name. */
-  readonly resources: Readonly<Record<string, BoundResource>>
+  readonly resources: Readonly<Record<string, BoundResource>>;
 }
 
 /** A service a step can be given: the platform's (`AgentRunner`, `FileStore`, `ProgramBuild`) or one of the organization's. */
-export type ServiceKey = Context.Service.Any
+export type ServiceKey = Context.Service.Any;
 
 /** The workflows whose tasks a step may read through `Tasks` and write through `others`, its own included only if listed. */
 export interface TasksGrant {
-  readonly read: ReadonlyArray<string>
-  readonly write: ReadonlyArray<string>
+  readonly read: ReadonlyArray<string>;
+  readonly write: ReadonlyArray<string>;
 }
 
 /** The grant of a step that names no workflow: it sees no task but its own. */
 export interface NoTasksGrant {
-  readonly read: readonly []
-  readonly write: readonly []
+  readonly read: readonly [];
+  readonly write: readonly [];
 }
 
 /**
@@ -44,26 +44,25 @@ export interface NoTasksGrant {
  * only these services, and Convex refuses a read or write of tasks outside `tasks`.
  */
 export interface StepAccess<Services extends ReadonlyArray<ServiceKey> = ReadonlyArray<ServiceKey>, Grant extends TasksGrant = TasksGrant> {
-  readonly services: Services
-  readonly tasks: Grant
+  readonly services: Services;
+  readonly tasks: Grant;
   /** The workflow's declared resources the step uses, by name; its run is given these and no others. */
-  readonly resources: ReadonlyArray<string>
+  readonly resources: ReadonlyArray<string>;
 }
 
 /** The requirements a step with this access may have: its listed services, and `Tasks` when it lists any tasks. */
 export type Granted<Services extends ReadonlyArray<ServiceKey>, Grant extends TasksGrant> =
-  | Context.Service.Identifier<Services[number]>
-  | (Grant extends NoTasksGrant ? never : Tasks)
+  Context.Service.Identifier<Services[number]> | (Grant extends NoTasksGrant ? never : Tasks);
 
 /** A step as its workflow's diagram shows it. */
 export interface StepActivity {
-  readonly title: string
-  readonly description: string
-  readonly maybeQuestion: Option.Option<string>
-  readonly effects: ReadonlyArray<ActivityEffect>
+  readonly title: string;
+  readonly description: string;
+  readonly maybeQuestion: Option.Option<string>;
+  readonly effects: ReadonlyArray<ActivityEffect>;
   /** Who does the work: the step's code, a person it waits for, or a classifier. */
-  readonly kind: "code" | "human" | "decision"
-  readonly classifiers: ReadonlyArray<ActivityClassifier>
+  readonly kind: "code" | "human" | "decision";
+  readonly classifiers: ReadonlyArray<ActivityClassifier>;
 }
 
 /**
@@ -73,43 +72,43 @@ export interface StepActivity {
  */
 export interface RunnableStep<Fields, EndState extends string, Services = never, Group extends string = string> {
   /** Display names for the step's outcomes, projected onto their queues when building the graph. */
-  readonly outcomeLabels: ReadonlyMap<string, string>
-  readonly maybeActivity: Option.Option<StepActivity>
+  readonly outcomeLabels: ReadonlyMap<string, string>;
+  readonly maybeActivity: Option.Option<StepActivity>;
   /** The name of this step's ordered connector and model preferences in the workflow. */
-  readonly maybeModelGroup: Option.Option<Group>
-  readonly kind: "code" | "agent"
-  readonly maybeMachine: Option.Option<MachineSpec>
-  readonly endStates: ReadonlyArray<EndState>
-  readonly run: (input: StepInput<Fields>) => Effect.fn.Return<StepOutcome<EndState, Fields>, unknown, Services>
+  readonly maybeModelGroup: Option.Option<Group>;
+  readonly kind: "code" | "agent";
+  readonly maybeMachine: Option.Option<MachineSpec>;
+  readonly endStates: ReadonlyArray<EndState>;
+  readonly run: (input: StepInput<Fields>) => Effect.fn.Return<StepOutcome<EndState, Fields>, unknown, Services>;
   /** What the step declared it uses; the worker provides exactly these services. */
-  readonly access: StepAccess
+  readonly access: StepAccess;
   /** How a failed run is tried again; none tries it again at once, however often it fails. */
-  readonly maybeRetries: Option.Option<Retries & { readonly giveUp: EndState }>
+  readonly maybeRetries: Option.Option<Retries & { readonly giveUp: EndState }>;
   /** Of an inputs gate: the workflow end states whose turns settle a fingerprint (`inputsChanged`). */
-  readonly maybeInputsSettledBy: Option.Option<ReadonlyArray<string>>
+  readonly maybeInputsSettledBy: Option.Option<ReadonlyArray<string>>;
   /** Of a list sync (`syncList`): the id of the `list` event whose tasks it keeps in step with the list. */
-  readonly maybeSyncs: Option.Option<string>
+  readonly maybeSyncs: Option.Option<string>;
   /** What its records keep, over its workflow's (`retentionOf`). */
-  readonly maybeRetention: Option.Option<Retention>
+  readonly maybeRetention: Option.Option<Retention>;
 }
 
 /** A step that is another workflow; it runs inside Convex and takes none of its own workflow's budget. */
 export interface SubWorkflowStep<EndState extends string> {
-  readonly outcomeLabels: ReadonlyMap<string, string>
-  readonly maybeActivity: Option.Option<StepActivity>
-  readonly kind: "workflow"
-  readonly endStates: ReadonlyArray<EndState>
-  readonly workflow: SubWorkflow
+  readonly outcomeLabels: ReadonlyMap<string, string>;
+  readonly maybeActivity: Option.Option<StepActivity>;
+  readonly kind: "workflow";
+  readonly endStates: ReadonlyArray<EndState>;
+  readonly workflow: SubWorkflow;
 }
 
-export type AnyStep<Fields> = RunnableStep<Fields, string, unknown> | SubWorkflowStep<string>
+export type AnyStep<Fields> = RunnableStep<Fields, string, unknown> | SubWorkflowStep<string>;
 
 /** A step a worker runs, whatever its fields are: only the workflow's own schema makes the fields its `run` takes. */
 export interface AnyRunnableStep<out Services = unknown> extends Omit<RunnableStep<unknown, string>, "run"> {
-  readonly run: (input: StepInput<never>) => Effect.fn.Return<StepReport<string, never, unknown>, unknown, Services>
+  readonly run: (input: StepInput<never>) => Effect.fn.Return<StepReport<string, never, unknown>, unknown, Services>;
 }
 
 /** The services the code and agent steps of `Steps` require, together. */
 export type ServicesOfSteps<Steps> = {
-  [K in keyof Steps]: Steps[K] extends AnyRunnableStep<infer Services> ? Services : never
-}[keyof Steps]
+  [K in keyof Steps]: Steps[K] extends AnyRunnableStep<infer Services> ? Services : never;
+}[keyof Steps];

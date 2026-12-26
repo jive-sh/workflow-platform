@@ -1,7 +1,7 @@
-import { Effect, Option } from "effect"
-import { type ITasks, TasksCallFailed } from "../src/definition/tasks"
-import { optionalField } from "../src/optional-field"
-import type { IWorkflowPlatformClient, TakenStep } from "./platform-client"
+import { Effect, Option } from "effect";
+import { type ITasks, TasksCallFailed } from "../src/definition/tasks";
+import { optionalField } from "../src/optional-field";
+import type { IWorkflowPlatformClient, TakenStep } from "./platform-client";
 
 /** The `Tasks` a worker gives one run: every read goes to Convex as that run's, which checks the step may make it. */
 export class RunTasks implements ITasks {
@@ -23,6 +23,6 @@ export class RunTasks implements ITasks {
         }),
       ),
       (cause) => new TasksCallFailed({ cause }),
-    )
+    );
   }
 }
