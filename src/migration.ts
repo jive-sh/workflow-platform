@@ -1,5 +1,6 @@
 import { internalMutationGeneric, type FunctionReference } from "convex/server"
 import { ConvexError, type Infer, v } from "convex/values"
+import { Option } from "effect"
 import { noteWriterValidator, taskFileValidator, travelledValidator } from "./graph"
 
 export const migrationOwnerValidator = v.object({ workflow: v.string(), id: v.string(), version: v.string(), generation: v.number() })
@@ -20,7 +21,7 @@ export const migrationArgs = {
   createdAt: v.optional(v.number()),
   notes: v.array(v.object({ ordinal: v.optional(v.number()), at: v.number(), note: v.string(), step: v.optional(v.string()), by: v.optional(noteWriterValidator) })),
 }
-const snapshot = v.object(migrationArgs)
+export const snapshot = v.object(migrationArgs)
 export type TaskSnapshot = Infer<typeof snapshot>
 type Destination = {
   tasks: { importTask: FunctionReference<"mutation", "internal", TaskSnapshot & { owner: MigrationOwner }, string> }
@@ -32,7 +33,7 @@ export const taskMigration = (component: Destination, owner: MigrationOwner) =>
     args: migrationArgs,
     returns: v.string(),
     handler: async (ctx, args): Promise<string> => {
-      if ((await ctx.auth.getUserIdentity()) !== null) throw new ConvexError("Only the deployment may migrate tasks")
+      if (Option.isSome(Option.fromNullOr(await ctx.auth.getUserIdentity()))) throw new ConvexError("Only the deployment may migrate tasks")
       if (args.workflow !== owner.workflow) throw new ConvexError("Wrong migration owner")
       return ctx.runMutation(component.tasks.importTask, { ...args, owner })
     },

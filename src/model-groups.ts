@@ -1,5 +1,8 @@
 import { v } from "convex/values"
+import { Option, Record } from "effect"
 import type { ResourceDeclaration, WorkflowGraph } from "./graph"
+import { modelGroupOf, resourcesOf } from "./graph-reads"
+import { optionalField } from "./optional-field"
 
 const interfaces = {
   agent: { provider: "agentic", type: "generative-inference" },
@@ -47,7 +50,7 @@ export const modelGroupsValidator = v.record(v.string(), v.object({
 export const modelGroupsOf = (groups: ModelGroups): NonNullable<WorkflowGraph["modelGroups"]> =>
   Object.fromEntries(Object.entries(groups).map(([id, group]) => [id, {
     kind: group.kind,
-    ...(group.title === undefined ? {} : { title: group.title }),
+    ...optionalField("title", Option.fromUndefinedOr(group.title)),
     choices: group.choices.map(({ resource, model }) => ({ resource, model })),
   }]))
 
@@ -73,11 +76,12 @@ export const modelGroupDeclarationProblems = (input: {
   }[]
 }): readonly ModelGroupDeclarationProblem[] => {
   const problems: ModelGroupDeclarationProblem[] = []
-  const groups = input.modelGroups ?? {}
+  const groups = Option.getOrElse(Option.fromUndefinedOr(input.modelGroups), () => ({}))
+  const resources = Option.getOrElse(Option.fromUndefinedOr(input.resources), () => ({}))
   for (const [id, group] of Object.entries(groups)) {
     const report = (message: string) => problems.push({ group: id, message: `model group ${id} ${message}` })
     if (!id.trim()) report("needs a nonempty name")
-    if (group.title !== undefined && !group.title.trim()) report("has a blank title")
+    if (Option.exists(Option.fromUndefinedOr(group.title), (title) => !title.trim())) report("has a blank title")
     if (group.kind !== "agent" && group.kind !== "decision") {
       report(`has unknown kind ${group.kind}`)
       continue
@@ -86,8 +90,8 @@ export const modelGroupDeclarationProblems = (input: {
     const expected = interfaces[group.kind]
     const seen = new Set<string>()
     for (const { resource, model } of group.choices) {
-      const declaration = input.resources?.[resource]
-      if (!Object.hasOwn(input.resources ?? {}, resource) || declaration?.provider !== expected.provider || declaration.type !== expected.type) {
+      const isDeclared = Option.exists(Record.get<string, DeclaredResources[string]>(resources, resource), ({ provider, type }) => provider === expected.provider && type === expected.type)
+      if (!isDeclared) {
         report(`requires ${resource} to be a declared ${expected.provider}/${expected.type} resource`)
       }
       if (!model.trim()) report(`must name a model for ${resource}`)
@@ -97,16 +101,18 @@ export const modelGroupDeclarationProblems = (input: {
     }
   }
   for (const step of input.steps) {
-    const id = step.modelGroup
-    const report = (message: string) => problems.push({ step: step.id, ...(id === undefined ? {} : { group: id }), message })
-    const kind = step.kind === "agent" ? "agent"
-      : step.kind === "decision" || step.activity?.kind === "decision" ? "decision" : undefined
-    if (!kind) {
-      if (id !== undefined) report(`step ${step.id} cannot select a model group`)
+    const maybeGroup = Option.fromUndefinedOr(step.modelGroup)
+    const maybeActivityKind = Option.flatMap(Option.fromUndefinedOr(step.activity), (activity) => Option.fromUndefinedOr(activity.kind))
+    const report = (message: string) => problems.push({ step: step.id, ...optionalField("group", maybeGroup), message })
+    const isDecision = step.kind === "decision" || Option.contains(maybeActivityKind, "decision")
+    if (step.kind !== "agent" && !isDecision) {
+      if (Option.isSome(maybeGroup)) report(`step ${step.id} cannot select a model group`)
       continue
     }
-    if (step.kind === "agent" && step.activity?.kind !== undefined) report(`agent step ${step.id} cannot also be ${step.activity.kind}`)
-    if (id === undefined || !Object.hasOwn(groups, id) || groups[id]?.kind !== kind) {
+    const kind = step.kind === "agent" ? "agent" : "decision"
+    if (step.kind === "agent" && Option.isSome(maybeActivityKind)) report(`agent step ${step.id} cannot also be ${maybeActivityKind.value}`)
+    const maybeDeclared = Option.flatMap(maybeGroup, (id) => Record.get<string, { readonly kind: string }>(groups, id))
+    if (!Option.exists(maybeDeclared, (group) => group.kind === kind)) {
       report(`${kind} step ${step.id} requires a declared ${kind} model group`)
     }
   }
@@ -115,13 +121,12 @@ export const modelGroupDeclarationProblems = (input: {
 
 /** New declarations must name a group. Legacy graphs have neither model groups nor step references. */
 export const modelGroupProblems = (graph: WorkflowGraph, requireGroups = false): string[] => {
-  if (!requireGroups && graph.modelGroups === undefined && graph.steps.every((step) => step.modelGroup === undefined)) return []
+  const usesGroups = Option.isSome(Option.fromUndefinedOr(graph.modelGroups)) || graph.steps.some((step) => Option.isSome(Option.fromUndefinedOr(step.modelGroup)))
+  if (!requireGroups && !usesGroups) return []
   const problems = modelGroupDeclarationProblems(graph).map(problem => problem.message)
   for (const step of graph.steps) {
-    const id = step.modelGroup
-    if (id === undefined || !Object.hasOwn(graph.modelGroups ?? {}, id)) continue
-    const granted = new Set(step.access?.resources)
-    for (const { resource } of graph.modelGroups?.[id]?.choices ?? []) {
+    const granted = new Set(resourcesOf(step))
+    for (const { resource } of Option.match(modelGroupOf(graph, step), { onNone: () => [], onSome: ({ choices }) => choices })) {
       if (!granted.has(resource)) problems.push(`step ${step.id} lacks access to model resource ${resource}`)
     }
   }

@@ -1,8 +1,9 @@
 import { runsBundledWorker } from "./compute/command"
 import { machineValidator } from "./compute/machine"
 import { AgentRunner } from "./definition/agent-runner"
+import { allows, declaredResource, isDecision, modelGroupOf, resourcesOf, servicesOf } from "./graph-reads"
 import { modelGroupProblems, modelGroupsValidator } from "./model-groups"
-import { Option } from "effect"
+import { Array as Arr, Option } from "effect"
 import { type Infer, v } from "convex/values"
 
 /**
@@ -93,11 +94,11 @@ export const defaultRetention = { days: 7, keepAtLeastRuns: 10_000 } as const
 
 /** What a step keeps: its own setting, else its workflow's, else the platform's. */
 export const retentionOf = (graph: WorkflowGraph, step: string | null): { readonly days: number; readonly keepAtLeastRuns: number } => {
-  const own = step === null ? undefined : graph.steps.find((candidate) => candidate.id === step)?.retention
-  return {
-    days: own?.days ?? graph.retention?.days ?? defaultRetention.days,
-    keepAtLeastRuns: own?.keepAtLeastRuns ?? graph.retention?.keepAtLeastRuns ?? defaultRetention.keepAtLeastRuns,
-  }
+  const maybeStep = Option.flatMap(Option.fromNullOr(step), (id) => Arr.findFirst(graph.steps, (candidate) => candidate.id === id))
+  const settings = Arr.getSomes([Option.flatMap(maybeStep, (one) => Option.fromUndefinedOr(one.retention)), Option.fromUndefinedOr(graph.retention)])
+  const setting = (name: keyof typeof defaultRetention): number =>
+    Option.getOrElse(Option.firstSomeOf(settings.map((one) => Option.fromUndefinedOr(one[name]))), () => defaultRetention[name])
+  return { days: setting("days"), keepAtLeastRuns: setting("keepAtLeastRuns") }
 }
 
 const activityValidator = v.object({
@@ -174,12 +175,13 @@ export const lineOutOfStep = (input: {
   readonly endState: string
   readonly travelled: Travelled
 }): Option.Option<{ readonly endState: string; readonly line: GraphLine; readonly travelled: Travelled; readonly limitReached: Option.Option<GraphLine> }> => {
-  const timesOn = (line: GraphLine) => input.travelled.find((one) => one.line === line.id)?.times ?? 0
+  const timesOn = (line: GraphLine) => Option.match(Arr.findFirst(input.travelled, (one) => one.line === line.id), { onNone: () => 0, onSome: ({ times }) => times })
   const counted = (line: GraphLine): Travelled =>
-    line.limit === undefined ? input.travelled : [...input.travelled.filter((one) => one.line !== line.id), { line: line.id, times: timesOn(line) + 1 }]
+    Option.isNone(Option.fromUndefinedOr(line.limit)) ? input.travelled : [...input.travelled.filter((one) => one.line !== line.id), { line: line.id, times: timesOn(line) + 1 }]
   return Option.flatMap(lineFrom(input.graph, { step: input.step, endState: input.endState }), (line) => {
-    if (line.limit === undefined || timesOn(line) < line.limit.times) return Option.some({ endState: input.endState, line, travelled: counted(line), limitReached: Option.none() })
-    const giveUp = line.limit.giveUp
+    const maybeReached = Option.filter(Option.fromUndefinedOr(line.limit), (limit) => !(timesOn(line) < limit.times))
+    if (Option.isNone(maybeReached)) return Option.some({ endState: input.endState, line, travelled: counted(line), limitReached: Option.none() })
+    const { giveUp } = maybeReached.value
     return Option.map(lineFrom(input.graph, { step: input.step, endState: giveUp }), (instead) => ({ endState: giveUp, line: instead, travelled: counted(instead), limitReached: Option.some(line) }))
   })
 }
@@ -282,15 +284,12 @@ export const sameStart = (a: LineStart, b: LineStart) =>
   ("end" in a && "end" in b && a.end === b.end)
 
 export const lineFrom = (graph: WorkflowGraph, start: LineStart): Option.Option<GraphLine> =>
-  Option.fromNullishOr(graph.lines.find((line) => sameStart(line.from, start)))
+  Arr.findFirst(graph.lines, (line) => sameStart(line.from, start))
 
 /** The first step a new task can enter, including when an end state serves as its queue. */
 export const entryStepOfEvent = (graph: WorkflowGraph, event: string): GraphStep | undefined => {
-  const line = Option.getOrUndefined(lineFrom(graph, { event }))
-  if (line === undefined) return undefined
-  const entry = "end" in line.to ? Option.getOrUndefined(lineFrom(graph, { end: line.to.end })) : line
-  const to = entry?.to
-  return to !== undefined && "step" in to ? graph.steps.find((step) => step.id === to.step) : undefined
+  const maybeEntry = Option.flatMap(lineFrom(graph, { event }), (line) => ("end" in line.to ? lineFrom(graph, { end: line.to.end }) : Option.some(line)))
+  return Option.getOrUndefined(Option.flatMap(maybeEntry, ({ to }) => ("step" in to ? Arr.findFirst(graph.steps, (step) => step.id === to.step) : Option.none())))
 }
 
 export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray<string> =>
@@ -298,24 +297,23 @@ export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray
 
 /** A missing alternative blocks just the steps that cannot select another model. Other dependencies remain mandatory. */
 export const isModelAlternative = (graph: WorkflowGraph, name: string): boolean => {
-  if (!graph.modelGroups || graph.events.some(event => "source" in event && event.source?.resource === name)) return false
-  const users = graph.steps.filter(step => step.access?.resources?.includes(name))
-  return users.length > 0 && users.every(step => step.modelGroup !== undefined &&
-    graph.modelGroups?.[step.modelGroup]?.choices.some(choice => choice.resource === name))
+  const isSource = graph.events.some((event) => "source" in event && Option.exists(Option.fromUndefinedOr(event.source), ({ resource }) => resource === name))
+  if (isSource) return false
+  const users = graph.steps.filter((step) => resourcesOf(step).includes(name))
+  return users.length > 0 && users.every((step) =>
+    Option.exists(modelGroupOf(graph, step), ({ choices }) => choices.some((choice) => choice.resource === name)))
 }
 
 /** Preserve every declared choice in order. Older graphs used access.resources as their priority list. */
 export const generativeResourceNames = (graph: WorkflowGraph, step: GraphStep): ReadonlyArray<string> => {
   if (step.kind !== "agent") return []
-  if (step.modelGroup !== undefined) {
-    const group = graph.modelGroups?.[step.modelGroup]
-    return group?.kind === "agent" ? group.choices.map(choice => choice.resource) : []
+  if (Option.isSome(Option.fromUndefinedOr(step.modelGroup))) {
+    const maybeGroup = Option.filter(modelGroupOf(graph, step), ({ kind }) => kind === "agent")
+    return Option.match(maybeGroup, { onNone: () => [], onSome: ({ choices }) => choices.map((choice) => choice.resource) })
   }
-  if (!step.access?.services.includes(AgentRunner.key)) return []
-  return (step.access.resources ?? []).filter((name) => {
-    const resource = graph.resources?.[name]
-    return resource?.provider === "agentic" && resource.type === "generative-inference"
-  })
+  if (!servicesOf(step).includes(AgentRunner.key)) return []
+  return resourcesOf(step).filter((name) =>
+    Option.exists(declaredResource(graph, name), (resource) => resource.provider === "agentic" && resource.type === "generative-inference"))
 }
 
 /** Type identity only. Each workflow must opt in to run permission on its named worker. */
@@ -326,12 +324,15 @@ export const computeWorker: ResourceDeclaration = { provider: "compute", type: "
  * and explicit run permission participate in automatic starts.
  */
 export const computeResourcesOf = (graph: WorkflowGraph): ReadonlyArray<{ readonly resource: string; readonly steps: ReadonlyArray<string> }> =>
-  Object.entries(graph.resources ?? {})
+  Object.entries(resourcesDeclaredBy(graph))
     .filter(([, declared]) => declared.provider === computeWorker.provider && declared.type === computeWorker.type)
     .map(([resource]) => ({
       resource,
-      steps: graph.steps.filter((step) => step.kind !== "workflow" && (step.access?.resources ?? []).includes(resource)).map((step) => step.id),
+      steps: graph.steps.filter((step) => step.kind !== "workflow" && resourcesOf(step).includes(resource)).map((step) => step.id),
     }))
+
+const resourcesDeclaredBy = (graph: WorkflowGraph): Readonly<Record<string, ResourceDeclaration>> =>
+  Option.getOrElse(Option.fromUndefinedOr(graph.resources), () => ({}))
 
 /** Events that bring a new task into the workflow; a change event starts a flow for a task already in it. */
 export const createsTasks = (event: GraphEvent) => event.kind !== "change"
@@ -348,28 +349,30 @@ export const outcomeProblemsOf = (graph: WorkflowGraph): string[] => {
   if (new Set(graph.lines.map(line => line.id)).size !== graph.lines.length) problems.push("two lines share an id")
   const starts: Array<LineStart> = []
   for (const line of graph.lines) {
-    if (line.guard !== undefined && !line.guard.trim()) problems.push(`line ${line.id} has an empty label`)
+    if (Option.exists(Option.fromUndefinedOr(line.guard), (guard) => !guard.trim())) problems.push(`line ${line.id} has an empty label`)
     if (line.id !== lineIdOf(line)) problems.push(`line ${line.id} should have id ${lineIdOf(line)}`)
-    if (starts.some((start) => sameStart(start, line.from))) problems.push(`two lines leave ${lineIdOf(line).split(">")[0]}`)
+    if (starts.some((start) => sameStart(start, line.from))) problems.push(`two lines leave ${lineIdOf(line).slice(0, lineIdOf(line).indexOf(">"))}`)
     starts.push(line.from)
     if ("event" in line.from && !events.has(line.from.event)) problems.push(`line ${line.id} leaves unknown event ${line.from.event}`)
     if ("step" in line.from) {
-      const step = steps.get(line.from.step)
-      if (step === undefined) problems.push(`line ${line.id} leaves unknown step ${line.from.step}`)
-      else if (!step.endStates.includes(line.from.endState)) problems.push(`line ${line.id} leaves unknown end state ${line.from.endState} of ${step.id}`)
+      const { step, endState } = line.from
+      const maybeStep = Option.fromUndefinedOr(steps.get(step))
+      if (Option.isNone(maybeStep)) problems.push(`line ${line.id} leaves unknown step ${step}`)
+      else if (!maybeStep.value.endStates.includes(endState)) problems.push(`line ${line.id} leaves unknown end state ${endState} of ${step}`)
     }
     if ("end" in line.from && !ends.has(line.from.end)) problems.push(`line ${line.id} leaves unknown workflow end state ${line.from.end}`)
     if ("step" in line.to && !steps.has(line.to.step)) problems.push(`line ${line.id} enters unknown step ${line.to.step}`)
     if ("end" in line.to && !ends.has(line.to.end)) problems.push(`line ${line.id} enters unknown workflow end state ${line.to.end}`)
-    if (line.limit !== undefined) {
-      const { times, giveUp } = line.limit
+    const maybeLimit = Option.fromUndefinedOr(line.limit)
+    if (Option.isSome(maybeLimit)) {
+      const { times, giveUp } = maybeLimit.value
       if (!("step" in line.from)) problems.push(`line ${line.id} has a limit, which only a line out of a step's end state has`)
       else {
         const from = line.from
         if (!Number.isInteger(times) || times < 1) problems.push(`line ${line.id} lets a flow travel it at least once`)
         if (giveUp === from.endState) problems.push(`line ${line.id} gives up through the end state it leaves, ${giveUp}`)
-        else if (steps.get(from.step)?.endStates.includes(giveUp) === false) problems.push(`line ${line.id} gives up through ${giveUp}, which is not an end state of ${from.step}`)
-        else if (graph.lines.some((other) => other.limit !== undefined && sameStart(other.from, { step: from.step, endState: giveUp })))
+        else if (Option.exists(Option.fromUndefinedOr(steps.get(from.step)), ({ endStates }) => !endStates.includes(giveUp))) problems.push(`line ${line.id} gives up through ${giveUp}, which is not an end state of ${from.step}`)
+        else if (graph.lines.some((other) => Option.isSome(Option.fromUndefinedOr(other.limit)) && sameStart(other.from, { step: from.step, endState: giveUp })))
           problems.push(`line ${line.id} gives up through ${giveUp}, whose own line has a limit`)
       }
     }
@@ -395,63 +398,83 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
   const events = new Map(graph.events.map(event => [event.id, event]))
   const ends = new Set(graph.endStates)
   for (const event of graph.events) {
-    if (event.kind === "change" && event.resumes !== undefined && !ends.has(event.resumes)) problems.push(`event ${event.id} resumes unknown end state ${event.resumes}`)
-    if (event.kind === "timer" && event.fieldsProblem !== undefined) problems.push(`timer event ${event.id} cannot start a turn: ${event.fieldsProblem}`)
-    if (event.kind === "timer" && event.fieldsProblem === undefined && event.fields === undefined) problems.push(`timer event ${event.id} has no fields for its turn task`)
+    if (event.kind === "change") {
+      for (const end of Option.toArray(Option.fromUndefinedOr(event.resumes))) {
+        if (!ends.has(end)) problems.push(`event ${event.id} resumes unknown end state ${end}`)
+      }
+    }
+    if (event.kind === "timer") {
+      const maybeProblem = Option.fromUndefinedOr(event.fieldsProblem)
+      const fields: unknown = event.fields
+      if (Option.isSome(maybeProblem)) problems.push(`timer event ${event.id} cannot start a turn: ${maybeProblem.value}`)
+      else if (Option.isNone(Option.fromUndefinedOr(fields))) problems.push(`timer event ${event.id} has no fields for its turn task`)
+    }
     if (event.kind === "list" && !ends.has(event.leftAs)) problems.push(`event ${event.id} ends a task that left its list in ${event.leftAs}, which is not an end state of the workflow`)
     if (event.kind === "list" && !graph.steps.some((step) => step.syncs === event.id)) problems.push(`list event ${event.id} has no step that syncs it`)
   }
   for (const step of graph.steps) {
-    if (step.activity?.kind === "decision" && (step.access?.services.includes(AgentRunner.key)
-      || step.access?.resources?.some((name) => graph.resources?.[name]?.type === "generative-inference"))) {
+    const maybeAccess = Option.fromUndefinedOr(step.access)
+    const maybeSubWorkflow = Option.fromUndefinedOr(step.workflow)
+    if (isDecision(step) && (servicesOf(step).includes(AgentRunner.key) || resourcesOf(step).some((name) =>
+      Option.exists(declaredResource(graph, name), ({ type }) => type === "generative-inference")))) {
       problems.push(`decision step ${step.id} cannot use generative inference`)
     }
-    if ((step.kind === "workflow") !== (step.workflow !== undefined)) problems.push(`step ${step.id} must name a sub-workflow exactly when its kind is workflow`)
-    if (step.workflow?.returns !== undefined && step.workflow.each !== undefined) problems.push(`step ${step.id} runs a task per entry of ${step.workflow.each}, so it collects their fields rather than returning one's`)
-    if (step.kind === "workflow" && step.access !== undefined) problems.push(`step ${step.id} is a sub-workflow step, whose code runs in its own workflow, so it declares no access`)
-    for (const workflow of [...(step.access?.tasks?.read ?? []), ...(step.access?.tasks?.write ?? [])]) {
+    if ((step.kind === "workflow") !== Option.isSome(maybeSubWorkflow)) problems.push(`step ${step.id} must name a sub-workflow exactly when its kind is workflow`)
+    const maybeReturningEach = Option.flatMap(maybeSubWorkflow, (workflow) => Option.all([Option.fromUndefinedOr(workflow.each), Option.fromUndefinedOr(workflow.returns)]))
+    if (Option.isSome(maybeReturningEach)) problems.push(`step ${step.id} runs a task per entry of ${maybeReturningEach.value[0]}, so it collects their fields rather than returning one's`)
+    if (step.kind === "workflow" && Option.isSome(maybeAccess)) problems.push(`step ${step.id} is a sub-workflow step, whose code runs in its own workflow, so it declares no access`)
+    const maybeTasks = Option.flatMap(maybeAccess, (access) => Option.fromUndefinedOr(access.tasks))
+    for (const workflow of Option.match(maybeTasks, { onNone: () => [], onSome: ({ read, write }) => [...read, ...write] })) {
       if (workflow.length === 0) problems.push(`step ${step.id} names a workflow with no name in its access`)
     }
-    for (const name of step.access?.resources ?? []) {
-      if (!Object.hasOwn(graph.resources ?? {}, name)) problems.push(`step ${step.id} uses the resource ${name}, which the workflow does not declare`)
+    for (const name of resourcesOf(step)) {
+      if (Option.isNone(declaredResource(graph, name))) problems.push(`step ${step.id} uses the resource ${name}, which the workflow does not declare`)
     }
-    for (const end of step.inputsSettledBy ?? []) {
+    const maybeSettledBy = Option.fromUndefinedOr(step.inputsSettledBy)
+    for (const end of Option.getOrElse(maybeSettledBy, () => [])) {
       if (!ends.has(end)) problems.push(`step ${step.id} settles its inputs by ${end}, which is not an end state of the workflow`)
     }
-    if (step.inputsSettledBy !== undefined && step.inputsSettledBy.length === 0) problems.push(`step ${step.id} names no end state that settles its inputs`)
-    if (step.syncs !== undefined) {
-      if (events.get(step.syncs)?.kind !== "list") problems.push(`step ${step.id} syncs ${step.syncs}, which is not a list event of the workflow`)
+    if (Option.exists(maybeSettledBy, (settledBy) => settledBy.length === 0)) problems.push(`step ${step.id} names no end state that settles its inputs`)
+    const maybeSyncs = Option.fromUndefinedOr(step.syncs)
+    if (Option.isSome(maybeSyncs)) {
+      const isList = Option.exists(Option.fromUndefinedOr(events.get(maybeSyncs.value)), ({ kind }) => kind === "list")
+      if (!isList) problems.push(`step ${step.id} syncs ${maybeSyncs.value}, which is not a list event of the workflow`)
       if (step.kind !== "code") problems.push(`step ${step.id} syncs a list, which only a code step does`)
     }
-    if (step.retries !== undefined) {
+    const maybeRetries = Option.fromUndefinedOr(step.retries)
+    if (Option.isSome(maybeRetries)) {
+      const { limit, delayMs, giveUp } = maybeRetries.value
       if (step.kind === "workflow") problems.push(`step ${step.id} is a sub-workflow step, which has no runs to retry`)
-      if (!Number.isInteger(step.retries.limit) || step.retries.limit < 1) problems.push(`step ${step.id} retries a run at least once`)
-      if (step.retries.delayMs < 0) problems.push(`step ${step.id} waits no less than 0 ms between tries`)
-      if (!step.endStates.includes(step.retries.giveUp)) problems.push(`step ${step.id} gives up through ${step.retries.giveUp}, which is not one of its end states`)
+      if (!Number.isInteger(limit) || limit < 1) problems.push(`step ${step.id} retries a run at least once`)
+      if (delayMs < 0) problems.push(`step ${step.id} waits no less than 0 ms between tries`)
+      if (!step.endStates.includes(giveUp)) problems.push(`step ${step.id} gives up through ${giveUp}, which is not one of its end states`)
     }
   }
   // A worker started for one compute resource takes only its steps, so a step can't run on two kinds of machine.
   const workers = computeResourcesOf(graph)
   const computeSteps = workers.flatMap(({ steps }) => steps)
   for (const step of graph.steps) {
-    const machine = step.machine
-    if (machine === undefined) continue
-    const worker = workers.find(({ steps }) => steps.includes(step.id))
-    if (!worker) problems.push(`step ${step.id} needs a compute worker resource for its machine`)
-    else if (!graph.resources?.[worker.resource]?.permissions?.includes("run")) problems.push(`step ${step.id} needs run permission on compute worker ${worker.resource}`)
-    if (step.access?.services.includes(AgentRunner.key) && runsBundledWorker(machine.command)) {
+    const maybeMachine = Option.fromUndefinedOr(step.machine)
+    if (Option.isNone(maybeMachine)) continue
+    const machine = maybeMachine.value
+    const maybeWorker = Arr.findFirst(workers, ({ steps }) => steps.includes(step.id))
+    if (Option.isNone(maybeWorker)) problems.push(`step ${step.id} needs a compute worker resource for its machine`)
+    else if (!Option.exists(declaredResource(graph, maybeWorker.value.resource), (worker) => allows(worker, { ...computeWorker, permission: "run" }))) {
+      problems.push(`step ${step.id} needs run permission on compute worker ${maybeWorker.value.resource}`)
+    }
+    if (servicesOf(step).includes(AgentRunner.key) && runsBundledWorker(machine.command)) {
       problems.push(`step ${step.id} requires AgentRunner, which the bundled compute worker does not provide. Use a custom worker with AgentRunner`)
     }
-    if (machine.module !== undefined && !machine.module.trim()) problems.push(`step ${step.id} needs a nonempty workflow module`)
-    if (machine.most !== undefined && (!Number.isSafeInteger(machine.most) || machine.most < 0)) problems.push(`step ${step.id} needs a nonnegative whole machine limit`)
-    if (!machine.image.trim() || !machine.command[0]?.trim()) problems.push(`step ${step.id} needs a machine image and command`)
+    if (Option.exists(Option.fromUndefinedOr(machine.module), (module) => !module.trim())) problems.push(`step ${step.id} needs a nonempty workflow module`)
+    if (Option.exists(Option.fromUndefinedOr(machine.most), (most) => !Number.isSafeInteger(most) || most < 0)) problems.push(`step ${step.id} needs a nonnegative whole machine limit`)
+    if (!machine.image.trim() || !Option.exists(Arr.head(machine.command), (executable) => executable.trim().length > 0)) problems.push(`step ${step.id} needs a machine image and command`)
     for (const size of [machine.cpus, machine.memoryGib, machine.timeoutSeconds]) {
       if (!Number.isFinite(size) || size <= 0) problems.push(`step ${step.id} needs positive, finite CPUs, memory and timeout`)
     }
     const paths = new Set<string>()
     for (const { filesystem, path } of machine.filesystems) {
-      const declared = graph.resources?.[filesystem]
-      if (!step.access?.resources?.includes(filesystem) || declared?.provider !== "compute" || declared.type !== "filesystem" || !declared.permissions?.includes("mount")) {
+      const mayMount = Option.exists(declaredResource(graph, filesystem), (declared) => allows(declared, { provider: "compute", type: "filesystem", permission: "mount" }))
+      if (!resourcesOf(step).includes(filesystem) || !mayMount) {
         problems.push(`step ${step.id} needs mount access to compute filesystem ${filesystem}`)
       }
       if (!path.startsWith("/") || paths.has(path)) problems.push(`step ${step.id} needs a distinct absolute mount path for ${filesystem}`)
@@ -459,26 +482,32 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
     }
   }
   for (const { resource, steps } of workers) {
-    const caps = new Set(graph.steps.filter((step) => steps.includes(step.id) && step.machine).map((step) => step.machine?.most))
+    const machines = Arr.getSomes(graph.steps.filter((step) => steps.includes(step.id)).map((step) => Option.fromUndefinedOr(step.machine)))
+    const caps = new Set(machines.map((machine) => Option.match(Option.fromUndefinedOr(machine.most), { onNone: () => "no limit", onSome: String })))
     if (caps.size > 1) problems.push(`steps using compute worker ${resource} must agree on its machine limit`)
   }
   for (const step of new Set(computeSteps)) {
     if (computeSteps.filter((one) => one === step).length > 1) problems.push(`step ${step} uses more than one compute worker resource`)
   }
-  for (const [name, resource] of Object.entries(graph.resources ?? {})) {
+  for (const [name, resource] of Object.entries(resourcesDeclaredBy(graph))) {
     // Convex stores the names as field names, which start with a letter and hold only ASCII.
     if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name)) problems.push(`resource ${name} has a name that is not a letter followed by letters, digits and underscores`)
     if (resource.provider.length === 0 || resource.type.length === 0) problems.push(`resource ${name} names no provider or no type`)
-    for (const permission of resource.permissions ?? []) {
+    const permissions = Option.getOrElse(Option.fromUndefinedOr(resource.permissions), () => [])
+    for (const permission of permissions) {
       if (!/^[A-Za-z][A-Za-z0-9_-]{0,60}$/.test(permission)) problems.push(`resource ${name} declares the permission "${permission}", which is not a word of letters, digits, underscores and hyphens`)
     }
-    if (resource.permissions !== undefined && new Set(resource.permissions).size !== resource.permissions.length) problems.push(`resource ${name} declares a permission twice`)
+    if (new Set(permissions).size !== permissions.length) problems.push(`resource ${name} declares a permission twice`)
   }
-  if (graph.inProgress !== undefined && !(Number.isInteger(graph.inProgress.limit) && graph.inProgress.limit >= 1)) problems.push("the workflow lets at least one task be in progress at once")
-  for (const [who, retention] of [["the workflow", graph.retention] as const, ...graph.steps.map((step) => [`step ${step.id}`, step.retention] as const)]) {
-    if (retention?.days !== undefined && !(retention.days >= 0)) problems.push(`${who} keeps its records no fewer than 0 days`)
+  if (Option.exists(Option.fromUndefinedOr(graph.inProgress), ({ limit }) => !(Number.isInteger(limit) && limit >= 1))) problems.push("the workflow lets at least one task be in progress at once")
+  const keepers = [{ who: "the workflow", keeps: graph }, ...graph.steps.map((step) => ({ who: `step ${step.id}`, keeps: step }))]
+  for (const { who, keeps } of keepers) {
+    const maybeRetention = Option.fromUndefinedOr(keeps.retention)
+    const maybeDays = Option.flatMap(maybeRetention, (retention) => Option.fromUndefinedOr(retention.days))
+    const maybeRuns = Option.flatMap(maybeRetention, (retention) => Option.fromUndefinedOr(retention.keepAtLeastRuns))
+    if (Option.exists(maybeDays, (days) => !(days >= 0))) problems.push(`${who} keeps its records no fewer than 0 days`)
     // A gate reads its newest settled run, so every step keeps at least its newest one.
-    if (retention?.keepAtLeastRuns !== undefined && !(Number.isInteger(retention.keepAtLeastRuns) && retention.keepAtLeastRuns >= 1)) problems.push(`${who} keeps at least its newest run`)
+    if (Option.exists(maybeRuns, (runs) => !(Number.isInteger(runs) && runs >= 1))) problems.push(`${who} keeps at least its newest run`)
   }
   return problems
 }
@@ -607,4 +636,4 @@ export type SkippedOther = Infer<typeof skippedOtherValidator>
  * parent's sub-workflow step doesn't end on one, so they are no end states of that step.
  */
 export const resumableEndsOf = (graph: WorkflowGraph): ReadonlySet<string> =>
-  new Set(graph.events.flatMap((event) => (event.kind === "change" && event.resumes !== undefined ? [event.resumes] : [])))
+  new Set(graph.events.flatMap((event) => (event.kind === "change" ? Option.toArray(Option.fromUndefinedOr(event.resumes)) : [])))

@@ -1,3 +1,5 @@
+import { Array as Arr, Option } from "effect"
+
 /** A worker's name in its pool: the workflow's name in the connector's spelling, then a unique part; at most 40 characters. */
 export const workerNameOf = (input: { readonly workflow: string; readonly unique: string }): string => {
   const slug = input.workflow.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
@@ -16,13 +18,18 @@ export const COMPUTE_WORKER_ENTRY = "node_modules/@jive-sh/workflow-platform/wor
 export function runsBundledWorker(command: ReadonlyArray<string>): boolean {
   const entry = (arg: string) => arg === COMPUTE_WORKER_ENTRY || arg.endsWith("/" + COMPUTE_WORKER_ENTRY)
     || arg === "@jive-sh/workflow-platform/worker/compute-worker.ts"
-  const [executable = "", ...args] = command
-  if (entry(executable)) return true
-  if (/(^|\/)bun$/.test(executable)) return entry(args.find((arg) => arg !== "run" && !arg.startsWith("-")) ?? "")
-  if (!/(^|\/)(ba)?sh$/.test(executable) || !/^-[a-z]*c$/.test(args[0] ?? "")) return false
-  const last = args[1]?.trim().replace(/;$/, "").split(/[;\n]|&&/).at(-1)?.trim().split(/\s+/) ?? []
-  if (last[0] === "exec") last.shift()
-  return /(^|\/)bun$/.test(last[0] ?? "") && entry((last[last[1] === "run" ? 2 : 1] ?? "").replace(/^['"]|['"]$/g, ""))
+  const isBun = (word: string) => /(^|\/)bun$/.test(word)
+  /** Whether a command's word at a position passes a test. A command without that word doesn't. */
+  const passes = (words: ReadonlyArray<string>, index: number, test: (word: string) => boolean) => Option.exists(Arr.get(words, index), test)
+  if (passes(command, 0, entry)) return true
+  const args = command.slice(1)
+  if (passes(command, 0, isBun)) return Option.exists(Arr.findFirst(args, (arg) => arg !== "run" && !arg.startsWith("-")), entry)
+  if (!passes(command, 0, (word) => /(^|\/)(ba)?sh$/.test(word)) || !passes(args, 0, (word) => /^-[a-z]*c$/.test(word))) return false
+  const maybeLast = Option.flatMap(Arr.get(args, 1), (script) => Arr.last(script.trim().replace(/;$/, "").split(/[;\n]|&&/)))
+  const words = Option.match(maybeLast, { onNone: () => [], onSome: (last) => last.trim().split(/\s+/) })
+  const last = passes(words, 0, (word) => word === "exec") ? words.slice(1) : words
+  const script = passes(last, 1, (word) => word === "run") ? 2 : 1
+  return passes(last, 0, isBun) && passes(last, script, (word) => entry(word.replace(/^['"]|['"]$/g, "")))
 }
 
 /**
@@ -30,8 +37,8 @@ export function runsBundledWorker(command: ReadonlyArray<string>): boolean {
  * which exits once no task is left. Refuses a package spec that is not plainly a name and a version.
  */
 export const machineCommand = (packages: ReadonlyArray<string>): ReadonlyArray<string> => {
-  const bad = packages.find((one) => !PACKAGE_SPEC.test(one))
-  if (bad !== undefined) throw new Error(`"${bad}" is no package name and version a machine may install`)
+  const maybeBad = Arr.findFirst(packages, (one) => !PACKAGE_SPEC.test(one))
+  if (Option.isSome(maybeBad)) throw new Error(`"${maybeBad.value}" is no package name and version a machine may install`)
   if (!packages.some((one) => one.startsWith("@jive-sh/workflow-platform@"))) throw new Error("a machine installs @jive-sh/workflow-platform, whose compute worker it runs")
   const script = [
     "set -e",

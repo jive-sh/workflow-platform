@@ -1,5 +1,6 @@
 import { type Infer, v } from "convex/values"
-import { Option } from "effect"
+import { Option, Schema } from "effect"
+import { optionalField } from "./optional-field"
 
 /**
  * THE ORGANIZATION'S SPENDING LIMIT: one number across every workflow, beside each workflow's own budgets. While the
@@ -35,23 +36,31 @@ export const spendingLimitStateValidator = v.object({
 })
 export type SpendingLimitState = Infer<typeof spendingLimitStateValidator>
 
+const Missing = Schema.OptionFromNullOr(Schema.Never)
+/** What the state says of a limit, a reading or a failure there isn't: null. */
+const NOTHING_READ = Schema.encodeSync(Schema.Struct({ limit: Missing, reading: Missing, failedSince: Missing }))(
+  { limit: Option.none(), reading: Option.none(), failedSince: Option.none() },
+)
+
 /** The limit against the newest good reading. Pure. */
 export const judgeSpending = (input: {
   readonly limit: Option.Option<SpendingLimitSet>
   readonly reading: Option.Option<SpendingReading>
   readonly failedSince: Option.Option<SpendingReadFailure>
 }): SpendingLimitState => ({
-  limit: Option.getOrNull(input.limit),
-  reading: Option.getOrNull(input.reading),
-  failedSince: Option.getOrNull(input.failedSince),
+  ...NOTHING_READ,
+  ...optionalField("limit", input.limit),
+  ...optionalField("reading", input.reading),
+  ...optionalField("failedSince", input.failedSince),
   holds: Option.isSome(input.limit) && Option.isSome(input.reading) && input.reading.value.used >= input.limit.value.limit,
 })
 
 /** Why agent steps are held, in words, for a step's queue and a log; none while nothing is held. Pure. */
 export const spendingHoldReason = (state: SpendingLimitState): Option.Option<string> =>
-  state.holds && state.limit !== null && state.reading !== null
-    ? Option.some(`the organization's spending is ${state.reading.used}, at or past its spending limit of ${state.limit.limit}`)
-    : Option.none()
+  Option.map(
+    Option.filter(Option.all({ limit: Option.fromNullOr(state.limit), reading: Option.fromNullOr(state.reading) }), () => state.holds),
+    ({ limit, reading }) => `the organization's spending is ${reading.used}, at or past its spending limit of ${limit.limit}`,
+  )
 
 /** Whether `limit` may be set: a finite number, 0 or more. 0 holds every agent step from the first reading. Pure. */
 export const isValidSpendingLimit = (limit: number): boolean => Number.isFinite(limit) && limit >= 0

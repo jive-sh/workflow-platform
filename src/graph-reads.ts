@@ -10,6 +10,10 @@ import type { GraphStep, ResourceDeclaration, WorkflowGraph } from "./graph"
 export const resourcesOf = (step: GraphStep): ReadonlyArray<string> =>
   Option.getOrElse(Option.flatMap(Option.fromUndefinedOr(step.access), (access) => Option.fromUndefinedOr(access.resources)), () => [])
 
+/** The services a step's access names, by key. */
+export const servicesOf = (step: GraphStep): ReadonlyArray<string> =>
+  Option.match(Option.fromUndefinedOr(step.access), { onNone: () => [], onSome: (access) => access.services })
+
 /** The resource a workflow declares under a name. */
 export const declaredResource = (graph: Pick<WorkflowGraph, "resources">, name: string): Option.Option<ResourceDeclaration> =>
   Option.flatMap(Option.fromUndefinedOr(graph.resources), Record.get(name))
