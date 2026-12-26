@@ -1,4 +1,5 @@
 import { v, type Infer } from "convex/values"
+import type { Immutable } from "../immutable"
 
 export const providerMachineValidator = v.object({
   image: v.string(),
@@ -20,7 +21,6 @@ export const machineValidator = v.object({
   most: v.optional(v.number()),
 })
 
-type Immutable<T> = { readonly [K in keyof T]: Immutable<T[K]> }
 /** A workflow names declared filesystem resources here. The provider receives the bound IDs. */
 export type MachineSpec = Immutable<Infer<typeof machineValidator>>
 export type MachineNetwork = MachineSpec["network"]

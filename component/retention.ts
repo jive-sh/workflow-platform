@@ -1,11 +1,12 @@
 import { deleteReview } from "./review"
 import { paginationOptsValidator } from "convex/server"
 import { v } from "convex/values"
+import { Option, Schema } from "effect"
 import { retentionOf } from "../src/graph"
 import { internal } from "./_generated/api"
 import type { Id } from "./_generated/dataModel"
 import { action, type ActionCtx, internalAction, internalMutation, internalQuery, type MutationCtx } from "./_generated/server"
-import { PRUNE_EVERY_MS } from "./store"
+import { findWorkflow, PRUNE_EVERY_MS } from "./store"
 
 /**
  * RETENTION: once a day each workflow deletes the records it no longer keeps (`retentionOf` in `graph.ts`, where what
@@ -16,6 +17,9 @@ import { PRUNE_EVERY_MS } from "./store"
 const PAGE = 500
 const passValidator = v.object({ runs: v.number(), turnTasks: v.number() })
 
+/** When a run ended, as a page says it: null for one still running. */
+const encodeEnd = Schema.encodeSync(Schema.Struct({ endedAt: Schema.OptionFromNullOr(Schema.Number) }))
+
 /** One page of a step's runs, newest first: what a pass needs to judge each. */
 export const runsPage = internalQuery({
   args: { workflow: v.string(), step: v.string(), paginationOpts: paginationOptsValidator },
@@ -25,7 +29,7 @@ export const runsPage = internalQuery({
       .withIndex("by_workflow_step_started", (q) => q.eq("workflow", args.workflow).eq("step", args.step))
       .order("desc")
       .paginate(args.paginationOpts)
-    return { ...page, page: page.page.map((run) => ({ run: run._id, status: run.status, endedAt: run.endedAt ?? null })) }
+    return { ...page, page: page.page.map((run) => ({ run: run._id, status: run.status, ...encodeEnd({ endedAt: Option.fromUndefinedOr(run.endedAt) }) })) }
   },
 })
 
@@ -42,15 +46,19 @@ export const flowsPage = internalQuery({
   },
 })
 
-/** The graph a pass judges by, or null for a workflow not registered. */
+/** The graph a pass judges by, or nothing for a workflow not registered. */
 export const graphOf = internalQuery({
   args: { workflow: v.string() },
-  handler: async (ctx, args) => (await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", args.workflow)).unique())?.graph ?? null,
+  handler: async (ctx, args) => {
+    const maybeWorkflow = await findWorkflow(ctx.db, args.workflow)
+    if (Option.isNone(maybeWorkflow)) return
+    return maybeWorkflow.value.graph
+  },
 })
 
 const deleteRunRow = async (ctx: MutationCtx, run: Id<"stepRuns">) => {
-  const lease = await ctx.db.query("leases").withIndex("by_run", (q) => q.eq("run", run)).unique()
-  if (lease !== null) await ctx.db.delete(lease._id)
+  const maybeLease = Option.fromNullOr(await ctx.db.query("leases").withIndex("by_run", (q) => q.eq("run", run)).unique())
+  if (Option.isSome(maybeLease)) await ctx.db.delete(maybeLease.value._id)
   await deleteReview(ctx, run)
   await ctx.db.delete(run)
 }
@@ -65,11 +73,16 @@ export const deleteRuns = internalMutation({
   handler: async (ctx, args) => {
     let deleted = 0
     for (const id of args.runs) {
-      const run = await ctx.db.get(id)
-      if (run === null || run.status === "running" || run.endedAt === undefined || run.endedAt >= args.before) continue
-      const task = await ctx.db.get(run.task)
-      if (task !== null && task.endedAs === undefined) continue
-      if (task !== null && run.note !== undefined) await ctx.db.insert("taskNotes", { task: task._id, note: run.note, at: run.endedAt, step: run.step })
+      const maybeRun = Option.filter(Option.fromNullOr(await ctx.db.get(id)), (run) => run.status !== "running")
+      const maybeEndedAt = Option.filter(Option.flatMap(maybeRun, (run) => Option.fromUndefinedOr(run.endedAt)), (endedAt) => endedAt < args.before)
+      if (Option.isNone(maybeRun) || Option.isNone(maybeEndedAt)) continue
+      const run = maybeRun.value
+      const maybeTask = Option.fromNullOr(await ctx.db.get(run.task))
+      if (Option.exists(maybeTask, (task) => Option.isNone(Option.fromUndefinedOr(task.endedAs)))) continue
+      const maybeNote = Option.fromUndefinedOr(run.note)
+      if (Option.isSome(maybeTask) && Option.isSome(maybeNote)) {
+        await ctx.db.insert("taskNotes", { task: maybeTask.value._id, note: maybeNote.value, at: maybeEndedAt.value, step: run.step })
+      }
       await deleteRunRow(ctx, id)
       deleted += 1
     }
@@ -82,13 +95,13 @@ export const deleteTurnTasks = internalMutation({
   args: { workflow: v.string(), tasks: v.array(v.id("tasks")) },
   returns: v.object({ tasks: v.number(), runs: v.number() }),
   handler: async (ctx, args) => {
-    const workflow = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", args.workflow)).unique()
-    const timers = new Set((workflow?.graph.events ?? []).filter((event) => event.kind === "timer").map((event) => event.id))
+    const events = Option.match(await findWorkflow(ctx.db, args.workflow), { onNone: () => [], onSome: ({ graph }) => graph.events })
+    const timers = new Set(events.filter((event) => event.kind === "timer").map((event) => event.id))
     let tasks = 0
     let runs = 0
     for (const id of args.tasks) {
-      const task = await ctx.db.get(id)
-      if (task === null || task.endedAs === undefined) continue
+      const maybeTask = Option.fromNullOr(await ctx.db.get(id))
+      if (!Option.exists(maybeTask, (task) => Option.isSome(Option.fromUndefinedOr(task.endedAs)))) continue
       const flows = await ctx.db.query("flows").withIndex("by_task_started_by", (q) => q.eq("task", id)).collect()
       if (!flows.some((flow) => timers.has(flow.startedBy))) continue
       for (const flow of flows) {
@@ -112,37 +125,40 @@ export const recordPass = internalMutation({
   args: { workflow: v.string(), at: v.number(), runs: v.number(), turnTasks: v.number(), scheduleNext: v.boolean() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const workflow = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", args.workflow)).unique()
-    if (workflow === null) return null
+    const maybeWorkflow = await findWorkflow(ctx.db, args.workflow)
+    if (Option.isNone(maybeWorkflow)) return
     const pruning = args.scheduleNext ? { pruning: await ctx.scheduler.runAfter(PRUNE_EVERY_MS, internal.retention.scheduledPass, { workflow: args.workflow }) } : {}
-    await ctx.db.patch(workflow._id, { lastPruned: { at: args.at, runs: args.runs, turnTasks: args.turnTasks }, ...pruning })
-    return null
+    await ctx.db.patch(maybeWorkflow.value._id, { lastPruned: { at: args.at, runs: args.runs, turnTasks: args.turnTasks }, ...pruning })
   },
 })
 
 /** Pages through `page` newest first, passing on every item after the newest `keep` that `qualifies`, in batches. */
 const pastTheNewest = async <Item>(input: {
-  readonly page: (cursor: string | null) => Promise<{ readonly page: ReadonlyArray<Item>; readonly isDone: boolean; readonly continueCursor: string }>
+  readonly page: (maybeCursor: Option.Option<string>) => Promise<{ readonly page: ReadonlyArray<Item>; readonly isDone: boolean; readonly continueCursor: string }>
   readonly keep: number
   readonly qualifies: (item: Item) => boolean
   readonly remove: (items: ReadonlyArray<Item>) => Promise<void>
 }) => {
   let seen = 0
-  let cursor: string | null = null
+  let maybeCursor = Option.none<string>()
   while (true) {
-    const page = await input.page(cursor)
+    const page = await input.page(maybeCursor)
     const past = page.page.filter((_, index) => seen + index >= input.keep).filter(input.qualifies)
     seen += page.page.length
     if (past.length > 0) await input.remove(past)
     if (page.isDone) return
-    cursor = page.continueCursor
+    maybeCursor = Option.some(page.continueCursor)
   }
 }
 
+/** A page to ask for: the one after a cursor, or the first, which Convex takes as null. */
+const encodePage = Schema.encodeSync(Schema.Struct({ numItems: Schema.Number, cursor: Schema.OptionFromNullOr(Schema.String) }))
+
 /** One pass over a workflow at `now`: its steps' runs, then its turn tasks, each as what it keeps says. */
 const passOver = async (ctx: ActionCtx, input: { readonly workflow: string; readonly now: number }) => {
-  const graph = await ctx.runQuery(internal.retention.graphOf, { workflow: input.workflow })
-  if (graph === null) return { runs: 0, turnTasks: 0 }
+  const maybeGraph = Option.fromNullishOr(await ctx.runQuery(internal.retention.graphOf, { workflow: input.workflow }))
+  if (Option.isNone(maybeGraph)) return { runs: 0, turnTasks: 0 }
+  const graph = maybeGraph.value
   const beforeOf = (days: number) => input.now - days * 24 * 60 * 60 * 1000
   let runs = 0
   let turnTasks = 0
@@ -150,9 +166,9 @@ const passOver = async (ctx: ActionCtx, input: { readonly workflow: string; read
     const keeps = retentionOf(graph, step.id)
     const before = beforeOf(keeps.days)
     await pastTheNewest({
-      page: (cursor) => ctx.runQuery(internal.retention.runsPage, { workflow: input.workflow, step: step.id, paginationOpts: { numItems: PAGE, cursor } }),
+      page: (maybeCursor) => ctx.runQuery(internal.retention.runsPage, { workflow: input.workflow, step: step.id, paginationOpts: encodePage({ numItems: PAGE, cursor: maybeCursor }) }),
       keep: keeps.keepAtLeastRuns,
-      qualifies: (run) => run.status !== "running" && run.endedAt !== null && run.endedAt < before,
+      qualifies: (run) => run.status !== "running" && Option.exists(Option.fromNullOr(run.endedAt), (endedAt) => endedAt < before),
       remove: async (past) => {
         runs += await ctx.runMutation(internal.retention.deleteRuns, { runs: past.map((run) => run.run), before })
       },
@@ -164,8 +180,8 @@ const passOver = async (ctx: ActionCtx, input: { readonly workflow: string; read
     const before = beforeOf(keeps.days)
     for (const end of graph.endStates) {
       await pastTheNewest({
-        page: async (cursor) => {
-          const page = await ctx.runQuery(internal.retention.flowsPage, { workflow: input.workflow, place: `end:${end}`, paginationOpts: { numItems: PAGE, cursor } })
+        page: async (maybeCursor) => {
+          const page = await ctx.runQuery(internal.retention.flowsPage, { workflow: input.workflow, place: `end:${end}`, paginationOpts: encodePage({ numItems: PAGE, cursor: maybeCursor }) })
           // Only turn tasks count towards the newest kept at their end state.
           return { ...page, page: page.page.filter((flow) => timers.has(flow.startedBy)) }
         },
@@ -190,7 +206,6 @@ export const scheduledPass = internalAction({
     const at = Date.now()
     const pass = await passOver(ctx, { workflow: args.workflow, now: at })
     await ctx.runMutation(internal.retention.recordPass, { workflow: args.workflow, at, ...pass, scheduleNext: true })
-    return null
   },
 })
 
@@ -199,7 +214,7 @@ export const pruneNow = action({
   args: { workflow: v.string(), now: v.optional(v.number()) },
   returns: passValidator,
   handler: async (ctx, args) => {
-    const at = args.now ?? Date.now()
+    const at = Option.getOrElse(Option.fromUndefinedOr(args.now), Date.now)
     const pass = await passOver(ctx, { workflow: args.workflow, now: at })
     await ctx.runMutation(internal.retention.recordPass, { workflow: args.workflow, at, ...pass, scheduleNext: false })
     return pass

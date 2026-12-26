@@ -1,15 +1,19 @@
 import { paginationOptsValidator } from "convex/server"
+import { Array as Arr, Option, Schema } from "effect"
 import { modelChoiceValidator } from "../src/model-selection"
-import { getDocumentSize, v, type Value } from "convex/values"
+import { getDocumentSize, v } from "convex/values"
 import { query, type QueryCtx } from "./_generated/server"
 import type { Doc } from "./_generated/dataModel"
 import { noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph"
 import { lineIdOf, type LineStart, placeAtStartOf } from "../src/graph"
 import { activityOfGraph } from "../src/activity-graph"
-import { activityRuntime as summarizeActivity } from "../src/activity-runtime"
+import { summarizeHistory } from "../src/activity-summary"
 import type { ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityTask } from "../src/activity"
+import { optionalField } from "../src/optional-field"
+import { findWorkflow } from "./store"
 
-const summarize = (history: ActivityHistory) => summarizeActivity(history, { metrics: "finished" })
+/** The runs that have ended: Convex sorts the ones without the field, given by its missing value, before every time. */
+const encodeEndedAt = Schema.encodeSync(Schema.Tuple([Schema.Literal("endedAt"), Schema.OptionFromUndefinedOr(Schema.Number)]))
 
 /** Prioritize whole finished runs. An unread run invalidates only windows containing its finish. */
 async function activityRuns(ctx: QueryCtx, input: {
@@ -30,7 +34,7 @@ async function activityRuns(ctx: QueryCtx, input: {
       if (remaining-- <= 0) return false
       const start = runs.length
       for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_ended", q =>
-        q.eq("flow", flow._id).gt("endedAt", undefined).lte("endedAt", asOf))) {
+        q.eq("flow", flow._id).gt(...encodeEndedAt(["endedAt", Option.none()])).lte("endedAt", asOf))) {
         if (!fits(run)) {
           // A prefix could hide a retry or an earlier visit. Keep only complete histories.
           runs.length = start
@@ -69,7 +73,7 @@ async function activityRuns(ctx: QueryCtx, input: {
     if (flow._creationTime >= from) continue
     if (remaining-- <= 0) return unavailable
     for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_ended", q =>
-      q.eq("flow", flow._id).gt("endedAt", undefined).lt("endedAt", from))) {
+      q.eq("flow", flow._id).gt(...encodeEndedAt(["endedAt", Option.none()])).lt("endedAt", from))) {
       if (!fits(run)) return unavailable
       runs.push(run)
     }
@@ -77,23 +81,29 @@ async function activityRuns(ctx: QueryCtx, input: {
   return { runs, local: true }
 }
 
+const isTrue = (maybeFlag: Option.Option<boolean>): boolean => Option.contains(maybeFlag, true)
+
 /** A single consistent snapshot. Never return task payloads, worker identifiers, notes or transcripts. */
 export const activityRuntime = query({
   args: { workflow: v.string(), asOf: v.number() },
   handler: async (ctx, { workflow, asOf }) => {
-    const row = await ctx.db.query("workflows").withIndex("by_name", (q) => q.eq("name", workflow)).unique()
-    if (!row) throw new Error(`workflow ${workflow} is not registered`)
+    const maybeRow = await findWorkflow(ctx.db, workflow)
+    if (Option.isNone(maybeRow)) throw new Error(`workflow ${workflow} is not registered`)
+    const row = maybeRow.value
     const graph = row.graph
     const definition = activityOfGraph(graph)
     const from = asOf - 7 * 86_400_000
     const places = new Map(graph.lines.flatMap(line =>
       "step" in line.to ? [[placeAtStartOf(line), { id: line.id, step: line.to.step }] as const] : []))
-    const terminals = new Map((definition.ends ?? []).flatMap(({ id, originalId }) => {
-      const place = `end:${originalId ?? id}`
-      return places.has(place) ? [] : [[place, id] as const]
+    const terminals = new Map(Option.getOrElse(Option.fromUndefinedOr(definition.ends), () => []).flatMap((one) => {
+      const place = `end:${Option.getOrElse(Option.fromUndefinedOr(one.originalId), () => one.id)}`
+      return places.has(place) ? [] : [[place, one.id] as const]
     }))
+    /** The line whose queue a place is, when it leads into a step. */
+    const lineFrom = (place: string) => Option.fromUndefinedOr(places.get(place))
+    const lineInto = (place: string, step: string) => Option.map(Option.filter(lineFrom(place), (one) => one.step === step), ({ id }) => id)
     const active = new Map(graph.steps.map(({ id }) => [`step:${id}`, id]))
-    const running: (ActivityTask & { step: string; edge?: string; queuedAt?: number })[] = []
+    const running: NonNullable<ActivityHistory["running"]>[number][] = []
     const queued: (ActivityTask & { edge: string })[] = []
     const completions: ActivityCompletion[] = []
     const arrivals: number[] = []
@@ -101,52 +111,54 @@ export const activityRuntime = query({
     // Leave half of the Convex transaction limits for the caller and the next document.
     // https://docs.convex.dev/production/state/limits
     let ranges = 1, rows = 1, bytes = getDocumentSize(row)
-    const fits = (doc: Record<string, Value>) =>
+    const fits = (doc: Parameters<typeof getDocumentSize>[0]) =>
       ++rows <= 16_000 && (bytes += getDocumentSize(doc)) <= 8 * 1024 * 1024
-    const history = { workflow: definition, asOf, running, queued }
     const flowsInWindow: Doc<"flows">[] = []
     const completedFlows = new Set<string>()
     // Read the live queues before historical data. Never present a partial scan as a count.
     let liveComplete = false
-    const incompleteFlows = () => summarize({
-      ...history, attempts: null, completions: null,
-      ...(!liveComplete ? { running: null, queued: null } : {}),
-    })
+    const incompleteFlows = () => summarizeHistory({
+      workflow: definition, asOf, maybeModelGroups: Option.none(), maybeAttempts: Option.none(), maybeCompletions: Option.none(), maybeArrivals: Option.none(),
+      maybeRunning: liveComplete ? Option.some(running) : Option.none(), maybeQueued: liveComplete ? Option.some(queued) : Option.none(),
+    }, { metrics: "finished", localCounts: "available" })
     for (const place of [...places.keys(), ...active.keys(), ...terminals.keys()]) {
       if (++ranges > 2048) return incompleteFlows()
-      const end = terminals.get(place)
-      if (end !== undefined) liveComplete = true
+      const isEnd = terminals.has(place)
+      if (isEnd) liveComplete = true
       const flows = ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => {
         const at = q.eq("workflow", workflow).eq("place", place)
-        return end === undefined ? at : at.gte("enteredAt", from)
+        return isEnd ? at.gte("enteredAt", from) : at
       })
       for await (const flow of flows) {
         if (!fits(flow)) return incompleteFlows()
         flowsInWindow.push(flow)
-        if (end !== undefined) {
+        if (isEnd) {
           completedFlows.add(flow._id)
           continue
         }
         const task = { id: flow.task, runId: flow._id, title: flow.task, since: flow.enteredAt, details: flow.startedBy }
-        const step = active.get(place)
-        if (step !== undefined && !flow.resumeFrom) {
+        const maybeStep = Option.fromUndefinedOr(active.get(place))
+        const maybeResume = Option.fromUndefinedOr(flow.resumeFrom)
+        if (Option.isSome(maybeStep) && Option.isNone(maybeResume)) {
           if (++ranges > 2048) return incompleteFlows()
-          const run = await ctx.db.query("stepRuns").withIndex("by_flow_status", (q) =>
-            q.eq("flow", flow._id).eq("status", "running")).unique()
-          if (run && !fits(run)) return incompleteFlows()
-          const input = run && places.get(run.takenFrom.place)
-          const edge = input?.step === step ? input.id : undefined
-          running.push({ ...task, step, ...(run ? { queuedAt: run.takenFrom.enteredAt } : {}), ...(edge ? { edge } : {}) })
+          const maybeRun = Option.fromNullOr(await ctx.db.query("stepRuns").withIndex("by_flow_status", (q) =>
+            q.eq("flow", flow._id).eq("status", "running")).unique())
+          if (Option.isSome(maybeRun) && !fits(maybeRun.value)) return incompleteFlows()
+          running.push({
+            ...task, step: maybeStep.value,
+            ...optionalField("queuedAt", Option.map(maybeRun, (run) => run.takenFrom.enteredAt)),
+            ...optionalField("edge", Option.flatMap(maybeRun, (run) => lineInto(run.takenFrom.place, maybeStep.value))),
+          })
         } else {
-          const edge = places.get(flow.resumeFrom?.place ?? place)?.id
-          if (edge !== undefined) queued.push({ ...task, edge })
+          const maybeQueue = lineFrom(Option.match(maybeResume, { onNone: () => place, onSome: (resumeFrom) => resumeFrom.place }))
+          if (Option.isSome(maybeQueue)) queued.push({ ...task, edge: maybeQueue.value.id })
         }
       }
     }
     // Native flows predating admittedAt were inserted at admission. Imports instead
     // preserve the source time on the task, or deliberately have no known admission.
     const imported = new Set<string>()
-    const needsImports = flowsInWindow.some(flow => flow.admittedAt === undefined)
+    const needsImports = flowsInWindow.some(flow => Option.isNone(Option.fromUndefinedOr(flow.admittedAt)))
     let importsComplete = !needsImports || ++ranges <= 2048
     if (needsImports && importsComplete) {
       for await (const source of ctx.db.query("importSources").withIndex("by_source", (q) => q.eq("workflow", workflow))) {
@@ -156,26 +168,24 @@ export const activityRuntime = query({
     }
     const origins = new Map<string, { task: string; from: LineStart; at: number }>()
     for (const flow of flowsInWindow) {
-      if (flow.admittedAt !== undefined) {
-        origins.set(flow._id, { task: flow.task, from: { event: flow.startedBy }, at: flow.admittedAt })
-      }
-      let queuedAt = flow.admittedAt
-      if (queuedAt === undefined && importsComplete) {
-        if (!imported.has(flow.task)) queuedAt = Math.min(Math.floor(flow._creationTime), flow.enteredAt)
+      let maybeQueuedAt = Option.fromUndefinedOr(flow.admittedAt)
+      if (Option.isSome(maybeQueuedAt)) {
+        origins.set(flow._id, { task: flow.task, from: { event: flow.startedBy }, at: maybeQueuedAt.value })
+      } else if (importsComplete) {
+        if (!imported.has(flow.task)) maybeQueuedAt = Option.some(Math.min(Math.floor(flow._creationTime), flow.enteredAt))
         else if (++ranges <= 2048) {
-          const original = await ctx.db.get(flow.task)
-          if (original && fits(original)) queuedAt = original.createdAt
-          else importsComplete = false
+          const maybeOriginal = Option.filter(Option.fromNullOr(await ctx.db.get(flow.task)), fits)
+          maybeQueuedAt = Option.flatMap(maybeOriginal, (original) => Option.fromUndefinedOr(original.createdAt))
+          if (Option.isNone(maybeOriginal)) importsComplete = false
         }
       }
-      if (queuedAt === undefined) completeArrivals = false
-      else arrivals.push(queuedAt)
-      const end = terminals.get(flow.place)
-      if (end !== undefined) completions.push({
-        taskId: flow.task, runId: flow._id, ...(queuedAt === undefined ? {} : { queuedAt }), endedAt: flow.enteredAt, end,
+      if (Option.isNone(maybeQueuedAt)) completeArrivals = false
+      else arrivals.push(maybeQueuedAt.value)
+      const maybeEnd = Option.fromUndefinedOr(terminals.get(flow.place))
+      if (Option.isSome(maybeEnd)) completions.push({
+        taskId: flow.task, runId: flow._id, ...optionalField("queuedAt", maybeQueuedAt), endedAt: flow.enteredAt, end: maybeEnd.value,
       })
     }
-    const snapshot = { ...history, completions, ...(completeArrivals ? { arrivals } : {}) }
     const { runs, local } = await activityRuns(ctx, {
       workflow, from, asOf, flows: flowsInWindow, completed: completedFlows, fits,
       ranges: importsComplete ? 2048 - ranges : 0,
@@ -183,45 +193,50 @@ export const activityRuntime = query({
     // Replay in take order so retries keep the last successful origin.
     runs.sort((a, b) => a._creationTime - b._creationTime)
     const attempts: ActivityAttempt[] = runs.flatMap((run) => {
-      if (run.endedAt === undefined) return []
-      const input = places.get(run.takenFrom.place)
-      const edge = input?.step === run.step ? input.id : undefined
-      const origin = origins.get(run.flow)
+      const maybeEndedAt = Option.fromUndefinedOr(run.endedAt)
+      if (Option.isNone(maybeEndedAt)) return []
+      const endedAt = maybeEndedAt.value
+      const maybeEdge = lineInto(run.takenFrom.place, run.step)
       // A line encodes both endpoints. A bare end-state queue may have been retargeted.
-      const retired = !input && run.version !== row.version && origin?.task === run.task &&
-        origin.at === run.takenFrom.enteredAt && origin.at <= run.startedAt &&
-        run.takenFrom.place === `line:${lineIdOf({ from: origin.from, to: { step: run.step } })}`
+      const retired = !places.has(run.takenFrom.place) && run.version !== row.version &&
+        Option.exists(Option.fromUndefinedOr(origins.get(run.flow)), (origin) => origin.task === run.task &&
+          origin.at === run.takenFrom.enteredAt && origin.at <= run.startedAt &&
+          run.takenFrom.place === `line:${lineIdOf({ from: origin.from, to: { step: run.step } })}`)
       if (run.status === "ended") {
-        if (run.endState === undefined) origins.delete(run.flow)
-        else origins.set(run.flow, { task: run.task, from: { step: run.step, endState: run.endState }, at: run.endedAt })
+        const maybeEndState = Option.fromUndefinedOr(run.endState)
+        if (Option.isNone(maybeEndState)) origins.delete(run.flow)
+        else origins.set(run.flow, { task: run.task, from: { step: run.step, endState: maybeEndState.value }, at: endedAt })
       }
       const cpu = run.used.ownCpuSeconds + run.used.childCpuSeconds
       return [{
         taskId: run.task, runId: run.flow, step: run.step,
-        queuedAt: run.takenFrom.enteredAt, startedAt: run.startedAt, endedAt: run.endedAt,
+        queuedAt: run.takenFrom.enteredAt, startedAt: run.startedAt, endedAt,
         settled: run.status === "ended" || completedFlows.has(run.flow),
-        ...(edge !== undefined ? { edge } : retired ? { retiredEdge: true as const } : {}),
-        ...(run.metered || cpu > 0 ? { cpuMs: cpu * 1000 } : {}),
-        ...(run.usage === undefined ? {} : { usage: run.usage }),
-        ...(run.usageIncomplete ? { usageIncomplete: true } : {}),
+        ...optionalField("edge", maybeEdge),
+        ...(Option.isNone(maybeEdge) && retired ? { retiredEdge: true as const } : {}),
+        ...(isTrue(Option.fromUndefinedOr(run.metered)) || cpu > 0 ? { cpuMs: cpu * 1000 } : {}),
+        ...optionalField("usage", Option.fromUndefinedOr(run.usage)),
+        ...(isTrue(Option.fromUndefinedOr(run.usageIncomplete)) ? { usageIncomplete: true } : {}),
       }]
     })
-    return summarizeActivity({ ...snapshot, attempts }, {
-      metrics: "finished", ...(!local ? { localCounts: "unavailable" as const } : {}),
-    })
+    return summarizeHistory({
+      workflow: definition, asOf, maybeModelGroups: Option.none(), maybeAttempts: Option.some(attempts), maybeCompletions: Option.some(completions),
+      maybeRunning: Option.some(running), maybeQueued: Option.some(queued), maybeArrivals: completeArrivals ? Option.some(arrivals) : Option.none(),
+    }, { metrics: "finished", localCounts: local ? "available" : "unavailable" })
   },
 })
 
 const spreadValidator = v.object({ median: v.number(), p90: v.number() })
 
-/** The nearest-rank percentile of `values`, or 0 when there are none. */
+/** The nearest-rank percentile of `values`, or 0 when there are none, as these queries have always answered. */
 const percentile = (values: ReadonlyArray<number>, fraction: number): number => {
-  if (values.length === 0) return 0
   const sorted = [...values].sort((a, b) => a - b)
-  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(fraction * sorted.length) - 1))]!
+  return Option.getOrElse(Arr.get(sorted, Math.min(sorted.length - 1, Math.max(0, Math.ceil(fraction * sorted.length) - 1))), () => 0)
 }
 
 const spreadOf = (values: ReadonlyArray<number>) => ({ median: percentile(values, 0.5), p90: percentile(values, 0.9) })
+
+const countOf = (counts: ReadonlyMap<string, number>, key: string): number => Option.getOrElse(Option.fromUndefinedOr(counts.get(key)), () => 0)
 
 const tokensOf = (run: Doc<"stepRuns">) => run.spend.fresh + run.spend.cacheWrite + run.spend.cacheRead + run.spend.output
 
@@ -256,31 +271,29 @@ export const stepStats = query({
     perTask: v.object({ wallSeconds: spreadValidator, cpuSeconds: spreadValidator, tokens: spreadValidator }),
   }),
   handler: async (ctx, args) => {
-    const until = args.until ?? Number.MAX_SAFE_INTEGER
+    const until = Option.getOrElse(Option.fromUndefinedOr(args.until), () => Number.MAX_SAFE_INTEGER)
     const runs = await ctx.db
       .query("stepRuns")
       .withIndex("by_workflow_step_started", (q) => q.eq("workflow", args.workflow).eq("step", args.step).gte("startedAt", args.since).lt("startedAt", until))
       .collect()
-    const count = (what: (run: Doc<"stepRuns">) => string | undefined) => {
+    const count = (what: (run: Doc<"stepRuns">) => Option.Option<string>) => {
       const counts = new Map<string, number>()
-      for (const run of runs) {
-        const key = what(run)
-        if (key !== undefined) counts.set(key, (counts.get(key) ?? 0) + 1)
-      }
+      for (const key of Arr.getSomes(runs.map(what))) counts.set(key, countOf(counts, key) + 1)
       return [...counts.entries()]
     }
     const sum = (what: (run: Doc<"stepRuns">) => number) => runs.reduce((total, run) => total + what(run), 0)
 
     const byTask = new Map<string, Array<Doc<"stepRuns">>>()
-    for (const run of runs) byTask.set(run.task, [...(byTask.get(run.task) ?? []), run])
-    const finishedTasks = [...byTask.values()].filter((taskRuns) => taskRuns.every((run) => run.endedAt !== undefined))
+    for (const run of runs) byTask.set(run.task, [...Option.getOrElse(Option.fromUndefinedOr(byTask.get(run.task)), () => []), run])
+    const wallMs = (run: Doc<"stepRuns">) => Option.match(Option.fromUndefinedOr(run.endedAt), { onNone: () => 0, onSome: (endedAt) => endedAt - run.startedAt })
+    const finishedTasks = [...byTask.values()].filter((taskRuns) => taskRuns.every((run) => Option.isSome(Option.fromUndefinedOr(run.endedAt))))
     const perTask = (what: (run: Doc<"stepRuns">) => number) => finishedTasks.map((taskRuns) => taskRuns.reduce((total, run) => total + what(run), 0))
 
     return {
       calls: runs.length,
       running: runs.filter((run) => run.status === "running").length,
       failed: runs.filter((run) => run.status === "failed").length,
-      endStates: count((run) => run.endState).map(([endState, total]) => ({ endState, runs: total })),
+      endStates: count((run) => Option.fromUndefinedOr(run.endState)).map(([endState, total]) => ({ endState, runs: total })),
       spend: {
         fresh: sum((run) => run.spend.fresh),
         cacheWrite: sum((run) => run.spend.cacheWrite),
@@ -290,14 +303,14 @@ export const stepStats = query({
         costUsd: sum((run) => run.spend.costUsd),
         compiles: sum((run) => run.spend.compiles),
       },
-      wallSeconds: sum((run) => (run.endedAt === undefined ? 0 : (run.endedAt - run.startedAt) / 1000)),
+      wallSeconds: sum((run) => wallMs(run) / 1000),
       cpuSeconds: { own: sum((run) => run.used.ownCpuSeconds), child: sum((run) => run.used.childCpuSeconds) },
       peakMemoryMb: runs.reduce((peak, run) => Math.max(peak, run.used.peakMemoryMb), 0),
       filesWritten: sum((run) => run.used.filesWritten),
-      agents: count((run) => run.agent).map(([agent, total]) => ({ agent, runs: total })),
+      agents: count((run) => Option.fromUndefinedOr(run.agent)).map(([agent, total]) => ({ agent, runs: total })),
       tasks: byTask.size,
       perTask: {
-        wallSeconds: spreadOf(perTask((run) => ((run.endedAt ?? run.startedAt) - run.startedAt) / 1000)),
+        wallSeconds: spreadOf(perTask((run) => wallMs(run) / 1000)),
         cpuSeconds: spreadOf(perTask((run) => run.used.ownCpuSeconds + run.used.childCpuSeconds)),
         tokens: spreadOf(perTask(tokensOf)),
       },
@@ -315,7 +328,7 @@ export const subWorkflowSpend = query({
   args: { parent: v.object({ workflow: v.string(), step: v.string() }), since: v.number(), until: v.optional(v.number()) },
   returns: v.object({ spend: stepSpendValidator, parentTasks: v.number(), perParentTaskTokens: spreadValidator }),
   handler: async (ctx, args) => {
-    const until = args.until ?? Number.MAX_SAFE_INTEGER
+    const until = Option.getOrElse(Option.fromUndefinedOr(args.until), () => Number.MAX_SAFE_INTEGER)
     const tasks = await ctx.db
       .query("tasks")
       .withIndex("by_parent_step", (q) => q.eq("parent.workflow", args.parent.workflow).eq("parent.step", args.parent.step))
@@ -323,8 +336,9 @@ export const subWorkflowSpend = query({
     let spend: StepSpend = noSpend
     const tokensByParentTask = new Map<string, number>()
     for (const task of tasks) {
-      if (task.parent === undefined) continue
-      const parentTask = task.parent.task
+      const maybeParent = Option.fromUndefinedOr(task.parent)
+      if (Option.isNone(maybeParent)) continue
+      const parentTask = maybeParent.value.task
       const runs = await ctx.db.query("stepRuns").withIndex("by_task", (q) => q.eq("task", task._id)).collect()
       for (const run of runs.filter((candidate) => candidate.startedAt >= args.since && candidate.startedAt < until)) {
         spend = {
@@ -336,7 +350,7 @@ export const subWorkflowSpend = query({
           costUsd: spend.costUsd + run.spend.costUsd,
           compiles: spend.compiles + run.spend.compiles,
         }
-        tokensByParentTask.set(parentTask, (tokensByParentTask.get(parentTask) ?? 0) + tokensOf(run))
+        tokensByParentTask.set(parentTask, countOf(tokensByParentTask, parentTask) + tokensOf(run))
       }
     }
     return { spend, parentTasks: tokensByParentTask.size, perParentTaskTokens: spreadOf([...tokensByParentTask.values()]) }
@@ -353,10 +367,10 @@ const runResult = {
 
 const resultOf = (run: Doc<"stepRuns">) => ({
   status: run.status,
-  ...(run.endedAt !== undefined ? { endedAt: run.endedAt } : {}),
-  ...(run.endState !== undefined ? { endState: run.endState } : {}),
-  ...(run.error !== undefined ? { error: run.error } : {}),
-  ...(run.modelChoice && { modelChoice: run.modelChoice }),
+  ...optionalField("endedAt", Option.fromUndefinedOr(run.endedAt)),
+  ...optionalField("endState", Option.fromUndefinedOr(run.endState)),
+  ...optionalField("error", Option.fromUndefinedOr(run.error)),
+  ...optionalField("modelChoice", Option.fromUndefinedOr(run.modelChoice)),
 })
 
 /** An authorized host can inspect several steps in one query without consuming a pagination cursor. */
@@ -396,7 +410,7 @@ export const stepRuns = query({
     continueCursor: v.string(),
   }),
   handler: async (ctx, args) => {
-    const since = args.since ?? 0
+    const since = Option.getOrElse(Option.fromUndefinedOr(args.since), () => 0)
     const runs = await ctx.db
       .query("stepRuns")
       .withIndex("by_workflow_step_started", (q) => q.eq("workflow", args.workflow).eq("step", args.step).gte("startedAt", since))
@@ -410,10 +424,10 @@ export const stepRuns = query({
         call: run.call,
         ...resultOf(run),
         startedAt: run.startedAt,
-        ...(run.agent !== undefined ? { agent: run.agent } : {}),
+        ...optionalField("agent", Option.fromUndefinedOr(run.agent)),
         spend: run.spend,
         transcripts: run.transcripts,
-        ...(run.skippedOthers !== undefined ? { skippedOthers: run.skippedOthers } : {}),
+        ...optionalField("skippedOthers", Option.fromUndefinedOr(run.skippedOthers)),
       })),
     }
   },

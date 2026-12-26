@@ -3,6 +3,7 @@ import { displayLabel, validReset } from "../src/activity-models"
 import type { WorkflowDefinition } from "../src/definition/workflow"
 import { generativeResourceNames, type BoundResource, type GraphStep, type WorkflowGraph } from "../src/graph"
 import { acceptsModel } from "../src/model-selection"
+import { optionalField } from "../src/optional-field"
 import type { TakenStep, TakeInput, WorkerModelOffer } from "./platform-client"
 import type { WorkerOptions } from "./worker"
 
@@ -36,7 +37,7 @@ export function* modelCapabilities(input: {
         workflow: workflow.name, resource, model, connector, available,
         ...(windows === undefined ? {} : { windows: windows?.filter(row => displayLabel(row.window))
           .map(({ window, remainingPercent, resetsAt }) => ({
-            window, remainingPercent, ...(validReset(resetsAt) ? { resetsAt } : {}),
+            window, remainingPercent, ...optionalField("resetsAt", validReset(Option.fromUndefinedOr(resetsAt))),
           })) ?? null }),
         ...(plan && displayLabel(plan) ? { plan } : {}),
       })
