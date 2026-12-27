@@ -21,9 +21,15 @@ const units: Readonly<Record<string, string>> = {
   monthly: "month",
 };
 
-export function windowText(window: string) {
+const minute = 60_000;
+const hour = 60 * minute;
+const day = 24 * hour;
+// A calendar month has no fixed duration. A reset time alone cannot locate its start.
+const durations: Readonly<Record<string, number>> = { min: minute, hr: hour, day, week: 7 * day };
+
+function quotaWindow(window: string) {
   const maybeMatch = Option.fromNullOr(quotaName.exec(window.trim()));
-  if (Option.isNone(maybeMatch)) return window;
+  if (Option.isNone(maybeMatch)) return { label: window, maybeDuration: Option.none<number>() };
   /** A group of the pattern; none when the name has no such part. */
   const part = (index: number) => Option.flatMap(Arr.get(maybeMatch.value, index), (text) => Option.fromUndefinedOr(text));
   const count = Option.match(part(1), { onNone: () => 1, onSome: Number });
@@ -35,11 +41,14 @@ export function windowText(window: string) {
     ),
   );
   const length = name === "day" && count === 7 ? "1 week" : count + " " + name;
-  return Option.match(part(4), { onNone: () => length, onSome: (model) => length + " " + model });
+  return {
+    label: Option.match(part(4), { onNone: () => length, onSome: (model) => length + " " + model }),
+    maybeDuration: Option.map(Record.get(durations, name), (ms) => count * ms),
+  };
 }
 
 export function timeLeftText(ms: number) {
-  const minutes = Math.round(ms / 60_000);
+  const minutes = Math.round(ms / minute);
   if (minutes < 1) return "<1m";
   const hours = Math.round(minutes / 60);
   const parts =
@@ -55,8 +64,7 @@ export function timeLeftText(ms: number) {
   return parts.flatMap(([amount, unit]) => (amount ? [amount + unit] : [])).join(" ");
 }
 
-const usedText = (remainingPercent: number) => {
-  const used = 100 - remainingPercent;
+const usedText = (used: number) => {
   const rounded = Number(used.toFixed(1));
   // Rounding must not make a started or unfinished allowance look untouched or exhausted.
   if (rounded === 0 && used > 0) return "<0.1%";
@@ -64,15 +72,33 @@ const usedText = (remainingPercent: number) => {
   return rounded + "%";
 };
 
+interface ElapsedTime {
+  readonly percent: number;
+  readonly label: string;
+}
+
+function elapsedTime({ duration, left }: { duration: number; left: number }): Option.Option<ElapsedTime> {
+  if (!Number.isSafeInteger(duration) || left <= 0 || left > duration) return Option.none();
+  const elapsed = duration - left;
+  const unit = duration > day && duration % day === 0 ? day : duration > hour && duration % hour === 0 ? hour : minute;
+  const name = unit === day ? "day" : unit === hour ? "hour" : "minute";
+  return Option.some({ percent: (elapsed / duration) * 100, label: `Now: ${name} ${Math.floor(elapsed / unit) + 1} of ${duration / unit}` });
+}
+
 /** A reading from before its window started over no longer says what is used. */
 export function windowUsage(reading: ActivityModelWindow, now: number) {
-  const maybeResetsAt = Option.fromUndefinedOr(reading.resetsAt);
-  const passed = Option.exists(maybeResetsAt, (resetsAt) => resetsAt <= now);
-  const maybeRemaining = Option.filter(Option.fromNullOr(reading.remainingPercent), () => !passed);
+  const { label, maybeDuration } = quotaWindow(reading.window);
+  const maybeResetsAt = Option.filter(Option.fromUndefinedOr(reading.resetsAt), (time) => Number.isFinite(new Date(time).getTime()));
+  const maybeLeft = Option.map(maybeResetsAt, (resetsAt) => resetsAt - now);
+  const passed = Option.exists(maybeLeft, (left) => left <= 0);
+  const maybeUsed = Option.map(Option.filter(Option.fromNullOr(reading.remainingPercent), () => !passed), (remaining) => 100 - remaining);
   return {
-    window: windowText(reading.window),
-    used: Option.match(maybeRemaining, { onNone: () => "Unknown", onSome: usedText }),
-    resets: Option.match(maybeResetsAt, { onNone: () => "Unknown", onSome: (resetsAt) => (passed ? "Passed" : timeLeftText(resetsAt - now)) }),
+    window: label,
+    used: Option.match(maybeUsed, { onNone: () => "Unknown", onSome: usedText }),
+    resets: Option.match(maybeLeft, { onNone: () => "Unknown", onSome: (left) => (passed ? "Passed" : timeLeftText(left)) }),
+    maybeUsed,
+    maybeResetsAt,
+    maybeElapsed: Option.flatMap(Option.all({ duration: maybeDuration, left: maybeLeft }), elapsedTime),
   };
 }
 
@@ -92,58 +118,69 @@ export const findUsageNote = (model: ActivityModel): Option.Option<string> => {
   });
 };
 
-/** Models on one subscription share its rows. Older reports have no ID, so only identical readings are combined. */
-export function subscriptionUsage({ choices, now }: { choices: readonly ActivityModel[]; now: number }) {
-  const subscriptions = new Map<string, ActivityModel>();
-  for (const model of choices) {
-    const maybeConnector = connectorOf(model);
-    const maybeSubscription = Option.fromUndefinedOr(model.subscription);
-    const key = JSON.stringify(
-      Option.isNone(maybeConnector)
-        ? ["model", model.name]
-        : Option.isSome(maybeSubscription)
-          ? ["id", maybeSubscription.value.id]
-          : ["reading", maybeConnector.value, Option.getOrElse(windowsOf(model), () => "unknown")],
-    );
-    if (!subscriptions.has(key)) subscriptions.set(key, model);
-  }
-  /** What a model's subscription is called: its plan, or its connector where the plan isn't known. */
-  const calledOf = (model: ActivityModel) =>
-    Option.filter(
-      Option.flatMap(connectorOf(model), (connector) => Option.orElse(planOf(model), () => Option.some(connector))),
-      (name) => name.length > 0,
-    );
-  const models = [...subscriptions.values()];
-  return models.map((model) => {
-    const maybeNamed = Option.all({ called: calledOf(model), connector: connectorOf(model) });
-    return {
-      // An unbound choice has no account to name. Two accounts on one plan also need their connector names.
-      name: Option.match(maybeNamed, {
-        onNone: () => model.name,
-        onSome: ({ called, connector }) => {
-          const repeated = models.filter((other) => Option.contains(calledOf(other), called)).length > 1;
-          return repeated && called !== connector ? `${called} (${connector})` : called;
-        },
-      }),
-      maybeNote: findUsageNote(model),
-      windows: Option.getOrElse(
-        Option.flatMap(connectorOf(model), () => windowsOf(model)),
-        () => [],
-      ).map((window) => windowUsage(window, now)),
-    };
+interface SubscriptionSelection {
+  readonly choices: readonly ActivityModel[];
+  readonly model: ActivityModel;
+  readonly now: number;
+}
+
+function subscriptionName({ choices, model }: SubscriptionSelection) {
+  return Option.map(connectorOf(model), (connector) => {
+    const maybePlan = planOf(model);
+    if (Option.isNone(maybePlan) || maybePlan.value === connector) return connector;
+    const plan = maybePlan.value;
+    const repeated = choices.some((other) => {
+      const maybeConnector = connectorOf(other);
+      if (Option.isNone(maybeConnector) || Option.contains(maybeConnector, connector)) return false;
+      return Option.contains(Option.orElse(planOf(other), () => maybeConnector), plan);
+    });
+    return repeated ? `${plan} (${connector})` : plan;
   });
 }
 
-/** The contents of a group's table, with one body per subscription. */
-export function usageTableHtml(input: Parameters<typeof subscriptionUsage>[0]) {
-  const bodies = subscriptionUsage(input).map(({ name, maybeNote, windows }) => {
-    const heading = `<th scope="rowgroup" rowspan="${Math.max(1, windows.length)}">${escape(name)}</th>`;
-    const rows = Option.match(maybeNote, {
-      onNone: () => windows.map(({ window, used, resets }) => `<td>${escape(window)}</td><td>${escape(used)}</td><td>${escape(resets)}</td>`),
-      onSome: (note) => [`<td colspan="3">${note}</td>`],
-    });
-    return `<tbody>${rows.map((cells, index) => `<tr>${index ? "" : heading}${cells}</tr>`).join("")}</tbody>`;
+const resetTime = new Intl.DateTimeFormat([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+function windowHtml({ window, used, resets, maybeUsed, maybeResetsAt, maybeElapsed }: ReturnType<typeof windowUsage>) {
+  const label = escape(window);
+  const amount = escape(used);
+  const reset = Option.match(maybeResetsAt, {
+    onNone: () => "Reset time unknown",
+    onSome: (time) => `${resets === "Passed" ? "Reset time passed" : "Resets in " + resets} · ${resetTime.format(time)}`,
   });
-  const columns = ["Subscription", "Window", "Used", "Resets"].map((title) => `<th scope="col">${title}</th>`);
-  return `<thead><tr>${columns.join("")}</tr></thead>${bodies.join("")}`;
+  const meter = Option.match(maybeUsed, {
+    onNone: () => `role="img" aria-label="${label} usage unknown"`,
+    onSome: (percent) => `role="meter" aria-label="${label} used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-valuetext="${amount} used"`,
+  });
+  const fill = Option.match(maybeUsed, {
+    onNone: () => "",
+    onSome: (percent) => `<div class="usage-fill" style="width:${percent}%"></div>`,
+  });
+  const position = Option.isSome(maybeElapsed) ? ` style="--elapsed:${maybeElapsed.value.percent}%"` : "";
+  const tick = Option.isSome(maybeElapsed) ? '<div class="usage-tick"></div>' : "";
+  const caption = Option.isSome(maybeElapsed) ? `<div class="usage-now">${maybeElapsed.value.label}</div>` : "";
+  return `<li class="usage-window">
+    <strong>${label}</strong>
+    <div class="usage-line"${position}>
+      <div class="usage-track" ${meter}>${fill}${tick}</div>
+      <div class="usage-percent" aria-hidden="true">${amount}</div>
+      ${caption}
+    </div>
+    <div class="usage-reset">${escape(reset)}</div>
+  </li>`;
+}
+
+export function subscriptionUsageHtml(selection: SubscriptionSelection) {
+  const { model, now } = selection;
+  const plan = Option.match(subscriptionName(selection), {
+    onNone: () => "",
+    onSome: (name) => `<div class="usage-plan">${escape(name)}</div>`,
+  });
+  const usage = Option.match(findUsageNote(model), {
+    onSome: (note) => `<div class="usage-note">${note}</div>`,
+    onNone: () => {
+      const windows = Option.getOrElse(windowsOf(model), () => []);
+      return `<ul>${windows.map((reading) => windowHtml(windowUsage(reading, now))).join("")}</ul>`;
+    },
+  });
+  return `${plan}<div class="usage-model">${escape(model.name)}</div>${usage}`;
 }

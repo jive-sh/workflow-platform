@@ -4,9 +4,9 @@ import { element, type Detail } from "./activity-legend";
 import type { ModelReadout } from "./activity-models";
 import { durationText, findTaskCount, taskCountText, taskStatusLabel, type TaskStatus } from "./activity-readings";
 import { icon, type SymbolName } from "./activity-icons";
-import { usageTableHtml } from "./activity-usage-table";
+import { subscriptionUsageHtml } from "./activity-usage-table";
 import { adoptNothing, reconcileChildren } from "./activity-reconcile";
-import { placeTooltip, positionTooltip, type TooltipPlacement, type TooltipSide } from "./activity-tooltip";
+import { placeTooltip, positionStackTooltip, positionTooltip, type TooltipPlacement, type TooltipSide } from "./activity-tooltip";
 import type { activityViewport } from "./activity-viewport";
 import { isOn, isSame } from "./dom";
 
@@ -19,15 +19,8 @@ interface TaskList {
 
 export const badgeLabel = ({ title, description }: Detail) => title + ". " + description.replaceAll("\n", ". ");
 
-/** What a list of a group's choices is called. */
-const groupOf = (choices: readonly ModelReadout[]) => Option.getOrThrow(Arr.head(choices)).group;
-
-function modelTable(choices: readonly ModelReadout[]) {
-  const table = element("table");
-  table.setAttribute("aria-label", groupOf(choices));
-  table.innerHTML = usageTableHtml({ choices: choices.map(({ model }) => model), now: Date.now() });
-  return table;
-}
+const stackOf = (button: HTMLElement) => Option.fromNullOr(button.closest<HTMLElement>(".model-stack"));
+const sameStack = (button: HTMLElement, other: Element) => Option.exists(stackOf(button), (stack) => stack.contains(other.closest(".model")));
 
 interface Tooltip {
   readonly title: string;
@@ -61,8 +54,8 @@ export function activityDetails({
   const taskLists = new WeakMap<Element, TaskList>();
   /** The element whose tooltip is open, and where the tooltip went when it opened. */
   let maybeActive = Option.none<HTMLElement>();
-  let maybePlacement = Option.none<TooltipPlacement>();
-  let pinned = false;
+  let maybePlacement = Option.none<TooltipPlacement & { openingHeight: number }>();
+  let maybePinned = Option.none<HTMLElement>();
   /** The element whose tasks are listed. */
   let maybeListed = Option.none<HTMLElement>();
   const isActive = (element: Element) => isSame(maybeActive, element);
@@ -75,7 +68,7 @@ export function activityDetails({
     maybeActive.value.removeAttribute("aria-describedby");
     maybeActive = Option.none();
     maybePlacement = Option.none();
-    pinned = false;
+    maybePinned = Option.none();
     hint.hidden = true;
     hint.style.removeProperty("max-width");
     hint.classList.remove("pinned");
@@ -86,13 +79,20 @@ export function activityDetails({
   function place() {
     if (Option.isNone(maybeActive)) return;
     const active = maybeActive.value;
-    const target = viewport.region(active.getBoundingClientRect());
+    const maybeStack = stackOf(active);
+    const anchor = Option.getOrElse(maybeStack, () => active);
+    const target = viewport.region(anchor.getBoundingClientRect());
     // offsetWidth rounds to whole pixels, which would shift the triangle off its element.
     const { width, height } = viewport.region(hint.getBoundingClientRect());
     const size = { width, height };
-    const placement = Option.getOrElse(maybePlacement, () => placeTooltip({ target, size, view: viewport.canvasRegion(), side: tooltipOf(active).side }));
+    const placement = Option.getOrElse(maybePlacement, () => ({
+      ...placeTooltip({ target, size, view: viewport.canvasRegion(), side: tooltipOf(active).side }),
+      openingHeight: height,
+    }));
     maybePlacement = Option.some(placement);
-    const { x, y, pointer } = positionTooltip({ target, size, placement });
+    const { x, y, pointer } = Option.isSome(maybeStack)
+      ? positionStackTooltip({ stack: target, chip: viewport.region(active.getBoundingClientRect()), size, openingHeight: placement.openingHeight, placement })
+      : positionTooltip({ target, size, placement });
     hint.dataset["side"] = placement.side;
     hint.style.left = x + "px";
     hint.style.top = y + "px";
@@ -101,7 +101,9 @@ export function activityDetails({
 
   function show(button: HTMLElement) {
     if (isActive(button)) return;
-    dismiss();
+    const maybePrevious = Option.filter(maybeActive, (active) => sameStack(button, active));
+    if (Option.isSome(maybePrevious)) maybePrevious.value.removeAttribute("aria-describedby");
+    else dismiss();
     maybeActive = Option.some(button);
     const { title, content, side } = tooltipOf(button);
     button.setAttribute("aria-describedby", hint.id);
@@ -114,44 +116,53 @@ export function activityDetails({
     place();
   }
 
+  function canPreview(button: HTMLElement) {
+    return Option.isNone(maybePinned) || sameStack(button, maybePinned.value);
+  }
+
+  function endPreview(event: PointerEvent | FocusEvent) {
+    const button = buttonOf(event);
+    if (!isActive(button) || (event.relatedTarget instanceof Element && sameStack(button, event.relatedTarget))) return;
+    if (event.type === "pointerleave" && button.matches(":focus-visible")) return;
+    if (Option.isSome(maybePinned)) show(maybePinned.value);
+    else dismiss();
+  }
+
   // The handlers find their button through the event, so a live update can move them onto the button already shown.
   const buttonOf = (event: Event) =>
     Option.getOrThrow(Option.filter(Option.fromNullOr(event.currentTarget), (one): one is HTMLElement => one instanceof HTMLElement));
   function withTooltip(
     button: HTMLButtonElement,
     detail: Detail,
-    { side, content }: Omit<Tooltip, "title"> = {
+    tooltip: Tooltip = {
+      title: detail.title,
       side: "vertical",
       content: () => element("span", "", detail.description),
     },
   ) {
     button.type = "button";
     button.setAttribute("aria-label", badgeLabel(detail));
-    tooltips.set(button, { title: detail.title, side, content });
+    tooltips.set(button, tooltip);
     button.onpointerenter = (event) => {
-      if (event.pointerType === "mouse" && !pinned) show(buttonOf(event));
-    };
-    button.onpointerleave = (event) => {
       const target = buttonOf(event);
-      if (isActive(target) && !pinned && !target.matches(":focus-visible")) dismiss();
+      if (event.pointerType === "mouse" && canPreview(target)) show(target);
     };
+    button.onpointerleave = endPreview;
     button.onfocus = (event) => {
       const target = buttonOf(event);
-      if (pinned || !target.matches(":focus-visible")) return;
+      if (!canPreview(target) || !target.matches(":focus-visible")) return;
       show(target);
       viewport.reveal(hint);
     };
-    button.onblur = (event) => {
-      if (isActive(buttonOf(event)) && !pinned) dismiss();
-    };
+    button.onblur = endPreview;
     button.onclick = (event) => {
       const target = buttonOf(event);
-      if (isActive(target) && pinned) {
+      if (isSame(maybePinned, target)) {
         dismiss();
         return;
       }
       show(target);
-      pinned = true;
+      maybePinned = Option.some(target);
       hint.classList.add("pinned");
       viewport.reveal(hint);
     };
@@ -166,17 +177,31 @@ export function activityDetails({
   }
 
   function modelStack(choices: readonly ModelReadout[]) {
-    const button = element("button", "model-stack");
-    for (const { symbol, active } of choices) {
-      const logo = element("span", "badge model");
-      logo.dataset["icon"] = symbol;
-      if (active) logo.dataset["active"] = "true";
-      logo.append(icon(symbol));
-      button.append(logo);
+    const stack = element("div", "model-stack");
+    const group = Option.getOrThrow(Arr.head(choices)).group;
+    const title = group + " · " + choices.length + (choices.length === 1 ? " model" : " models");
+    stack.setAttribute("role", "group");
+    stack.setAttribute("aria-label", title);
+    const models = choices.map(({ model }) => model);
+    for (const [index, { symbol, active, detail, model }] of choices.entries()) {
+      const chip = element("button", "badge model");
+      chip.dataset["icon"] = symbol;
+      chip.style.setProperty("--priority", String(-index));
+      if (active) chip.dataset["active"] = "true";
+      chip.append(icon(symbol));
+      stack.append(
+        withTooltip(chip, detail, {
+          title,
+          side: "left",
+          content() {
+            const usage = element("div", "subscription-usage");
+            usage.innerHTML = subscriptionUsageHtml({ choices: models, model, now: Date.now() });
+            return usage;
+          },
+        }),
+      );
     }
-    const title = groupOf(choices);
-    const description = choices.map(({ detail }) => badgeLabel(detail)).join(". ");
-    return withTooltip(button, { title, description }, { side: "left", content: () => modelTable(choices) });
+    return stack;
   }
 
   function clearTasks() {
@@ -265,7 +290,7 @@ export function activityDetails({
 
   /** Show the latest readings in whatever is open, once the diagram has its new positions. */
   function refresh() {
-    if (Option.exists(maybeActive, (active) => !stage.contains(active))) dismiss();
+    if (Option.exists(maybeActive, (active) => !stage.contains(active)) || Option.exists(maybePinned, (pin) => !stage.contains(pin))) dismiss();
     if (Option.isSome(maybeActive)) {
       const { title, content } = tooltipOf(maybeActive.value);
       const next = element("div");
@@ -292,7 +317,7 @@ export function activityDetails({
   document.addEventListener(
     "click",
     (event) => {
-      if (!pinned) return;
+      if (Option.isNone(maybePinned)) return;
       const path = event.composedPath();
       const inside = (selector: string) => path.some((node) => node instanceof Element && node.matches(selector));
       const onActive = Option.exists(maybeActive, (active) => path.includes(active));
@@ -301,6 +326,6 @@ export function activityDetails({
     { signal },
   );
   /** The element whose tooltip the reader opened. */
-  const openedBy = () => Option.filter(maybeActive, () => pinned);
+  const openedBy = () => Option.map(maybePinned, (button) => Option.getOrElse(stackOf(button), () => button));
   return { badge, modelStack, count, dismiss, clearTasks, adopt, refresh, openedBy };
 }

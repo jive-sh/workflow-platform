@@ -98,11 +98,15 @@ Call `destroy()` on each view when removing it.
 
 ### Model groups and step assignments
 
-The model icons run down the left edge of each task, which passes through the center of each one. The first choice
-is at the top, with smaller fallback icons below. A green dot marks the active choice. Hover over, focus or tap the
-stack to highlight the group and open its tooltip to the left. A table names each subscription once, then lists its usage
-windows, the percentage used and the time until each window resets. Models on the same subscription share its rows.
-A limit on one model includes the model’s name, such as **1 week Fable**. Tap again or press **Escape** to close it.
+Model icons overlap down the left edge of a task in priority order, first choice at the top. The larger icon with
+a dot marks the active choice for new tasks. Hover over an icon or use **Tab** to bring it forward without changing
+the order or the active choice. Click or tap an icon to keep its tooltip open. Select another icon to switch
+subscriptions, or tap the same icon again or press **Escape** to close the tooltip.
+
+The tooltip shows the group name, model count and the selected model’s subscription. Each limit has its own line.
+The fill and percentage show how much of the limit the subscription has used. For a fixed window with a known
+reset time, a marker shows how much time has elapsed. For example, **Now: day 4 of 7** marks the fourth day of
+a weekly window. The reset time appears below the line in local time.
 
 When the workflow declares [model groups](../src/activity.ts), two read-only sections appear below the diagram.
 **Model groups** lists each model and connector in priority order. **Active** marks the choice for new tasks.
@@ -112,8 +116,8 @@ These choices stay current even in **Finished**. Inspect a run to see which mode
 Pass the authorized group readings in the snapshot's `modelGroups` when calling `view.update`.
 Give each binding its public `maybePlan`, such as **Claude Max**, and each window its `resetsAt` in Unix milliseconds
 when the provider supplies them. Without a plan, the tooltip shows the connector’s name. Two accounts on the same plan
-show both names. The tooltip shows **Unknown** for a missing reading or reset time. After a reset time passes, it shows
-**Passed** and the use becomes **Unknown** until the next report.
+show both names. A missing reading appears as **Unknown**. If the reset time is missing, the tooltip says
+**Reset time unknown**. After a reset, usage stays **Unknown** until the next report.
 
 Below the diagram, each subscription window shows the percentage remaining. **0%** means exhausted, **Unavailable** means the
 reading is missing and **Subscription windows unsupported** means the connector does not report windows.

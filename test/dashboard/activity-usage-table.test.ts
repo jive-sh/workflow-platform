@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
-import { Array as Arr, Option } from "effect";
 import type { ActivityModel } from "../../src/activity";
-import { subscriptionUsage, timeLeftText, usageTableHtml, windowText } from "../../dashboard/activity-usage-table";
+import { subscriptionUsageHtml, timeLeftText, windowUsage } from "../../dashboard/activity-usage-table";
 import { nulls } from "../nulls";
 import { nth } from "../present";
 
@@ -30,58 +29,91 @@ const choices = [
   model(2, "Grok Premium", [reading("weekly", 30, 2 * day + 9 * hour)]),
   model(3, "Copilot Pro", [reading("monthly", 54, 7 * day)]),
 ];
-/** Rows as read across, with the subscription's cell filled only where it is drawn. */
-const rows = (models: readonly ActivityModel[]) =>
-  usageTableHtml({ choices: models, now })
-    .split("<tr>")
-    .slice(1)
-    .map((row) => Array.from(row.matchAll(/<t[hd][^>]*>([^<]*(?:&lt;)?[^<]*)<\/t[hd]>/g), (cell) => nth(cell, 1)));
+const htmlFor = (model: ActivityModel) => subscriptionUsageHtml({ choices, model, now });
 
-test("each subscription is named once above its usage windows, in the group's order", () => {
-  expect(rows(choices)).toEqual([
-    ["Subscription", "Window", "Used", "Resets"],
-    ["Claude Max", "5 hr", "72%", "1h 40m"],
-    ["1 week", "41%", "3d 6h"],
-    ["1 week Fable", "88%", "3d 6h"],
-    ["ChatGPT Plus", "5 hr", "15%", "4h 10m"],
-    ["1 week", "63%", "5d 2h"],
-    ["Grok Premium", "1 week", "30%", "2d 9h"],
-    ["Copilot Pro", "1 month", "54%", "7d"],
+test("only the selected subscription's limits appear, in provider order", () => {
+  const html = htmlFor(claude);
+  expect(html).toContain("Claude Max");
+  expect(html).toContain("claude-opus-5-5");
+  expect(html).not.toMatch(/ChatGPT Plus|Grok Premium|Copilot Pro|<table/);
+  const meters = html.matchAll(/role="meter" aria-label="([^"]+)"[^>]*aria-valuenow="([^"]+)"/g);
+  expect(Array.from(meters, (match) => ({ label: nth(match, 1), percent: nth(match, 2) }))).toEqual([
+    { label: "5 hr used", percent: "72" },
+    { label: "1 week used", percent: "41" },
+    { label: "1 week Fable used", percent: "88" },
   ]);
-  const html = usageTableHtml({ choices, now });
-  expect([...html.matchAll(/<tbody>/g)]).toHaveLength(4);
-  expect(html).toContain('<th scope="rowgroup" rowspan="3">Claude Max</th>');
-  expect(rows([nth(choices, 1), claude]).map(Arr.head)).toEqual(
-    ["Subscription", "ChatGPT Plus", "1 week", "Claude Max", "1 week", "1 week Fable"].map(Option.some),
-  );
+  expect(html).toContain("Resets in 1h 40m · ");
+  expect(html).toContain("Resets in 3d 6h · ");
+  expect(html).toContain("Now: hour 4 of 5");
+  expect(html).toContain("Now: day 4 of 7");
+  expect(htmlFor(nth(choices, 1))).not.toContain("Claude Max");
 });
 
-test("models on one subscription share its rows, and two accounts on the same plan stay apart", () => {
-  expect(rows([claude, { ...claude, name: "claude-fable-5-2" }])).toHaveLength(4);
+test("two accounts on one plan show the connector, and a shared account still shows the selected model's own windows", () => {
   const studio = { ...claude, connector: "Studio", subscription: { id: 1, plan: "Claude Max" }, windows: [reading("weekly", 5, day)] };
-  expect(subscriptionUsage({ choices: [claude, studio], now }).map(({ name, windows }) => ({ name, windows: windows.length }))).toEqual([
-    { name: "Claude Max (Connector 0)", windows: 3 },
-    { name: "Claude Max (Studio)", windows: 1 },
-  ]);
+  const accounts = [claude, studio];
+  expect(subscriptionUsageHtml({ choices: accounts, model: claude, now })).toContain("Claude Max (Connector 0)");
+  expect(subscriptionUsageHtml({ choices: accounts, model: studio, now })).toContain("Claude Max (Studio)");
+  const fable = { ...claude, name: "claude-fable-5-2", windows: [reading("weekly Fable", 12, day)] };
+  const html = subscriptionUsageHtml({ choices: [claude, fable], model: fable, now });
+  expect(html).toContain("claude-fable-5-2");
+  expect(html).toContain("12%");
+  expect(html).not.toMatch(/claude-opus|Connector 0|88%|5 hr/);
 });
 
-test("zero, a missing reading and a reset that has passed are worded differently", () => {
+test("fill measures use and the tick measures elapsed time independently", () => {
+  const html = htmlFor({ ...claude, windows: [reading("weekly", 67, 3.5 * day)] });
+  expect(html).toContain('class="usage-fill" style="width:67%"');
+  expect(html).toContain('class="usage-line" style="--elapsed:50%"');
+  expect(html).toContain('class="usage-tick"');
+  expect(html).toContain('class="usage-now">Now: day 4 of 7');
+  expect(html).toContain('aria-valuetext="67% used"');
+});
+
+test.each([
+  { window: "7d", left: 7 * day, caption: "Now: day 1 of 7" },
+  { window: "weekly Fable", left: 4 * day, caption: "Now: day 4 of 7" },
+  { window: "week", left: 1, caption: "Now: day 7 of 7" },
+  { window: "5-hour", left: hour, caption: "Now: hour 5 of 5" },
+  { window: "daily", left: 6 * hour, caption: "Now: hour 19 of 24" },
+  { window: "90-minute", left: 15 * minute, caption: "Now: minute 76 of 90" },
+])("$window with $left ms to go reads $caption", ({ window, left, caption }) => {
+  expect(htmlFor({ ...claude, windows: [reading(window, 0, left)] })).toContain(caption);
+});
+
+test("unknown duration, missing reset or a reset outside the window has no time marker", () => {
   const windows = [
-    reading("5-hour", 0, hour),
-    reading("weekly", 100, hour),
-    { window: "monthly", ...nulls("remainingPercent"), resetsAt: now + day },
-    reading("daily", 0, 0),
+    reading("monthly", 54, day),
+    reading("credits", 10, hour),
+    reading("5h", 42, 6 * hour),
     { window: "weekly Opus", remainingPercent: 100 },
+    { window: "weekly Fable", remainingPercent: 75, resetsAt: Number.MAX_VALUE },
   ];
-  expect(rows([{ ...claude, windows }]).slice(1)).toEqual([
-    ["Claude Max", "5 hr", "0%", "1h"],
-    ["1 week", "100%", "1h"],
-    ["1 month", "Unknown", "1d"],
-    ["1 day", "Unknown", "Passed"],
-    ["1 week Opus", "0%", "Unknown"],
-  ]);
-  const used = [100 - 0.04, 0.04, 62.5, 100 - 76.6].map((remainingPercent) => ({ window: "5h", remainingPercent, resetsAt: now + hour }));
-  expect(nth(subscriptionUsage({ choices: [{ ...claude, windows: used }], now }), 0).windows.map((row) => row.used)).toEqual([
+  const html = htmlFor({ ...claude, windows });
+  expect(html).not.toMatch(/usage-tick|usage-now|--elapsed|Invalid Date/);
+  expect([...html.matchAll(/Reset time unknown/g)]).toHaveLength(2);
+  expect(html).toContain("1 week Opus");
+  expect(html).toContain("54%");
+  expect(html).toContain("42%");
+});
+
+test("zero, exhaustion, a missing reading and a past reset stay distinct", () => {
+  const known = htmlFor({ ...claude, windows: [reading("5h", 0, hour), reading("weekly", 100, hour)] });
+  expect(known).toContain('aria-valuenow="0" aria-valuetext="0% used"');
+  expect(known).toContain('aria-valuenow="100" aria-valuetext="100% used"');
+  const unknown = htmlFor({ ...claude, windows: [{ window: "weekly", ...nulls("remainingPercent"), resetsAt: now + day }] });
+  expect(unknown).toContain("Unknown");
+  expect(unknown).toContain("Resets in 1d");
+  expect(unknown).toContain("Now: day 7 of 7");
+  expect(unknown).not.toMatch(/usage-fill|aria-valuenow/);
+  const passed = htmlFor({ ...claude, windows: [reading("daily", 58, 0)] });
+  expect(passed).toContain("Reset time passed");
+  expect(passed).toContain("Unknown");
+  expect(passed).not.toMatch(/58%|usage-fill|usage-tick|aria-valuenow/);
+});
+
+test("fractional use never rounds to an untouched or exhausted allowance", () => {
+  expect([100 - 0.04, 0.04, 62.5, 100 - 76.6].map((remainingPercent) => windowUsage({ window: "5h", remainingPercent }, now).used)).toEqual([
     "<0.1%",
     ">99.9%",
     "37.5%",
@@ -89,43 +121,29 @@ test("zero, a missing reading and a reset that has passed are worded differently
   ]);
 });
 
-test("a subscription with no readings says why, without inventing an account for an unbound model", () => {
-  const { subscription: _, connector: __, ...unbound } = claude;
-  expect(
-    rows([
-      { ...claude, ...nulls("windows") },
-      { ...nth(choices, 1), windows: [] },
-      { ...unbound, ...nulls("windows") },
-    ]).slice(1),
-  ).toEqual([
-    ["Claude Max", "Usage unavailable"],
-    ["ChatGPT Plus", "No usage windows"],
-    ["claude-opus-5-5", "Subscription unavailable"],
-  ]);
+test("an unavailable reading and a connector reporting no limits give different messages", () => {
+  expect(htmlFor({ ...claude, ...nulls("windows") })).toContain("Usage unavailable");
+  expect(htmlFor({ ...claude, windows: [] })).toContain("No usage windows");
 });
 
-test("an older report uses its connector names and has no reset times", () => {
-  const older = {
-    name: "claude-opus-5-5",
-    icon: "",
-    connector: "Personal",
-    windows: [
-      { window: "5h", remainingPercent: 0 },
-      { window: "7d", remainingPercent: 20 },
-    ],
-  };
+test("older reports show the selected connector and preserve missing reset times", () => {
+  const older = { name: "claude-opus-5-5", icon: "", connector: "Personal", windows: [{ window: "7d", remainingPercent: 20 }] };
   const second = { ...older, windows: [{ window: "5h", remainingPercent: 90 }] };
-  expect(rows([older, { ...older, name: "claude-fable-5-2" }, second]).slice(1)).toEqual([
-    ["Personal", "5 hr", "100%", "Unknown"],
-    ["1 week", "80%", "Unknown"],
-    ["Personal", "5 hr", "10%", "Unknown"],
-  ]);
+  const html = subscriptionUsageHtml({ choices: [older, second], model: second, now });
+  expect(html).toContain("Personal");
+  expect(html).toContain("10%");
+  expect(html).toContain("Reset time unknown");
+  expect(html).not.toMatch(/80%|usage-tick/);
 });
 
-test("labels from a connector are escaped", () => {
-  const html = usageTableHtml({ choices: [{ ...claude, connector: "Team <A>", subscription: { id: 0 }, windows: [reading("<b>", 1, hour)] }], now });
+test("model, plan, connector and window names are escaped in text and meter labels", () => {
+  const model = { ...claude, name: "<model>", connector: "Team <A>", subscription: { id: 0 }, windows: [reading('<b>"', 1, hour)] };
+  const html = htmlFor(model);
   expect(html).toContain("Team &lt;A&gt;");
-  expect(html).not.toMatch(/<A>|<b>/);
+  expect(html).toContain("&lt;model&gt;");
+  expect(html).toContain('aria-label="&lt;b&gt;&quot; used"');
+  expect(html).not.toMatch(/<A>|<b>|<model>/);
+  expect(htmlFor({ ...model, subscription: { id: 0, plan: "<plan>" } })).toContain("&lt;plan&gt;");
 });
 
 test.each([
@@ -141,7 +159,7 @@ test.each([
   { window: "limit", text: "limit" },
   { window: "Credits", text: "Credits" },
 ])("the window $window reads $text", ({ window, text }) => {
-  expect(windowText(window)).toBe(text);
+  expect(windowUsage({ window, remainingPercent: 100 }, now).window).toBe(text);
 });
 
 test.each([

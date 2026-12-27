@@ -43,6 +43,26 @@ export function positionTooltip({ target, size, placement }: { target: Box; size
   return { x: start, y: placement.side === "above" ? target.y - gap - size.height : target.y + target.height + gap, pointer };
 }
 
+/** The panel stays beside the stack at its opening height. Only the tip follows the inspected chip. */
+export function positionStackTooltip({
+  stack,
+  chip,
+  size,
+  openingHeight,
+  placement,
+}: {
+  stack: Box;
+  chip: Box;
+  size: Size;
+  openingHeight: number;
+  placement: TooltipPlacement;
+}) {
+  const { x, y } = positionTooltip({ target: stack, size: { width: size.width, height: openingHeight }, placement });
+  const inset = Math.min(corner, size.height / 2);
+  const pointer = Math.max(inset, Math.min(chip.y + chip.height / 2 - y, size.height - inset));
+  return { x, y, pointer };
+}
+
 /** Choose once, on opening, from the part of the diagram in view. */
 export function placeTooltip({ target, size, view, side }: { target: Box; size: Size; view: Box; side: TooltipSide }): TooltipPlacement {
   if (side === "left") {

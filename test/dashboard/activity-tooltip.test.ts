@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { placeTooltip, positionTooltip } from "../../dashboard/activity-tooltip";
+import { placeTooltip, positionStackTooltip, positionTooltip } from "../../dashboard/activity-tooltip";
 
 const view = { x: 0, y: 0, width: 390, height: 600 };
 const size = { width: 200, height: 80 };
@@ -29,6 +29,18 @@ test("a model group opens to the left, level with the icons, whatever room it ha
   const edge = open({ x: 10, y: 10 }, "left");
   expect(edge).toMatchObject({ side: "left", x: -200, y: 8 });
   expect(edge.y + edge.pointer).toBe(26);
+});
+
+test("switching subscriptions keeps the panel still and points to the inspected chip", () => {
+  const stack = { x: 300, y: 250, width: 32, height: 45 };
+  const placement = placeTooltip({ target: stack, size, view, side: "left" });
+  const at = (chip: typeof stack, height: number) => positionStackTooltip({ stack, chip, size: { ...size, height }, openingHeight: size.height, placement });
+  const first = at({ x: 306, y: 252, width: 20, height: 20 }, 80);
+  const second = at({ x: 303, y: 267, width: 26, height: 26 }, 120);
+  expect(second).toMatchObject({ x: first.x, y: first.y });
+  expect(first.pointer + first.y).toBe(262);
+  expect(second.pointer + second.y).toBe(280);
+  expect(at(stack, 40).pointer).toBe(26);
 });
 
 test("new readings can resize an open tooltip without changing its side or losing its element", () => {

@@ -3,7 +3,7 @@ import { Array as Arr, Option } from "effect";
 import type { ActivityModel, ActivityWorkflow } from "../../src/activity";
 import type { WorkflowGraph } from "../../src/graph";
 import { activityGraph } from "../../dashboard/activity-graph";
-import { subscriptionUsage, usageTableHtml } from "../../dashboard/activity-usage-table";
+import { subscriptionUsageHtml } from "../../dashboard/activity-usage-table";
 import { accessWords, figuresOf, graphDifferences, linePanel, pieHtml, stepPanel, topSlices, type StepRun } from "../../dashboard/index";
 import { nulls } from "../nulls";
 import { entryOf, nth } from "../present";
@@ -180,17 +180,25 @@ test("a workforce's own words for a service win over the platform's", () => {
   expect(Arr.get(accessWords(step, { Tasks: "its queue" }), 0)).toEqual(Option.some("Can use: its queue, files, Own."));
 });
 
-test("a model with no connector shows no account's readings, and two connectors with one reading stay two", () => {
+test("a model with no connector shows no account's readings, and matching readings never disclose another connector", () => {
   const windows = [{ window: "5h", remainingPercent: 40 }];
   const model = (connector: string): ActivityModel => ({ name: "writer", icon: "", connector, windows });
-  const unbound = { now, choices: [{ name: "writer", icon: "", windows, subscription: { id: 1, plan: "Max" } }] };
-  expect(subscriptionUsage(unbound)).toMatchObject([{ name: "writer", windows: [] }]);
-  const html = usageTableHtml(unbound);
-  expect(html).toContain('>writer</th><td colspan="3">Subscription unavailable</td>');
-  expect(html).not.toContain("60%");
-  expect(count(usageTableHtml({ now, choices: [model("Main"), model("Second"), model("Main")] }), "<tbody>")).toBe(2);
+  const unbound = { name: "writer", icon: "", windows, subscription: { id: 1, plan: "Max" } };
+  const html = subscriptionUsageHtml({ now, choices: [unbound], model: unbound });
+  expect(html).toContain("writer");
+  expect(html).toContain("Subscription unavailable");
+  expect(html).not.toMatch(/60%|Max/);
+  const choices = [model("Main"), model("Second"), model("Main")];
+  const selected = subscriptionUsageHtml({ now, choices, model: nth(choices, 1) });
+  expect(selected).toContain("Second");
+  expect(selected).toContain("60%");
+  expect(selected).not.toContain("Main");
   const unknown: ActivityModel = { name: "writer", icon: "", connector: "Main" };
-  expect(count(usageTableHtml({ now, choices: [model("Main"), unknown, { ...unknown, ...nulls("windows") }] }), "<tbody>")).toBe(2);
+  for (const missing of [unknown, { ...unknown, ...nulls("windows") }]) {
+    const unavailable = subscriptionUsageHtml({ now, choices: [...choices, missing], model: missing });
+    expect(unavailable).toContain("Usage unavailable");
+    expect(unavailable).not.toContain("60%");
+  }
 });
 
 test("a line's label is its guard, else where it leads, else its id, and a line to nowhere is refused", () => {
