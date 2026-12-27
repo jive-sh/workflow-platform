@@ -17,6 +17,9 @@ export interface InstalledWorkflow {
   readonly component: WorkflowComponentApi;
 }
 
+/** The npm package a workflow comes from: none for one defined outside a package build, or built by a platform that didn't record it. */
+export const findPackage = (definition: OrganizationWorkflow) => Option.flatten(Option.fromUndefinedOr(definition.package));
+
 /** Convex types an app's `components` loosely. Each entry under a workflow's name is the platform's component, which `installWorkflows` installed. */
 const isPlatformComponent = (component: object): component is WorkflowComponentApi => Predicate.isNotNullish(component);
 

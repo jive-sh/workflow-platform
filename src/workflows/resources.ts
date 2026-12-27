@@ -1,4 +1,11 @@
-import { defineTable, type DataModelFromSchemaDefinition, type GenericMutationCtx, type GenericQueryCtx, type SchemaDefinition } from "convex/server";
+import {
+  defineTable,
+  type DataModelFromSchemaDefinition,
+  type GenericDatabaseReader,
+  type GenericMutationCtx,
+  type GenericQueryCtx,
+  type SchemaDefinition,
+} from "convex/server";
 import { v, type Infer } from "convex/values";
 import type { Option } from "effect";
 import type { ActivityModelBinding } from "../activity-models";
@@ -136,7 +143,9 @@ export interface ModelConnectorInventory {
 }
 
 export type ResourceDataModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof resourceTables & typeof computeLauncherTables, true>>;
-export type ResourceReads = Pick<GenericQueryCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader;
+/** Only `query` of the database, so a server whose schema has more tables than these gives its own. */
+export type ResourceReads = Pick<GenericQueryCtx<ResourceDataModel>, "runQuery"> &
+  InventoryReader & { readonly db: Pick<GenericDatabaseReader<ResourceDataModel>, "query"> };
 export type ResourceWrites = Pick<GenericMutationCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader & InventoryWriter;
 /** What a step's resources are bound to, by the names it declares them under. */
 export type ResourceBindings = Readonly<Record<string, BoundResource>>;

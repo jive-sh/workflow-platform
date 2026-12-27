@@ -7,14 +7,16 @@ import type * as Wire from "./component-validators";
 type NullValue = Infer<typeof Wire.nullValue>;
 
 /**
- * The workflow-platform component API surface used by host view, overview, resource-use, and model-selection modules.
- * Kept inside `src/` so the published library builds cleanly with `rootDir: "src"`, and verified structurally against
- * the generated component API in tests.
+ * The workflow-platform component API surface used by host view, overview, resource-use, model-selection and workflow
+ * function modules. Kept inside `src/` so the published library builds cleanly with `rootDir: "src"`, and verified
+ * structurally against the generated component API in tests.
  */
 export interface WorkflowComponentApi {
   readonly workflows: {
     readonly get: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.workflowGetResult>>;
     readonly counts: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.workflowCountsResult>>;
+    readonly register: FunctionReference<"mutation", "internal", Infer<typeof Wire.workflowRegisterArgs>, NullValue>;
+    readonly remove: FunctionReference<"mutation", "internal", { workflow: string }, NullValue>;
     readonly setPaused: FunctionReference<"mutation", "internal", { workflow: string; paused: boolean }, NullValue>;
     readonly setRunLimit: FunctionReference<"mutation", "internal", Infer<typeof Wire.setRunLimitArgs>, NullValue>;
     readonly setBudgets: FunctionReference<"mutation", "internal", { workflow: string; budgets: Infer<typeof budgetsValidator> }, NullValue>;
@@ -30,9 +32,35 @@ export interface WorkflowComponentApi {
   };
   readonly tasks: {
     readonly get: FunctionReference<"query", "internal", { task: string }, Infer<typeof Wire.taskGetResult>>;
+    readonly create: FunctionReference<"mutation", "internal", Infer<typeof Wire.taskCreateArgs>, string>;
+    readonly find: FunctionReference<"query", "internal", Infer<typeof Wire.taskFindArgs>, Infer<typeof Wire.taskFindResult>>;
+    readonly moveToFront: FunctionReference<"mutation", "internal", Infer<typeof Wire.moveToFrontArgs>, Infer<typeof Wire.moveToFrontResult>>;
+    readonly requeue: FunctionReference<"mutation", "internal", Infer<typeof Wire.requeueArgs>, NullValue>;
+    readonly setFields: FunctionReference<"mutation", "internal", Infer<typeof Wire.setFieldsArgs>, NullValue>;
+    readonly writeOther: FunctionReference<"mutation", "internal", Infer<typeof Wire.writeOtherArgs>, Infer<typeof Wire.writeOtherResult>>;
+    readonly subWorkflowTaskOf: FunctionReference<"query", "internal", Infer<typeof Wire.subWorkflowTaskOfArgs>, Infer<typeof Wire.subWorkflowTaskOfResult>>;
+    readonly recordSubWorkflowTask: FunctionReference<"mutation", "internal", Infer<typeof Wire.recordSubWorkflowTaskArgs>, NullValue>;
+    readonly subWorkflowTaskEnded: FunctionReference<"mutation", "internal", Infer<typeof Wire.subWorkflowTaskEndedArgs>, NullValue>;
+    readonly sweepSubWorkflowSteps: FunctionReference<
+      "mutation",
+      "internal",
+      Infer<typeof Wire.sweepSubWorkflowStepsArgs>,
+      Infer<typeof Wire.sweepSubWorkflowStepsResult>
+    >;
+  };
+  readonly events: {
+    readonly startTimerTurn: FunctionReference<"mutation", "internal", Infer<typeof Wire.timerTurnArgs>, NullValue>;
+    readonly refuseTimerTurn: FunctionReference<"mutation", "internal", Infer<typeof Wire.refuseTimerTurnArgs>, NullValue>;
   };
   readonly worker: {
     readonly runOf: FunctionReference<"query", "internal", { run: string }, Infer<typeof Wire.workerRunOfResult>>;
     readonly take: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerTakeArgs>, Infer<typeof Wire.workerTakeResult>>;
+    readonly oldestTakeable: FunctionReference<"mutation", "internal", Infer<typeof Wire.oldestTakeableArgs>, Infer<typeof Wire.oldestTakeableResult>>;
+    readonly complete: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerCompleteArgs>, NullValue>;
+    readonly fail: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerFailArgs>, NullValue>;
+    readonly heartbeat: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerHeartbeatArgs>, NullValue>;
+  };
+  readonly retention: {
+    readonly pruneNow: FunctionReference<"action", "internal", Infer<typeof Wire.pruneNowArgs>, Infer<typeof Wire.pruneNowResult>>;
   };
 }

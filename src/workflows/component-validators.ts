@@ -3,14 +3,19 @@ import { v } from "convex/values";
 import {
   budgetsValidator,
   graphValidator,
+  noteWriterValidator,
+  outsideFailureValidator,
   parentRefValidator,
   placeRefValidator,
+  reviewValidator,
   skippedOtherValidator,
+  stepMeasurementsValidator,
   stepSpendValidator,
   stepUsedValidator,
   taskFileValidator,
   taskNoteValidator,
   workflowPackageValidator,
+  workforceHooksValidator,
 } from "../graph";
 import { modelChoiceValidator } from "../model-selection";
 
@@ -179,3 +184,92 @@ export const workerTakenTask = v.object({
 });
 
 export const workerTakeResult = v.union(v.null(), workerTakenTask);
+
+/** What `workflowFunctions` asks a workflow's component to register, change, give out and end, and is answered, as JSON. */
+
+export const workflowRegisterArgs = v.object({
+  graph: graphValidator,
+  review: v.optional(reviewValidator),
+  hooks: v.optional(workforceHooksValidator),
+  package: v.optional(workflowPackageValidator),
+  paused: v.optional(v.boolean()),
+});
+
+export const taskCreateArgs = v.object({
+  workflow: v.string(),
+  event: v.optional(v.string()),
+  fields: v.any(),
+  files: v.optional(v.array(taskFileValidator)),
+  parent: v.optional(parentRefValidator),
+});
+
+export const taskFindArgs = v.object({ workflow: v.string(), where: v.optional(v.any()), at: v.optional(placeRefValidator), limit: v.number() });
+export const taskFindResult = v.array(
+  v.object({
+    taskId: v.string(),
+    fields: v.any(),
+    files: v.array(taskFileValidator),
+    notes: v.array(taskNoteValidator),
+    at: v.union(v.object({ line: v.string() }), v.object({ step: v.string() }), v.object({ end: v.string() })),
+  }),
+);
+
+export const moveToFrontArgs = v.object({ workflow: v.string(), tasks: v.array(v.string()), note: v.string() });
+export const moveToFrontResult = v.object({ moved: v.array(v.string()), notWaiting: v.array(v.string()) });
+
+export const requeueArgs = v.object({ task: v.string(), event: v.string(), fields: v.optional(v.any()), note: v.string() });
+export const setFieldsArgs = v.object({ task: v.string(), fields: v.any(), files: v.optional(v.array(taskFileValidator)) });
+
+export const writeOtherArgs = v.object({
+  task: v.string(),
+  fields: v.optional(v.any()),
+  files: v.optional(v.array(taskFileValidator)),
+  note: v.string(),
+  by: noteWriterValidator,
+  requeue: v.optional(v.object({ event: v.string() })),
+});
+/** Why a write to another task was skipped, or null for one that was made. */
+export const writeOtherResult = v.union(v.null(), v.string());
+
+export const subWorkflowTaskOfArgs = v.object({ flow: v.string(), entryIndex: v.number() });
+export const subWorkflowTaskOfResult = v.union(v.null(), v.object({ task: v.optional(v.string()) }));
+export const recordSubWorkflowTaskArgs = v.object({ flow: v.string(), entryIndex: v.number(), task: v.string() });
+export const subWorkflowTaskEndedArgs = v.object({
+  flow: v.string(),
+  entryIndex: v.number(),
+  endState: v.string(),
+  fields: v.any(),
+  task: v.string(),
+  workflow: v.string(),
+});
+export const sweepSubWorkflowStepsArgs = v.object({ workflow: v.string(), olderThanMs: v.number(), upTo: v.number() });
+export const sweepSubWorkflowStepsResult = v.object({ restarted: v.number(), continued: v.number() });
+
+const timerTurn = { workflow: v.string(), event: v.string(), generation: v.optional(v.number()) };
+export const timerTurnArgs = v.object(timerTurn);
+export const refuseTimerTurnArgs = v.object({ ...timerTurn, reason: v.string() });
+
+export const workerCompleteArgs = v.object({
+  run: v.string(),
+  workflow: v.string(),
+  endState: v.string(),
+  fields: v.optional(v.any()),
+  files: v.optional(v.array(taskFileValidator)),
+  measurements: v.optional(stepMeasurementsValidator),
+  note: v.optional(v.string()),
+  listed: v.optional(v.array(v.any())),
+  skippedOthers: v.optional(v.array(skippedOtherValidator)),
+});
+export const workerFailArgs = v.object({
+  run: v.string(),
+  error: v.string(),
+  measurements: v.optional(stepMeasurementsValidator),
+  outside: v.optional(outsideFailureValidator),
+});
+export const workerHeartbeatArgs = v.object({ run: v.string(), leaseMs: v.number() });
+export const oldestTakeableArgs = v.object({ steps: v.array(v.object({ workflow: v.string(), step: v.string(), drainOnly: v.optional(v.boolean()) })) });
+/** When the oldest task the steps may take entered its queue, or null for none. */
+export const oldestTakeableResult = v.union(v.null(), v.number());
+
+export const pruneNowArgs = v.object({ workflow: v.string(), now: v.optional(v.number()) });
+export const pruneNowResult = v.object({ runs: v.number(), turnTasks: v.number() });

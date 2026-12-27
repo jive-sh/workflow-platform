@@ -717,12 +717,30 @@ reading measures, and what records it, is not built yet: [MIGRATION.md](MIGRATIO
 
 ## Organization workflow host modules
 
-An organization's Convex deployment can build its workflow dashboard views, proposals, spending-limit and pause state,
-and resource/model binding layers directly on `@jive-sh/workflow-platform` without any circular dependency on
-`jive-abstract-organization`:
+An organization's Convex deployment can build the functions over its workflows, its workflow dashboard views, proposals,
+spending-limit and pause state, and resource/model binding layers directly on `@jive-sh/workflow-platform` without any
+circular dependency on `jive-abstract-organization`:
 
 - **Installation & overview:** `installWorkflows`, `refuseWorkflowListsThatDiffer`, `installedByName`,
-  `installedWorkflowsOf`, `readInstalledOverview`, `WORKFLOW_FUNCTIONS_MODULE`.
+  `installedWorkflowsOf`, `readInstalledOverview`, `findPackage`, `WORKFLOW_FUNCTIONS_MODULE`, and `workflowInstallation`
+  (`WorkflowInstallation`, `WorkflowModel`), what every function over the workflows reads: their declarations,
+  resources, models, and `checkedFields`, which refuses task fields the workflow's task schema refuses (`encodedTaskFields`).
+- **Workflow functions (`src/workflows/functions.ts`):** `workflowFunctions` (`WORKFLOW_FUNCTIONS_DEFAULTS`,
+  `WorkflowFunctionsInput`) makes every Convex function the app exports from its `workflows` module. A member may call
+  `list`, `requirements` and `checkNeeds`; an owner may call `bind` and `unbind`; everything else is internal: registering
+  (`register`, `registerOne`, `remove`), giving out and ending work (`take`, `complete`, `fail`, `heartbeat`,
+  `findTasks`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
+  workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`, `sweepSubWorkflowTasks`), resources (`bindResource`,
+  `unbindResource`, `moveBindings`, `unboundResources`, `resourceRequirements`, `resourceOfRun`, `callResource`,
+  `provisionResource`), and readings (`counts`, `modelGroups`, `installedWorkflows`, `tasksAt`, `stepStats`, `stepRuns`,
+  `workflow`, `task`, `budgets`, `spendingLimit`, `recordSpendingReading`, `prune`). The organization supplies who a person
+  is (`authorizePerson: AuthorizeWorkflowPerson`), its connectors (`inventory: WorkflowConnectorInventory`), the resource
+  providers a run's call is checked against (`boundCalls: BoundCallProviders`) and its own rule for which connector
+  function any caller may reach (`findResourceFunction`, answering a `ConnectorResourceFunction`). `register` registers
+  every workflow, each in a transaction of its own: one whose registration is refused (by the organization's own
+  `registerOne` guard or by its component) keeps its old registration and stops no other, and once every other workflow
+  is registered, `register` fails with `WorkflowRegistrationRefused`, naming each refused workflow with its refusal's tag
+  and message.
 - **Admission & spending-limit storage:** `workflowAdmissionTables`, `workflowsPaused`, `writeWorkflowPause`,
   `spendingLimitTables`, `spendingReadArgs`, `readSpendingLimit`, `setSpendingLimit`, `recordSpendingReading`.
 - **Member views & owner controls:** `workflowViewFunctions` (`WORKFLOW_VIEW_DEFAULTS`) exposes `list`, `workflow`,
@@ -763,7 +781,7 @@ and resource/model binding layers directly on `@jive-sh/workflow-platform` witho
   `commentReply`, `commentEdit`), decoupled from organization authentication via `authorizePerson: AuthorizeWorkflowAccount`.
 - **Resource declarations, bindings, models & bound calls:** `resourceTables` (sharing `computePreparation` with
   `computeLauncherTables`, plus `modelRunClaims`, `workerModelReports`, `resourceBindings`), `WorkflowDeclarations`,
-  `OrganizationResources`, `OrganizationModels`, `StepRunUses`, `findNewest`, `permittedOffers`, `deviceResources`,
+  `OrganizationResources`, `OrganizationModels`, `isGeneration`, `isClassifier`, `StepRunUses`, `findNewest`, `permittedOffers`, `deviceResources`,
   `groupsOf`, `boundCallResolver`, `findBoundArguments`, `canonicalBindingId`, `isSafeBoundId`, and
   `validDigitalOceanShareId`.
 
