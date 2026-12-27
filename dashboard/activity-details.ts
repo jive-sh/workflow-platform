@@ -8,7 +8,7 @@ import { subscriptionUsageHtml } from "./activity-usage-table";
 import { adoptNothing, reconcileChildren } from "./activity-reconcile";
 import { placeTooltip, positionStackTooltip, positionTooltip, type TooltipPlacement, type TooltipSide } from "./activity-tooltip";
 import type { activityViewport } from "./activity-viewport";
-import { isOn, isSame } from "./dom";
+import { findIn, isOn, isSame } from "./dom";
 
 interface TaskList {
   label: string;
@@ -125,7 +125,11 @@ export function activityDetails({
     const button = buttonOf(event);
     const maybeNext = Option.fromNullOr(event.relatedTarget);
     if (!isActive(button) || Option.exists(maybeNext, (next) => next instanceof Element && sameStack(button, next))) return;
-    if (event.type === "pointerleave" && button.matches(":focus-visible")) return;
+    if (event.type === "pointerleave") {
+      if (button.matches(":focus-visible")) return;
+      const maybeFocused = Option.flatMap(stackOf(button), (stack) => findIn(stack, ".model:focus-visible"));
+      if (Option.isSome(maybeFocused)) return show(maybeFocused.value);
+    }
     if (Option.isSome(maybePinned)) show(maybePinned.value);
     else dismiss();
   }
