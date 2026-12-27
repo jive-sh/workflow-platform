@@ -20,7 +20,8 @@ interface TaskList {
 export const badgeLabel = ({ title, description }: Detail) => title + ". " + description.replaceAll("\n", ". ");
 
 const stackOf = (button: HTMLElement) => Option.fromNullOr(button.closest<HTMLElement>(".model-stack"));
-const sameStack = (button: HTMLElement, other: Element) => Option.exists(stackOf(button), (stack) => stack.contains(other.closest(".model")));
+const sameStack = (button: HTMLElement, other: Element) =>
+  Option.exists(stackOf(button), (stack) => Option.exists(Option.fromNullOr(other.closest(".model")), (chip) => stack.contains(chip)));
 
 interface Tooltip {
   readonly title: string;
@@ -54,7 +55,7 @@ export function activityDetails({
   const taskLists = new WeakMap<Element, TaskList>();
   /** The element whose tooltip is open, and where the tooltip went when it opened. */
   let maybeActive = Option.none<HTMLElement>();
-  let maybePlacement = Option.none<TooltipPlacement & { openingHeight: number }>();
+  let maybePlacement = Option.none<TooltipPlacement & { openingHeight: number; roomBelow: number }>();
   let maybePinned = Option.none<HTMLElement>();
   /** The element whose tasks are listed. */
   let maybeListed = Option.none<HTMLElement>();
@@ -85,13 +86,13 @@ export function activityDetails({
     // offsetWidth rounds to whole pixels, which would shift the triangle off its element.
     const { width, height } = viewport.region(hint.getBoundingClientRect());
     const size = { width, height };
-    const placement = Option.getOrElse(maybePlacement, () => ({
-      ...placeTooltip({ target, size, view: viewport.canvasRegion(), side: tooltipOf(active).side }),
-      openingHeight: height,
-    }));
+    const placement = Option.getOrElse(maybePlacement, () => {
+      const view = viewport.canvasRegion();
+      return { ...placeTooltip({ target, size, view, side: tooltipOf(active).side }), openingHeight: height, roomBelow: view.y + view.height - target.y };
+    });
     maybePlacement = Option.some(placement);
     const { x, y, pointer } = Option.isSome(maybeStack)
-      ? positionStackTooltip({ stack: target, chip: viewport.region(active.getBoundingClientRect()), size, openingHeight: placement.openingHeight, placement })
+      ? positionStackTooltip({ stack: target, chip: viewport.region(active.getBoundingClientRect()), size, placement })
       : positionTooltip({ target, size, placement });
     hint.dataset["side"] = placement.side;
     hint.style.left = x + "px";
@@ -122,7 +123,8 @@ export function activityDetails({
 
   function endPreview(event: PointerEvent | FocusEvent) {
     const button = buttonOf(event);
-    if (!isActive(button) || (event.relatedTarget instanceof Element && sameStack(button, event.relatedTarget))) return;
+    const maybeNext = Option.fromNullOr(event.relatedTarget);
+    if (!isActive(button) || Option.exists(maybeNext, (next) => next instanceof Element && sameStack(button, next))) return;
     if (event.type === "pointerleave" && button.matches(":focus-visible")) return;
     if (Option.isSome(maybePinned)) show(maybePinned.value);
     else dismiss();
@@ -186,6 +188,8 @@ export function activityDetails({
     for (const [index, { symbol, active, detail, model }] of choices.entries()) {
       const chip = element("button", "badge model");
       chip.dataset["icon"] = symbol;
+      // A report's subscription numbers are local to that report. Keep a pin on the same public choice across redraws.
+      chip.dataset["choice"] = JSON.stringify([group, model.name, Option.getOrElse(Option.fromUndefinedOr(model.connector), () => "")]);
       chip.style.setProperty("--priority", String(-index));
       if (active) chip.dataset["active"] = "true";
       chip.append(icon(symbol));

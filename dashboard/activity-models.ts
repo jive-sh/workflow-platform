@@ -2,7 +2,7 @@ import { Array as Arr, Option, Record } from "effect";
 import type { ActivityModel, ActivityModelGroup, ActivityRuntime, ActivityStep, ActivityWorkflow } from "../src/activity";
 import type { SymbolName } from "./activity-icons";
 import type { Detail } from "./activity-legend";
-import { connectorOf, findUsageNote, planOf, windowsOf, windowUsage } from "./activity-usage-table";
+import { connectorOf, findUsageNote, planOf, windowsOf } from "./activity-usage-table";
 
 interface ModelData {
   workflow: Pick<ActivityWorkflow, "modelGroups">;
@@ -44,22 +44,6 @@ export function findModelGroup({ id, workflow, maybeRuntime }: ModelData & { id:
     return { kind, title, choices: maybeCurrent.value.choices, active };
   });
 }
-
-const usageText = (model: ActivityModel, now: number) =>
-  Option.getOrElse(findUsageNote(model), () =>
-    Option.getOrElse(windowsOf(model), () => [])
-      .map((reading) => {
-        const { window, used, resets } = windowUsage(reading, now);
-        return (
-          window +
-          " · " +
-          (used === "Unknown" ? "Use unknown" : used + " used") +
-          " · " +
-          (resets === "Unknown" ? "Reset time unknown" : resets === "Passed" ? "Reset time passed" : "Resets in " + resets)
-        );
-      })
-      .join("\n"),
-  );
 
 export const allowanceText = (model: ActivityModel) =>
   Option.match(windowsOf(model), {
@@ -107,10 +91,9 @@ interface ModelPreferences {
   group: string;
   choices: readonly ActivityModel[];
   active: ActiveChoice;
-  now: number;
 }
 
-export function modelReadouts({ group, choices, active, now }: ModelPreferences): ModelReadout[] {
+export function modelReadouts({ group, choices, active }: ModelPreferences): ModelReadout[] {
   return choices.map((model, index) => {
     const isActive = active._tag === "Choice" && active.index === index;
     const status =
@@ -132,7 +115,8 @@ export function modelReadouts({ group, choices, active, now }: ModelPreferences)
           (plan) => plan.length > 0,
         ),
       ),
-      usageText(model, now),
+      // The tooltip describes use at focus time. A cached percentage could outlive its reset.
+      ...Option.toArray(findUsageNote(model)),
     ].join("\n");
     return { group, model, symbol: modelProvider(model).symbol, active: isActive, detail: { title: model.name, description } };
   });
@@ -141,14 +125,14 @@ export function modelReadouts({ group, choices, active, now }: ModelPreferences)
 /** The models a step's own record names, as older snapshots have them. */
 export const modelsOf = (step: ActivityStep): readonly ActivityModel[] => Option.getOrElse(Option.fromUndefinedOr(step.models), () => []);
 
-export function stepModelReadouts({ step, workflow, maybeRuntime, now }: ModelData & { step: ActivityStep; now: number }): ModelReadout[] {
+export function stepModelReadouts({ step, workflow, maybeRuntime }: ModelData & { step: ActivityStep }): ModelReadout[] {
   if (step.kind !== "agent" && step.kind !== "decision") return [];
   const maybeId = Option.fromUndefinedOr(step.modelGroup);
   const maybeNamed = Option.filter(maybeId, (id) => id.length > 0);
   const maybeGroup = Option.flatMap(maybeNamed, (id) => findModelGroup({ id, workflow, maybeRuntime }));
   if (Option.isSome(maybeGroup)) {
     const { kind, title, choices, active } = maybeGroup.value;
-    return kind === step.kind ? modelReadouts({ group: title, choices, active, now }) : [];
+    return kind === step.kind ? modelReadouts({ group: title, choices, active }) : [];
   }
   const models = modelsOf(step);
   const isOldReport = (model: ActivityModel) => Option.isNone(connectorOf(model)) && Option.isNone(Option.fromUndefinedOr(model.windows));
@@ -160,5 +144,5 @@ export function stepModelReadouts({ step, workflow, maybeRuntime, now }: ModelDa
       return { group: "Group unavailable", model, symbol, active: false, detail: { title: model.name, description: provider + " · " + role } };
     });
   }
-  return modelReadouts({ group: Option.getOrElse(maybeId, () => "Group unavailable"), choices: models, active: UNKNOWN, now });
+  return modelReadouts({ group: Option.getOrElse(maybeId, () => "Group unavailable"), choices: models, active: UNKNOWN });
 }

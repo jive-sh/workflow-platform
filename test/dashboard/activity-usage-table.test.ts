@@ -49,16 +49,24 @@ test("only the selected subscription's limits appear, in provider order", () => 
   expect(htmlFor(nth(choices, 1))).not.toContain("Claude Max");
 });
 
-test("two accounts on one plan show the connector, and a shared account still shows the selected model's own windows", () => {
+test("subscriptions with the same plan use the connector or priority to distinguish them", () => {
   const studio = { ...claude, connector: "Studio", subscription: { id: 1, plan: "Claude Max" }, windows: [reading("weekly", 5, day)] };
   const accounts = [claude, studio];
   expect(subscriptionUsageHtml({ choices: accounts, model: claude, now })).toContain("Claude Max (Connector 0)");
   expect(subscriptionUsageHtml({ choices: accounts, model: studio, now })).toContain("Claude Max (Studio)");
-  const fable = { ...claude, name: "claude-fable-5-2", windows: [reading("weekly Fable", 12, day)] };
-  const html = subscriptionUsageHtml({ choices: [claude, fable], model: fable, now });
-  expect(html).toContain("claude-fable-5-2");
-  expect(html).toContain("12%");
-  expect(html).not.toMatch(/claude-opus|Connector 0|88%|5 hr/);
+  const another = { ...claude, subscription: { id: 1, plan: "Claude Max" } };
+  expect(subscriptionUsageHtml({ choices: [claude, another], model: another, now })).toContain("Claude Max (Connector 0) · 2 of 2");
+});
+
+test("two models sharing a subscription each show its windows once", () => {
+  const fable = { ...claude, name: "claude-fable-5-2" };
+  for (const model of [claude, fable]) {
+    const html = subscriptionUsageHtml({ choices: [claude, fable], model, now });
+    expect(html).toContain(model.name);
+    expect(html).not.toContain("Connector 0");
+    expect([...html.matchAll(/class="usage-window"/g)]).toHaveLength(3);
+    expect([...html.matchAll(/1 week Fable usage/g)]).toHaveLength(1);
+  }
 });
 
 test("fill measures use and the tick measures elapsed time independently", () => {

@@ -20,8 +20,8 @@ const identity = (node: Node) =>
   node instanceof Element
     ? [
         node.tagName,
-        ...[Option.fromUndefinedOr(node.classList[0]), attributeOf(node, "data-outcome"), attributeOf(node, "data-icon")].map((maybeText) =>
-          Option.getOrElse(maybeText, () => ""),
+        ...[Option.fromUndefinedOr(node.classList[0]), attributeOf(node, "data-outcome"), attributeOf(node, "data-icon"), attributeOf(node, "data-choice")].map(
+          (maybeText) => Option.getOrElse(maybeText, () => ""),
         ),
       ].join(" ")
     : node.nodeName;

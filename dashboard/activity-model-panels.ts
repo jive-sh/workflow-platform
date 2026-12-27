@@ -28,9 +28,9 @@ const preference = (choice: Readout, index: number) =>
     <span class="model-allowance">${escape(allowanceText(choice.model))}</span>
   </li>`;
 
-function groupPanel(group: Option.Option.Value<ReturnType<typeof findModelGroup>>, now: number) {
+function groupPanel(group: Option.Option.Value<ReturnType<typeof findModelGroup>>) {
   const { kind, title, choices, active } = group;
-  const readouts = modelReadouts({ group: title, choices, active, now });
+  const readouts = modelReadouts({ group: title, choices, active });
   const maybeSelected = Arr.findFirst(readouts, (choice) => choice.active);
   const status = `<span class="model-status">${active._tag === "NoneEligible" ? "No eligible model" : "Active model unknown"}</span>`;
   const label = escape(title);
@@ -46,7 +46,7 @@ export function modelPanelsHtml({ workflow, maybeRuntime }: ModelPanelsData): st
   const groups = new Map<string, ReturnType<typeof groupPanel>>();
   for (const id of Object.keys(Option.getOrElse(Option.fromUndefinedOr(workflow.modelGroups), () => ({})))) {
     const maybeGroup = findModelGroup({ id, workflow, maybeRuntime });
-    if (Option.isSome(maybeGroup)) groups.set(id, groupPanel(maybeGroup.value, Date.now()));
+    if (Option.isSome(maybeGroup)) groups.set(id, groupPanel(maybeGroup.value));
   }
   if (!groups.size) return "";
 

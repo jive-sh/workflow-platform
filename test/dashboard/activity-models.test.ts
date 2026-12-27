@@ -42,9 +42,9 @@ test.each([
   expect(modelProvider({ name, icon })).toEqual({ symbol, provider });
 });
 
-test("each declared slot has its own connector, position and allowance for new tasks", () => {
+test("each declared slot has its own connector, position and eligibility for new tasks", () => {
   const runtime = { modelGroups: { writing: { active: 1, choices } } };
-  const badges = stepModelReadouts({ step, workflow, maybeRuntime: Option.some(runtime), now });
+  const badges = stepModelReadouts({ step, workflow, maybeRuntime: Option.some(runtime) });
   expect(badges.map((badge) => badge.group)).toEqual(["Drafting", "Drafting", "Drafting"]);
   expect(badges.map(({ symbol, active }) => ({ symbol, active }))).toEqual([
     { symbol: "anthropic", active: false },
@@ -53,11 +53,11 @@ test("each declared slot has its own connector, position and allowance for new t
   ]);
   expect(nth(badges, 0).detail).toEqual({
     title: opus.name,
-    description: "Personal\nDrafting · 1 of 3\nNot selected for new tasks\n5 hr · 100% used · Reset time unknown",
+    description: "Personal\nDrafting · 1 of 3\nNot selected for new tasks",
   });
   expect(nth(badges, 1).detail).toEqual({
     title: opus.name,
-    description: "Studio\nDrafting · 2 of 3\nActive for new tasks\n5 hr · 92.5% used · Reset time unknown\n1 week · Use unknown · Reset time unknown",
+    description: "Studio\nDrafting · 2 of 3\nActive for new tasks",
   });
   expect(nth(badges, 2).detail.description).toContain("Team\nDrafting · 3 of 3");
   expect(nth(badges, 2).detail.description).toContain("Usage unavailable");
@@ -66,7 +66,7 @@ test("each declared slot has its own connector, position and allowance for new t
 test("a decision group uses its declaration, including the first position and unsupported subscriptions", () => {
   const decision: ActivityStep = { ...step, kind: "decision", modelGroup: "review", models: [jev] };
   const runtime = { modelGroups: { review: { active: 0, choices: [{ ...jev, connector: "Judge", windows: [] }] } } };
-  const badges = stepModelReadouts({ step: decision, workflow, maybeRuntime: Option.some(runtime), now });
+  const badges = stepModelReadouts({ step: decision, workflow, maybeRuntime: Option.some(runtime) });
   expect(badges).toHaveLength(1);
   expect(nth(badges, 0)).toMatchObject({
     group: "review",
@@ -77,12 +77,12 @@ test("a decision group uses its declaration, including the first position and un
 });
 
 test("missing routing and an explicit lack of eligible choices are different", () => {
-  const unknown = stepModelReadouts({ step, workflow, maybeRuntime: Option.none(), now });
+  const unknown = stepModelReadouts({ step, workflow, maybeRuntime: Option.none() });
   expect(unknown.map((badge) => badge.symbol)).toEqual(["anthropic", "anthropic", "openai"]);
   expect(nth(unknown, 0).detail.description).toContain("Connector unavailable\nDrafting · 1 of 3\nActive choice unknown");
   expect(unknown.some((badge) => badge.active)).toBe(false);
   const runtime = { modelGroups: { writing: { choices, ...nulls("active") } } };
-  const none = stepModelReadouts({ step, workflow, maybeRuntime: Option.some(runtime), now });
+  const none = stepModelReadouts({ step, workflow, maybeRuntime: Option.some(runtime) });
   expect(none.every((badge) => !badge.active && badge.detail.description.includes("No eligible model for new tasks"))).toBe(true);
   expect(allowanceText(opus)).toBe("Subscription unavailable");
 });
@@ -99,12 +99,12 @@ test("a different or stale group cannot supply a slot's account or eligibility",
     }),
   );
   expect(findModelGroup({ workflow, maybeRuntime, id: "constructor" })).toEqual(Option.none());
-  expect(stepModelReadouts({ workflow, maybeRuntime, now, step: { ...step, modelGroup: "review" } })).toEqual([]);
+  expect(stepModelReadouts({ workflow, maybeRuntime, step: { ...step, modelGroup: "review" } })).toEqual([]);
 });
 
 test("a reading of another length, a choice outside the group and a group that is gone say nothing about who is active", () => {
   const active = (reported: { choices: typeof choices; active: number }) =>
-    stepModelReadouts({ step, workflow, maybeRuntime: Option.some({ modelGroups: { writing: reported } }), now }).map((badge) => badge.detail.description);
+    stepModelReadouts({ step, workflow, maybeRuntime: Option.some({ modelGroups: { writing: reported } }) }).map((badge) => badge.detail.description);
   for (const reported of [
     { choices: choices.slice(0, 2), active: 0 },
     { choices, active: 3 },
@@ -116,34 +116,30 @@ test("a reading of another length, a choice outside the group and a group that i
     expect(said.every((description) => description.includes("Active choice unknown"))).toBe(true);
   }
   expect(nth(active({ choices, active: 2 }), 2)).toContain("Active for new tasks");
-  const gone = stepModelReadouts({ step: { ...step, modelGroup: "gone", models: [opus] }, workflow, maybeRuntime: Option.none(), now });
+  const gone = stepModelReadouts({ step: { ...step, modelGroup: "gone", models: [opus] }, workflow, maybeRuntime: Option.none() });
   expect(gone.map((badge) => badge.detail.description)).toEqual(["Connector unavailable\ngone · 1 of 1\nActive choice unknown\nSubscription unavailable"]);
-  const old = stepModelReadouts({ step: { ...step, modelGroup: "", models: [opus] }, workflow, maybeRuntime: Option.none(), now });
+  const old = stepModelReadouts({ step: { ...step, modelGroup: "", models: [opus] }, workflow, maybeRuntime: Option.none() });
   expect(old.map((badge) => badge.detail.description)).toEqual(["Anthropic · First choice"]);
 });
 
 test("a model without a connector shows no account's plan", () => {
   const unbound = { ...opus, subscription: { id: 0, plan: "Claude Max" } };
   const writing = { choices: [unbound, ...choices.slice(1)], active: 1 };
-  const readouts = stepModelReadouts({ step, workflow, maybeRuntime: Option.some({ modelGroups: { writing } }), now });
+  const readouts = stepModelReadouts({ step, workflow, maybeRuntime: Option.some({ modelGroups: { writing } }) });
   expect(nth(readouts, 0).detail.description).not.toContain("Claude Max");
 });
 
 test("accessible labels identify the exact choice without using private metadata as a fallback", () => {
   const unbound = { ...opus, resource: "privateKey", account: "/private/account" };
   const runtime = { modelGroups: { writing: { choices: [unbound, ...choices.slice(1)], active: 1 } } };
-  const labels = stepModelReadouts({ workflow, maybeRuntime: Option.some(runtime), step, now }).map((badge) => badgeLabel(badge.detail));
+  const labels = stepModelReadouts({ workflow, maybeRuntime: Option.some(runtime), step }).map((badge) => badgeLabel(badge.detail));
   expect(Arr.get(labels, 0)).toEqual(
     Option.some("claude-opus-4-6. Connector unavailable. Drafting · 1 of 3. Not selected for new tasks. Subscription unavailable"),
   );
-  expect(Arr.get(labels, 1)).toEqual(
-    Option.some(
-      "claude-opus-4-6. Studio. Drafting · 2 of 3. Active for new tasks. 5 hr · 92.5% used · Reset time unknown. 1 week · Use unknown · Reset time unknown",
-    ),
-  );
+  expect(Arr.get(labels, 1)).toEqual(Option.some("claude-opus-4-6. Studio. Drafting · 2 of 3. Active for new tasks"));
 });
 
-test("the accessible label reads the plan, use and time left that the table shows", () => {
+test("the button identifies the plan without caching a usage reading that can expire before focus", () => {
   const hour = 3_600_000;
   const windows = [
     { window: "5-hour", remainingPercent: 28, resetsAt: now + 1.5 * hour },
@@ -151,17 +147,14 @@ test("the accessible label reads the plan, use and time left that the table show
   ];
   const live = [{ ...nth(choices, 0), subscription: { id: 0, plan: "Claude Max" }, windows }, ...choices.slice(1)];
   const runtime = { modelGroups: { writing: { choices: live, active: 0 } } };
-  const labels = stepModelReadouts({ workflow, maybeRuntime: Option.some(runtime), step, now }).map((badge) => badgeLabel(badge.detail));
-  expect(nth(labels, 0)).toBe(
-    "claude-opus-4-6. Personal. Drafting · 1 of 3. Active for new tasks. Claude Max. " +
-      "5 hr · 72% used · Resets in 1h 30m. 1 week Fable · Use unknown · Reset time passed",
-  );
+  const labels = stepModelReadouts({ workflow, maybeRuntime: Option.some(runtime), step }).map((badge) => badgeLabel(badge.detail));
+  expect(nth(labels, 0)).toBe("claude-opus-4-6. Personal. Drafting · 1 of 3. Active for new tasks. Claude Max");
 });
 
 test("a reordered pair of the same model cannot inherit the other connector's reading", () => {
   const writing = { ...workflow.modelGroups.writing, choices: choices.map(({ name, icon, connector }) => ({ name, icon, connector })) };
   const runtime = { modelGroups: { writing: { choices: [nth(choices, 1), nth(choices, 0), nth(choices, 2)], active: 1 } } };
-  const badges = stepModelReadouts({ workflow: { modelGroups: { writing } }, maybeRuntime: Option.some(runtime), step, now });
+  const badges = stepModelReadouts({ workflow: { modelGroups: { writing } }, maybeRuntime: Option.some(runtime), step });
   expect(badges.map((badge) => badge.model)).toMatchObject([{ connector: "Personal" }, { connector: "Studio" }, { connector: "Team" }]);
   expect(badges.some((badge) => badge.active || badge.detail.description.includes("% used"))).toBe(false);
 });

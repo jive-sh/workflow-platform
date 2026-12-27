@@ -91,7 +91,10 @@ export function windowUsage(reading: ActivityModelWindow, now: number) {
   const maybeResetsAt = Option.filter(Option.fromUndefinedOr(reading.resetsAt), (time) => Number.isFinite(new Date(time).getTime()));
   const maybeLeft = Option.map(maybeResetsAt, (resetsAt) => resetsAt - now);
   const passed = Option.exists(maybeLeft, (left) => left <= 0);
-  const maybeUsed = Option.map(Option.filter(Option.fromNullOr(reading.remainingPercent), () => !passed), (remaining) => 100 - remaining);
+  const maybeUsed = Option.map(
+    Option.filter(Option.fromNullOr(reading.remainingPercent), () => !passed),
+    (remaining) => 100 - remaining,
+  );
   return {
     window: label,
     used: Option.match(maybeUsed, { onNone: () => "Unknown", onSome: usedText }),
@@ -126,15 +129,23 @@ interface SubscriptionSelection {
 
 function subscriptionName({ choices, model }: SubscriptionSelection) {
   return Option.map(connectorOf(model), (connector) => {
-    const maybePlan = planOf(model);
-    if (Option.isNone(maybePlan) || maybePlan.value === connector) return connector;
-    const plan = maybePlan.value;
-    const repeated = choices.some((other) => {
-      const maybeConnector = connectorOf(other);
-      if (Option.isNone(maybeConnector) || Option.contains(maybeConnector, connector)) return false;
-      return Option.contains(Option.orElse(planOf(other), () => maybeConnector), plan);
+    const plan = Option.getOrElse(planOf(model), () => connector);
+    const maybeSubscription = Option.fromUndefinedOr(model.subscription);
+    const others = choices.filter((other) => {
+      if (other === model || Option.isNone(connectorOf(other))) return false;
+      const pair = Option.all([maybeSubscription, Option.fromUndefinedOr(other.subscription)]);
+      if (Option.exists(pair, ([one, two]) => one.id === two.id)) return false;
+      return Option.contains(
+        Option.orElse(planOf(other), () => connectorOf(other)),
+        plan,
+      );
     });
-    return repeated ? `${plan} (${connector})` : plan;
+    if (!others.length) return plan;
+    const label = plan === connector ? plan : plan + " (" + connector + ")";
+    const position = choices.indexOf(model);
+    return position >= 0 && others.some((other) => Option.contains(connectorOf(other), connector))
+      ? label + " · " + (position + 1) + " of " + choices.length
+      : label;
   });
 }
 
@@ -149,7 +160,8 @@ function windowHtml({ window, used, resets, maybeUsed, maybeResetsAt, maybeElaps
   });
   const meter = Option.match(maybeUsed, {
     onNone: () => `role="img" aria-label="${label} usage unknown"`,
-    onSome: (percent) => `role="meter" aria-label="${label} used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-valuetext="${amount} used"`,
+    onSome: (percent) =>
+      `role="meter" aria-label="${label} used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" aria-valuetext="${amount} used"`,
   });
   const fill = Option.match(maybeUsed, {
     onNone: () => "",
@@ -159,7 +171,7 @@ function windowHtml({ window, used, resets, maybeUsed, maybeResetsAt, maybeElaps
   const tick = Option.isSome(maybeElapsed) ? '<div class="usage-tick"></div>' : "";
   const caption = Option.isSome(maybeElapsed) ? `<div class="usage-now">${maybeElapsed.value.label}</div>` : "";
   return `<li class="usage-window">
-    <strong>${label}</strong>
+    <strong>${label} usage</strong>
     <div class="usage-line"${position}>
       <div class="usage-track" ${meter}>${fill}${tick}</div>
       <div class="usage-percent" aria-hidden="true">${amount}</div>

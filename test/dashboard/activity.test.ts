@@ -232,8 +232,8 @@ test("classifier roles are distinct from generative provider preference", () => 
     { icon: "openai", name: "GPT" },
     { icon: "anthropic", name: "Claude" },
   ];
-  const decision = stepModelReadouts({ workflow, maybeRuntime: Option.none(), now: 0, step: { ...task, kind: "decision", models: [jev] } });
-  const agent = stepModelReadouts({ workflow, maybeRuntime: Option.none(), now: 0, step: { ...task, kind: "agent", models } });
+  const decision = stepModelReadouts({ workflow, maybeRuntime: Option.none(), step: { ...task, kind: "decision", models: [jev] } });
+  const agent = stepModelReadouts({ workflow, maybeRuntime: Option.none(), step: { ...task, kind: "agent", models } });
   expect(nth(decision, 0).detail.description).toBe("TypeSafe · Decision model");
   expect(nth(agent, 0).detail.description).toBe("OpenAI · First choice");
   expect(nth(agent, 1).detail.description).toBe("Anthropic · Fallback 1");

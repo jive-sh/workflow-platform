@@ -33,14 +33,19 @@ test("a model group opens to the left, level with the icons, whatever room it ha
 
 test("switching subscriptions keeps the panel still and points to the inspected chip", () => {
   const stack = { x: 300, y: 250, width: 32, height: 45 };
-  const placement = placeTooltip({ target: stack, size, view, side: "left" });
-  const at = (chip: typeof stack, height: number) => positionStackTooltip({ stack, chip, size: { ...size, height }, openingHeight: size.height, placement });
+  const placement = { ...placeTooltip({ target: stack, size, view, side: "left" }), openingHeight: size.height, roomBelow: view.height - stack.y };
+  const at = (chip: typeof stack, height: number) => positionStackTooltip({ stack, chip, size: { ...size, height }, placement });
   const first = at({ x: 306, y: 252, width: 20, height: 20 }, 80);
   const second = at({ x: 303, y: 267, width: 26, height: 26 }, 120);
   expect(second).toMatchObject({ x: first.x, y: first.y });
   expect(first.pointer + first.y).toBe(262);
   expect(second.pointer + second.y).toBe(280);
-  expect(at(stack, 40).pointer).toBe(26);
+  const shorter = at(stack, 40);
+  expect(shorter.pointer).toBe(26);
+  expect(shorter.y + shorter.pointer).toBe(272.5);
+  const taller = at(stack, 380);
+  expect(taller.y + 380).toBe(view.height - 8);
+  expect(taller.y + taller.pointer).toBe(272.5);
 });
 
 test("new readings can resize an open tooltip without changing its side or losing its element", () => {
