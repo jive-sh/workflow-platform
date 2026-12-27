@@ -133,8 +133,8 @@ function subscriptionName({ choices, model }: SubscriptionSelection) {
     const maybeSubscription = Option.fromUndefinedOr(model.subscription);
     const others = choices.filter((other) => {
       if (other === model || Option.isNone(connectorOf(other))) return false;
-      const pair = Option.all([maybeSubscription, Option.fromUndefinedOr(other.subscription)]);
-      if (Option.exists(pair, ([one, two]) => one.id === two.id)) return false;
+      const maybePair = Option.all([maybeSubscription, Option.fromUndefinedOr(other.subscription)]);
+      if (Option.exists(maybePair, ([one, two]) => one.id === two.id)) return false;
       return Option.contains(
         Option.orElse(planOf(other), () => connectorOf(other)),
         plan,
