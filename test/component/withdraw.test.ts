@@ -121,7 +121,7 @@ test("a withdrawn task whose running step fails, or whose worker stops reporting
   const lost = await found(backend.mutation(api.worker.take, { ...draftTake, leaseMs: 1000 }));
   await backend.mutation(api.tasks.withdraw, { task: silent, endState: "retracted", note: "mistake" });
   await backend.run(async (ctx) => {
-    for (const lease of await ctx.db.query("leases").collect()) await ctx.db.patch(lease._id, { expiresAt: 0 });
+    for (const lease of await ctx.db.query("leases").withIndex("by_creation_time").take(256)) await ctx.db.patch(lease._id, { expiresAt: 0 });
   });
   await backend.mutation(internal.worker.expireLease, { run: lost.run });
   expect(await endOf(backend, silent)).toEqual(retracted);

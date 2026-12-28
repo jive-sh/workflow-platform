@@ -47,11 +47,14 @@ export const initializePlaceCounts = async (db: DatabaseWriter, workflow: Doc<"w
     .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow.name))
     .take(MAX_BACKFILL_FLOWS + 1);
   if (flows.length > MAX_BACKFILL_FLOWS) return false;
-  const existing = await db
-    .query("placeCounts")
-    .withIndex("by_workflow_place", (q) => q.eq("workflow", workflow.name))
-    .collect();
-  for (const row of existing) await db.delete(row._id);
+  for (;;) {
+    const existing = await db
+      .query("placeCounts")
+      .withIndex("by_workflow_place", (q) => q.eq("workflow", workflow.name))
+      .take(256);
+    if (existing.length === 0) break;
+    for (const row of existing) await db.delete(row._id);
+  }
   const arrivalEvents = new Set(workflow.graph.events.filter(createsTasks).map((event) => event.id));
   const totals = new Map<string, { count: number; arrivalCount: number }>();
   for (const flow of flows) {
@@ -122,11 +125,14 @@ export const recordFlowDeleted = async (
 
 /** Deletes all maintained place count rows and state for a removed workflow. */
 export const deleteWorkflowPlaceCounts = async (db: DatabaseWriter, workflow: string): Promise<void> => {
-  const rows = await db
-    .query("placeCounts")
-    .withIndex("by_workflow_place", (q) => q.eq("workflow", workflow))
-    .collect();
-  for (const row of rows) await db.delete(row._id);
+  for (;;) {
+    const rows = await db
+      .query("placeCounts")
+      .withIndex("by_workflow_place", (q) => q.eq("workflow", workflow))
+      .take(256);
+    if (rows.length === 0) break;
+    for (const row of rows) await db.delete(row._id);
+  }
   const maybeState = await findState(db, workflow);
   if (Option.isSome(maybeState)) await db.delete(maybeState.value._id);
 };
@@ -137,7 +143,7 @@ export const readPlaceCounts = async (db: DatabaseReader, workflow: string): Pro
   const rows = await db
     .query("placeCounts")
     .withIndex("by_workflow_place", (q) => q.eq("workflow", workflow))
-    .collect();
+    .take(1024);
   return Option.some(new Map(rows.map((row) => [row.place, { count: row.count, arrivalCount: row.arrivalCount }] as const)));
 };
 
@@ -165,7 +171,7 @@ export const readWorkflowPlaceTotals = async (
   const flows = await db
     .query("flows")
     .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow.name))
-    .collect();
+    .take(4096);
   return {
     tasksAt: (place) => flows.filter((flow) => flow.place === place).length,
     inProgress: inProgressTasks(places, flows).size,

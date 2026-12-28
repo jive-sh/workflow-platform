@@ -34,14 +34,14 @@ test("stop preserves waiting tasks, skips timers, and lets an in-flight step fin
   const running = await found(mutation(api.worker.take, take));
   await mutation(api.workflows.setPaused, { workflow, paused: true });
   await mutation(api.tasks.create, { workflow, fields: { name: "queued" } });
-  const generation = await backend.run(async (ctx) => (await found(ctx.db.query("workflows").first())).timerGeneration);
+  const generation = await backend.run(async (ctx) => (await found(ctx.db.query("workflows").withIndex("by_creation_time").first())).timerGeneration);
   await mutation(internal.events.timerTurn, { workflow, event: "tick", generation });
   expect(Option.fromNullOr(await mutation(api.worker.take, take))).toEqual(Option.none());
   await mutation(api.worker.complete, { workflow, run: running.run, endState: "done" });
   expect(await query(api.events.skippedTimerTurns, { workflow })).toEqual([
     { event: "tick", reason: "new work is stopped by the organization", skipped: 1, at: expect.any(Number) },
   ]);
-  expect(await backend.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(2);
+  expect(await backend.run(async (ctx) => (await ctx.db.query("tasks").withIndex("by_creation_time").take(256)).length)).toBe(2);
   await mutation(api.workflows.setPaused, { workflow, paused: false });
   expect((await found(mutation(api.worker.take, take))).task.fields).toEqual({ name: "queued" });
   expect((await query(api.workflows.counts, { workflow })).budgets.cpu.limit).toBe(2);

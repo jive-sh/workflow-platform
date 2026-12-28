@@ -496,7 +496,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       this.ctx.db
         .query("tasks")
         .withIndex("by_listed", (q) => q.eq("workflow", input.workflow).eq("listedAs.event", input.event))
-        .collect(),
+        .take(2048),
     );
   }
 
@@ -573,12 +573,21 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       this.ctx.db
         .query("subWorkflowTasks")
         .withIndex("by_flow_entry", (q) => q.eq("flow", flow))
-        .collect(),
+        .take(1024),
     );
   }
 
   *clearSubWorkflowTasks(flow: Id<"flows">) {
-    for (const row of yield* this.subWorkflowTasksOf(flow)) yield* Effect.promise(() => this.ctx.db.delete(row._id));
+    for (;;) {
+      const rows = yield* Effect.promise(() =>
+        this.ctx.db
+          .query("subWorkflowTasks")
+          .withIndex("by_flow_entry", (q) => q.eq("flow", flow))
+          .take(256),
+      );
+      if (rows.length === 0) break;
+      for (const row of rows) yield* Effect.promise(() => this.ctx.db.delete(row._id));
+    }
   }
 
   *scheduleHook(input: { readonly hook: string; readonly args: Record<string, unknown> }) {
@@ -639,8 +648,11 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *interruptedAt(input: { readonly workflow: string; readonly step: string }) {
     return yield* Effect.promise(async (): Promise<Option.Option<FlowRow>> => {
-      const queue = this.ctx.db.query("flows").withIndex("by_resume", (q) => q.eq("workflow", input.workflow).eq("resumeFrom.step", input.step));
-      for await (const candidate of queue) if (this.mayBeTaken(candidate)) return Option.some(candidate);
+      const queue = await this.ctx.db
+        .query("flows")
+        .withIndex("by_resume", (q) => q.eq("workflow", input.workflow).eq("resumeFrom.step", input.step))
+        .take(256);
+      for (const candidate of queue) if (this.mayBeTaken(candidate)) return Option.some(candidate);
       return Option.none();
     });
   }
@@ -710,8 +722,11 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *isWaitingStartedBy(input: { readonly workflow: string; readonly place: string; readonly startedBy: string }) {
     return yield* Effect.promise(async () => {
-      const queue = this.ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place));
-      for await (const flow of queue) if (flow.startedBy === input.startedBy) return true;
+      const queue = await this.ctx.db
+        .query("flows")
+        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
+        .take(512);
+      for (const flow of queue) if (flow.startedBy === input.startedBy) return true;
       return false;
     });
   }
@@ -721,7 +736,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       this.ctx.db
         .query("flows")
         .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
-        .collect(),
+        .take(2048),
     );
   }
 
@@ -730,7 +745,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       this.ctx.db
         .query("flows")
         .withIndex("by_task_started_by", (q) => q.eq("task", input.task).eq("startedBy", input.startedBy))
-        .collect(),
+        .take(256),
     );
   }
 
@@ -739,7 +754,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       this.ctx.db
         .query("flows")
         .withIndex("by_task_started_by", (q) => q.eq("task", task))
-        .collect(),
+        .take(256),
     );
   }
 
@@ -748,7 +763,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       this.ctx.db
         .query("flows")
         .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow))
-        .collect(),
+        .take(4096),
     );
   }
 
@@ -896,7 +911,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       this.ctx.db
         .query("stepRuns")
         .withIndex("by_task", (q) => q.eq("task", task))
-        .collect(),
+        .take(1024),
     );
   }
 
@@ -943,11 +958,12 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *lastFingerprintOf(input: { readonly workflow: string; readonly step: string; readonly settledBy: ReadonlyArray<string> }) {
     return yield* Effect.promise(async (): Promise<Option.Option<string>> => {
-      const runs = this.ctx.db
+      const runs = await this.ctx.db
         .query("stepRuns")
         .withIndex("by_workflow_step_status_started", (q) => q.eq("workflow", input.workflow).eq("step", input.step).eq("status", "ended"))
-        .order("desc");
-      for await (const run of runs) {
+        .order("desc")
+        .take(256);
+      for (const run of runs) {
         const maybeFingerprint = Option.fromUndefinedOr(run.fingerprint);
         if (Option.isNone(maybeFingerprint)) continue;
         const maybeEndedAs = Option.flatMap(Option.fromNullOr(await this.ctx.db.get(run.task)), (task) => Option.fromUndefinedOr(task.endedAs));
@@ -963,7 +979,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       this.ctx.db
         .query("taskNotes")
         .withIndex("by_task", (q) => q.eq("task", task._id))
-        .collect(),
+        .take(512),
     );
     return notesOf({ task, runs, left });
   }
@@ -973,65 +989,95 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     const name = workflow.name;
     this.workflowCache.delete(name);
     yield* Effect.promise(() => deleteWorkflowPlaceCounts(this.ctx.db, name));
-    const streaks = yield* Effect.promise(() =>
-      this.ctx.db
-        .query("flowFailureStreaks")
-        .withIndex("by_workflow", (q) => q.eq("workflow", name))
-        .collect(),
-    );
-    for (const streak of streaks) yield* Effect.promise(() => this.ctx.db.delete(streak._id));
-    const runs = yield* Effect.promise(() =>
-      this.ctx.db
-        .query("stepRuns")
-        .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", name))
-        .collect(),
-    );
-    const flows = yield* Effect.promise(() =>
-      this.ctx.db
-        .query("flows")
-        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", name))
-        .collect(),
-    );
-    const tasks = yield* Effect.promise(() =>
-      this.ctx.db
-        .query("tasks")
-        .withIndex("by_workflow", (q) => q.eq("workflow", name))
-        .collect(),
-    );
-    for (const run of runs) {
-      yield* Effect.promise(() => deleteReview(this.ctx, run._id));
-      yield* this.deleteLease(run._id);
-    }
-    for (const flow of flows) yield* this.clearSubWorkflowTasks(flow._id);
-    for (const task of tasks) {
-      for (const note of yield* Effect.promise(() =>
+    for (;;) {
+      const streaks = yield* Effect.promise(() =>
         this.ctx.db
-          .query("taskNotes")
-          .withIndex("by_task", (q) => q.eq("task", task._id))
-          .collect(),
-      )) {
-        yield* Effect.promise(() => this.ctx.db.delete(note._id));
+          .query("flowFailureStreaks")
+          .withIndex("by_workflow", (q) => q.eq("workflow", name))
+          .take(256),
+      );
+      if (streaks.length === 0) break;
+      for (const streak of streaks) yield* Effect.promise(() => this.ctx.db.delete(streak._id));
+    }
+    for (;;) {
+      const runs = yield* Effect.promise(() =>
+        this.ctx.db
+          .query("stepRuns")
+          .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", name))
+          .take(256),
+      );
+      if (runs.length === 0) break;
+      for (const run of runs) {
+        yield* Effect.promise(() => deleteReview(this.ctx, run._id));
+        yield* this.deleteLease(run._id);
+        yield* Effect.promise(() => this.ctx.db.delete(run._id));
       }
     }
-    const imports = yield* Effect.promise(() =>
-      this.ctx.db
-        .query("taskImports")
-        .withIndex("by_key", (q) => q.eq("workflow", name))
-        .collect(),
-    );
-    const sources = yield* Effect.promise(() =>
-      this.ctx.db
-        .query("importSources")
-        .withIndex("by_source", (q) => q.eq("workflow", name))
-        .collect(),
-    );
-    const skipped = yield* Effect.promise(() =>
-      this.ctx.db
-        .query("skippedTimerTurns")
-        .withIndex("by_workflow_event", (q) => q.eq("workflow", name))
-        .collect(),
-    );
-    for (const row of [...runs, ...flows, ...tasks, ...skipped, ...imports, ...sources]) yield* Effect.promise(() => this.ctx.db.delete(row._id));
+    for (;;) {
+      const flows = yield* Effect.promise(() =>
+        this.ctx.db
+          .query("flows")
+          .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", name))
+          .take(256),
+      );
+      if (flows.length === 0) break;
+      for (const flow of flows) {
+        yield* this.clearSubWorkflowTasks(flow._id);
+        yield* Effect.promise(() => this.ctx.db.delete(flow._id));
+      }
+    }
+    for (;;) {
+      const tasks = yield* Effect.promise(() =>
+        this.ctx.db
+          .query("tasks")
+          .withIndex("by_workflow", (q) => q.eq("workflow", name))
+          .take(256),
+      );
+      if (tasks.length === 0) break;
+      for (const task of tasks) {
+        for (;;) {
+          const notes = yield* Effect.promise(() =>
+            this.ctx.db
+              .query("taskNotes")
+              .withIndex("by_task", (q) => q.eq("task", task._id))
+              .take(256),
+          );
+          if (notes.length === 0) break;
+          for (const note of notes) yield* Effect.promise(() => this.ctx.db.delete(note._id));
+        }
+        yield* Effect.promise(() => this.ctx.db.delete(task._id));
+      }
+    }
+    for (;;) {
+      const imports = yield* Effect.promise(() =>
+        this.ctx.db
+          .query("taskImports")
+          .withIndex("by_key", (q) => q.eq("workflow", name))
+          .take(256),
+      );
+      if (imports.length === 0) break;
+      for (const row of imports) yield* Effect.promise(() => this.ctx.db.delete(row._id));
+    }
+    for (;;) {
+      const sources = yield* Effect.promise(() =>
+        this.ctx.db
+          .query("importSources")
+          .withIndex("by_source", (q) => q.eq("workflow", name))
+          .take(256),
+      );
+      if (sources.length === 0) break;
+      for (const row of sources) yield* Effect.promise(() => this.ctx.db.delete(row._id));
+    }
+    for (;;) {
+      const skipped = yield* Effect.promise(() =>
+        this.ctx.db
+          .query("skippedTimerTurns")
+          .withIndex("by_workflow_event", (q) => q.eq("workflow", name))
+          .take(256),
+      );
+      if (skipped.length === 0) break;
+      for (const row of skipped) yield* Effect.promise(() => this.ctx.db.delete(row._id));
+    }
     yield* Effect.promise(() => this.ctx.db.delete(workflow._id));
   }
 }

@@ -36,12 +36,20 @@ async function activityRuns(
     const read = async (flow: Doc<"flows">) => {
       if (remaining-- <= 0) return false;
       const start = runs.length;
-      for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_ended", (q) =>
-        q
-          .eq("flow", flow._id)
-          .gt(...encodeEndedAt(["endedAt", Option.none()]))
-          .lte("endedAt", asOf),
-      )) {
+      const batch = await ctx.db
+        .query("stepRuns")
+        .withIndex("by_flow_ended", (q) =>
+          q
+            .eq("flow", flow._id)
+            .gt(...encodeEndedAt(["endedAt", Option.none()]))
+            .lte("endedAt", asOf),
+        )
+        .take(1024);
+      if (batch.length === 1024) {
+        runs.length = start;
+        return false;
+      }
+      for (const run of batch) {
         if (!fits(run)) {
           // A prefix could hide a retry or an earlier visit. Keep only complete histories.
           runs.length = start;
@@ -71,21 +79,29 @@ async function activityRuns(
   // workflow scan for them, plus any histories that began before the seven-day window.
   const unavailable = { runs: [], local: false };
   if (remaining-- <= 0) return unavailable;
-  for await (const run of ctx.db
+  const windowRuns = await ctx.db
     .query("stepRuns")
-    .withIndex("by_workflow_ended", (q) => q.eq("workflow", workflow).gte("endedAt", from).lte("endedAt", asOf))) {
+    .withIndex("by_workflow_ended", (q) => q.eq("workflow", workflow).gte("endedAt", from).lte("endedAt", asOf))
+    .take(4096);
+  if (windowRuns.length === 4096) return unavailable;
+  for (const run of windowRuns) {
     if (!fits(run)) return unavailable;
     runs.push(run);
   }
   for (const flow of flows) {
     if (flow._creationTime >= from) continue;
     if (remaining-- <= 0) return unavailable;
-    for await (const run of ctx.db.query("stepRuns").withIndex("by_flow_ended", (q) =>
-      q
-        .eq("flow", flow._id)
-        .gt(...encodeEndedAt(["endedAt", Option.none()]))
-        .lt("endedAt", from),
-    )) {
+    const earlierRuns = await ctx.db
+      .query("stepRuns")
+      .withIndex("by_flow_ended", (q) =>
+        q
+          .eq("flow", flow._id)
+          .gt(...encodeEndedAt(["endedAt", Option.none()]))
+          .lt("endedAt", from),
+      )
+      .take(1024);
+    if (earlierRuns.length === 1024) return unavailable;
+    for (const run of earlierRuns) {
       if (!fits(run)) return unavailable;
       runs.push(run);
     }
@@ -151,11 +167,15 @@ export const activityRuntime = query({
       if (++ranges > 2048) return incompleteFlows();
       const isEnd = terminals.has(place);
       if (isEnd) liveComplete = true;
-      const flows = ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => {
-        const at = q.eq("workflow", workflow).eq("place", place);
-        return isEnd ? at.gte("enteredAt", from) : at;
-      });
-      for await (const flow of flows) {
+      const flows = await ctx.db
+        .query("flows")
+        .withIndex("by_workflow_place_entered", (q) => {
+          const at = q.eq("workflow", workflow).eq("place", place);
+          return isEnd ? at.gte("enteredAt", from) : at;
+        })
+        .take(4096);
+      if (flows.length === 4096) return incompleteFlows();
+      for (const flow of flows) {
         if (!fits(flow)) return incompleteFlows();
         flowsInWindow.push(flow);
         if (isEnd) {
@@ -198,12 +218,20 @@ export const activityRuntime = query({
     const needsImports = flowsInWindow.some((flow) => Option.isNone(Option.fromUndefinedOr(flow.admittedAt)));
     let importsComplete = !needsImports || ++ranges <= 2048;
     if (needsImports && importsComplete) {
-      for await (const source of ctx.db.query("importSources").withIndex("by_source", (q) => q.eq("workflow", workflow))) {
-        if (!fits(source)) {
-          importsComplete = false;
-          break;
+      const sources = await ctx.db
+        .query("importSources")
+        .withIndex("by_source", (q) => q.eq("workflow", workflow))
+        .take(4096);
+      if (sources.length === 4096) {
+        importsComplete = false;
+      } else {
+        for (const source of sources) {
+          if (!fits(source)) {
+            importsComplete = false;
+            break;
+          }
+          imported.add(source.task);
         }
-        imported.add(source.task);
       }
     }
     const origins = new Map<string, { task: string; from: LineStart; at: number }>();
@@ -347,7 +375,7 @@ export const stepStats = query({
     const runs = await ctx.db
       .query("stepRuns")
       .withIndex("by_workflow_step_started", (q) => q.eq("workflow", args.workflow).eq("step", args.step).gte("startedAt", args.since).lt("startedAt", until))
-      .collect();
+      .take(4096);
     const count = (what: (run: Doc<"stepRuns">) => Option.Option<string>) => {
       const counts = new Map<string, number>();
       for (const key of Arr.getSomes(runs.map(what))) counts.set(key, countOf(counts, key) + 1);
@@ -405,7 +433,7 @@ export const subWorkflowSpend = query({
     const tasks = await ctx.db
       .query("tasks")
       .withIndex("by_parent_step", (q) => q.eq("parent.workflow", args.parent.workflow).eq("parent.step", args.parent.step))
-      .collect();
+      .take(1024);
     let spend: StepSpend = noSpend;
     const tokensByParentTask = new Map<string, number>();
     for (const task of tasks) {
@@ -415,7 +443,7 @@ export const subWorkflowSpend = query({
       const runs = await ctx.db
         .query("stepRuns")
         .withIndex("by_task", (q) => q.eq("task", task._id))
-        .collect();
+        .take(512);
       for (const run of runs.filter((candidate) => candidate.startedAt >= args.since && candidate.startedAt < until)) {
         spend = {
           fresh: spend.fresh + run.spend.fresh,

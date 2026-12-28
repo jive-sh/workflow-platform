@@ -266,7 +266,8 @@ const start = async (server: Server) => {
 
   const runRead = <T>(fn: (ctx: ResourceReads) => Promise<T>): Promise<T> => app.run((ctx) => fn(ctx));
   const runWrite = <T>(fn: (ctx: ResourceWrites) => Promise<T>): Promise<T> => app.run((ctx) => fn(ctx));
-  const rows = async () => (await app.run(({ db }) => db.query("resourceBindings").collect())).map(({ _id, _creationTime, ...row }) => row);
+  const rows = async () =>
+    (await app.run(({ db }) => db.query("resourceBindings").withIndex("by_creation_time").take(256))).map(({ _id, _creationTime, ...row }) => row);
   const grantsOn = (connection: string) =>
     Option.map(
       Arr.findLast(allowCalls, (entry) => entry.connection === connection),

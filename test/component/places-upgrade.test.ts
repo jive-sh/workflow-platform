@@ -44,7 +44,7 @@ test("the queue read preserves order and file references without returning prior
   expect(Option.fromNullOr(await pending())).toEqual(Option.some([]));
   await add(2);
   const ids = await t.run(async (ctx) => {
-    const rows = await ctx.db.query("flows").collect();
+    const rows = await ctx.db.query("flows").withIndex("by_creation_time").take(2048);
     const flow = nth(rows, 0);
     for (let call = 1; call <= 100; call++) {
       await ctx.db.insert("stepRuns", {

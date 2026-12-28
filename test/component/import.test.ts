@@ -134,7 +134,7 @@ test("legacy activity counts 3,162 attempts by task without rescanning every adm
   }
   // The attempt payload budget cannot invalidate complete flow measurements.
   await t.run(async (ctx) => {
-    for (const run of await ctx.db.query("stepRuns").take(10)) {
+    for (const run of await ctx.db.query("stepRuns").withIndex("by_creation_time").take(10)) {
       await ctx.db.patch(run._id, { note: "x".repeat(850_000) });
     }
   });
@@ -766,10 +766,10 @@ test("a paused import schedules nothing and leaves no lease, child or run, even 
   const input = { ...snapshot, owner, at: { step: "check", from: nth(graph.lines, 0).id } };
   const state = () =>
     t.run(async (ctx) => ({
-      scheduled: await ctx.db.system.query("_scheduled_functions").collect(),
-      runs: await ctx.db.query("stepRuns").collect(),
-      leases: await ctx.db.query("leases").collect(),
-      children: await ctx.db.query("subWorkflowTasks").collect(),
+      scheduled: await ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256),
+      runs: await ctx.db.query("stepRuns").withIndex("by_creation_time").take(256),
+      leases: await ctx.db.query("leases").withIndex("by_creation_time").take(256),
+      children: await ctx.db.query("subWorkflowTasks").withIndex("by_creation_time").take(256),
     }));
   const before = await state();
   expect(before).toMatchObject({ runs: [], leases: [], children: [] });

@@ -143,8 +143,9 @@ export function recorded(load: LoadModule) {
   const readTables = async () => {
     const documents = await backend.run(async ({ db }) => {
       const found: Array<{ readonly id: string; readonly text: string }> = [];
-      for (const table of tables) for (const row of await db.query(table).collect()) found.push({ id: row._id, text: JSON.stringify({ table, ...row }) });
-      for (const row of await db.system.query("_scheduled_functions").collect()) {
+      for (const table of tables)
+        for (const row of await db.query(table).withIndex("by_creation_time").take(2048)) found.push({ id: row._id, text: JSON.stringify({ table, ...row }) });
+      for (const row of await db.system.query("_scheduled_functions").withIndex("by_creation_time").take(2048)) {
         found.push({ id: row._id, text: JSON.stringify({ table: "_scheduled_functions", ...row }) });
       }
       return found;
@@ -172,7 +173,7 @@ export function recorded(load: LoadModule) {
     },
     /** Runs the last job scheduled under `name` with the arguments it was scheduled with, or another function with them. */
     due: async (name: string, run = name) => {
-      const jobs = await backend.run(async ({ db }) => await db.system.query("_scheduled_functions").collect());
+      const jobs = await backend.run(async ({ db }) => await db.system.query("_scheduled_functions").withIndex("by_creation_time").take(2048));
       const maybeJob = Arr.findLast(jobs, (job) => job.name === name);
       return Option.match(maybeJob, {
         onNone: () => Promise.reject(new Error(`nothing is scheduled as ${name}`)),
@@ -186,7 +187,7 @@ export function recorded(load: LoadModule) {
     forgetAdmission: () =>
       note("the newest flow has no admission time", () =>
         backend.run(async ({ db }) => {
-          const maybeFlow = Arr.last(await db.query("flows").collect());
+          const maybeFlow = Arr.last(await db.query("flows").withIndex("by_creation_time").take(2048));
           if (Option.isSome(maybeFlow)) await db.replace(maybeFlow.value._id, Struct.omit(maybeFlow.value, ["admittedAt"]));
         }),
       ),
@@ -194,7 +195,7 @@ export function recorded(load: LoadModule) {
     forgetWorker: () =>
       note("the newest run names no worker", () =>
         backend.run(async ({ db }) => {
-          const maybeRun = Arr.last(await db.query("stepRuns").collect());
+          const maybeRun = Arr.last(await db.query("stepRuns").withIndex("by_creation_time").take(2048));
           if (Option.isSome(maybeRun)) await db.replace(maybeRun.value._id, Struct.omit(maybeRun.value, ["worker"]));
         }),
       ),

@@ -138,7 +138,7 @@ export const counts = query({
       ctx.db
         .query("stepRuns")
         .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", args.workflow).eq("budget", budget).eq("status", "running"))
-        .collect();
+        .take(1024);
     return {
       lines: workflow.graph.lines.map((line) => ({
         line: line.id,

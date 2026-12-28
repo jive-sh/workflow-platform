@@ -795,6 +795,8 @@ circular dependency on `jive-abstract-organization`:
 
 `bun run typecheck` checks `src`, `component` and `worker` (`tsconfig.json`), and `dashboard` with the DOM
 (`dashboard/tsconfig.json`). The build emits only `src`.
+`bun run jive:cicd:audit` runs `jive-library cicd audit`, `jive-backend-convex lint-scans` (the shared Convex query-scan
+rules from `jive-abstract-backend-convex`), and `bun scripts/check-package.ts`.
 `bun run test` runs every test. The end-to-end tests run in an organization package against a local anonymous Convex
 deployment.
 

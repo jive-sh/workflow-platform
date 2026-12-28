@@ -81,7 +81,9 @@ export interface LaunchReader {
 /** The one table compute preparation state is read from, of whatever tables an app's schema has. */
 export interface PreparationReader {
   query(table: "computePreparation"): {
-    unique(): Promise<unknown>;
+    withIndex(indexName: "by_creation_time"): {
+      unique(): Promise<unknown>;
+    };
   };
 }
 
@@ -153,7 +155,8 @@ export const findLatestMachineLaunchUse = async (
   const rows = await db
     .query("computeLaunches")
     .withIndex("by_holder", (q) => q.eq("holder", workflowHolder(input.workflow)))
-    .collect();
+    .order("desc")
+    .take(256);
   let maybeLatest = Option.none<FailedMachineLaunchUse>();
   for (const row of rows) {
     const maybeEndedAt = Option.fromUndefinedOr(row.endedAt);

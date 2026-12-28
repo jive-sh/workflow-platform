@@ -128,7 +128,7 @@ const verifyCountsMatchFlows = async (backend: Backend, workflow: string) => {
     const flows = await db
       .query("flows")
       .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow))
-      .collect();
+      .take(2048);
     const tasksAt = (place: string) => flows.filter((flow) => flow.place === place).length;
     const progressPlaces = new Set(["step:first", "step:second", `line:${lineIdOf({ from: { step: "first", endState: "next" }, to: { step: "second" } })}`]);
     const arrivalEvents = new Set(["arrives", "tick"]);
@@ -236,9 +236,9 @@ describe("maintained placeCounts accuracy and O(places) reads", () => {
     // Remove workflow -> cleans up all maintained tables
     await backend.mutation(api.workflows.remove, { workflow: WORKFLOW });
     const leftover = await backend.run(async ({ db }) => ({
-      counts: await db.query("placeCounts").collect(),
-      state: await db.query("placeCountState").collect(),
-      streaks: await db.query("flowFailureStreaks").collect(),
+      counts: await db.query("placeCounts").withIndex("by_creation_time").take(256),
+      state: await db.query("placeCountState").withIndex("by_creation_time").take(256),
+      streaks: await db.query("flowFailureStreaks").withIndex("by_creation_time").take(256),
     }));
     expect(leftover).toEqual({ counts: [], state: [], streaks: [] });
   });
@@ -251,8 +251,8 @@ describe("maintained placeCounts accuracy and O(places) reads", () => {
     // Seed 120 completed flows + 3 waiting flows directly to simulate an existing production deployment
     await backend.run(async ({ db }) => {
       // Simulate pre-upgrade state: remove placeCountState & placeCounts
-      for (const row of await db.query("placeCountState").collect()) await db.delete(row._id);
-      for (const row of await db.query("placeCounts").collect()) await db.delete(row._id);
+      for (const row of await db.query("placeCountState").withIndex("by_creation_time").take(256)) await db.delete(row._id);
+      for (const row of await db.query("placeCounts").withIndex("by_creation_time").take(256)) await db.delete(row._id);
       const linePlace = `line:${lineIdOf({ from: { event: "arrives" }, to: { step: "first" } })}`;
       for (let i = 0; i < 120; i++) {
         const task = await db.insert("tasks", { workflow: WORKFLOW, fields: { i }, files: [], endedAs: "done" });

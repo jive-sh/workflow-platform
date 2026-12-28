@@ -81,7 +81,7 @@ test("retention deletes a run only when it is over, old enough and of a task tha
     };
   });
   expect(await backend.mutation(deleteRuns, { runs: [gone, ...kept], before: 10 })).toBe(1);
-  expect((await backend.run((ctx) => ctx.db.query("stepRuns").collect())).map((run) => run._id)).toEqual(kept);
+  expect((await backend.run((ctx) => ctx.db.query("stepRuns").withIndex("by_creation_time").take(256))).map((run) => run._id)).toEqual(kept);
 });
 
 test("retention deletes a turn's task only once it has ended, and never a task no timer made", async () => {
@@ -97,7 +97,7 @@ test("retention deletes a turn's task only once it has ended, and never a task n
     return { gone: ended.task, kept: [waiting.task, (await arrived(ctx, "arrive", { endedAs: "done" })).task] };
   });
   expect(await backend.mutation(deleteTurnTasks, { workflow, tasks: [gone, ...kept] })).toEqual({ tasks: 1, runs: 1 });
-  expect((await backend.run((ctx) => ctx.db.query("tasks").collect())).map((task) => task._id)).toEqual(kept);
+  expect((await backend.run((ctx) => ctx.db.query("tasks").withIndex("by_creation_time").take(256))).map((task) => task._id)).toEqual(kept);
 });
 
 test("an upgrade is held while a task in the queue goes back into an interrupted step", async () => {

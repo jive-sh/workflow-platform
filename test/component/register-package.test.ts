@@ -172,7 +172,7 @@ test("review settings must match the graph and decisions expire with the corresp
   const run = taken.run;
   await expect(t.mutation(api.workflows.register, { graph })).rejects.toThrow("running work");
   await t.mutation(api.worker.complete, { workflow, run, endState: "declined" });
-  const decisions = () => t.run((ctx) => ctx.db.query("reviews").collect());
+  const decisions = () => t.run((ctx) => ctx.db.query("reviews").withIndex("by_creation_time").take(256));
   expect(await decisions()).toMatchObject([{ run, state: { kind: "rejection" } }]);
   await t.mutation(api.workflows.register, { graph: definition });
   expect(await decisions()).toHaveLength(1);

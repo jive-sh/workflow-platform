@@ -78,7 +78,7 @@ const hasPool = (state: ComputePreparation, { maybeWorkerScopedPool }: ComputeSc
 
 /** A failed deploy may still refresh old workers, but cannot start a machine with partially migrated permissions. */
 export const requireActiveCompute = async (db: PreparationReader, scope: ComputeScope): Promise<void> => {
-  const maybeState = decodePreparationState(await db.query("computePreparation").unique());
+  const maybeState = decodePreparationState(await db.query("computePreparation").withIndex("by_creation_time").unique());
   const isActive = Option.exists(
     maybeState,
     (state) =>
@@ -95,8 +95,11 @@ export const requireActiveCompute = async (db: PreparationReader, scope: Compute
  * connection in `ownedConnections`, preserving each binding's ID and any existing immutable share ID.
  */
 export const migrateLegacyVolumeBindings = async (ctx: GenericMutationCtx<ComputePrepareModel>, ownedConnections: ReadonlySet<string>): Promise<void> => {
-  const legacy = ctx.db.query("resourceBindings").withIndex("by_provider_type", (q) => q.eq("provider", "compute").eq("type", "volume"));
-  for await (const { _id, connection } of legacy) {
+  const legacy = await ctx.db
+    .query("resourceBindings")
+    .withIndex("by_provider_type", (q) => q.eq("provider", "compute").eq("type", "volume"))
+    .take(512);
+  for (const { _id, connection } of legacy) {
     if (ownedConnections.has(connection)) await ctx.db.patch(_id, { type: "filesystem" });
   }
 };
@@ -130,7 +133,7 @@ export const prepareCompute = (input: PrepareComputeInput) => {
       ) {
         throw new Error("Filesystem provisioning is outside the compute installation");
       }
-      const maybeState = Option.fromNullOr(await ctx.db.query("computePreparation").unique());
+      const maybeState = Option.fromNullOr(await ctx.db.query("computePreparation").withIndex("by_creation_time").unique());
       if (Option.exists(maybeState, (state) => state.organization !== organization || state.mount !== mount)) throw new Error("Compute installation changed");
       if (isTrue(Option.fromUndefinedOr(args.activate))) {
         const { _id } = Option.getOrThrowWith(

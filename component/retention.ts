@@ -115,14 +115,17 @@ export const deleteTurnTasks = internalMutation({
       const flows = await ctx.db
         .query("flows")
         .withIndex("by_task_started_by", (q) => q.eq("task", id))
-        .collect();
+        .take(256);
       if (!flows.some((flow) => timers.has(flow.startedBy))) continue;
       for (const flow of flows) {
-        for (const row of await ctx.db
-          .query("subWorkflowTasks")
-          .withIndex("by_flow_entry", (q) => q.eq("flow", flow._id))
-          .collect())
-          await ctx.db.delete(row._id);
+        for (;;) {
+          const rows = await ctx.db
+            .query("subWorkflowTasks")
+            .withIndex("by_flow_entry", (q) => q.eq("flow", flow._id))
+            .take(256);
+          if (rows.length === 0) break;
+          for (const row of rows) await ctx.db.delete(row._id);
+        }
         const maybeStreak = Option.fromNullOr(
           await ctx.db
             .query("flowFailureStreaks")
@@ -133,18 +136,25 @@ export const deleteTurnTasks = internalMutation({
         await recordFlowDeleted(ctx.db, { workflow: flow.workflow, place: flow.place, isArrival: arrivalEvents.has(flow.startedBy) });
         await ctx.db.delete(flow._id);
       }
-      for (const run of await ctx.db
-        .query("stepRuns")
-        .withIndex("by_task", (q) => q.eq("task", id))
-        .collect()) {
-        await deleteRunRow(ctx, run._id);
-        runs += 1;
+      for (;;) {
+        const batch = await ctx.db
+          .query("stepRuns")
+          .withIndex("by_task", (q) => q.eq("task", id))
+          .take(256);
+        if (batch.length === 0) break;
+        for (const run of batch) {
+          await deleteRunRow(ctx, run._id);
+          runs += 1;
+        }
       }
-      for (const note of await ctx.db
-        .query("taskNotes")
-        .withIndex("by_task", (q) => q.eq("task", id))
-        .collect())
-        await ctx.db.delete(note._id);
+      for (;;) {
+        const notes = await ctx.db
+          .query("taskNotes")
+          .withIndex("by_task", (q) => q.eq("task", id))
+          .take(256);
+        if (notes.length === 0) break;
+        for (const note of notes) await ctx.db.delete(note._id);
+      }
       await ctx.db.delete(id);
       tasks += 1;
     }

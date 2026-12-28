@@ -260,10 +260,10 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
 
   const { entries, note } = journal(async () => {
     const rows = await backend.run(async ({ db }) => [
-      ...(await db.query("computeLaunches").collect()),
-      ...(await db.query("computeSchedules").collect()),
+      ...(await db.query("computeLaunches").withIndex("by_creation_time").take(2048)),
+      ...(await db.query("computeSchedules").withIndex("by_creation_time").take(2048)),
       // Whether a job has begun when it is looked at depends on the machine, so only that it was scheduled counts.
-      ...(await db.system.query("_scheduled_functions").collect()).map((job) => Struct.omit(job, ["state", "completedTime"])),
+      ...(await db.system.query("_scheduled_functions").withIndex("by_creation_time").take(2048)).map((job) => Struct.omit(job, ["state", "completedTime"])),
     ]);
     return new Map(rows.map((row) => [row._id, JSON.stringify(row)]));
   });
@@ -295,7 +295,7 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
       now += ms;
       setSystemTime(new Date(now));
     },
-    rows: () => backend.run(async ({ db }) => await db.query("computeLaunches").collect()),
+    rows: () => backend.run(async ({ db }) => await db.query("computeLaunches").withIndex("by_creation_time").take(2048)),
     /** The launcher's own functions, as Convex runs them. */
     reserve: () => noted("launch, and nothing runs yet", () => backend.action(action("launcher:launch"), {})),
     launch: async (resume: object = {}) => {
@@ -312,7 +312,7 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
     change: (worker: string, change: (row: Launch) => object) =>
       noted("its row is changed", () =>
         backend.run(async ({ db }) => {
-          const maybeRow = Arr.findFirst(await db.query("computeLaunches").collect(), (row) => row.worker === worker);
+          const maybeRow = Arr.findFirst(await db.query("computeLaunches").withIndex("by_creation_time").take(2048), (row) => row.worker === worker);
           if (Option.isSome(maybeRow)) await db.replace(maybeRow.value._id, { ...maybeRow.value, ...change(maybeRow.value) });
         }),
       ),

@@ -107,11 +107,11 @@ export const get = query({
     const flows = await ctx.db
       .query("flows")
       .withIndex("by_task_started_by", (q) => q.eq("task", task._id))
-      .collect();
+      .take(256);
     const runs = await ctx.db
       .query("stepRuns")
       .withIndex("by_task", (q) => q.eq("task", task._id))
-      .collect();
+      .take(1024);
     return {
       id: task._id,
       ...optionalField("createdAt", Option.fromUndefinedOr(task.createdAt)),
@@ -153,14 +153,14 @@ export const subWorkflowTasks = query({
     const flows = await ctx.db
       .query("flows")
       .withIndex("by_task_started_by", (q) => q.eq("task", args.task))
-      .collect();
+      .take(256);
     const rows = [];
     for (const flow of flows) {
       rows.push(
         ...(await ctx.db
           .query("subWorkflowTasks")
           .withIndex("by_flow_entry", (q) => q.eq("flow", flow._id))
-          .collect()),
+          .take(1024)),
       );
     }
     return rows.map((row) => ({
@@ -264,7 +264,7 @@ const notesOfTask = async (ctx: QueryCtx, task: Doc<"tasks">) => {
   const left = await ctx.db
     .query("taskNotes")
     .withIndex("by_task", (q) => q.eq("task", task._id))
-    .collect();
+    .take(512);
   return notesOf({ task, runs, left });
 };
 
@@ -314,14 +314,14 @@ export const find = query({
         ...(await ctx.db
           .query("tasks")
           .withIndex("by_workflow", (q) => q.eq("workflow", args.workflow))
-          .collect()),
+          .take(2048)),
       );
     } else {
       for (const place of maybePlaces.value) {
         const flows = await ctx.db
           .query("flows")
           .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", args.workflow).eq("place", place))
-          .collect();
+          .take(2048);
         for (const flow of flows.filter((candidate) => arrivalEvents.has(candidate.startedBy))) {
           candidates.push(...Option.toArray(Option.fromNullOr(await ctx.db.get(flow.task))));
         }
@@ -335,7 +335,7 @@ export const find = query({
       const flows = await ctx.db
         .query("flows")
         .withIndex("by_task_started_by", (q) => q.eq("task", task._id))
-        .collect();
+        .take(64);
       const maybeArrival = Arr.findFirst(flows, (flow) => arrivalEvents.has(flow.startedBy));
       if (Option.isNone(maybeArrival)) continue;
       const { place } = maybeArrival.value;
@@ -482,7 +482,7 @@ export const importTask = mutation({
       if (running.length > 0) throw new ConvexError("Migration requires a quiescent workflow");
     }
     // Components are installed once per workflow. Even an orphan lease makes this destination unsafe.
-    if ((await ctx.db.query("leases").take(1)).length > 0) throw new ConvexError("Migration requires a lease-free component");
+    if ((await ctx.db.query("leases").withIndex("by_creation_time").take(1)).length > 0) throw new ConvexError("Migration requires a lease-free component");
     const sources = [sourceId, ...Option.getOrElse(Option.fromUndefinedOr(snapshot.sourceKeys), () => [])];
     if (!key.trim() || sources.some((id) => !id.trim()) || new Set(sources).size !== sources.length) {
       throw new ConvexError("Invalid migration source identity");

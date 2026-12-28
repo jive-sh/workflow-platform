@@ -46,11 +46,11 @@ const launches = async (ctx: Query) => [
   ...(await ctx.db
     .query("computeLaunches")
     .withIndex("by_state", (q) => q.eq("state", "starting"))
-    .collect()),
+    .take(MAX_RESERVATIONS)),
   ...(await ctx.db
     .query("computeLaunches")
     .withIndex("by_state", (q) => q.eq("state", "running"))
-    .collect()),
+    .take(MAX_RESERVATIONS)),
 ];
 const find = async (ctx: Query, worker: string): Promise<Option.Option<Launch>> =>
   Option.fromNullOr(

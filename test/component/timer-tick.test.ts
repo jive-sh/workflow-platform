@@ -147,7 +147,7 @@ test("a normal timer turn creates a takeable task, and a second turn skips when 
     budgets: { agents: 0, cpu: 1 },
   };
   await t.mutation(api.workflows.register, { graph });
-  const { timerGeneration: generation } = await t.run(async (ctx) => await found(ctx.db.query("workflows").first()));
+  const { timerGeneration: generation } = await t.run(async (ctx) => await found(ctx.db.query("workflows").withIndex("by_creation_time").first()));
   const tick = { workflow: graph.name, event, generation };
   const take = { worker: "worker", steps: [{ workflow: graph.name, step }], leaseMs: 60_000 };
 
@@ -160,7 +160,7 @@ test("a normal timer turn creates a takeable task, and a second turn skips when 
   expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([
     { event, reason: "check uses 1 of its cpu budget of 1", skipped: 1, at: expect.any(Number) },
   ]);
-  expect(await t.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(1);
+  expect(await t.run(async (ctx) => (await ctx.db.query("tasks").withIndex("by_creation_time").take(256)).length)).toBe(1);
 
   await t.mutation(api.worker.complete, { workflow: graph.name, run: taken.run, endState: "done" });
   await t.mutation(internal.events.timerTurn, tick);
@@ -183,13 +183,13 @@ test("with no worker taking turns, turns of a timer never pile up: one waits, an
     budgets: { agents: 0, cpu: 1 },
   };
   await t.mutation(api.workflows.register, { graph });
-  const { timerGeneration: generation } = await t.run(async (ctx) => await found(ctx.db.query("workflows").first()));
+  const { timerGeneration: generation } = await t.run(async (ctx) => await found(ctx.db.query("workflows").withIndex("by_creation_time").first()));
   const tick = { workflow: graph.name, event, generation };
 
   await t.mutation(internal.events.timerTurn, tick);
   await t.mutation(internal.events.timerTurn, tick);
   await t.mutation(internal.events.timerTurn, tick);
-  expect(await t.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(1);
+  expect(await t.run(async (ctx) => (await ctx.db.query("tasks").withIndex("by_creation_time").take(256)).length)).toBe(1);
   expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([
     { event, reason: "an earlier turn still waits to be taken by check", skipped: 2, at: expect.any(Number) },
   ]);
@@ -197,6 +197,6 @@ test("with no worker taking turns, turns of a timer never pile up: one waits, an
   const taken = await found(t.mutation(api.worker.take, { worker: "worker", steps: [{ workflow: graph.name, step }], leaseMs: 60_000 }));
   await t.mutation(api.worker.complete, { workflow: graph.name, run: taken.run, endState: "done" });
   await t.mutation(internal.events.timerTurn, tick);
-  expect(await t.run(async (ctx) => (await ctx.db.query("tasks").collect()).length)).toBe(2);
+  expect(await t.run(async (ctx) => (await ctx.db.query("tasks").withIndex("by_creation_time").take(256)).length)).toBe(2);
   expect(await t.query(api.events.skippedTimerTurns, { workflow: graph.name })).toEqual([]);
 });

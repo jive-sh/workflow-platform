@@ -75,7 +75,7 @@ export const proposalFunctions = (input: ProposalFunctionsInput) => {
         const rows = await ctx.db
           .query("workflowProposals")
           .withIndex("by_workflow_ref", (q) => q.eq("workflow", args.workflow))
-          .collect();
+          .take(256);
         return rows
           .map((row) => ({ workflow: row.workflow, ref: row.ref, title: row.title, source: row.source, updatedAt: row.updatedAt }))
           .sort((a, b) => b.updatedAt - a.updatedAt);

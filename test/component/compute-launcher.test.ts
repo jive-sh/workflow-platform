@@ -311,7 +311,7 @@ async function fixture(
       due: mutation({
         args: {},
         handler: async (ctx) => {
-          const rows = await ctx.db.query("flows").collect();
+          const rows = await ctx.db.query("flows").withIndex("by_creation_time").take(2048);
           for (const row of rows) await ctx.db.patch(row._id, { notBefore: 1 });
           return rows.length;
         },
@@ -409,7 +409,7 @@ async function fixture(
       await launch();
       await finish();
     },
-    rows: () => t.run((ctx) => ctx.db.query("computeLaunches").collect()),
+    rows: () => t.run((ctx) => ctx.db.query("computeLaunches").withIndex("by_creation_time").take(2048)),
     enqueue: (event = "arrive") => t.mutation(component.tasks.create, { workflow, event, fields: { group: "a" } }),
   };
 }
@@ -474,8 +474,8 @@ test("activation owns one recurring wake, recovers cancellation and ignores stal
   const wake = makeFunctionReference<"mutation">("launcher:wake");
   const schedule = () =>
     f.t.run(async (ctx) => {
-      const row = await found(ctx.db.query("computeSchedules").unique());
-      const jobs = await ctx.db.system.query("_scheduled_functions").collect();
+      const row = await found(ctx.db.query("computeSchedules").withIndex("by_creation_time").unique());
+      const jobs = await ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(2048);
       const pending = jobs.filter((job) => job.name === "launcher:wake" && job.state.kind === "pending");
       expect(pending.map((job) => job._id)).toEqual([row.job]);
       expect(nth(pending, 0).args).toEqual([{ generation: row.generation }]);
@@ -805,7 +805,7 @@ test("pending machines reserve only their own waiting tasks across steps, budget
   await t.mutation(api.workflows.setBudgets, { workflow, budgets: { cpu: 1, agents: 5 } });
   expect((await demand()).start).toEqual([]);
   await t.mutation(api.workflows.setBudgets, { workflow, budgets: { cpu: 3, agents: 0 } });
-  const last = await found(t.run((ctx) => ctx.db.query("flows").order("desc").first()));
+  const last = await found(t.run((ctx) => ctx.db.query("flows").withIndex("by_creation_time").order("desc").first()));
   await t.run((ctx) => ctx.db.patch(last._id, { notBefore: Date.now() + 60_000 }));
   expect((await demand()).start).toEqual([]);
 });
@@ -1299,7 +1299,7 @@ test("delayed queue prefixes cannot hide ready work and due retries return in bo
   const create = () => t.mutation(api.tasks.create, { workflow, fields: { group: "a" } });
   const count = MACHINE_BATCH * 2 + 1;
   for (let i = 0; i < count; i++) await create();
-  const delayed = await t.run((ctx) => ctx.db.query("flows").collect());
+  const delayed = await t.run((ctx) => ctx.db.query("flows").withIndex("by_creation_time").take(2048));
   const delay = (until: number) =>
     t.run(async (ctx) => {
       for (const flow of delayed) await ctx.db.patch(flow._id, { notBefore: until });
@@ -1367,7 +1367,7 @@ for (const future of [0, MACHINE_BATCH + 2])
     const count = future + 2 * MACHINE_BATCH + 1;
     for (let i = 0; i < count; i++) await t.mutation(api.tasks.create, { workflow, fields: { group: "a" } });
     const oldest = await t.run(async (ctx) => {
-      const flows = await ctx.db.query("flows").collect();
+      const flows = await ctx.db.query("flows").withIndex("by_creation_time").take(2048);
       for (const [i, row] of flows.entries()) {
         await ctx.db.patch(row._id, { enteredAt: i, notBefore: i < future ? Date.now() + 600_000 : count - i });
       }
@@ -1382,7 +1382,7 @@ for (const future of [0, MACHINE_BATCH + 2])
           ctx.db
             .query("flows")
             .withIndex("by_workflow_retry", (q) => q.eq("workflow", workflow))
-            .collect(),
+            .take(2048),
         )
         .then((flows) => flows.filter((flow) => Option.isNone(Option.fromUndefinedOr(flow.notBefore))));
       expect(promoted).toHaveLength(count - future);

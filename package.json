@@ -8,7 +8,7 @@
   "scripts": {
     "jive:cicd:get-config": "jive-library cicd get-config",
     "jive:cicd:build": "jive-library cicd build",
-    "jive:cicd:audit": "jive-library cicd audit && bun scripts/check-package.ts",
+    "jive:cicd:audit": "jive-library cicd audit && jive-backend-convex lint-scans && bun scripts/check-package.ts",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
     "jive:cicd:deploy": "jive-library cicd deploy",
@@ -60,6 +60,7 @@
     "convex-test": "0.0.76",
     "effect": "4.1.7",
     "elkjs": "0.12.2",
+    "jive-abstract-backend-convex": "0.13.0",
     "jive-abstract-library": "0.22.0",
     "jive-abstract-organization": "0.33.3",
     "typescript": "5.9.3"

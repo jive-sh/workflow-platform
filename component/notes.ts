@@ -12,7 +12,7 @@ export const stepRunsWithNotes = (db: DatabaseReader, task: Id<"tasks">) =>
   db
     .query("stepRuns")
     .withIndex("by_task_note", (q) => q.eq("task", task).gt(...encodeNote(["note", Option.none()])))
-    .collect();
+    .take(512);
 
 /** Everything said about a task, oldest first: its step runs' notes, at when the run ended, and the notes calls left. */
 export const notesOf = (input: {

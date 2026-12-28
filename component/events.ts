@@ -61,7 +61,7 @@ export const skippedTimerTurns = query({
     const rows = await ctx.db
       .query("skippedTimerTurns")
       .withIndex("by_workflow_event", (q) => q.eq("workflow", args.workflow))
-      .collect();
+      .take(256);
     return rows.map((row) => ({ event: row.event, reason: row.reason, at: row.at, skipped: row.skipped }));
   },
 });

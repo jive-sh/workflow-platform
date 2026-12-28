@@ -314,7 +314,7 @@ describe("preparing compute and provisioning filesystems", () => {
       }
     });
     const rows = async (table: "computePreparation" | "resourceBindings" | "computeSchedules") =>
-      await app.run(async ({ db }) => await db.query(table).collect());
+      await app.run(async ({ db }) => await db.query(table).withIndex("by_creation_time").take(256));
     return {
       app,
       calls,
@@ -894,7 +894,7 @@ describe("computeHostLauncherFunctions", () => {
       caller: { organization: ORGANIZATION, holder: "workflow:build" },
     });
     // Cancel recurring wake so convexTest ends cleanly.
-    const maybeSchedule = await app.run(async (ctx) => Option.fromNullOr(await ctx.db.query("computeSchedules").unique()));
+    const maybeSchedule = await app.run(async (ctx) => Option.fromNullOr(await ctx.db.query("computeSchedules").withIndex("by_creation_time").unique()));
     if (Option.isSome(maybeSchedule)) {
       await app.run((ctx) => ctx.scheduler.cancel(maybeSchedule.value.job));
     }

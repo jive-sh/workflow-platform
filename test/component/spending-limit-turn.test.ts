@@ -69,7 +69,7 @@ const turnsAt = async (used: number) => {
     jest.advanceTimersByTime(ms);
     await backend.finishInProgressScheduledFunctions();
   }
-  const started = await backend.run(async ({ db }) => (await db.query("tasks").collect()).length);
+  const started = await backend.run(async ({ db }) => (await db.query("tasks").withIndex("by_creation_time").take(256)).length);
   const skipped = await backend.query(api.events.skippedTimerTurns, { workflow: "writing" });
   return { started, skipped: Record.fromEntries(skipped.map(({ event, reason }) => [event, reason])) };
 };

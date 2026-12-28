@@ -108,7 +108,7 @@ const viewOf = async ({ db }: Reader, comment: Comment) => {
   const reactions = await db
     .query("workflowCommentReactions")
     .withIndex("by_comment_emoji", (q) => q.eq("comment", _id))
-    .collect();
+    .take(256);
   return {
     id: _id,
     author,
@@ -129,7 +129,7 @@ const setReaction = async (
   const reactions = await ctx.db
     .query("workflowCommentReactions")
     .withIndex("by_comment_emoji", (q) => q.eq("comment", comment).eq("emoji", emoji))
-    .collect();
+    .take(256);
   const maybeOwn = Arr.findFirst(reactions, (reaction) => isSameReactor(reaction.by, by));
   if (on && Option.isNone(maybeOwn)) await ctx.db.insert("workflowCommentReactions", { comment, emoji, by, createdAt: Date.now() });
   if (!on && Option.isSome(maybeOwn)) await ctx.db.delete(maybeOwn.value._id);
@@ -181,17 +181,20 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
   };
   /**
    * The graph of a proposal. `workflowProposals` is `proposalTables`', which an organization's schema may leave out, and
-   * then its index doesn't exist; read without the index, which works either way. A proposal per open branch or pull
-   * request is a few rows.
+   * then its index doesn't exist; catch a missing table/index and answer none.
    */
   const findProposedGraph = async ({ db }: Reader, { workflow, ref }: { readonly workflow: string; readonly ref: string }): Promise<Option.Option<unknown>> => {
-    const maybeProposal = Option.fromNullOr(
-      await db
-        .query("workflowProposals")
-        .filter((q) => q.and(q.eq(q.field("workflow"), workflow), q.eq(q.field("ref"), ref)))
-        .first(),
-    );
-    return Option.map(maybeProposal, ({ graph }) => graph);
+    try {
+      const maybeProposal = Option.fromNullOr(
+        await db
+          .query("workflowProposals")
+          .withIndex("by_workflow_ref", (q) => q.eq("workflow", workflow).eq("ref", ref))
+          .unique(),
+      );
+      return Option.map(maybeProposal, ({ graph }) => graph);
+    } catch {
+      return Option.none();
+    }
   };
   /** The graph of the version a comment is on, for the agent to read the element, or none where there is none any more. */
   const findGraph = (ctx: Pick<GenericQueryCtx<CommentModel>, "db" | "runQuery">, { workflow, version }: Pick<Comment, "workflow" | "version">) =>
@@ -215,7 +218,7 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
               onSome: (ref) => q.eq("workflow", workflow).eq("version.kind", version.kind).eq("version.ref", ref),
             }),
           )
-          .collect();
+          .take(512);
         const views = await Promise.all(Arr.sort(rows, oldestFirst).map(async (row) => ({ row, comment: await viewOf(ctx, row) })));
         const roots = views.filter(({ row }) => Option.isNone(Option.fromNullOr(row.conversation)));
         const conversationOf = (conversation: GenericId<"workflowComments">) => ({
@@ -307,7 +310,7 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
         const replies = await ctx.db
           .query("workflowComments")
           .withIndex("by_conversation_key", (q) => q.eq("conversation", root._id))
-          .collect();
+          .take(512);
         const comments = await Promise.all([root, ...Arr.sort(replies, oldestFirst)].map((one) => viewOf(ctx, one)));
         const { workflow, version, element } = root;
         return {

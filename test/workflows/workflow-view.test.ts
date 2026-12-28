@@ -326,7 +326,7 @@ describe("an owner", () => {
 
   test("stops every workflow at once and lets them go on, which every member sees", async () => {
     const { app, owner: caller, member: other, calls } = start();
-    const row = () => app.run(({ db }) => db.query("workflowAdmission").collect());
+    const row = () => app.run(({ db }) => db.query("workflowAdmission").withIndex("by_creation_time").take(256));
     expect(await other.read("workflowPause")).toBe(false);
     await caller.set("setWorkflowPause", { paused: false });
     expect(await row()).toEqual([]);
@@ -347,13 +347,13 @@ describe("an owner", () => {
       expect(await caller.set("setSpendingLimit", { limit })).toEqual(NULL);
       expect(await other.read("spendingLimit")).toEqual({ limit: { limit, setAt: expect.any(Number) }, reading: NULL, failedSince: NULL, holds: false });
     }
-    expect(await app.run(({ db }) => db.query("spendingLimit").collect())).toHaveLength(1);
+    expect(await app.run(({ db }) => db.query("spendingLimit").withIndex("by_creation_time").take(256))).toHaveLength(1);
   });
 
   test.each([{ limit: -1 }, { limit: Number.NaN }, { limit: Number.POSITIVE_INFINITY }])("sets no spending limit of $limit", async ({ limit }) => {
     const { app, owner: caller } = start();
     await expect(caller.set("setSpendingLimit", { limit })).rejects.toMatchObject(refused("InvalidSpendingLimit"));
-    expect(await app.run(({ db }) => db.query("spendingLimit").collect())).toEqual([]);
+    expect(await app.run(({ db }) => db.query("spendingLimit").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 
   test("sets nothing of a workflow the organization doesn't install", async () => {
@@ -376,7 +376,12 @@ test.each([...NOT_OWNERS])("$name sets nothing", async ({ maybeIdentity }) => {
     await expect(caller.set(name, args)).rejects.toMatchObject(refused("WorkflowAccessRefused"));
   }
   expect(calls).toEqual([]);
-  expect(await app.run(async ({ db }) => [...(await db.query("workflowAdmission").collect()), ...(await db.query("spendingLimit").collect())])).toEqual([]);
+  expect(
+    await app.run(async ({ db }) => [
+      ...(await db.query("workflowAdmission").withIndex("by_creation_time").take(256)),
+      ...(await db.query("spendingLimit").withIndex("by_creation_time").take(256)),
+    ]),
+  ).toEqual([]);
 });
 
 describe("what the organization has spent", () => {
@@ -387,7 +392,7 @@ describe("what the organization has spent", () => {
     const { app, owner: caller, member: other } = start();
     await caller.set("setSpendingLimit", { limit: 50 });
     for (const read of reads) await app.run((ctx) => recordSpendingReading(ctx, { read }));
-    expect(await app.run(({ db }) => db.query("spendingLimit").collect())).toHaveLength(1);
+    expect(await app.run(({ db }) => db.query("spendingLimit").withIndex("by_creation_time").take(256))).toHaveLength(1);
     return await other.read("spendingLimit");
   };
 
@@ -434,9 +439,9 @@ describe("a proposed version of a workflow", () => {
   test("is put by the deployment, and replaced under the same ref", async () => {
     const server = start();
     expect(await asDeployment(server).set("proposals:put", proposal)).toEqual(NULL);
-    const first = Option.getOrThrow(Arr.head(await server.app.run(({ db }) => db.query("workflowProposals").collect())));
+    const first = Option.getOrThrow(Arr.head(await server.app.run(({ db }) => db.query("workflowProposals").withIndex("by_creation_time").take(256))));
     await asDeployment(server).set("proposals:put", { ...proposal, title: "Skip some items" });
-    const rows = await server.app.run(({ db }) => db.query("workflowProposals").collect());
+    const rows = await server.app.run(({ db }) => db.query("workflowProposals").withIndex("by_creation_time").take(256));
     expect(rows).toMatchObject([{ title: "Skip some items", createdAt: first.createdAt }]);
     expect(await server.member.read("proposals:get", { workflow: "review", ref: "pull/12" })).toEqual({
       ...proposal,
@@ -485,7 +490,7 @@ describe("a proposed version of a workflow", () => {
   ])("isn't stored with $name", async ({ wrong }) => {
     const server = start();
     await expect(asDeployment(server).set("proposals:put", { ...proposal, ...wrong })).rejects.toMatchObject(refused("ProposalRefused"));
-    expect(await server.app.run(({ db }) => db.query("workflowProposals").collect())).toEqual([]);
+    expect(await server.app.run(({ db }) => db.query("workflowProposals").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 
   test("is written by the deployment's own key alone", () => {

@@ -42,8 +42,11 @@ export const pendingForUpgrade = query({
       const place = placeAtStartOf(maybeLine.value);
       if (places.has(place)) return;
       places.add(place);
-      const flows = ctx.db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow).eq("place", place));
-      for await (const flow of flows) {
+      const flows = await ctx.db
+        .query("flows")
+        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow).eq("place", place))
+        .take(256 - pending.length + 1);
+      for (const flow of flows) {
         bytes += getDocumentSize(flow);
         if (pending.length >= 256 || bytes > limit || Option.isSome(Option.fromUndefinedOr(flow.resumeFrom))) return;
         const maybeTask: Option.Option<Doc<"tasks">> = Option.fromNullOr(await ctx.db.get(flow.task));
@@ -72,7 +75,7 @@ const latestNoteOf = async (ctx: QueryCtx, task: Doc<"tasks">): Promise<Option.O
   const left = await ctx.db
     .query("taskNotes")
     .withIndex("by_task", (q) => q.eq("task", task._id))
-    .collect();
+    .take(512);
   return Option.map(Arr.last(notesOf({ task, runs, left })), ({ note }) => note);
 };
 
