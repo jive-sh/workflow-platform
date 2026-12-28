@@ -1,5 +1,5 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { Option, Record, Schema } from "effect";
+import { Array as Arr, Option, Record, Schema } from "effect";
 import type { WorkflowGraph } from "../../src";
 import { boundMachines } from "../../src/compute/bindings";
 import { BOUND, graphOf, NULL, ORGANIZATION, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
@@ -244,22 +244,69 @@ describe("a workflow whose own workers bring its models", () => {
     setSystemTime(new Date(1_000_000));
     try {
       const taken = await take({ ...LOCAL, waiting: {} }, [WRITE], reporting(report()));
-      expect(await reportsOf(taken)).toMatchObject([{ account: "me", expiresAt: 1_180_000 }]);
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", device: "laptop", expiresAt: 1_180_000 }]);
       // Unchanged polls inside the 90s refresh window must NOT touch the stored row (preserving expiresAt -> 0 writes).
       setSystemTime(new Date(1_005_000));
       await taken.ask(reporting(report()));
-      expect(await reportsOf(taken)).toMatchObject([{ account: "me", expiresAt: 1_180_000 }]);
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", device: "laptop", expiresAt: 1_180_000 }]);
       setSystemTime(new Date(1_089_999));
       await taken.ask(reporting(report()));
-      expect(await reportsOf(taken)).toMatchObject([{ account: "me", expiresAt: 1_180_000 }]);
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", device: "laptop", expiresAt: 1_180_000 }]);
       // Once half the 3-minute TTL has elapsed, an unchanged poll renews expiresAt.
       setSystemTime(new Date(1_090_000));
       await taken.ask(reporting(report()));
-      expect(await reportsOf(taken)).toMatchObject([{ account: "me", expiresAt: 1_270_000 }]);
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", device: "laptop", expiresAt: 1_270_000 }]);
       // A content change writes immediately even 1s after renewal.
       setSystemTime(new Date(1_091_000));
       await taken.ask(reporting(report({ offers: [] })));
-      expect(await reportsOf(taken)).toMatchObject([{ account: "me", offers: [], expiresAt: 1_271_000 }]);
+      expect(await reportsOf(taken)).toMatchObject([{ account: "me", device: "laptop", offers: [], expiresAt: 1_271_000 }]);
+    } finally {
+      setSystemTime();
+    }
+  });
+
+  test("keys workerModelReports per (workflow, account, device) so multiple devices on the same account never contend or overwrite each other", async () => {
+    setSystemTime(new Date(1_000_000));
+    try {
+      const spareOffers = [{ workflow: "review", resource: "spare", model: "small", connector: "Codex", available: true }];
+      const taken = await take({ ...LOCAL, waiting: {} }, [WRITE], { worker: "device-1", ...reporting(report({ device: "device-1" })) });
+      setSystemTime(new Date(1_002_000));
+      await taken.ask({ worker: "device-2", ...reporting(report({ device: "device-2", offers: spareOffers })) });
+      const initial = await reportsOf(taken);
+      expect(initial).toHaveLength(2);
+      const firstRow = Option.getOrThrow(Arr.get(initial, 0));
+      const secondRow = Option.getOrThrow(Arr.get(initial, 1));
+      expect(initial).toMatchObject([
+        { workflow: "review", account: "me", device: "device-1", offers, expiresAt: 1_180_000 },
+        { workflow: "review", account: "me", device: "device-2", offers: spareOffers, expiresAt: 1_182_000 },
+      ]);
+
+      // Repeated unchanged polls from both devices within the 90s half-TTL window must perform 0 writes.
+      setSystemTime(new Date(1_030_000));
+      await taken.ask({ worker: "device-1", ...reporting(report({ device: "device-1" })) });
+      await taken.ask({ worker: "device-2", ...reporting(report({ device: "device-2", offers: spareOffers })) });
+      setSystemTime(new Date(1_089_000));
+      await taken.ask({ worker: "device-1", ...reporting(report({ device: "device-1" })) });
+      await taken.ask({ worker: "device-2", ...reporting(report({ device: "device-2", offers: spareOffers })) });
+      expect(await reportsOf(taken)).toEqual(initial);
+
+      // Renewing device-1 past its half-TTL updates only device-1 and leaves device-2 untouched.
+      setSystemTime(new Date(1_090_000));
+      await taken.ask({ worker: "device-1", ...reporting(report({ device: "device-1" })) });
+      const afterRenew1 = await reportsOf(taken);
+      expect(afterRenew1).toMatchObject([
+        { _id: firstRow._id, _creationTime: firstRow._creationTime, device: "device-1", offers, expiresAt: 1_270_000 },
+        { _id: secondRow._id, _creationTime: secondRow._creationTime, device: "device-2", offers: spareOffers, expiresAt: 1_182_000 },
+      ]);
+
+      // Updating device-2's offers writes only device-2 and leaves device-1 untouched.
+      setSystemTime(new Date(1_091_000));
+      await taken.ask({ worker: "device-2", ...reporting(report({ device: "device-2", offers: [] })) });
+      const afterChange2 = await reportsOf(taken);
+      expect(afterChange2).toMatchObject([
+        { _id: firstRow._id, _creationTime: firstRow._creationTime, device: "device-1", offers, expiresAt: 1_270_000 },
+        { _id: secondRow._id, _creationTime: secondRow._creationTime, device: "device-2", offers: [], expiresAt: 1_271_000 },
+      ]);
     } finally {
       setSystemTime();
     }

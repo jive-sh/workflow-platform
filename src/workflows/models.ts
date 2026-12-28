@@ -35,6 +35,8 @@ export const isGeneration = ({ provider, type }: Pick<BoundResource, "provider" 
   provider === "agentic" && type === "generative-inference";
 export const isClassifier = ({ provider, type }: Pick<BoundResource, "provider" | "type">): boolean => provider === "classifier" && type === "classifier";
 const keyOf = ({ resource, model }: ModelChoice): string => JSON.stringify([resource, model]);
+/** Maximum per-account device snapshots read for one workflow's dashboard model view. */
+const MAX_ACCOUNT_MODEL_REPORTS = 256;
 
 /**
  * Which model a step's run may use now. A step lists its models in order, and takes the first whose account no other
@@ -111,19 +113,27 @@ export class OrganizationModels {
     );
   }
 
-  /** Keep one device snapshot per member. A prior snapshot never authorizes a claim. */
-  async findReport(ctx: ResourceReads, workflow: string, account: string) {
+  /** Keep one snapshot per reporting device. A prior snapshot never authorizes a claim. */
+  async findReport(ctx: ResourceReads, workflow: string, account: string, device: string) {
     return Option.fromNullOr(
       await ctx.db
         .query("workerModelReports")
-        .withIndex("by_workflow_account", (q) => q.eq("workflow", workflow).eq("account", account))
+        .withIndex("by_workflow_account_device", (q) => q.eq("workflow", workflow).eq("account", account).eq("device", device))
         .unique(),
     );
   }
 
+  /** All saved device snapshots for one member on a workflow, bounded for safe dashboard reads. */
+  async findReports(ctx: ResourceReads, workflow: string, account: string) {
+    return ctx.db
+      .query("workerModelReports")
+      .withIndex("by_workflow_account", (q) => q.eq("workflow", workflow).eq("account", account))
+      .take(MAX_ACCOUNT_MODEL_REPORTS);
+  }
+
   /** What a worker's report says of one of its own models. */
-  private readOffer({ resource, model }: ModelChoice, maybeReport: Option.Option<ModelReport>): Option.Option<ActivityModelBinding> {
-    const maybeOffer = Option.flatMap(maybeReport, ({ offers }) => Arr.findFirst(offers, (one) => one.resource === resource && one.model === model));
+  private readOffer({ resource, model }: ModelChoice, report: ModelReport): Option.Option<ActivityModelBinding> {
+    const maybeOffer = Arr.findFirst(report.offers, (one) => one.resource === resource && one.model === model);
     return Option.map(maybeOffer, (offer) => ({
       ...MODEL_BINDING_DEFAULTS,
       icon: "",
@@ -140,21 +150,51 @@ export class OrganizationModels {
     workflow: string,
     groups: ReadonlyArray<ModelGroupDeclaration>,
     bound: ResourceBindings,
-    maybeReport: Option.Option<ModelReport>,
+    reports: ReadonlyArray<ModelReport>,
   ) {
     const local = this.declarations.workerResources(workflow);
     const readings = new Map<string, Option.Option<ActivityModelBinding>>();
+    const slots = new Map<string, Option.Option<Slot>>();
     const windows = new Map<string, ActivityModelBinding["maybeWindows"]>();
     const models = new Map<string, Reading>();
-    const read = async (choice: ModelChoice, account: Account, binding: BoundResource): Promise<Option.Option<ActivityModelBinding>> => {
-      const id = JSON.stringify([account.connection, account.instance, binding.provider, binding.type, choice.model]);
+    const readSlot = async (account: Account): Promise<Option.Option<Slot>> => {
+      const id = JSON.stringify([account.connection, account.instance]);
+      const maybeKnown = Option.fromUndefinedOr(slots.get(id));
+      if (Option.isSome(maybeKnown)) return maybeKnown.value;
+      const maybeSlot = await this.findSlot(ctx, account);
+      slots.set(id, maybeSlot);
+      return maybeSlot;
+    };
+    const readOrganization = async (choice: ModelChoice, binding: BoundResource): Promise<Option.Option<ActivityModelBinding>> => {
+      const id = JSON.stringify([binding.connection, binding.instance, binding.provider, binding.type, choice.model]);
       const maybeKnown = Option.fromUndefinedOr(readings.get(id));
       if (Option.isSome(maybeKnown)) return maybeKnown.value;
-      const maybeReading = local.includes(choice.resource)
-        ? this.readOffer(choice, maybeReport)
-        : await this.inventory.findModelCapacity(ctx, binding, workflowHolder(workflow), choice.model);
+      const maybeReading = await this.inventory.findModelCapacity(ctx, binding, workflowHolder(workflow), choice.model);
       readings.set(id, maybeReading);
       return maybeReading;
+    };
+    const readOrganizationChoice = async (
+      choice: ModelChoice,
+      binding: BoundResource,
+    ): Promise<Option.Option<{ readonly reading: ActivityModelBinding; readonly maybeSlot: Option.Option<Slot> }>> => {
+      const maybeReading = await readOrganization(choice, binding);
+      if (Option.isNone(maybeReading)) return Option.none();
+      return Option.some({ reading: maybeReading.value, maybeSlot: await readSlot(binding) });
+    };
+    const readWorkerChoice = async (
+      choice: ModelChoice,
+    ): Promise<Option.Option<{ readonly reading: ActivityModelBinding; readonly maybeSlot: Option.Option<Slot> }>> => {
+      let maybeFallback: Option.Option<{ readonly reading: ActivityModelBinding; readonly maybeSlot: Option.Option<Slot> }> = Option.none();
+      for (const report of reports) {
+        const maybeOffer = this.readOffer(choice, report);
+        if (Option.isNone(maybeOffer)) continue;
+        const account: Account = { connection: JSON.stringify(["worker", report.account, report.device]), instance: choice.resource };
+        const maybeSlot = await readSlot(account);
+        const candidate = { reading: maybeOffer.value, maybeSlot };
+        if (maybeOffer.value.available && Option.isSome(maybeSlot)) return Option.some(candidate);
+        if (Option.isNone(maybeFallback)) maybeFallback = Option.some(candidate);
+      }
+      return maybeFallback;
     };
     for (const [group, choice] of groups.flatMap((one) => one.choices.map((entry) => [one, entry] as const))) {
       const { resource, model } = choice;
@@ -165,25 +205,18 @@ export class OrganizationModels {
       );
       if (Option.isNone(maybeBinding) || !this.permits(workflow, group, choice, maybeBinding.value)) continue;
       const binding = maybeBinding.value;
-      const account = Option.getOrElse(
-        Option.map(
-          Option.filter(maybeReport, () => isProvided),
-          (report) => ({ connection: JSON.stringify(["worker", report.account, report.device]), instance: resource }),
-        ),
-        () => binding,
-      );
-      const maybeReading = await read(choice, account, binding);
-      if (Option.isNone(maybeReading)) continue;
+      const maybeResolved = isProvided ? await readWorkerChoice(choice) : await readOrganizationChoice(choice, binding);
+      if (Option.isNone(maybeResolved)) continue;
+      const { reading, maybeSlot } = maybeResolved.value;
       const allowance = isProvided ? resource : binding.connection;
-      if (!windows.has(allowance)) windows.set(allowance, maybeReading.value.maybeWindows);
-      const maybeSlot = await this.findSlot(ctx, account);
+      if (!windows.has(allowance)) windows.set(allowance, reading.maybeWindows);
       models.set(keyOf(choice), {
         binding,
         maybeSlot,
         shown: {
-          ...maybeReading.value,
+          ...reading,
           maybeWindows: Option.flatten(Option.fromUndefinedOr(windows.get(allowance))),
-          available: maybeReading.value.available && Option.isSome(maybeSlot),
+          available: reading.available && Option.isSome(maybeSlot),
           // Only tells the platform which choices share a subscription. It publishes a number in its place.
           maybeAccount: Option.some(JSON.stringify([isProvided ? "worker" : "connection", allowance])),
         },
@@ -200,7 +233,7 @@ export class OrganizationModels {
     bound: ResourceBindings,
     maybeReport: Option.Option<ModelReport>,
   ): Promise<Option.Option<FreeModel>> {
-    const findModel = await this.readModels(ctx, workflow, [group], bound, maybeReport);
+    const findModel = await this.readModels(ctx, workflow, [group], bound, Option.toArray(maybeReport));
     const maybeSelected = selectActivityModel({ group, resolve: (choice) => Option.map(findModel(choice), ({ shown }) => shown) });
     return Option.flatMap(maybeSelected, ({ resource, model, connector }) =>
       Option.flatMap(findModel({ resource, model }), ({ binding, maybeSlot }) =>
@@ -248,9 +281,9 @@ export class OrganizationModels {
   }
 
   /** Every model of a workflow's groups as a member sees it. */
-  async readGroups(ctx: ResourceReads, workflow: string, bound: ResourceBindings, maybeReport: Option.Option<ModelReport>) {
+  async readGroups(ctx: ResourceReads, workflow: string, bound: ResourceBindings, reports: ReadonlyArray<ModelReport>) {
     const graph = Option.getOrThrow(this.declarations.findGraph(workflow));
-    const findModel = await this.readModels(ctx, workflow, Object.values(groupsOf(graph)), bound, maybeReport);
+    const findModel = await this.readModels(ctx, workflow, Object.values(groupsOf(graph)), bound, reports);
     return activityModelGroups({ graph, resolve: (choice) => Option.map(findModel(choice), ({ shown }) => shown) });
   }
 }

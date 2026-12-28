@@ -126,7 +126,7 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
       if (!mayOffer) continue;
       const now = Date.now();
       const row = { ...report, expiresAt: now + MODEL_REPORT_TTL_MS };
-      const maybeExisting = await models.findReport(ctx, workflow, account);
+      const maybeExisting = await models.findReport(ctx, workflow, account, device);
       if (Option.isNone(maybeExisting)) {
         await ctx.db.insert("workerModelReports", row);
       } else if (!sameReportContent(maybeExisting.value, report) || maybeExisting.value.expiresAt - now <= MODEL_REPORT_REFRESH_BEFORE_MS) {

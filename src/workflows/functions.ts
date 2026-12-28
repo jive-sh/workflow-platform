@@ -395,16 +395,15 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       args: { workflow: v.string(), task: v.string() },
       handler: (ctx, { workflow, task }) => ctx.runQuery(installed(workflow).component.tasks.get, { task }),
     }),
-    /** Activity reads never reserve a slot. Only the reporting account can see its latest device snapshot. */
+    /** Activity reads never reserve a slot. Only the reporting account can see its active device snapshots. */
     modelGroups: internalQuery({
       args: { workflow: v.string() },
       handler: async (ctx, { workflow }) => {
         const { component, definition } = installed(workflow);
         const local = declarations.workerResources(workflow);
         const names = Object.values(groupsOf(definition.graph)).flatMap(({ choices }) => choices.map(({ resource }) => resource));
-        const read = async (maybeReport: Option.Option<ModelReport>) =>
-          models.readGroups(ctx, workflow, await resources.boundAmong(ctx, workflow, names), maybeReport);
-        if (local.length === 0) return read(Option.none());
+        const read = async (reports: ReadonlyArray<ModelReport>) => models.readGroups(ctx, workflow, await resources.boundAmong(ctx, workflow, names), reports);
+        if (local.length === 0) return read([]);
         await member(ctx);
         const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }));
         const maybeCurrent = Option.filter(
@@ -415,9 +414,13 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
         );
         if (Option.isNone(maybeCurrent)) return answerNull();
         const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
-        const maybeSaved = Option.isSome(maybeIdentity) ? await models.findReport(ctx, workflow, maybeIdentity.value.subject) : Option.none();
-        const maybeLive = Option.filter(maybeSaved, ({ expiresAt, version }) => expiresAt > Date.now() && version === maybeCurrent.value.source.version);
-        return read(Option.map(maybeLive, (saved) => ({ ...saved, offers: permittedOffers(definition.graph, local, saved.offers) })));
+        const saved = Option.isSome(maybeIdentity) ? await models.findReports(ctx, workflow, maybeIdentity.value.subject) : [];
+        const now = Date.now();
+        const live = saved
+          .filter(({ expiresAt, version }) => expiresAt > now && version === maybeCurrent.value.source.version)
+          .toSorted((a, b) => b.expiresAt - a.expiresAt || (a.device < b.device ? -1 : a.device > b.device ? 1 : 0))
+          .map((row) => ({ ...row, offers: permittedOffers(definition.graph, local, row.offers) }));
+        return read(live);
       },
     }),
     counts: internalQuery({

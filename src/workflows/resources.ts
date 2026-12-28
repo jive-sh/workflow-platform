@@ -42,7 +42,9 @@ export const resourceTables = {
   })
     .index("by_workflow_run", ["workflow", "run"])
     .index("by_account", ["connection", "instance"]),
-  workerModelReports: defineTable({ ...modelReport.fields, expiresAt: v.number() }).index("by_workflow_account", ["workflow", "account"]),
+  workerModelReports: defineTable({ ...modelReport.fields, expiresAt: v.number() })
+    .index("by_workflow_account", ["workflow", "account"])
+    .index("by_workflow_account_device", ["workflow", "account", "device"]),
   resourceBindings: defineTable({
     workflow: v.string(),
     resource: v.string(),

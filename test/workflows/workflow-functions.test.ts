@@ -681,13 +681,14 @@ describe("the models a member sees beside a workflow's activity", () => {
     groups: { judging: { kind: "decision", choices: [{ resource: "judge", model: "jev" }] } },
     workerModels: ["judge"],
   };
-  const report = (account: string) => ({
+  const report = (account: string, more: object = {}) => ({
     workflow: "review",
     account,
     device: "laptop",
     version: "1.0.0",
     offers: [{ workflow: "review", resource: "judge", model: "jev", connector: "Codex", available: true }],
     expiresAt: Date.now() + 60_000,
+    ...more,
   });
 
   test.each(OUTSIDE)("are refused to $name where the workflow's own workers bring models", async ({ maybeIdentity }) => {
@@ -703,6 +704,89 @@ describe("the models a member sees beside a workflow's activity", () => {
     const reported = await groupsAs(member);
     expect(reported).not.toEqual(unreported);
     expect(await groupsAs(owner)).toEqual(unreported);
+  });
+
+  test("read cleanly across multiple active devices on the same account and ignore expired or stale-version rows", async () => {
+    const generate = { provider: "agentic", type: "generative-inference", permissions: ["generate"] };
+    const MULTI: Server = {
+      ...SERVER,
+      isAgent: true,
+      resources: { opus: generate, spare: generate },
+      lists: ["opus", "spare"],
+      bindings: [],
+      maybeGroup: Option.some("writer"),
+      groups: {
+        writer: {
+          kind: "agent",
+          choices: [
+            { resource: "opus", model: "big" },
+            { resource: "spare", model: "small" },
+          ],
+        },
+      },
+      workerModels: ["opus", "spare"],
+    };
+    const { as, app, read } = await start(MULTI);
+    const groupsAs = (identity: object) => as(Option.some(identity)).read("modelGroups", { workflow: "review" });
+    const now = Date.now();
+    await app.run(async ({ db }) => {
+      // Expired row and stale-version row must be ignored cleanly.
+      await db.insert("workerModelReports", {
+        ...report(member.subject, {
+          device: "expired-device",
+          expiresAt: now - 1_000,
+          offers: [{ workflow: "review", resource: "opus", model: "big", connector: "Expired", available: true }],
+        }),
+      });
+      await db.insert("workerModelReports", {
+        ...report(member.subject, {
+          device: "old-version-device",
+          version: "0.9.0",
+          expiresAt: now + 120_000,
+          offers: [{ workflow: "review", resource: "opus", model: "big", connector: "OldVersion", available: true }],
+        }),
+      });
+      // Active device-1 offers opus/big (unavailable) and device-2 offers opus/big (available) + spare/small (available).
+      await db.insert("workerModelReports", {
+        ...report(member.subject, {
+          device: "device-1",
+          expiresAt: now + 120_000,
+          offers: [{ workflow: "review", resource: "opus", model: "big", connector: "DeviceOne", available: false }],
+        }),
+      });
+      await db.insert("workerModelReports", {
+        ...report(member.subject, {
+          device: "device-2",
+          expiresAt: now + 60_000,
+          offers: [
+            { workflow: "review", resource: "opus", model: "big", connector: "DeviceTwo", available: true },
+            { workflow: "review", resource: "spare", model: "small", connector: "DeviceTwo", available: true },
+          ],
+        }),
+      });
+    });
+
+    expect(await groupsAs(member)).toMatchObject({
+      writer: {
+        active: 0,
+        choices: [
+          { name: "big", connector: "DeviceTwo" },
+          { name: "small", connector: "DeviceTwo" },
+        ],
+      },
+    });
+    expect(await read("counts", { workflow: "review" })).toMatchObject({ steps: [{ step: "write", tasks: 0 }] });
+  });
+
+  test("return unreported groups when all saved device rows for the account are expired", async () => {
+    const { as, app } = await start(LOCAL);
+    const groupsAs = (identity: object) => as(Option.some(identity)).read("modelGroups", { workflow: "review" });
+    const unreported = await groupsAs(member);
+    await app.run(async ({ db }) => {
+      await db.insert("workerModelReports", report(member.subject, { device: "device-1", expiresAt: Date.now() - 5_000 }));
+      await db.insert("workerModelReports", report(member.subject, { device: "device-2", expiresAt: Date.now() - 1_000 }));
+    });
+    expect(await groupsAs(member)).toEqual(unreported);
   });
 
   test("are none while the workflow runs another package or graph than this server's", async () => {

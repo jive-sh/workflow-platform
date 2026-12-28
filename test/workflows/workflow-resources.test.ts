@@ -738,6 +738,60 @@ describe("the model a run takes", () => {
       const { orgModels } = await start(server);
       expect(orgModels.findAdditionalModels("review", "write", Option.some(makeReport(...offers)))).toEqual(Option.none());
     });
+
+    test("finds per-device reports independently and aggregates multiple active devices in readGroups", async () => {
+      const multi: Server = {
+        ...WRITING,
+        resources: { opus: OPUS_DECLARED, spare: OPUS_DECLARED },
+        groups: WRITER,
+        lists: ["opus", "spare"],
+        bindings: [],
+        workerModels: ["opus", "spare"],
+        claims: [
+          {
+            run: "r1",
+            resource: "opus",
+            connection: JSON.stringify(["worker", "me", "device-1"]),
+            instance: "opus",
+          },
+        ],
+        runs: { r1: { status: "running" } },
+      };
+      const { app, orgModels, runRead } = await start(multi);
+      const report1: ModelReport = { workflow: "review", version: "1.0.0", account: "me", device: "device-1", offers: [offer("opus", "big")] };
+      const report2: ModelReport = {
+        workflow: "review",
+        version: "1.0.0",
+        account: "me",
+        device: "device-2",
+        offers: [offer("opus", "big", { connector: "DeviceTwo" }), offer("spare", "small", { connector: "DeviceTwo" })],
+      };
+      await app.run(async ({ db }) => {
+        await db.insert("workerModelReports", { ...report1, expiresAt: Date.now() + 60_000 });
+        await db.insert("workerModelReports", { ...report2, expiresAt: Date.now() + 60_000 });
+      });
+
+      const found1 = await runRead((ctx) => orgModels.findReport(ctx, "review", "me", "device-1"));
+      const found2 = await runRead((ctx) => orgModels.findReport(ctx, "review", "me", "device-2"));
+      const foundMissing = await runRead((ctx) => orgModels.findReport(ctx, "review", "me", "device-3"));
+      const all = await runRead((ctx) => orgModels.findReports(ctx, "review", "me"));
+      expect(found1).toEqual(Option.some(expect.objectContaining({ device: "device-1" })));
+      expect(found2).toEqual(Option.some(expect.objectContaining({ device: "device-2" })));
+      expect(foundMissing).toEqual(Option.none());
+      expect(all).toHaveLength(2);
+
+      // device-1 holds a live claim on opus, so readGroups resolves opus/big from free device-2 and keeps active: 0.
+      const shown = await runRead((ctx) => orgModels.readGroups(ctx, "review", {}, [report1, report2]));
+      expect(shown).toMatchObject({
+        writer: {
+          active: 0,
+          choices: [
+            { name: "big", connector: "DeviceTwo" },
+            { name: "small", connector: "DeviceTwo" },
+          ],
+        },
+      });
+    });
   });
 
   test("shares one allowance for models on one account, and hides private connection ids", async () => {
@@ -754,9 +808,7 @@ describe("the model a run takes", () => {
       runs: { r1: { status: "running" } },
       bindings: [BOUND.opus, BOUND.spare],
     });
-    const shown = await runRead(async (ctx) =>
-      orgModels.readGroups(ctx, "review", await orgResources.boundAmong(ctx, "review", ["opus", "spare"]), Option.none()),
-    );
+    const shown = await runRead(async (ctx) => orgModels.readGroups(ctx, "review", await orgResources.boundAmong(ctx, "review", ["opus", "spare"]), []));
     const windows = [{ window: "one", remainingPercent: 10 }];
     expect(shown).toMatchObject({
       writer: {
