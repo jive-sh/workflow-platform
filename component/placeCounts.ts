@@ -1,11 +1,23 @@
+import { ConvexError } from "convex/values";
 import { Option } from "effect";
 import { createsTasks, type WorkflowGraph } from "../src/graph";
 import { admissionPlaces, inProgressTasks } from "./admission";
 import type { Doc } from "./_generated/dataModel";
 import type { DatabaseReader, DatabaseWriter } from "./_generated/server";
+import { everyRow } from "./rows";
 
-/** Maximum existing flows backfilled atomically in one registration transaction. */
-const MAX_BACKFILL_FLOWS = 12_000;
+/**
+ * The most flows of a workflow without maintained counts that are counted in one read. An organization counts them and
+ * registers the workflow, which counts them again, in one transaction, and Convex refuses one that scans 32,000 documents.
+ */
+const MOST_FLOWS = 15_000;
+
+/** The flows of a workflow in the order of their places, one more than `MOST_FLOWS` when it has more. */
+const flowsToCount = (db: DatabaseReader, workflow: string) =>
+  db
+    .query("flows")
+    .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow))
+    .take(MOST_FLOWS + 1);
 
 export interface PlaceCount {
   readonly count: number;
@@ -38,15 +50,13 @@ export const markPlaceCountsInitialized = async (db: DatabaseWriter, workflow: s
 
 /**
  * Atomically backfills `placeCounts` for a pre-existing workflow on its first registration after upgrade.
- * Leaves `placeCounts` uninitialized (so `workflows.counts` falls back safely) if the workflow exceeds `MAX_BACKFILL_FLOWS`.
+ * Leaves `placeCounts` uninitialized (so `workflows.counts` refuses to answer) if the workflow exceeds `MOST_FLOWS`: counts
+ * that started from some of its flows would stay wrong.
  */
 export const initializePlaceCounts = async (db: DatabaseWriter, workflow: Doc<"workflows">): Promise<boolean> => {
   if (await isPlaceCountsInitialized(db, workflow.name)) return true;
-  const flows = await db
-    .query("flows")
-    .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow.name))
-    .take(MAX_BACKFILL_FLOWS + 1);
-  if (flows.length > MAX_BACKFILL_FLOWS) return false;
+  const flows = await flowsToCount(db, workflow.name);
+  if (flows.length > MOST_FLOWS) return false;
   for (;;) {
     const existing = await db
       .query("placeCounts")
@@ -140,10 +150,12 @@ export const deleteWorkflowPlaceCounts = async (db: DatabaseWriter, workflow: st
 /** Reads all maintained place counts for `workflow`, or none if not yet initialized. */
 export const readPlaceCounts = async (db: DatabaseReader, workflow: string): Promise<Option.Option<ReadonlyMap<string, PlaceCount>>> => {
   if (!(await isPlaceCountsInitialized(db, workflow))) return Option.none();
-  const rows = await db
-    .query("placeCounts")
-    .withIndex("by_workflow_place", (q) => q.eq("workflow", workflow))
-    .take(1024);
+  const rows = await everyRow(`the places of ${workflow} that hold tasks`, (most) =>
+    db
+      .query("placeCounts")
+      .withIndex("by_workflow_place", (q) => q.eq("workflow", workflow))
+      .take(most),
+  );
   return Option.some(new Map(rows.map((row) => [row.place, { count: row.count, arrivalCount: row.arrivalCount }] as const)));
 };
 
@@ -153,7 +165,8 @@ export const countAtPlace = (counts: ReadonlyMap<string, PlaceCount>, place: str
 
 /**
  * Reads per-place task counts and `inProgress` for `workflows.counts` in O(places) from `placeCounts`, falling back
- * to a `flows` scan only while a pre-upgrade workflow has not yet been re-registered.
+ * to counting every flow only while a pre-upgrade workflow has not yet been re-registered. One with more than
+ * `MOST_FLOWS` is refused: what waits and runs comes after what ended, so a part of them would show no work under way.
  */
 export const readWorkflowPlaceTotals = async (
   db: DatabaseReader,
@@ -168,10 +181,13 @@ export const readWorkflowPlaceTotals = async (
       inProgress: [...places.progressPlaces].reduce((total, place) => total + countAtPlace(byPlace, place).arrivalCount, 0),
     };
   }
-  const flows = await db
-    .query("flows")
-    .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow.name))
-    .take(4096);
+  const flows = await flowsToCount(db, workflow.name);
+  if (flows.length > MOST_FLOWS) {
+    throw new ConvexError({
+      tag: "TooManyRows",
+      message: `workflow ${workflow.name} has more than ${MOST_FLOWS} tasks from before the platform kept count of them, more than one transaction counts`,
+    });
+  }
   return {
     tasksAt: (place) => flows.filter((flow) => flow.place === place).length,
     inProgress: inProgressTasks(places, flows).size,

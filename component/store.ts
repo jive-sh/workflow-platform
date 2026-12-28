@@ -1,6 +1,5 @@
 import { Array as Arr, Context, Effect, Option, pipe, Schema, Struct } from "effect";
 import { type FunctionHandle, makeFunctionReference } from "convex/server";
-import { ConvexError } from "convex/values";
 import {
   type Budgets,
   errorKept,
@@ -25,6 +24,7 @@ import { optionalField } from "../src/optional-field";
 import { internal } from "./_generated/api";
 import { decide, deleteReview, type Review } from "./review";
 import { notesOf, stepRunsWithNotes } from "./notes";
+import { everyRow, rowsUntilFound } from "./rows";
 import {
   deleteWorkflowPlaceCounts,
   initializePlaceCounts,
@@ -261,39 +261,6 @@ export const findWorkflow = async (db: DatabaseReader, name: string): Promise<Op
       .withIndex("by_name", (q) => q.eq("name", name))
       .unique(),
   );
-
-/**
- * The most rows of one index range a transaction reads whole. Convex refuses a transaction that scans 32,000 documents
- * (https://docs.convex.dev/production/state/limits), so two such ranges and the reads around them fit in one.
- */
-const MOST_ROWS = 12_000;
-
-const tooManyRows = (what: string) =>
-  new ConvexError({ tag: "TooManyRows", message: `${what} are more than the ${MOST_ROWS} one transaction reads, so this can't tell what is past them` });
-
-/** Every row of an index range. One that holds more than `MOST_ROWS` is refused: rows left out would count as not there. */
-export const everyRow = async <Row>(what: string, take: (most: number) => Promise<ReadonlyArray<Row>>): Promise<ReadonlyArray<Row>> => {
-  const rows = await take(MOST_ROWS + 1);
-  if (rows.length > MOST_ROWS) throw tooManyRows(what);
-  return rows;
-};
-
-/**
- * The rows of an index range in its order, for a reader that stops at what it looks for. The first `usual` are read, and
- * the range up to `MOST_ROWS` only when the reader goes on past them; going on past those too is refused, as `everyRow` is.
- */
-export async function* rowsUntilFound<Row>(input: {
-  readonly what: string;
-  readonly usual: number;
-  readonly take: (most: number) => Promise<ReadonlyArray<Row>>;
-}): AsyncGenerator<Row, void> {
-  const first = await input.take(input.usual);
-  yield* first;
-  if (first.length < input.usual) return;
-  const rows = await input.take(MOST_ROWS + 1);
-  yield* rows.slice(input.usual, MOST_ROWS);
-  if (rows.length > MOST_ROWS) throw tooManyRows(input.what);
-}
 
 /** What a read of one document finds. */
 const found = <Row>(read: () => Promise<Row>) => Effect.map(Effect.promise(read), (row) => Option.fromNullOr(row));

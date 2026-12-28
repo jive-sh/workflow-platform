@@ -339,6 +339,10 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
     `limit` by then. At a place with more than 2,048 it needs the whole workflow to have no more than 12,000.
   - `stepStats` covers the newest 10,000 runs that started in its range, as many as a step keeps by default. Ask for
     narrower ranges to add up more.
+- **Exact counts (5.6.2):** the tasks `workflows.counts` gives for each line, step and end state are exact, or it fails
+  with `TooManyRows`. A place with 0 holds none, so a deploy can rely on it to see whether work is under way. It fails for a workflow that had more than 15,000
+  flows, ended ones included, when it was first registered on 5.6: those can't be counted in one transaction. Check that
+  number on the version that runs now before moving such a workflow to 5.6.
 
 ## Importing tasks into a paused workflow
 

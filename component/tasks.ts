@@ -25,7 +25,8 @@ import { runEngine } from "./runEngine";
 import { notesOf, stepRunsWithNotes } from "./notes";
 import { recordFlowInserted } from "./placeCounts";
 import { optionalField } from "../src/optional-field";
-import { everyRow, findWorkflow, rowsUntilFound } from "./store";
+import { everyRow, rowsUntilFound } from "./rows";
+import { findWorkflow } from "./store";
 
 /** A task arrives: through the workflow's task event, or through a named request event. Fields are already encoded by the task schema. */
 export const create = mutation({

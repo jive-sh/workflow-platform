@@ -10,7 +10,8 @@ import { activityOfGraph } from "../src/activity-graph";
 import { summarizeHistory } from "../src/activity-summary";
 import type { ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityTask } from "../src/activity";
 import { isTrue, optionalField } from "../src/optional-field";
-import { everyRow, findWorkflow } from "./store";
+import { everyRow } from "./rows";
+import { findWorkflow } from "./store";
 
 /** The runs that have ended: Convex sorts the ones without the field, given by its missing value, before every time. */
 const encodeEndedAt = Schema.encodeSync(Schema.Tuple([Schema.Literal("endedAt"), Schema.OptionFromUndefinedOr(Schema.Number)]));

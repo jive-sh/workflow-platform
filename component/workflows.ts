@@ -8,6 +8,7 @@ import { runEngine } from "./runEngine";
 import { runLimitsOf } from "./admission";
 import { optionalField } from "../src/optional-field";
 import { readWorkflowPlaceTotals } from "./placeCounts";
+import { everyRow } from "./rows";
 import { findWorkflow } from "./store";
 
 /** The limits as `counts` answers them: null where there is none. */
@@ -112,7 +113,8 @@ export const get = query({
 
 /**
  * The number of tasks at every place of a workflow: on each line, in each step, at each end state. A line out of an
- * end state counts the tasks waiting at that end state, since they are its queue.
+ * end state counts the tasks waiting at that end state, since they are its queue. These are exact: a workflow whose tasks
+ * can't all be counted is refused (`TooManyRows`), never answered with those that could.
  */
 export const counts = query({
   args: { workflow: v.string() },
@@ -135,10 +137,12 @@ export const counts = query({
     const { maybeLimit, maybePer, overridden } = runLimitsOf(workflow);
     const { tasksAt, inProgress } = await readWorkflowPlaceTotals(ctx.db, workflow);
     const running = (budget: "agents" | "cpu") =>
-      ctx.db
-        .query("stepRuns")
-        .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", args.workflow).eq("budget", budget).eq("status", "running"))
-        .take(1024);
+      everyRow(`the running steps of ${args.workflow} in its ${budget} budget`, (most) =>
+        ctx.db
+          .query("stepRuns")
+          .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", args.workflow).eq("budget", budget).eq("status", "running"))
+          .take(most),
+      );
     return {
       lines: workflow.graph.lines.map((line) => ({
         line: line.id,
