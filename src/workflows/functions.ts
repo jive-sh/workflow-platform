@@ -43,6 +43,7 @@ import { resourceBindingArgs, resourceBindingValidator, resourceRequirementWithU
 import { callResourceArguments, resourceOfRunArguments, runResourceCaller, runResourceReader, type FindConnectorResourceFunction } from "./run-resources";
 import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit";
 import { takeArguments, taskTaker } from "./take";
+import { buildStepTelemetryMetrics, stepTelemetryEventValidator, type EmitStepTelemetry } from "./telemetry";
 
 const query: QueryBuilder<WorkflowModel, "public"> = queryGeneric;
 const mutation: MutationBuilder<WorkflowModel, "public"> = mutationGeneric;
@@ -99,9 +100,10 @@ const runsSubWorkflows = (graph: WorkflowGraph): boolean => graph.steps.some((st
  * What an organization that says nothing else gives its workflow functions: the `workflows` module, and the source
  * repository its deploy recorded (`findSourceRepositoryIdOfEnv`). Spread it first: `{ ...WORKFLOW_FUNCTIONS_DEFAULTS, … }`.
  */
-export const WORKFLOW_FUNCTIONS_DEFAULTS: Pick<WorkflowFunctionsInput, "workflowModule" | "findSourceRepositoryId"> = {
+export const WORKFLOW_FUNCTIONS_DEFAULTS: Pick<WorkflowFunctionsInput, "workflowModule" | "findSourceRepositoryId" | "maybeEmitStepTelemetry"> = {
   workflowModule: WORKFLOW_FUNCTIONS_MODULE,
   findSourceRepositoryId: () => findSourceRepositoryIdOfEnv(process.env),
+  maybeEmitStepTelemetry: Option.none(),
 };
 
 export interface WorkflowFunctionsInput extends WorkflowInstallation {
@@ -113,6 +115,8 @@ export interface WorkflowFunctionsInput extends WorkflowInstallation {
   readonly findSourceRepositoryId: () => Option.Option<string>;
   /** The app module that exports these functions, where `register` finds the hooks it hands each component. */
   readonly workflowModule: string;
+  /** Optional fail-open observability sink for step wait-time and execution-time metrics. */
+  readonly maybeEmitStepTelemetry: Option.Option<EmitStepTelemetry>;
 }
 
 /**
@@ -216,9 +220,16 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
             message: `${missing.join("; ")}, which this organization does not install; add it to the organization's workflows`,
           });
         }
+        const maybeTelemetryHook = Option.isSome(input.maybeEmitStepTelemetry)
+          ? await createFunctionHandle(makeFunctionReference<"action">(`${input.workflowModule}:emitStepTelemetry`)).then(
+              (handle) => Option.some(handle),
+              () => Option.none<string>(),
+            )
+          : Option.none<string>();
         const hooks = {
           startSubWorkflowTasks: await createFunctionHandle(workflowHook("startSubWorkflowTasks")),
           subWorkflowTaskEnded: await createFunctionHandle(workflowHook("subWorkflowTaskEnded")),
+          ...Record.getSomes({ emitStepTelemetry: maybeTelemetryHook }),
         };
         const withTimer = list.some(({ definition }) => hasTimer(definition.graph))
           ? { ...hooks, timerTurnDue: await createFunctionHandle(workflowHook("timerTurnDue")) }
@@ -678,6 +689,26 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       handler: async (ctx, { parent, ...ended }) => {
         if (resumableEndsOf(installed(ended.workflow).definition.graph).has(ended.endState)) return answerNull();
         await ctx.runMutation(installed(parent.workflow).component.tasks.subWorkflowTaskEnded, { ...ended, flow: parent.flow, entryIndex: parent.entryIndex });
+        return answerNull();
+      },
+    }),
+    /**
+     * Scheduled asynchronously by a workflow component after step wait and execution lifecycle transitions.
+     * Converts the event into low-cardinality observability metrics and forwards them through `maybeEmitStepTelemetry`,
+     * failing open on any error so observability outages never affect workflow execution.
+     */
+    emitStepTelemetry: internalAction({
+      args: { event: stepTelemetryEventValidator },
+      returns: v.null(),
+      handler: async (ctx, { event }) => {
+        if (Option.isNone(input.maybeEmitStepTelemetry)) return answerNull();
+        const batch = buildStepTelemetryMetrics({ organization, event });
+        if (batch.metrics.length === 0) return answerNull();
+        try {
+          await input.maybeEmitStepTelemetry.value(ctx, batch);
+        } catch {
+          // Telemetry emission must fail open and never fail or block workflow execution.
+        }
         return answerNull();
       },
     }),

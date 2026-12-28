@@ -819,17 +819,37 @@ circular dependency on `jive-abstract-organization`:
   `list`, `requirements` and `checkNeeds`; an owner may call `bind` and `unbind`; everything else is internal: registering
   (`register`, `registerOne`, `remove`), giving out and ending work (`take`, `complete`, `fail`, `heartbeat`,
   `findTasks`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
-  workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`, `sweepSubWorkflowTasks`), resources (`bindResource`,
+  workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`, `sweepSubWorkflowTasks`), step timing telemetry
+  (`emitStepTelemetry`), resources (`bindResource`,
   `unbindResource`, `moveBindings`, `unboundResources`, `resourceRequirements`, `resourceOfRun`, `callResource`,
   `provisionResource`), and readings (`counts`, `modelGroups`, `installedWorkflows`, `tasksAt`, `stepStats`, `stepRuns`,
   `workflow`, `task`, `budgets`, `spendingLimit`, `recordSpendingReading`, `prune`). The organization supplies who a person
   is (`authorizePerson: AuthorizeWorkflowPerson`), its connectors (`inventory: WorkflowConnectorInventory`), the resource
-  providers a run's call is checked against (`boundCalls: BoundCallProviders`) and its own rule for which connector
-  function any caller may reach (`findResourceFunction`, answering a `ConnectorResourceFunction`). `register` registers
+  providers a run's call is checked against (`boundCalls: BoundCallProviders`), its own rule for which connector
+  function any caller may reach (`findResourceFunction`, answering a `ConnectorResourceFunction`), and an optional
+  fail-open step telemetry sink (`maybeEmitStepTelemetry: Option.Option<EmitStepTelemetry>`). `register` registers
   every workflow, each in a transaction of its own: one whose registration is refused (by the organization's own
   `registerOne` guard or by its component) keeps its old registration and stops no other, and once every other workflow
   is registered, `register` fails with `WorkflowRegistrationRefused`, naming each refused workflow with its refusal's tag
   and message.
+- **Step wait-time & execution-time telemetry (`src/workflows/telemetry.ts`):** When `maybeEmitStepTelemetry` is
+  configured and the app exports `emitStepTelemetry` from its `workflows` module, `register` attaches the optional
+  `emitStepTelemetry` action hook to each workflow component. On every step lifecycle transition (claim/start,
+  sub-workflow entry, external/human input resume from a resumable end state, withdrawal while waiting, completion,
+  failure, outside failure, lease expiry, and withdrawal during a run), the component schedules `emitStepTelemetry`
+  asynchronously with zero extra database reads on idle polls. `buildStepTelemetryMetrics` translates each event into a
+  vendor-agnostic `observability.metric` `ingestBatch` payload under namespace `workflows` (`WORKFLOW_TELEMETRY_NAMESPACE`):
+  - `workflow.step.wait_duration` (`ms`, histogram) & `workflow.step.waits` (`1`, counter): wait time before active
+    execution starts or input arrives, tagged with `organization`, `workflow`, `step_id`, `wait_kind`
+    (`queue` | `input` | `retry`), `outcome` (`started` | `resumed` | `withdrawn`), and bounded optional `step_kind`,
+    `worker_kind` (`compute` | `managed`), `device` (ephemeral `compute:*` IDs collapsed to `"compute"`), `model`, and
+    `input_event`. Retry wait is measured from the prior failed run's `endedAt` so retries never double-count initial
+    queue wait.
+  - `workflow.step.duration` (`ms`, histogram) & `workflow.step.runs` (`1`, counter): active step execution duration
+    from start/claim to terminal outcome, tagged with `organization`, `workflow`, `step_id`, `step_kind`, `outcome`
+    (`completed` | `failed` | `outside_failed` | `lease_expired` | `withdrawn`), `attempt_kind` (`initial` | `retry`),
+    and bounded optional `end_state`, `worker_kind`, `device`, and `model`.
+  - Emission always fails open: sink or observability errors are caught and never fail or block workflow execution.
 - **Admission & spending-limit storage:** `workflowAdmissionTables`, `workflowsPaused`, `writeWorkflowPause`,
   `spendingLimitTables`, `spendingReadArgs`, `readSpendingLimit`, `setSpendingLimit`, `recordSpendingReading`.
 - **Member views & owner controls:** `workflowViewFunctions` (`WORKFLOW_VIEW_DEFAULTS`) exposes `list`, `workflow`,

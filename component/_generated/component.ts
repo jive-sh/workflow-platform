@@ -868,6 +868,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             startSubWorkflowTasks: string;
             subWorkflowTaskEnded: string;
             timerTurnDue?: string;
+            emitStepTelemetry?: string;
           };
           package?: { name: string; repository?: string; version: string };
           review?: { step: string; revision: string; approval: string; rejection: string; failure: string };

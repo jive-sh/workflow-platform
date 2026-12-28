@@ -52,6 +52,7 @@ export * from "./workflows/resources";
 export type { ConnectorResourceFunction, FindConnectorResourceFunction } from "./workflows/run-resources";
 export * from "./workflows/spending-limit";
 export * from "./workflows/task-fields";
+export * from "./workflows/telemetry";
 export * from "./workflows/view";
 export * from "./worker-access/index";
 export * from "./comments/index";

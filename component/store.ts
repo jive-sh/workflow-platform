@@ -138,8 +138,10 @@ export interface IWorkflowStore {
   subWorkflowTasksOf(flow: Id<"flows">): Effect.fn.Return<ReadonlyArray<SubWorkflowTaskRow>>;
   /** Forgets the sub-workflow tasks a flow waited on, once it leaves their step, so its next sub-workflow step starts with none. */
   clearSubWorkflowTasks(flow: Id<"flows">): Effect.fn.Return<void>;
-  /** Runs a workforce hook right after this transaction commits, so another workflow component is never entered mid-transaction. */
+  /** Runs a workforce mutation hook right after this transaction commits, so another workflow component is never entered mid-transaction. */
   scheduleHook(input: { readonly hook: string; readonly args: Record<string, unknown> }): Effect.fn.Return<void>;
+  /** Runs a workforce action hook right after this transaction commits (e.g. fail-open step telemetry emission). */
+  scheduleActionHook(input: { readonly hook: string; readonly args: Record<string, unknown> }): Effect.fn.Return<void>;
 
   insertFlow(input: { readonly workflow: string; readonly task: Id<"tasks">; readonly startedBy: string; readonly place: string }): Effect.fn.Return<FlowRow>;
   getFlow(id: Id<"flows">): Effect.fn.Return<Option.Option<FlowRow>>;
@@ -172,7 +174,7 @@ export interface IWorkflowStore {
   runningInBudget(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<StepRunRow>>;
   /** Counts running step runs up to `upTo`, so a full budget is known without reading every run. */
   countRunning(input: { readonly workflow: string; readonly budget: BudgetName; readonly upTo: number }): Effect.fn.Return<number>;
-  insertStepRun(input: NewStepRun): Effect.fn.Return<StepRunRow>;
+  insertStepRun(input: NewStepRun): Effect.fn.Return<InsertedStepRun>;
   getStepRun(id: Id<"stepRuns">): Effect.fn.Return<Option.Option<StepRunRow>>;
   runningStepRunOf(flow: Id<"flows">): Effect.fn.Return<Option.Option<StepRunRow>>;
   /** Writes to other tasks the run made that were not applied, each with why. */
@@ -236,6 +238,12 @@ export interface NewStepRun {
   readonly maybeModelChoice: Option.Option<SelectedModel>;
 }
 
+export interface InsertedStepRun {
+  readonly run: StepRunRow;
+  /** When the prior failed run of this same flow/queue visit ended, for retry wait calculation without extra reads. */
+  readonly maybeRetrySince: Option.Option<number>;
+}
+
 export interface FinishedStepRun {
   readonly run: Id<"stepRuns">;
   readonly status: "ended" | "failed";
@@ -290,6 +298,7 @@ const SETTLED_TASKS = 256;
 
 /** A hook is a function handle the workforce created at registration, which Convex stores as a plain string, or a function's name. */
 const isFunctionHandle = (hook: string): hook is FunctionHandle<"mutation"> => hook.startsWith("function://");
+const isActionFunctionHandle = (hook: string): hook is FunctionHandle<"action"> => hook.startsWith("function://");
 
 export class ConvexWorkflowStore implements IWorkflowStore {
   /** Convex fixes the clock for the whole mutation, so every place a task enters in it shares this time. */
@@ -662,6 +671,12 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     yield* Effect.promise(() => this.ctx.scheduler.runAfter(0, reference, args));
   }
 
+  *scheduleActionHook(input: { readonly hook: string; readonly args: Record<string, unknown> }) {
+    const { hook, args } = input;
+    const reference = isActionFunctionHandle(hook) ? hook : makeFunctionReference<"action">(hook);
+    yield* Effect.promise(() => this.ctx.scheduler.runAfter(0, reference, args));
+  }
+
   *insertFlow(input: { readonly workflow: string; readonly task: Id<"tasks">; readonly startedBy: string; readonly place: string }) {
     const id = yield* Effect.promise(() => this.ctx.db.insert("flows", { ...input, enteredAt: this.now, admittedAt: this.now }));
     const arrival = yield* this.isArrival(input.workflow, input.startedBy);
@@ -876,6 +891,11 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         .order("desc")
         .first(),
     );
+    const maybeRetrySince = Option.flatMap(maybeLatest, (latest) =>
+      latest.flow === input.flow._id && latest.status === "failed" && latest.takenFrom.enteredAt === input.flow.enteredAt
+        ? Option.fromUndefinedOr(latest.endedAt)
+        : Option.none(),
+    );
     const id = yield* Effect.promise(() =>
       this.ctx.db.insert("stepRuns", {
         workflow: input.flow.workflow,
@@ -900,7 +920,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       const expiresAt = this.now + input.maybeLeaseMs.value;
       yield* Effect.promise(() => this.ctx.db.insert("leases", { run: id, expiresAt, heartbeatAt: this.now }));
     }
-    return yield* this.reload(id, "step run");
+    return { run: yield* this.reload(id, "step run"), maybeRetrySince };
   }
 
   *getStepRun(id: Id<"stepRuns">) {

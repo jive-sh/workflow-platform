@@ -23,6 +23,7 @@ import {
   type NoteWriter,
   type OutsideFailure,
   placeAtEndOf,
+  placeAtStartOf,
   problemsOf,
   resumableEndsOf,
   stepOfPlace,
@@ -52,6 +53,7 @@ import {
 } from "./errors";
 import { AT_ONCE, type FlowRow, type TaskRow, type WorkflowRow, WorkflowStore } from "./store";
 import type { ParentRef, WorkforceHooks, WorkflowPackage } from "../src/graph";
+import type { StepTelemetryEvent } from "../src/workflows/telemetry";
 import { admissionPlaces, inProgressTasks, runLimitsOf } from "./admission";
 
 /**
@@ -70,6 +72,50 @@ const UNREPORTED = { maybeMeasurements: Option.none<StepMeasurements>(), maybeNo
 const countOf = (counts: ReadonlyMap<string, number>, key: string): number => Option.getOrElse(Option.fromUndefinedOr(counts.get(key)), () => 0);
 
 const stepPlace = (step: string) => `step:${step}`;
+
+const isHumanStep = (step: GraphStep): boolean =>
+  Option.exists(Option.fromUndefinedOr(step.activity), (activity) => Option.contains(Option.fromUndefinedOr(activity.kind), "human"));
+
+const stepModelOf = (maybeModelChoice: Option.Option<{ readonly model: string }>, maybeMeasurements: Option.Option<StepMeasurements>): Option.Option<string> =>
+  Option.orElse(
+    Option.map(maybeModelChoice, ({ model }) => model),
+    () => Option.flatMap(maybeMeasurements, (measurements) => Option.fromUndefinedOr(measurements.agent)),
+  );
+
+const emitTelemetry = function* (workflow: WorkflowRow, event: StepTelemetryEvent): Run<void> {
+  const maybeHook = Option.flatMap(Option.fromUndefinedOr(workflow.hooks), (hooks) => Option.fromUndefinedOr(hooks.emitStepTelemetry));
+  if (Option.isNone(maybeHook)) return;
+  const store = yield* WorkflowStore;
+  yield* store.scheduleActionHook({ hook: maybeHook.value, args: { event } });
+};
+
+const waitEventForStart = (input: {
+  readonly workflow: string;
+  readonly step: GraphStep;
+  readonly enteredAt: number;
+  readonly startedAt: number;
+  readonly maybeRetrySince: Option.Option<number>;
+  readonly maybeWorker: Option.Option<string>;
+  readonly maybeModel: Option.Option<string>;
+}): StepTelemetryEvent => {
+  const waitKind = Option.isSome(input.maybeRetrySince) ? "retry" : isHumanStep(input.step) ? "input" : "queue";
+  const waitStart = Option.match(input.maybeRetrySince, {
+    onNone: () => input.enteredAt,
+    onSome: (retrySince) => Math.max(retrySince, input.enteredAt),
+  });
+  return {
+    kind: "wait",
+    workflow: input.workflow,
+    stepId: input.step.id,
+    stepKind: input.step.kind,
+    waitKind,
+    outcome: "started",
+    timestamp: input.startedAt,
+    waitMs: Math.max(0, input.startedAt - waitStart),
+    ...optionalField("worker", input.maybeWorker),
+    ...optionalField("model", input.maybeModel),
+  };
+};
 
 const workflowNamed = function* (name: string): Run<WorkflowRow> {
   const store = yield* WorkflowStore;
@@ -388,7 +434,24 @@ const leaveStep = function* (input: {
     });
   }
   if (Option.isSome(Option.fromUndefinedOr(input.step.workflow))) yield* store.clearSubWorkflowTasks(input.flow._id);
-  if (yield* endedIfWithdrawn({ workflow: input.workflow, flow: input.flow._id, task: input.flow.task })) return;
+  const withdrawn = yield* endedIfWithdrawn({ workflow: input.workflow, flow: input.flow._id, task: input.flow.task });
+  if (Option.isSome(maybeRun)) {
+    const run = maybeRun.value;
+    yield* emitTelemetry(input.workflow, {
+      kind: "execution",
+      workflow: input.workflow.name,
+      stepId: input.step.id,
+      stepKind: input.step.kind,
+      outcome: withdrawn ? "withdrawn" : "completed",
+      timestamp: store.now,
+      durationMs: Math.max(0, store.now - run.startedAt),
+      call: run.call,
+      ...(withdrawn ? {} : { endState: route.endState }),
+      ...optionalField("worker", Option.fromUndefinedOr(run.worker)),
+      ...optionalField("model", stepModelOf(Option.fromUndefinedOr(run.modelChoice), input.maybeMeasurements)),
+    });
+  }
+  if (withdrawn) return;
   const moved = yield* store.moveFlow({
     flow: input.flow._id,
     place: placeAtEndOf(route.line),
@@ -443,11 +506,27 @@ const changeTask = function* (input: {
       const waiting = (yield* store.flowsOfTask(task._id)).filter((flow) => flow.place === `end:${maybeResumes.value}`);
       if (waiting.length === 0) continue;
       const line = yield* lineOutOf({ workflow: input.workflow, start: { event: event.id } });
+      const maybeEntry = findEntryStep(input.workflow.graph, event.id);
       yield* store.markTaskResumed(task._id);
       for (const flow of waiting) {
+        const waitMs = Math.max(0, store.now - flow.enteredAt);
         // A resumed flow starts its limited lines' counts over: what it waited for has changed.
         const moved = yield* store.moveFlow({ flow: flow._id, place: placeAtEndOf(line), enteredAt: store.now, ...AT_ONCE, maybeTravelled: Option.some([]) });
         yield* afterArriving({ workflow: input.workflow, flow: moved });
+        yield* emitTelemetry(input.workflow, {
+          kind: "wait",
+          workflow: input.workflow.name,
+          stepId: Option.match(maybeEntry, { onNone: () => maybeResumes.value, onSome: ({ id }) => id }),
+          ...optionalField(
+            "stepKind",
+            Option.map(maybeEntry, ({ kind }) => kind),
+          ),
+          waitKind: "input",
+          outcome: "resumed",
+          timestamp: store.now,
+          waitMs,
+          inputEvent: event.id,
+        });
       }
       continue;
     }
@@ -483,7 +562,7 @@ const enterSubWorkflowStep = function* (input: {
 }): Run<void> {
   const store = yield* WorkflowStore;
   const { workflow, step, subWorkflow } = input;
-  yield* store.insertStepRun({
+  const { run, maybeRetrySince } = yield* store.insertStepRun({
     flow: input.flow,
     step: step.id,
     version: workflow.version,
@@ -493,6 +572,18 @@ const enterSubWorkflowStep = function* (input: {
     maybeModelChoice: Option.none(),
   });
   const flow = yield* store.moveFlow({ flow: input.flow._id, place: stepPlace(step.id), enteredAt: store.now, ...AT_ONCE });
+  yield* emitTelemetry(
+    workflow,
+    waitEventForStart({
+      workflow: workflow.name,
+      step,
+      enteredAt: input.flow.enteredAt,
+      startedAt: run.startedAt,
+      maybeRetrySince,
+      maybeWorker: Option.none(),
+      maybeModel: Option.none(),
+    }),
+  );
   const task = yield* taskWithId(flow.task);
 
   const maybeEntries = entriesOf({ subWorkflow, task });
@@ -1100,7 +1191,47 @@ export const withdraw = function* (input: { readonly task: Id<"tasks">; readonly
   yield* store.insertTaskNote({ task: task._id, note: `withdrawn: ${input.note}` });
   for (const flow of flows) {
     if (running.some((one) => one.flow._id === flow._id)) continue;
+    const waitMs = Math.max(0, store.now - flow.enteredAt);
+    const maybeWaitingLine = Arr.findFirst(workflow.graph.lines, (line) => "step" in line.to && placeAtStartOf(line) === flow.place);
+    const maybeResumingEvent = Option.flatMap(endStateOfPlace(flow.place), (endState) =>
+      Arr.findFirst(workflow.graph.events, (event) => event.kind === "change" && Option.contains(Option.fromUndefinedOr(event.resumes), endState)),
+    );
     yield* endWithdrawn({ workflow, flow: flow._id, endState: input.endState });
+    if (Option.isSome(maybeWaitingLine) && "step" in maybeWaitingLine.value.to) {
+      const targetStepId = maybeWaitingLine.value.to.step;
+      const maybeTargetStep = Arr.findFirst(workflow.graph.steps, (candidate) => candidate.id === targetStepId);
+      yield* emitTelemetry(workflow, {
+        kind: "wait",
+        workflow: workflow.name,
+        stepId: targetStepId,
+        ...optionalField(
+          "stepKind",
+          Option.map(maybeTargetStep, ({ kind }) => kind),
+        ),
+        waitKind: Option.exists(maybeTargetStep, isHumanStep) ? "input" : "queue",
+        outcome: "withdrawn",
+        timestamp: store.now,
+        waitMs,
+      });
+    } else if (Option.isSome(maybeResumingEvent)) {
+      const resumingEvent = maybeResumingEvent.value;
+      const maybeEntry = findEntryStep(workflow.graph, resumingEvent.id);
+      const fallbackStepId = Option.getOrElse(endStateOfPlace(flow.place), () => resumingEvent.id);
+      yield* emitTelemetry(workflow, {
+        kind: "wait",
+        workflow: workflow.name,
+        stepId: Option.match(maybeEntry, { onNone: () => fallbackStepId, onSome: ({ id }) => id }),
+        ...optionalField(
+          "stepKind",
+          Option.map(maybeEntry, ({ kind }) => kind),
+        ),
+        waitKind: "input",
+        outcome: "withdrawn",
+        timestamp: store.now,
+        waitMs,
+        inputEvent: resumingEvent.id,
+      });
+    }
   }
   if (Option.isSome(maybeRunning)) return { outcome: "whenStepEnds", step: maybeRunning.value.step.id };
   return { outcome: "withdrawn" };
@@ -1131,7 +1262,7 @@ export const take = function* (input: {
   const maybeChoice = yield* nextTakeable({ steps: input.steps, claim: true });
   if (Option.isNone(maybeChoice)) return Option.none();
   const choice = maybeChoice.value;
-  const run = yield* store.insertStepRun({
+  const { run, maybeRetrySince } = yield* store.insertStepRun({
     flow: choice.flow,
     step: choice.step.id,
     version: choice.workflow.version,
@@ -1142,6 +1273,18 @@ export const take = function* (input: {
   });
   yield* store.moveFlow({ flow: choice.flow._id, place: stepPlace(choice.step.id), enteredAt: store.now, ...AT_ONCE });
   yield* store.scheduleLeaseCheck({ run: run._id, at: store.now + input.leaseMs });
+  yield* emitTelemetry(
+    choice.workflow,
+    waitEventForStart({
+      workflow: choice.workflow.name,
+      step: choice.step,
+      enteredAt: choice.flow.enteredAt,
+      startedAt: run.startedAt,
+      maybeRetrySince,
+      maybeWorker: Option.some(input.worker),
+      maybeModel: Option.map(Option.fromUndefinedOr(run.modelChoice), ({ model }) => model),
+    }),
+  );
   const task = yield* taskWithId(choice.flow.task);
   const fields: unknown = task.fields;
   const notes = yield* store.notesOfTask(task);
@@ -1673,6 +1816,16 @@ export const fail = function* (input: {
   readonly maybeMeasurements: Option.Option<StepMeasurements>;
   readonly maybeOutside: Option.Option<OutsideFailure>;
 }): Run<void> {
+  yield* failRun({ ...input, leaseExpired: false });
+};
+
+const failRun = function* (input: {
+  readonly run: Id<"stepRuns">;
+  readonly error: string;
+  readonly maybeMeasurements: Option.Option<StepMeasurements>;
+  readonly maybeOutside: Option.Option<OutsideFailure>;
+  readonly leaseExpired: boolean;
+}): Run<void> {
   const store = yield* WorkflowStore;
   const run = yield* runningRun(input.run);
   yield* store.finishStepRun({
@@ -1685,8 +1838,28 @@ export const fail = function* (input: {
     maybeOutside: input.maybeOutside,
   });
   const workflow = yield* workflowNamed(run.workflow);
-  if (yield* endedIfWithdrawn({ workflow, flow: run.flow, task: run.task })) return yield* advance(run.workflow);
   const step = yield* stepNamed({ workflow, step: run.step });
+  const withdrawn = yield* endedIfWithdrawn({ workflow, flow: run.flow, task: run.task });
+  const outcome = withdrawn
+    ? ("withdrawn" as const)
+    : input.leaseExpired
+      ? ("lease_expired" as const)
+      : Option.isSome(input.maybeOutside)
+        ? ("outside_failed" as const)
+        : ("failed" as const);
+  yield* emitTelemetry(workflow, {
+    kind: "execution",
+    workflow: workflow.name,
+    stepId: step.id,
+    stepKind: step.kind,
+    outcome,
+    timestamp: store.now,
+    durationMs: Math.max(0, store.now - run.startedAt),
+    call: run.call,
+    ...optionalField("worker", Option.fromUndefinedOr(run.worker)),
+    ...optionalField("model", stepModelOf(Option.fromUndefinedOr(run.modelChoice), input.maybeMeasurements)),
+  });
+  if (withdrawn) return yield* advance(run.workflow);
   const maybeRetries = Option.fromUndefinedOr(step.retries);
   const maybePriorStreak = Option.filter(yield* store.getFailureStreak(run.flow), (streak) => streak.step === run.step);
   let own: number;
@@ -1766,7 +1939,13 @@ export const expireLease = function* (input: { readonly run: Id<"stepRuns"> }): 
   if (Option.isNone(maybeExpiry)) return;
   if (maybeExpiry.value > store.now) return yield* store.scheduleLeaseCheck({ run: run._id, at: maybeExpiry.value });
   const worker = Option.getOrElse(Option.fromUndefinedOr(run.worker), () => "unknown");
-  yield* fail({ run: run._id, error: `lease expired: worker ${worker} stopped reporting`, maybeMeasurements: Option.none(), maybeOutside: Option.none() });
+  yield* failRun({
+    run: run._id,
+    error: `lease expired: worker ${worker} stopped reporting`,
+    maybeMeasurements: Option.none(),
+    maybeOutside: Option.none(),
+    leaseExpired: true,
+  });
 };
 
 /** Retires a workflow: it and everything in it are deleted. */

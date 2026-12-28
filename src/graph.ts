@@ -619,12 +619,17 @@ export const parentRefValidator = v.object({ workflow: v.string(), step: v.strin
 export type ParentRef = Infer<typeof parentRefValidator>;
 
 /**
- * The workforce mutations (Convex function handles) a workflow component schedules to reach another workflow's
- * component: one creates sub-workflow tasks, the other tells a parent that one of them ended. `timerTurnDue` is asked
- * before a timer's turn starts a task, so the workforce can refuse a turn that could not make progress (a resource
- * unbound); without it, a turn its budgets admit starts at once.
+ * The workforce hooks (Convex function handles) a workflow component schedules to reach the host organization:
+ * `startSubWorkflowTasks` creates sub-workflow tasks, `subWorkflowTaskEnded` tells a parent that one of them ended,
+ * `timerTurnDue` is asked before a timer's turn starts a task, and `emitStepTelemetry` is an optional action hook
+ * that forwards step wait-time and execution-time lifecycle events to observability.
  */
-export const workforceHooksValidator = v.object({ startSubWorkflowTasks: v.string(), subWorkflowTaskEnded: v.string(), timerTurnDue: v.optional(v.string()) });
+export const workforceHooksValidator = v.object({
+  startSubWorkflowTasks: v.string(),
+  subWorkflowTaskEnded: v.string(),
+  timerTurnDue: v.optional(v.string()),
+  emitStepTelemetry: v.optional(v.string()),
+});
 export type WorkforceHooks = Infer<typeof workforceHooksValidator>;
 
 /**
