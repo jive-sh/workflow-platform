@@ -5,7 +5,7 @@ import { inputPlacesOf, placeAtStartOf, placeRefValidator, taskFileValidator } f
 import type { Doc } from "./_generated/dataModel";
 import { type QueryCtx, query } from "./_generated/server";
 import { optionalField } from "../src/optional-field";
-import { notesOf } from "./notes";
+import { notesOf, stepRunsWithNotes } from "./notes";
 import { findWorkflow } from "./store";
 
 /**
@@ -68,10 +68,7 @@ export const pendingForUpgrade = query({
 
 /** The latest thing said about a task, by a step or by a call that sent it back; none when nothing has been. */
 const latestNoteOf = async (ctx: QueryCtx, task: Doc<"tasks">): Promise<Option.Option<string>> => {
-  const runs = await ctx.db
-    .query("stepRuns")
-    .withIndex("by_task", (q) => q.eq("task", task._id))
-    .collect();
+  const runs = await stepRunsWithNotes(ctx.db, task._id);
   const left = await ctx.db
     .query("taskNotes")
     .withIndex("by_task", (q) => q.eq("task", task._id))

@@ -5,8 +5,9 @@ import { internal } from "./_generated/api";
 import { internalMutation, mutation, query } from "./_generated/server";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
-import { admissionPlaces, inProgressTasks, runLimitsOf } from "./admission";
+import { runLimitsOf } from "./admission";
 import { optionalField } from "../src/optional-field";
+import { readWorkflowPlaceTotals } from "./placeCounts";
 import { findWorkflow } from "./store";
 
 /** The limits as `counts` answers them: null where there is none. */
@@ -132,11 +133,7 @@ export const counts = query({
     if (Option.isNone(maybeWorkflow)) throw new Error(`workflow ${args.workflow} is not registered`);
     const workflow = maybeWorkflow.value;
     const { maybeLimit, maybePer, overridden } = runLimitsOf(workflow);
-    const flows = await ctx.db
-      .query("flows")
-      .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", args.workflow))
-      .collect();
-    const tasksAt = (place: string) => flows.filter((flow) => flow.place === place).length;
+    const { tasksAt, inProgress } = await readWorkflowPlaceTotals(ctx.db, workflow);
     const running = (budget: "agents" | "cpu") =>
       ctx.db
         .query("stepRuns")
@@ -152,7 +149,7 @@ export const counts = query({
       runLimit: {
         ...encodeRunLimits({ limit: maybeLimit, per: maybePer }),
         overridden,
-        inProgress: inProgressTasks(admissionPlaces(workflow.graph), flows).size,
+        inProgress,
       },
       budgets: {
         agents: { inUse: (await running("agents")).length, limit: workflow.budgets.agents },

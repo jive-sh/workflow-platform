@@ -22,7 +22,8 @@ import { internalMutation, mutation, query, type QueryCtx } from "./_generated/s
 import { withdrawalValidator } from "./schema";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
-import { notesOf } from "./notes";
+import { notesOf, stepRunsWithNotes } from "./notes";
+import { recordFlowInserted } from "./placeCounts";
 import { optionalField } from "../src/optional-field";
 import { findWorkflow } from "./store";
 
@@ -259,10 +260,7 @@ export const notes = query({
 });
 
 const notesOfTask = async (ctx: QueryCtx, task: Doc<"tasks">) => {
-  const runs = await ctx.db
-    .query("stepRuns")
-    .withIndex("by_task", (q) => q.eq("task", task._id))
-    .collect();
+  const runs = await stepRunsWithNotes(ctx.db, task._id);
   const left = await ctx.db
     .query("taskNotes")
     .withIndex("by_task", (q) => q.eq("task", task._id))
@@ -582,6 +580,7 @@ export const importTask = mutation({
       ...(priorFailures === 0 ? {} : { priorFailures }),
       ...optionalField("notBefore", maybeNotBefore),
     });
+    await recordFlowInserted(ctx.db, { workflow, place, isArrival: true });
     for (const { note } of ordered) await ctx.db.insert("taskNotes", { task, ...note });
     await ctx.db.insert("taskImports", { workflow, key, task, snapshot: canonical });
     for (const id of sources) await ctx.db.insert("importSources", { workflow, sourceId: id, task });

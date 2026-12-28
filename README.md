@@ -323,6 +323,12 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
 - **Records:** every step run's worker, times, end state, error, spend (tokens by kind, requests, cost, compiles),
   CPU and memory, files and agent transcripts, read through the workforce's `stepStats`, `stepRuns`, `tasksAt`,
   `counts` and `task` queries.
+- **Bounded Convex reads and OCC hygiene (5.6.0):** `workflows.counts` reads maintained per-place counters
+  (`placeCounts`, backfilled atomically on registration for pre-existing workflows) instead of scanning every `flows`
+  row; `worker.take` and `worker.fail` read `stepRuns` through tight indexed lookups (`by_task_step`, `by_task_note`,
+  `by_flow_step_started`, `by_workflow_step_status_started`) and per-flow failure streaks (`flowFailureStreaks`) so
+  database reads stay O(1) regardless of historical retries; and `workflowFunctions`' `take` skips rewriting unchanged
+  `workerModelReports` rows until half of their 3-minute TTL has elapsed, keeping idle worker polls read-only.
 
 ## Importing tasks into a paused workflow
 

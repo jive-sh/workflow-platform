@@ -163,7 +163,11 @@ export default defineSchema({
     .index("by_flow_ended", ["flow", "endedAt"])
     .index("by_workflow_ended", ["workflow", "endedAt"])
     .index("by_task", ["task"])
-    .index("by_workflow_step_started", ["workflow", "step", "startedAt"]),
+    .index("by_task_step", ["task", "step"])
+    .index("by_task_note", ["task", "note"])
+    .index("by_flow_step_started", ["flow", "step", "startedAt"])
+    .index("by_workflow_step_started", ["workflow", "step", "startedAt"])
+    .index("by_workflow_step_status_started", ["workflow", "step", "status", "startedAt"]),
 
   /**
    * How long a worker holds a taken task without heartbeating. Kept apart from `stepRuns` so a heartbeat never writes a
@@ -202,4 +206,26 @@ export default defineSchema({
     "by_workflow_event",
     ["workflow", "event"],
   ),
+
+  /** Tracks whether `placeCounts` has been initialized for a workflow so upgrades backfill atomically before reading maintained counts. */
+  placeCountState: defineTable({ workflow: v.string(), initialized: v.boolean() }).index("by_workflow", ["workflow"]),
+
+  /** Maintained per-place flow counts (`count` total, `arrivalCount` for arrival events) so `workflows.counts` reads O(places) instead of scanning all flows. */
+  placeCounts: defineTable({
+    workflow: v.string(),
+    place: v.string(),
+    count: v.number(),
+    arrivalCount: v.number(),
+  }).index("by_workflow_place", ["workflow", "place"]),
+
+  /** Consecutive failure streaks for a flow's current step so `Engine.fail` avoids scanning historical `stepRuns`. */
+  flowFailureStreaks: defineTable({
+    workflow: v.string(),
+    flow: v.id("flows"),
+    step: v.string(),
+    own: v.number(),
+    outside: v.number(),
+  })
+    .index("by_flow", ["flow"])
+    .index("by_workflow", ["workflow"]),
 });

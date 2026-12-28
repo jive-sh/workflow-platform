@@ -23,7 +23,15 @@ import type { SelectedModel } from "../src/model-selection";
 import { optionalField } from "../src/optional-field";
 import { internal } from "./_generated/api";
 import { decide, deleteReview, type Review } from "./review";
-import { notesOf } from "./notes";
+import { notesOf, stepRunsWithNotes } from "./notes";
+import {
+  deleteWorkflowPlaceCounts,
+  initializePlaceCounts,
+  isArrivalEvent,
+  markPlaceCountsInitialized,
+  recordFlowInserted,
+  recordFlowMoved,
+} from "./placeCounts";
 
 /** How often a registered workflow's retention pass runs (`retention.ts`). */
 export const PRUNE_EVERY_MS = 24 * 60 * 60 * 1000;
@@ -164,6 +172,18 @@ export interface IWorkflowStore {
   leaseExpiryOf(run: Id<"stepRuns">): Effect.fn.Return<Option.Option<number>>;
   scheduleLeaseCheck(input: { readonly run: Id<"stepRuns">; readonly at: number }): Effect.fn.Return<void>;
   stepRunsOfTask(task: Id<"tasks">): Effect.fn.Return<ReadonlyArray<StepRunRow>>;
+  /** Newest runs of one flow in one step, up to `upTo`, used to seed failure streaks for pre-upgrade flows without scanning all history. */
+  recentStepRunsOfFlowStep(input: { readonly flow: Id<"flows">; readonly step: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<StepRunRow>>;
+  /** Consecutive failure streak recorded for a flow's current step, if any. */
+  getFailureStreak(flow: Id<"flows">): Effect.fn.Return<Option.Option<FailureStreak>>;
+  /** Records the consecutive failure streak for a flow's current step. */
+  setFailureStreak(input: {
+    readonly workflow: string;
+    readonly flow: Id<"flows">;
+    readonly step: string;
+    readonly own: number;
+    readonly outside: number;
+  }): Effect.fn.Return<void>;
   /** Keeps a note about a task that no step wrote, such as why a call sent it back. */
   insertTaskNote(input: { readonly task: Id<"tasks">; readonly note: string }): Effect.fn.Return<void>;
   /** Keeps a note another task's run wrote on this task, with that run as who wrote it. */
@@ -217,6 +237,12 @@ export interface FinishedStepRun {
   readonly maybeOutside: Option.Option<OutsideFailure>;
 }
 
+export interface FailureStreak {
+  readonly step: string;
+  readonly own: number;
+  readonly outside: number;
+}
+
 export class WorkflowStore extends Context.Service<WorkflowStore, IWorkflowStore>()("WorkflowStore") {}
 
 /** The workflow registered under a name. */
@@ -241,8 +267,33 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   /** Convex fixes the clock for the whole mutation, so every place a task enters in it shares this time. */
   readonly now = Date.now();
   pendingRetryOrder = false;
+  /** Per-mutation cache of workflow rows so repeated lookups within one mutation avoid redundant DB reads. */
+  private readonly workflowCache = new Map<string, Option.Option<WorkflowRow>>();
 
   constructor(private readonly ctx: MutationCtx) {}
+
+  private *cachedWorkflow(name: string) {
+    const maybeCached = Option.fromUndefinedOr(this.workflowCache.get(name));
+    if (Option.isSome(maybeCached)) return maybeCached.value;
+    const maybeRow = yield* Effect.promise(() => findWorkflow(this.ctx.db, name));
+    this.workflowCache.set(name, maybeRow);
+    return maybeRow;
+  }
+
+  private *isArrival(workflow: string, startedBy: string) {
+    const maybeWorkflow = yield* this.cachedWorkflow(workflow);
+    return Option.exists(maybeWorkflow, (row) => isArrivalEvent(row.graph, startedBy));
+  }
+
+  private *deleteFailureStreak(flow: Id<"flows">) {
+    const maybeRow = yield* found(() =>
+      this.ctx.db
+        .query("flowFailureStreaks")
+        .withIndex("by_flow", (q) => q.eq("flow", flow))
+        .unique(),
+    );
+    if (Option.isSome(maybeRow)) yield* Effect.promise(() => this.ctx.db.delete(maybeRow.value._id));
+  }
 
   /** Reads back a row this transaction just wrote; its absence would be a Convex defect, not an expected error. */
   private reload<Table extends TableNames>(id: Id<Table>, what: string) {
@@ -259,7 +310,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   }
 
   *getWorkflow(name: string) {
-    return yield* Effect.promise(() => findWorkflow(this.ctx.db, name));
+    return yield* this.cachedWorkflow(name);
   }
 
   *insertWorkflow(input: {
@@ -280,7 +331,10 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         ...optionalField("package", input.maybePackage),
       }),
     );
-    return yield* this.reload(id, "workflow");
+    yield* Effect.promise(() => markPlaceCountsInitialized(this.ctx.db, input.graph.name));
+    const inserted = yield* this.reload(id, "workflow");
+    this.workflowCache.set(inserted.name, Option.some(inserted));
+    return inserted;
   }
 
   *replaceGraph(input: {
@@ -301,21 +355,28 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       ...optionalField("package", input.maybePackage),
     };
     yield* Effect.promise(() => this.ctx.db.replace(input.workflow._id, replaced));
+    yield* Effect.promise(() => initializePlaceCounts(this.ctx.db, replaced));
+    this.workflowCache.set(replaced.name, Option.some(replaced));
     return replaced;
   }
 
   *setBudgets(input: { readonly workflow: WorkflowRow; readonly budgets: Budgets }) {
     yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { budgets: input.budgets }));
+    this.workflowCache.set(input.workflow.name, Option.some({ ...input.workflow, budgets: input.budgets }));
   }
 
   *setRunLimit(input: { readonly workflow: WorkflowRow; readonly maybeLimit: Option.Option<number> }) {
     const kept = Struct.omit(input.workflow, ["runLimit"]);
-    yield* Effect.promise(() => this.ctx.db.replace(input.workflow._id, { ...kept, ...optionalField("runLimit", input.maybeLimit) }));
+    const updated: WorkflowRow = { ...kept, ...optionalField("runLimit", input.maybeLimit) };
+    yield* Effect.promise(() => this.ctx.db.replace(input.workflow._id, updated));
+    this.workflowCache.set(input.workflow.name, Option.some(updated));
   }
 
   *setPaused(input: { readonly workflow: WorkflowRow; readonly paused: boolean }) {
     const kept = Struct.omit(input.workflow, ["paused"]);
-    yield* Effect.promise(() => this.ctx.db.replace(input.workflow._id, { ...kept, ...(input.paused ? { paused: true } : {}) }));
+    const updated: WorkflowRow = { ...kept, ...(input.paused ? { paused: true } : {}) };
+    yield* Effect.promise(() => this.ctx.db.replace(input.workflow._id, updated));
+    this.workflowCache.set(input.workflow.name, Option.some(updated));
   }
 
   *startTimers(input: { readonly workflow: WorkflowRow }) {
@@ -332,6 +393,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       this.ctx.scheduler.runAfter(PRUNE_EVERY_MS, internal.retention.scheduledPass, { workflow: input.workflow.name }),
     );
     yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { timerGeneration, pruning }));
+    this.workflowCache.set(input.workflow.name, Option.some({ ...input.workflow, timerGeneration, pruning }));
   }
 
   /** Cancels the workflow's next retention pass, when one is scheduled. */
@@ -527,6 +589,8 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *insertFlow(input: { readonly workflow: string; readonly task: Id<"tasks">; readonly startedBy: string; readonly place: string }) {
     const id = yield* Effect.promise(() => this.ctx.db.insert("flows", { ...input, enteredAt: this.now, admittedAt: this.now }));
+    const arrival = yield* this.isArrival(input.workflow, input.startedBy);
+    yield* Effect.promise(() => recordFlowInserted(this.ctx.db, { workflow: input.workflow, place: input.place, isArrival: arrival }));
     return yield* this.reload(id, "flow");
   }
 
@@ -535,13 +599,24 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   }
 
   *moveFlow(input: FlowMove) {
-    const flow = Struct.omit(yield* this.reload(input.flow, "flow"), ["resumeFrom", "notBefore"]);
+    const existing = yield* this.reload(input.flow, "flow");
+    const previousPlace = existing.place;
+    const flow = Struct.omit(existing, ["resumeFrom", "notBefore"]);
     const counted = Option.match(input.maybeTravelled, {
       onNone: () => flow,
       onSome: (travelled) => ({ ...Struct.omit(flow, ["priorFailures"]), travelled: [...travelled] }),
     });
     const moved: FlowRow = { ...counted, place: input.place, enteredAt: input.enteredAt, ...optionalField("notBefore", input.maybeNotBefore) };
     yield* Effect.promise(() => this.ctx.db.replace(input.flow, moved));
+    if (previousPlace !== input.place) {
+      const arrival = yield* this.isArrival(existing.workflow, existing.startedBy);
+      yield* Effect.promise(() =>
+        recordFlowMoved(this.ctx.db, { workflow: existing.workflow, fromPlace: previousPlace, toPlace: input.place, isArrival: arrival }),
+      );
+    }
+    if (Option.isSome(input.maybeTravelled) || input.place.startsWith("end:")) {
+      yield* this.deleteFailureStreak(input.flow);
+    }
     return moved;
   }
 
@@ -709,11 +784,12 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *insertStepRun(input: NewStepRun) {
     const place = Option.match(Option.fromUndefinedOr(input.flow.resumeFrom), { onNone: () => input.flow.place, onSome: (resumeFrom) => resumeFrom.place });
-    const earlier = yield* Effect.promise(() =>
+    const maybeLatest = yield* found(() =>
       this.ctx.db
         .query("stepRuns")
-        .withIndex("by_task", (q) => q.eq("task", input.flow.task))
-        .collect(),
+        .withIndex("by_task_step", (q) => q.eq("task", input.flow.task).eq("step", input.step))
+        .order("desc")
+        .first(),
     );
     const id = yield* Effect.promise(() =>
       this.ctx.db.insert("stepRuns", {
@@ -726,7 +802,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         startedAt: this.now,
         takenFrom: { place, enteredAt: input.flow.enteredAt },
         version: input.version,
-        call: earlier.filter((run) => run.step === input.step).length + 1,
+        call: Option.match(maybeLatest, { onNone: () => 1, onSome: (latest) => latest.call + 1 }),
         spend: noSpend,
         used: nothingUsed,
         files: [],
@@ -824,6 +900,39 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     );
   }
 
+  *recentStepRunsOfFlowStep(input: { readonly flow: Id<"flows">; readonly step: string; readonly upTo: number }) {
+    return yield* Effect.promise(() =>
+      this.ctx.db
+        .query("stepRuns")
+        .withIndex("by_flow_step_started", (q) => q.eq("flow", input.flow).eq("step", input.step))
+        .order("desc")
+        .take(input.upTo),
+    );
+  }
+
+  *getFailureStreak(flow: Id<"flows">) {
+    return Option.map(
+      yield* found(() =>
+        this.ctx.db
+          .query("flowFailureStreaks")
+          .withIndex("by_flow", (q) => q.eq("flow", flow))
+          .unique(),
+      ),
+      ({ step, own, outside }): FailureStreak => ({ step, own, outside }),
+    );
+  }
+
+  *setFailureStreak(input: { readonly workflow: string; readonly flow: Id<"flows">; readonly step: string; readonly own: number; readonly outside: number }) {
+    const maybeExisting = yield* found(() =>
+      this.ctx.db
+        .query("flowFailureStreaks")
+        .withIndex("by_flow", (q) => q.eq("flow", input.flow))
+        .unique(),
+    );
+    if (Option.isNone(maybeExisting)) yield* Effect.promise(() => this.ctx.db.insert("flowFailureStreaks", input));
+    else yield* Effect.promise(() => this.ctx.db.patch(maybeExisting.value._id, { step: input.step, own: input.own, outside: input.outside }));
+  }
+
   *insertTaskNote(input: { readonly task: Id<"tasks">; readonly note: string }) {
     yield* Effect.promise(() => this.ctx.db.insert("taskNotes", { task: input.task, note: input.note, at: this.now }));
   }
@@ -836,11 +945,11 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     return yield* Effect.promise(async (): Promise<Option.Option<string>> => {
       const runs = this.ctx.db
         .query("stepRuns")
-        .withIndex("by_workflow_step_started", (q) => q.eq("workflow", input.workflow).eq("step", input.step))
+        .withIndex("by_workflow_step_status_started", (q) => q.eq("workflow", input.workflow).eq("step", input.step).eq("status", "ended"))
         .order("desc");
       for await (const run of runs) {
         const maybeFingerprint = Option.fromUndefinedOr(run.fingerprint);
-        if (run.status !== "ended" || Option.isNone(maybeFingerprint)) continue;
+        if (Option.isNone(maybeFingerprint)) continue;
         const maybeEndedAs = Option.flatMap(Option.fromNullOr(await this.ctx.db.get(run.task)), (task) => Option.fromUndefinedOr(task.endedAs));
         if (Option.exists(maybeEndedAs, (endedAs) => input.settledBy.includes(endedAs))) return maybeFingerprint;
       }
@@ -849,7 +958,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   }
 
   *notesOfTask(task: TaskRow) {
-    const runs = yield* this.stepRunsOfTask(task._id);
+    const runs = yield* Effect.promise(() => stepRunsWithNotes(this.ctx.db, task._id));
     const left = yield* Effect.promise(() =>
       this.ctx.db
         .query("taskNotes")
@@ -862,6 +971,15 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   *deleteWorkflow(workflow: WorkflowRow) {
     yield* this.cancelPruning(workflow);
     const name = workflow.name;
+    this.workflowCache.delete(name);
+    yield* Effect.promise(() => deleteWorkflowPlaceCounts(this.ctx.db, name));
+    const streaks = yield* Effect.promise(() =>
+      this.ctx.db
+        .query("flowFailureStreaks")
+        .withIndex("by_workflow", (q) => q.eq("workflow", name))
+        .collect(),
+    );
+    for (const streak of streaks) yield* Effect.promise(() => this.ctx.db.delete(streak._id));
     const runs = yield* Effect.promise(() =>
       this.ctx.db
         .query("stepRuns")

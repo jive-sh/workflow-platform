@@ -2,10 +2,11 @@ import { deleteReview } from "./review";
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import { Option, Schema } from "effect";
-import { retentionOf, workflowRetentionOf } from "../src/graph";
+import { createsTasks, retentionOf, workflowRetentionOf } from "../src/graph";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { action, type ActionCtx, internalAction, internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
+import { recordFlowDeleted } from "./placeCounts";
 import { findWorkflow, PRUNE_EVERY_MS } from "./store";
 
 /**
@@ -105,6 +106,7 @@ export const deleteTurnTasks = internalMutation({
   handler: async (ctx, args) => {
     const events = Option.match(await findWorkflow(ctx.db, args.workflow), { onNone: () => [], onSome: ({ graph }) => graph.events });
     const timers = new Set(events.filter((event) => event.kind === "timer").map((event) => event.id));
+    const arrivalEvents = new Set(events.filter(createsTasks).map((event) => event.id));
     let tasks = 0;
     let runs = 0;
     for (const id of args.tasks) {
@@ -121,6 +123,14 @@ export const deleteTurnTasks = internalMutation({
           .withIndex("by_flow_entry", (q) => q.eq("flow", flow._id))
           .collect())
           await ctx.db.delete(row._id);
+        const maybeStreak = Option.fromNullOr(
+          await ctx.db
+            .query("flowFailureStreaks")
+            .withIndex("by_flow", (q) => q.eq("flow", flow._id))
+            .unique(),
+        );
+        if (Option.isSome(maybeStreak)) await ctx.db.delete(maybeStreak.value._id);
+        await recordFlowDeleted(ctx.db, { workflow: flow.workflow, place: flow.place, isArrival: arrivalEvents.has(flow.startedBy) });
         await ctx.db.delete(flow._id);
       }
       for (const run of await ctx.db

@@ -110,12 +110,18 @@ const ADMISSION_DEPTH = 50;
 // Only the machine planner reserves admissions, in memory for a single claim. A worker still takes its own lease.
 type AdmitFlow = (flow: FlowRow, reserve: boolean) => Run<boolean>;
 
+interface AdmissionCheck {
+  readonly admits: AdmitFlow;
+  /** True when the workflow-wide cap is already full, so no arrival queue candidate can be admitted. */
+  readonly atWorkflowLimit: boolean;
+}
+
 /**
  * Which flows waiting in front of a step may go in, by the workflow's in-progress limit (`inProgress` in `graph.ts`): a
  * flow on a line an event started may start its task only while fewer than `limit` tasks (of its `per` value) are past
  * such a line and not ended. Any other flow's task is in progress already. Absent a limit, every flow may.
  */
-const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFlow>> {
+const admissionCheckOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmissionCheck>> {
   const store = yield* WorkflowStore;
   const { maybeLimit, maybePer } = runLimitsOf(workflow);
   if (Option.isNone(maybeLimit) && Option.isNone(maybePer)) return Option.none();
@@ -123,18 +129,19 @@ const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFl
   const flows: FlowRow[] = [];
   for (const place of places.progressPlaces) flows.push(...(yield* store.flowsAt({ workflow: workflow.name, place })));
   const active = inProgressTasks(places, flows);
+  const atWorkflowLimit = Option.exists(maybeLimit, (limit) => active.size >= limit);
   // Every task without the field shares one key, which no value's JSON is.
   const keyOf = function* (task: Id<"tasks">, field: string): Run<string> {
     const fields: unknown = (yield* taskWithId(task)).fields;
     return Predicate.hasProperty(fields, field) ? JSON.stringify(fields[field]) : "no value";
   };
   const counts = new Map<string, number>();
-  if (Option.isSome(maybePer))
+  if (Option.isSome(maybePer) && !atWorkflowLimit)
     for (const task of active) {
       const key = yield* keyOf(task, maybePer.value.field);
       counts.set(key, countOf(counts, key) + 1);
     }
-  return Option.some(function* (flow: FlowRow, reserve: boolean) {
+  const admits: AdmitFlow = function* (flow: FlowRow, reserve: boolean) {
     if (!places.arrivalPlaces.has(flow.place)) return true;
     if (Option.isSome(maybeLimit) && active.size >= maybeLimit.value) return false;
     if (Option.isSome(maybePer)) {
@@ -145,28 +152,61 @@ const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFl
     }
     if (reserve) active.add(flow.task);
     return true;
-  });
+  };
+  return Option.some({ admits, atWorkflowLimit });
+};
+
+const admissionOf = function* (workflow: WorkflowRow): Run<Option.Option<AdmitFlow>> {
+  return Option.map(yield* admissionCheckOf(workflow), ({ admits }) => admits);
 };
 
 /**
  * The head of the queue in front of a step: the task that has waited longest across every line into it, among those
  * its workflow's in-progress limit lets start.
  */
-const headInFrontOf = function* (input: { readonly workflow: WorkflowRow; readonly step: string; readonly drainOnly: boolean }): Run<Option.Option<FlowRow>> {
+const headInFrontOf = function* (input: {
+  readonly workflow: WorkflowRow;
+  readonly step: string;
+  readonly drainOnly: boolean;
+  readonly maybeLoadAdmission: Option.Option<() => Run<Option.Option<AdmissionCheck>>>;
+}): Run<Option.Option<FlowRow>> {
   const store = yield* WorkflowStore;
-  const maybeAdmits = yield* admissionOf(input.workflow);
+  const { maybeLimit, maybePer } = runLimitsOf(input.workflow);
+  const hasRunLimit = Option.isSome(maybeLimit) || Option.isSome(maybePer);
+  const arrivalPlaces = hasRunLimit ? admissionPlaces(input.workflow.graph).arrivalPlaces : new Set<string>();
+  let maybeLoaded = Option.none<Option.Option<AdmissionCheck>>();
+  const loadAdmission = function* (): Run<Option.Option<AdmissionCheck>> {
+    if (Option.isSome(maybeLoaded)) return maybeLoaded.value;
+    const maybeNext = Option.isSome(input.maybeLoadAdmission) ? yield* input.maybeLoadAdmission.value() : yield* admissionCheckOf(input.workflow);
+    maybeLoaded = Option.some(maybeNext);
+    return maybeNext;
+  };
   let maybeOldest = yield* store.interruptedAt({ workflow: input.workflow.name, step: input.step });
   // During a package upgrade the previous worker can resume interrupted work and drain downstream queues only.
   const skippedPlaces = new Set(input.drainOnly ? input.workflow.graph.lines.filter((line) => "event" in line.from).map(placeAtEndOf) : []);
   for (const place of inputPlacesOf(input.workflow.graph, input.step)) {
     if (skippedPlaces.has(place)) continue;
     let maybeHead: Option.Option<FlowRow> = Option.none();
-    if (Option.isNone(maybeAdmits)) maybeHead = yield* store.headOf({ workflow: input.workflow.name, place });
-    else {
-      for (const candidate of yield* store.headsOf({ workflow: input.workflow.name, place, upTo: ADMISSION_DEPTH, retriesReleased: false })) {
-        if (!(yield* maybeAdmits.value(candidate, false))) continue;
-        maybeHead = Option.some(candidate);
-        break;
+    if (!hasRunLimit || !arrivalPlaces.has(place)) {
+      maybeHead = yield* store.headOf({ workflow: input.workflow.name, place });
+    } else {
+      // Check the queue head first so an empty arrival queue skips scanning progress places altogether.
+      const maybeFirst = yield* store.headOf({ workflow: input.workflow.name, place });
+      if (Option.isSome(maybeFirst)) {
+        const maybeCheck = yield* loadAdmission();
+        if (Option.isNone(maybeCheck)) {
+          maybeHead = maybeFirst;
+        } else if (!maybeCheck.value.atWorkflowLimit) {
+          if (yield* maybeCheck.value.admits(maybeFirst.value, false)) {
+            maybeHead = maybeFirst;
+          } else if (Option.isSome(maybePer)) {
+            for (const candidate of yield* store.headsOf({ workflow: input.workflow.name, place, upTo: ADMISSION_DEPTH, retriesReleased: false })) {
+              if (!(yield* maybeCheck.value.admits(candidate, false))) continue;
+              maybeHead = Option.some(candidate);
+              break;
+            }
+          }
+        }
       }
     }
     if (Option.isNone(maybeHead)) continue;
@@ -428,7 +468,7 @@ export const advance = function* (workflowName: string): Run<void> {
     const maybeSubWorkflow = Option.fromUndefinedOr(step.workflow);
     if (Option.isNone(maybeSubWorkflow)) continue;
     while (true) {
-      const maybeHead = yield* headInFrontOf({ workflow, step: step.id, drainOnly: false });
+      const maybeHead = yield* headInFrontOf({ workflow, step: step.id, drainOnly: false, maybeLoadAdmission: Option.none() });
       if (Option.isNone(maybeHead)) break;
       yield* enterSubWorkflowStep({ workflow, step, subWorkflow: maybeSubWorkflow.value, flow: maybeHead.value });
     }
@@ -1130,6 +1170,8 @@ interface Takeable {
 const nextTakeable = function* ({ steps, claim }: { steps: ReadonlyArray<OfferedStep>; claim: boolean }): Run<Option.Option<Takeable>> {
   const store = yield* WorkflowStore;
   let maybeChoice = Option.none<Takeable>();
+  const budgetRoom = new Map<string, boolean>();
+  const admissions = new Map<string, Option.Option<AdmissionCheck>>();
   for (const wanted of steps) {
     const workflow = yield* workflowNamed(wanted.workflow);
     if (isPaused(workflow)) continue;
@@ -1138,9 +1180,27 @@ const nextTakeable = function* ({ steps, claim }: { steps: ReadonlyArray<Offered
     if (claim && !acceptsModel({ graph: workflow.graph, step, maybeChoice: wanted.maybeModelChoice })) continue;
     const budget = budgetOfStepKind(step.kind);
     if (budget === "none") continue;
-    const running = yield* store.countRunning({ workflow: workflow.name, budget, upTo: workflow.budgets[budget] });
-    if (running >= workflow.budgets[budget]) continue;
-    const maybeHead = yield* headInFrontOf({ workflow, step: step.id, drainOnly: wanted.drainOnly });
+    const limit = workflow.budgets[budget];
+    if (limit <= 0) continue;
+    const budgetKey = `${workflow.name}\0${budget}`;
+    const maybeRoom = Option.fromUndefinedOr(budgetRoom.get(budgetKey));
+    let hasRoom: boolean;
+    if (Option.isSome(maybeRoom)) {
+      hasRoom = maybeRoom.value;
+    } else {
+      const running = yield* store.countRunning({ workflow: workflow.name, budget, upTo: limit });
+      hasRoom = running < limit;
+      budgetRoom.set(budgetKey, hasRoom);
+    }
+    if (!hasRoom) continue;
+    const loadAdmission = function* (): Run<Option.Option<AdmissionCheck>> {
+      const maybeCached = Option.fromUndefinedOr(admissions.get(workflow.name));
+      if (Option.isSome(maybeCached)) return maybeCached.value;
+      const maybeLoaded = yield* admissionCheckOf(workflow);
+      admissions.set(workflow.name, maybeLoaded);
+      return maybeLoaded;
+    };
+    const maybeHead = yield* headInFrontOf({ workflow, step: step.id, drainOnly: wanted.drainOnly, maybeLoadAdmission: Option.some(loadAdmission) });
     if (store.pendingRetryOrder) return Option.none();
     if (Option.isNone(maybeHead)) continue;
     const head = maybeHead.value;
@@ -1575,6 +1635,9 @@ const inARow = <R>(runs: ReadonlyArray<R>, counts: (run: R) => boolean): number 
   return first === -1 ? runs.length : first;
 };
 
+/** Maximum recent `stepRuns` inspected once to seed a flow's failure streak if no maintained streak exists yet. */
+const FAILURE_STREAK_SEED_MIN = 64;
+
 /**
  * Records the failure and puts the task back at the place it held in the queue it was taken from, to be taken again:
  * after the step's `retries.delayMs`, or, with no `retries`, after `failureDelayMs`. At the step's `retries.limit` of
@@ -1602,10 +1665,33 @@ export const fail = function* (input: {
   const workflow = yield* workflowNamed(run.workflow);
   if (yield* endedIfWithdrawn({ workflow, flow: run.flow, task: run.task })) return yield* advance(run.workflow);
   const step = yield* stepNamed({ workflow, step: run.step });
-  // This flow's runs in this step, newest first, this one included.
-  const runs = (yield* store.stepRunsOfTask(run.task))
-    .filter((candidate) => candidate.flow === run.flow && candidate.step === run.step)
-    .sort((a, b) => b.startedAt - a.startedAt || b._creationTime - a._creationTime);
+  const maybeRetries = Option.fromUndefinedOr(step.retries);
+  const maybePriorStreak = Option.filter(yield* store.getFailureStreak(run.flow), (streak) => streak.step === run.step);
+  let own: number;
+  let outside: number;
+  if (Option.isSome(maybePriorStreak)) {
+    if (Option.isSome(input.maybeOutside)) {
+      own = maybePriorStreak.value.own;
+      outside = maybePriorStreak.value.outside + 1;
+    } else {
+      own = maybePriorStreak.value.own + 1;
+      outside = 0;
+    }
+  } else {
+    // First failure on this step (or first after upgrading): seed from a bounded recent slice of this flow's runs in this step.
+    const upTo = Math.max(FAILURE_STREAK_SEED_MIN, Option.match(maybeRetries, { onNone: () => 0, onSome: (retries) => retries.limit + 16 }));
+    const recent = [...(yield* store.recentStepRunsOfFlowStep({ flow: run.flow, step: run.step, upTo }))].sort(
+      (a, b) => b.startedAt - a.startedAt || b._creationTime - a._creationTime,
+    );
+    const failedOutside = (candidate: (typeof recent)[number]) => Option.isSome(Option.fromUndefinedOr(candidate.outside));
+    outside = inARow(recent, (candidate) => candidate.status === "failed" && failedOutside(candidate));
+    const ownRuns = recent.filter((candidate) => !failedOutside(candidate));
+    const ownFailures = inARow(ownRuns, (candidate) => candidate.status === "failed");
+    const flow = yield* flowWithId(run.flow);
+    const priorFailures = Option.getOrElse(Option.fromUndefinedOr(flow.priorFailures), () => 0);
+    // An imported flow's failures before its import count only while every non-outside run since has failed too.
+    own = recent.length < upTo && ownFailures === ownRuns.length ? ownFailures + priorFailures : ownFailures;
+  }
   const inputs = inputPlacesOf(workflow.graph, step.id);
   const retryPlace = Option.getOrElse(
     Option.filter(Arr.head(inputs), () => inputs.length === 1),
@@ -1613,30 +1699,25 @@ export const fail = function* (input: {
   );
   const backAtItsPlace = (notBefore: number) =>
     store.moveFlow({ flow: run.flow, place: retryPlace, enteredAt: run.takenFrom.enteredAt, ...AT_ONCE, maybeNotBefore: Option.some(notBefore) });
-  const failedOutside = (candidate: (typeof runs)[number]) => Option.isSome(Option.fromUndefinedOr(candidate.outside));
   if (Option.isSome(input.maybeOutside)) {
+    yield* store.setFailureStreak({ workflow: run.workflow, flow: run.flow, step: run.step, own, outside });
     const maybeRetryAt = Option.filter(Option.fromUndefinedOr(input.maybeOutside.value.retryAt), (retryAt) => retryAt > store.now);
-    const outsideFailures = inARow(runs, (candidate) => candidate.status === "failed" && failedOutside(candidate));
-    yield* backAtItsPlace(Option.getOrElse(maybeRetryAt, () => store.now + failureDelayMs(outsideFailures)));
+    yield* backAtItsPlace(Option.getOrElse(maybeRetryAt, () => store.now + failureDelayMs(outside)));
     return yield* advance(run.workflow);
   }
-  const flow = yield* flowWithId(run.flow);
-  // An imported flow's failures before its import count only while every run since has failed too.
-  const ownRuns = runs.filter((candidate) => !failedOutside(candidate));
-  const ownFailures = inARow(ownRuns, (candidate) => candidate.status === "failed");
-  const priorFailures = Option.getOrElse(Option.fromUndefinedOr(flow.priorFailures), () => 0);
-  const failures = ownFailures === ownRuns.length ? ownFailures + priorFailures : ownFailures;
-  const maybeRetries = Option.fromUndefinedOr(step.retries);
   if (Option.isNone(maybeRetries)) {
-    yield* backAtItsPlace(store.now + failureDelayMs(failures));
+    yield* store.setFailureStreak({ workflow: run.workflow, flow: run.flow, step: run.step, own, outside: 0 });
+    yield* backAtItsPlace(store.now + failureDelayMs(own));
     return yield* advance(run.workflow);
   }
   const retries = maybeRetries.value;
-  if (failures >= retries.limit) {
-    yield* store.insertTaskNote({ task: run.task, note: `${step.id} gave up after ${failures} failed runs in a row; the last: ${input.error.slice(0, 500)}` });
+  if (own >= retries.limit) {
+    const flow = yield* flowWithId(run.flow);
+    yield* store.insertTaskNote({ task: run.task, note: `${step.id} gave up after ${own} failed runs in a row; the last: ${input.error.slice(0, 500)}` });
     yield* leaveStep({ workflow, flow, step, endState: retries.giveUp, ...UNREPORTED });
     return yield* advance(run.workflow);
   }
+  yield* store.setFailureStreak({ workflow: run.workflow, flow: run.flow, step: run.step, own, outside: 0 });
   yield* backAtItsPlace(store.now + retries.delayMs);
   yield* advance(run.workflow);
 };
