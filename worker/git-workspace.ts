@@ -1,6 +1,6 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { Array as Arr, Data, Duration, Effect, Option, pipe, Predicate, Schema, Semaphore } from "effect";
+import { Array as Arr, Data, Duration, Effect, Option, pipe, Predicate, Record, Schema, Semaphore } from "effect";
 import {
   affinityBranchProblems,
   formatAffinityKey,
@@ -78,19 +78,11 @@ const LockPayload = Schema.fromJsonString(Schema.Struct({ pid: Schema.Number, cr
 const isFsErrorWithCode = (error: unknown, code: string): boolean => Predicate.isObject(error) && "code" in error && error["code"] === code;
 
 /** Builds a clean process environment preserving existing auth/SSH settings such as `GIT_SSH_COMMAND`. */
-const mergedGitEnv = (maybeExtra: Option.Option<Readonly<Record<string, string>>>): Readonly<Record<string, string>> => {
-  const base: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (typeof value === "string") base[key] = value;
-  }
-  base["GIT_TERMINAL_PROMPT"] = "0";
-  if (Option.isSome(maybeExtra)) {
-    for (const [key, value] of Object.entries(maybeExtra.value)) {
-      base[key] = value;
-    }
-  }
-  return base;
-};
+const mergedGitEnv = (maybeExtra: Option.Option<Readonly<Record<string, string>>>): Readonly<Record<string, string>> => ({
+  ...Record.getSomes(Record.map(process.env, Option.fromUndefinedOr)),
+  GIT_TERMINAL_PROMPT: "0",
+  ...Option.getOrElse(maybeExtra, () => ({})),
+});
 
 /** Default git runner backed by async `Bun.spawn` so concurrent work never blocks the event loop. */
 export const bunGitRunner: IGitRunner = {

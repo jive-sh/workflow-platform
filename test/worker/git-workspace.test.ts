@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Array as Arr, Data, Deferred, Effect, Exit, Fiber, Option, pipe, Schema } from "effect";
+import { Array as Arr, Data, Deferred, Effect, Exit, Fiber, Option, pipe, Record, Schema } from "effect";
 import { FileStore, TaskSchema, Workflow, type AffinityBranch, type GitWorkspaceCheckout } from "../../src/index";
 import {
   bunGitRunner,
@@ -40,7 +40,7 @@ const runGitSync = (args: ReadonlyArray<string>, maybeCwd: Option.Option<string>
   const proc = Bun.spawnSync(["git", ...args], {
     ...(Option.isSome(maybeCwd) ? { cwd: maybeCwd.value } : {}),
     env: {
-      ...process.env,
+      ...Record.getSomes(Record.map(process.env, Option.fromUndefinedOr)),
       GIT_AUTHOR_NAME: "Test Bot",
       GIT_AUTHOR_EMAIL: "test@jive.sh",
       GIT_COMMITTER_NAME: "Test Bot",
@@ -375,7 +375,7 @@ describe("GitMirrorWorkspace bare mirror refresh and disposable per-task worktre
     });
 
     const schema = TaskSchema.make({ fields: Schema.Struct({ shouldFail: Schema.Boolean }) });
-    let capturedCheckout = Option.none<GitWorkspaceCheckout>();
+    let maybeCapturedCheckout = Option.none<GitWorkspaceCheckout>();
     let capturedReadme = "";
 
     const wf = Workflow.make({
@@ -391,7 +391,7 @@ describe("GitMirrorWorkspace bare mirror refresh and disposable per-task worktre
           maybeAffinityBranch: Option.some(branch),
           endStates: ["done"],
           *run(input) {
-            capturedCheckout = input.maybeGitCheckout;
+            maybeCapturedCheckout = input.maybeGitCheckout;
             const checkout = Option.getOrThrow(input.maybeGitCheckout);
             expect(input.maybeAffinityBranch).toEqual(Option.some(branch));
             capturedReadme = readFileSync(join(checkout.worktreePath, "README.md"), "utf8");
@@ -467,9 +467,9 @@ describe("GitMirrorWorkspace bare mirror refresh and disposable per-task worktre
     expect(res1._tag).toBe("Ran");
     expect(completed).toEqual(["run-1"]);
     expect(capturedReadme).toBe("v1\n");
-    expect(Option.isSome(capturedCheckout)).toBe(true);
-    if (Option.isSome(capturedCheckout)) {
-      expect(existsSync(capturedCheckout.value.worktreePath)).toBe(false);
+    expect(Option.isSome(maybeCapturedCheckout)).toBe(true);
+    if (Option.isSome(maybeCapturedCheckout)) {
+      expect(existsSync(maybeCapturedCheckout.value.worktreePath)).toBe(false);
     }
     expect(readdirSync(worktreesRoot)).toEqual([]);
     expect(workspace.warmKeys()).toEqual(["jive-sh/workflow-platform#main"]);
@@ -478,8 +478,8 @@ describe("GitMirrorWorkspace bare mirror refresh and disposable per-task worktre
     const res2 = await Effect.runPromise(runOne);
     expect(res2._tag).toBe("Ran");
     expect(failed).toEqual(["run-2"]);
-    if (Option.isSome(capturedCheckout)) {
-      expect(existsSync(capturedCheckout.value.worktreePath)).toBe(false);
+    if (Option.isSome(maybeCapturedCheckout)) {
+      expect(existsSync(maybeCapturedCheckout.value.worktreePath)).toBe(false);
     }
     expect(readdirSync(worktreesRoot)).toEqual([]);
   });

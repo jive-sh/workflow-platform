@@ -100,7 +100,7 @@ describe("AffinityBranch validation, formatting, and workpool mapping", () => {
       flowId: "flow-1",
       maybeAffinityBranch: Option.some({ repo: "open-empires/aoe2-in-browser", branch: "main" }),
     });
-    expect(withBranch.affinityKey).toBe("open-empires/aoe2-in-browser#main");
+    expect(Option.fromUndefinedOr(withBranch.affinityKey)).toEqual(Option.some("open-empires/aoe2-in-browser#main"));
 
     const withoutBranch = toWorkpoolTaskSpec({
       ...WORKPOOL_TASK_SPEC_DEFAULTS,
