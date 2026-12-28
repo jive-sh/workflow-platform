@@ -771,13 +771,13 @@ describe("the model a run takes", () => {
         await db.insert("workerModelReports", { ...report2, expiresAt: Date.now() + 60_000 });
       });
 
-      const found1 = await runRead((ctx) => orgModels.findReport(ctx, "review", "me", "device-1"));
-      const found2 = await runRead((ctx) => orgModels.findReport(ctx, "review", "me", "device-2"));
-      const foundMissing = await runRead((ctx) => orgModels.findReport(ctx, "review", "me", "device-3"));
+      const maybeFound1 = await runRead((ctx) => orgModels.findReport(ctx, "review", "me", "device-1"));
+      const maybeFound2 = await runRead((ctx) => orgModels.findReport(ctx, "review", "me", "device-2"));
+      const maybeFoundMissing = await runRead((ctx) => orgModels.findReport(ctx, "review", "me", "device-3"));
       const all = await runRead((ctx) => orgModels.findReports(ctx, "review", "me"));
-      expect(found1).toEqual(Option.some(expect.objectContaining({ device: "device-1" })));
-      expect(found2).toEqual(Option.some(expect.objectContaining({ device: "device-2" })));
-      expect(foundMissing).toEqual(Option.none());
+      expect(maybeFound1).toEqual(Option.some(expect.objectContaining({ device: "device-1" })));
+      expect(maybeFound2).toEqual(Option.some(expect.objectContaining({ device: "device-2" })));
+      expect(maybeFoundMissing).toEqual(Option.none());
       expect(all).toHaveLength(2);
 
       // device-1 holds a live claim on opus, so readGroups resolves opus/big from free device-2 and keeps active: 0.
