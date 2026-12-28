@@ -1,5 +1,6 @@
 import { compareValues, type Value } from "convex/values";
 import { Array as Arr, Effect, Option, Predicate, Record } from "effect";
+import { affinityBranchProblems, resolveAffinityBranch, type AffinityBranch } from "../src/affinity-branch";
 import { MACHINE_BATCH } from "../src/compute/machine";
 import { acceptsModel, type SelectedModel } from "../src/model-selection";
 import { optionalField } from "../src/optional-field";
@@ -37,6 +38,7 @@ import type { Id } from "./_generated/dataModel";
 import {
   EndStateNotFinal,
   type EngineError,
+  InvalidAffinityBranch,
   InvalidGraph,
   InvalidTaskFields,
   StepNotFound,
@@ -757,16 +759,24 @@ type NewTask = {
   readonly files: ReadonlyArray<TaskFile>;
   /** Set when a sub-workflow step of another workflow made this task. */
   readonly maybeParent: Option.Option<ParentRef>;
+  /** Optional git repository and branch affinity declared on the task. */
+  readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
 };
 
 const startTaskAtEvent = function* (input: NewTask & { readonly workflow: WorkflowRow; readonly event: string }): Run<Id<"tasks">> {
   const store = yield* WorkflowStore;
+  const { maybeAffinityBranch } = input;
+  if (Option.isSome(maybeAffinityBranch)) {
+    const problems = affinityBranchProblems(maybeAffinityBranch.value);
+    if (problems.length > 0) return yield* Effect.fail(new InvalidAffinityBranch({ workflow: input.workflow.name, problems }));
+  }
   const task = yield* store.insertTask({
     workflow: input.workflow.name,
     fields: input.fields,
     files: input.files,
     maybeParent: input.maybeParent,
     maybeListedAs: Option.none(),
+    maybeAffinityBranch,
   });
   yield* startFlow({ workflow: input.workflow, task, event: input.event });
   yield* advance(input.workflow.name);
@@ -780,7 +790,7 @@ export const createTask = function* (
     readonly maybeEvent: Option.Option<string>;
   },
 ): Run<Id<"tasks">> {
-  const { maybeEvent, fields, files, maybeParent } = input;
+  const { maybeEvent, fields, files, maybeParent, maybeAffinityBranch } = input;
   const workflow = yield* workflowNamed(input.workflow);
   const maybeFound = Arr.findFirst(workflow.graph.events, (candidate) =>
     Option.match(maybeEvent, { onNone: () => candidate.kind === "task", onSome: (id) => candidate.id === id && createsTasks(candidate) }),
@@ -788,7 +798,14 @@ export const createTask = function* (
   if (Option.isNone(maybeFound) || maybeFound.value.kind === "list") {
     return yield* Effect.fail(new UnknownEvent({ workflow: input.workflow, event: Option.getOrElse(maybeEvent, () => "task") }));
   }
-  return yield* startTaskAtEvent({ fields, files, maybeParent, workflow, event: maybeFound.value.id });
+  return yield* startTaskAtEvent({
+    fields,
+    files,
+    maybeParent,
+    maybeAffinityBranch,
+    workflow,
+    event: maybeFound.value.id,
+  });
 };
 
 export const timerFired = function* (input: TimerTurn): Run<void> {
@@ -857,7 +874,7 @@ const whyTimerTurnCannotProgress = function* (input: { readonly workflow: Workfl
 const startTimerTask = function* ({ workflow, event }: Timer): Run<void> {
   const store = yield* WorkflowStore;
   yield* store.clearSkippedTimerTurns({ workflow: workflow.name, event: event.id });
-  yield* startTaskAtEvent({ workflow, event: event.id, fields: event.fields, files: [], maybeParent: Option.none() });
+  yield* startTaskAtEvent({ workflow, event: event.id, fields: event.fields, files: [], maybeParent: Option.none(), maybeAffinityBranch: Option.none() });
 };
 
 /**
@@ -1091,6 +1108,7 @@ export const withdraw = function* (input: { readonly task: Id<"tasks">; readonly
 
 export interface TakenStep {
   readonly maybeModelChoice: Option.Option<SelectedModel>;
+  readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
   readonly run: Id<"stepRuns">;
   readonly workflow: string;
   readonly step: string;
@@ -1131,10 +1149,15 @@ export const take = function* (input: {
   const maybeLastFingerprint = Option.isNone(maybeSettledBy)
     ? Option.none()
     : yield* store.lastFingerprintOf({ workflow: choice.workflow.name, step: choice.step.id, settledBy: maybeSettledBy.value });
+  const maybeAffinityBranch = resolveAffinityBranch({
+    maybeTaskAffinityBranch: Option.fromUndefinedOr(task.affinityBranch),
+    maybeStepAffinityBranch: Option.fromUndefinedOr(choice.step.affinityBranch),
+  });
   return Option.some({
     run: run._id,
     workflow: choice.workflow.name,
     maybeModelChoice: Option.fromUndefinedOr(run.modelChoice),
+    maybeAffinityBranch,
     step: choice.step.id,
     task: { id: task._id, fields, files: [...task.files], notes: [...notes] },
     maybeLastFingerprint,
@@ -1567,6 +1590,7 @@ const syncListFrom = function* (
         files: [],
         maybeParent: Option.none(),
         maybeListedAs: Option.some({ event: event.id, key }),
+        maybeAffinityBranch: Option.none(),
       });
       yield* startFlow({ workflow: input.workflow, task, event: event.id });
       made += 1;

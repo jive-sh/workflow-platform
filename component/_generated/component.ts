@@ -244,6 +244,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
+          affinityBranch?: { branch: string; repo: string };
           event?: string;
           fields: any;
           files?: Array<{ name: string; ref: string }>;
@@ -292,6 +293,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         { task: string },
         null | {
+          affinityBranch?: { branch: string; repo: string };
           createdAt?: number;
           endedAs?: string;
           fields: any;
@@ -639,6 +641,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           worker: string;
         },
         null | {
+          affinityBranch?: { branch: string; repo: string };
           lastFingerprint?: string;
           modelChoice?: { connector: string; model: string; resource: string };
           run: string;
@@ -726,6 +729,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               activity?: NonNullable<import("../../src/graph").GraphStep["activity"]>;
+              affinityBranch?: { branch: string; repo: string };
               modelGroup?: string;
               access?: {
                 resources?: Array<string>;
@@ -816,6 +820,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             retention?: { days?: number; keepAtLeastRuns?: number };
             steps: Array<{
               activity?: NonNullable<import("../../src/graph").GraphStep["activity"]>;
+              affinityBranch?: { branch: string; repo: string };
               modelGroup?: string;
               access?: {
                 resources?: Array<string>;

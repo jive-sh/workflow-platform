@@ -2,6 +2,7 @@ import type { ConvexHttpClient } from "convex/browser";
 import { type FunctionReference, getFunctionName } from "convex/server";
 import type { Infer } from "convex/values";
 import { Context, Data, Effect, Option, Schema } from "effect";
+import { AffinityBranchSchema } from "../src/affinity-branch";
 import type { FoundTask } from "../src/definition/tasks";
 import type { StepMeasurements } from "../src/graph";
 import type { Immutable } from "../src/immutable";
@@ -32,6 +33,7 @@ export const TakenStep = Schema.Struct({
   maybeLastFingerprint: Schema.OptionFromOptionalKey(Schema.String),
   maybeModelResource: Schema.OptionFromOptionalKey(Schema.String),
   maybeModelChoice: Schema.OptionFromOptionalKey(Schema.Struct({ resource: Schema.String, model: Schema.String, connector: Schema.String })),
+  maybeAffinityBranch: Schema.OptionFromOptionalKey(AffinityBranchSchema),
   maybeResources: Schema.OptionFromOptionalKey(
     Schema.Record(Schema.String, Schema.Struct({ connection: Schema.String, provider: Schema.String, type: Schema.String, instance: Schema.String })),
   ),
@@ -40,6 +42,7 @@ export const TakenStep = Schema.Struct({
     maybeLastFingerprint: "lastFingerprint",
     maybeModelResource: "modelResource",
     maybeModelChoice: "modelChoice",
+    maybeAffinityBranch: "affinityBranch",
     maybeResources: "resources",
   }),
 );

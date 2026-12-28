@@ -10,6 +10,17 @@ export {
 } from "./compute-worker";
 export { DirectoryFileStore, directoryFileStoreLayer } from "./directory-file-store";
 export {
+  bunGitRunner,
+  createGitMirrorWorkspace,
+  GIT_MIRROR_WORKSPACE_DEFAULTS,
+  GitMirrorWorkspace,
+  GitWorkspaceError,
+  mirrorPathOf,
+  type GitCommandResult,
+  type GitMirrorWorkspaceOptions,
+  type IGitRunner,
+} from "./git-workspace";
+export {
   ConvexWorkflowPlatformClient,
   type HeartbeatTarget,
   type IResourceCalls,

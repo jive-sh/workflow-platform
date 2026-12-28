@@ -1,3 +1,4 @@
+import type { AffinityBranch } from "../affinity-branch";
 import type { MachineSpec } from "../compute/machine";
 import type { ActivityClassifier, ActivityEffect } from "../activity";
 import type { Context, Effect, Option } from "effect";
@@ -5,6 +6,20 @@ import type { BoundResource, Retention, Retries, SubWorkflow, TaskFile, TaskNote
 import type { StepOutcome, StepReport } from "./outcome";
 import type { Tasks } from "./tasks";
 import type { SelectedModel } from "../model-selection";
+
+/** A clean disposable per-task git worktree checked out from a shared bare mirror volume. */
+export interface GitWorkspaceCheckout {
+  readonly repo: string;
+  readonly branch: string;
+  /** Formatted workpool soft affinity key (`<repo>#<branch>`). */
+  readonly affinityKey: string;
+  /** Exact fetched commit SHA checked out in detached HEAD mode. */
+  readonly commit: string;
+  /** Absolute path to the disposable per-task working tree. */
+  readonly worktreePath: string;
+  /** Absolute path to the backing shared bare git mirror on the persistent volume. */
+  readonly mirrorPath: string;
+}
 
 export interface StepInput<Fields> {
   readonly taskId: string;
@@ -22,6 +37,10 @@ export interface StepInput<Fields> {
   readonly lastFingerprint: Option.Option<string>;
   /** What the organization bound the resources in the step's `access.resources` to, by name. */
   readonly resources: Readonly<Record<string, BoundResource>>;
+  /** Effective git repository and branch affinity for this step run, if declared on the task or step. */
+  readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
+  /** Prepared disposable git worktree for `maybeAffinityBranch` when the worker has a persistent mirror volume configured. */
+  readonly maybeGitCheckout: Option.Option<GitWorkspaceCheckout>;
 }
 
 /** A service a step can be given: the platform's (`AgentRunner`, `FileStore`, `ProgramBuild`) or one of the organization's. */
@@ -78,6 +97,8 @@ export interface RunnableStep<Fields, EndState extends string, Services = never,
   readonly maybeModelGroup: Option.Option<Group>;
   readonly kind: "code" | "agent";
   readonly maybeMachine: Option.Option<MachineSpec>;
+  /** Optional static git repository and branch affinity for this step, mapped to `<repo>#<branch>` on workpool dispatch. */
+  readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
   readonly endStates: ReadonlyArray<EndState>;
   readonly run: (input: StepInput<Fields>) => Effect.fn.Return<StepOutcome<EndState, Fields>, unknown, Services>;
   /** What the step declared it uses; the worker provides exactly these services. */

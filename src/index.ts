@@ -19,6 +19,7 @@ export {
   type ModelGroupDeclarationProblem,
 } from "./model-groups";
 export type { SelectedModel } from "./model-selection";
+export * from "./affinity-branch";
 export * from "./activity";
 export * from "./activity-runtime";
 export * from "./activity-graph";

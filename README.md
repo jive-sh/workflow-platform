@@ -633,6 +633,75 @@ Drain them in the deployment that owns the pool before switching.
    Before removing a workflow component, require zero active runs and zero starting or running rows for it.
    A missing component cannot prove quiescence.
 
+## Repository affinity and bare-mirror worktrees (5.7.0)
+
+Steps and tasks operating on a shared Git repository can declare an optional `affinityBranch` (`{ repo: string; branch: string }`) rather than an opaque affinity key or versioned snapshot directory.
+
+### Declaring `affinityBranch` on steps or tasks
+
+Set `maybeAffinityBranch` on any runnable step, or pass `affinityBranch` when creating a task (`tasks.create` / `workflows.createTask`). A task-level `affinityBranch` overrides the step's static declaration; when omitted, the step's declaration applies. Invalid repository segments, path traversal (`..`), leading dashes, or unsafe git ref names are refused at workflow registration and task creation time.
+
+```ts
+import { Option } from "effect";
+import { formatAffinityKey, toWorkpoolTaskSpec, Workflow, WORKPOOL_TASK_SPEC_DEFAULTS } from "@jive-sh/workflow-platform";
+
+const buildStep = step.code({
+  ...Workflow.STEP_DEFAULTS,
+  maybeAffinityBranch: Option.some({ repo: "open-empires/aoe2-in-browser", branch: "main" }),
+  endStates: ["done"],
+  *run(input) {
+    const checkout = Option.getOrThrow(input.maybeGitCheckout);
+    // checkout.worktreePath is a clean detached git worktree at checkout.commit
+    return Workflow.outcome("done");
+  },
+});
+
+// Deterministic workpool routing key (`<repo>#<branch>`, <= 128 ASCII chars):
+const key = formatAffinityKey({ repo: "open-empires/aoe2-in-browser", branch: "main" });
+// => "open-empires/aoe2-in-browser#main"
+
+const workpoolSpec = toWorkpoolTaskSpec({
+  ...WORKPOOL_TASK_SPEC_DEFAULTS,
+  pool: "aoe2",
+  taskId: "task-1",
+  workflow: "aoe2-decomp",
+  step: "build",
+  flowId: "flow-1",
+  maybeAffinityBranch: Option.some({ repo: "open-empires/aoe2-in-browser", branch: "main" }),
+});
+```
+
+When dispatching through `jive-resource-provider-workpool`, `affinityKey` (`<repo>#<branch>`) is matched as a soft preference via O(1) indexed `workpoolWarmKeys` lookups against each worker's bounded `warmKeys` (`<= 32` keys), falling back immediately to any eligible idle worker when no warm worker is free.
+
+### Bare mirror layout, serialized refresh, and disposable worktree lifecycle
+
+Configure `createGitMirrorWorkspace` and pass it as `maybeGitWorkspace` on `WorkerOptions` (or call `withCheckout` / `acquireCheckout` directly):
+
+```ts
+import { Option } from "effect";
+import { createGitMirrorWorkspace, GIT_MIRROR_WORKSPACE_DEFAULTS, WORKER_DEFAULTS, workOnce } from "@jive-sh/workflow-platform/worker";
+
+const gitWorkspace = createGitMirrorWorkspace({
+  ...GIT_MIRROR_WORKSPACE_DEFAULTS,
+  mirrorsRoot: "/mnt/repos",
+  worktreesRoot: "/var/jive/runs",
+  resolveRemoteUrl: (repo) => `git@github.com:${repo}.git`,
+});
+
+yield* workOnce({
+  ...WORKER_DEFAULTS,
+  worker: "warm-vm-1",
+  workflows: [workflow],
+  leaseMs: 120_000,
+  maybeGitWorkspace: Option.some(gitWorkspace),
+});
+```
+
+- **Bare mirror layout:** Each repository lives once on the persistent volume at `<mirrorsRoot>/<repo>.git` (for example, `/mnt/repos/open-empires/aoe2-in-browser.git`). Initial clones write into a unique sibling staging directory and atomically rename on success. Existing auth and SSH settings (including `GIT_SSH_COMMAND` for `jive org jive-sh ssh`) are preserved; `protocol.ext.allow=never` and `--` argument separators prevent option and protocol injection.
+- **Serialized refresh:** All mirror-mutating git operations (`clone`, `fetch`, `worktree add/remove/prune`) are serialized per canonical mirror path using an in-process Effect `Semaphore(1)` plus a cross-process atomic lockfile (`<mirrorPath>.lock`) with stale-lock reclamation. Refresh runs `git fetch --no-tags -- <remoteUrl> +refs/heads/<branch>:refs/remotes/origin/<branch>`, picking up new commits incrementally without disrupting concurrent readers. If a mirror fails integrity verification (`rev-parse --is-bare-repository` or `fsck --quick`), it is evicted and re-cloned cleanly once.
+- **Disposable per-task worktrees:** Each task receives an isolated detached worktree (`git worktree add --detach -- <worktreePath> <commit>`) under `<worktreesRoot>` pinned to the exact fetched commit SHA. Parallel tasks on the same branch never collide and never mutate the shared bare mirror. Cleanup runs unconditionally inside `Effect.acquireRelease` finalizers (on success, step error, defect, lease loss, or interruption), removing the worktree directory and pruning worktree metadata.
+- **Lazy `warmKeys` reporting:** `gitWorkspace.warmKeys()` maintains the bounded LRU set (max 32 keys), and `gitWorkspace.consumeWarmKeysUpdate()` returns `Option.some(keys)` only when membership changes so workers piggyback updates on `workpool.task.complete` or slow heartbeats with zero fan-out writes.
+
 ## A step's resources (1.12.0)
 
 A workflow declares each resource with what its steps do with it, in its provider's own permission words, and a step

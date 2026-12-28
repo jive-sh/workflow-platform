@@ -147,6 +147,11 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
   - A step that changes code commits to that code's repo, and the repo's own Jive pipeline checks and deploys it. The
     task waits in an end state until the deploy's result resumes it; undo is a revert through the same path.
 
+- **Decided (2026-12-28): git-backed task affinity uses `affinityBranch` over bare git mirror volumes and disposable per-task worktrees.**
+  ("why not just have like a volume with a git repo in it or something? Like a task can name a base git repo / branch (substitute for affinity key) Like an affinityBranch and then the workflow engine can keep volumes up to date with that branch as new commits land on it.")
+  - Workflows and tasks declare an optional `affinityBranch?: { repo: string; branch: string }` (on steps via `maybeAffinityBranch` or per task via `tasks.create`), mapped deterministically by `formatAffinityKey` to `<repo>#<branch>` as a generic workpool `affinityKey` matched against O(1) indexed `warmKeys` (`<= 32` per worker) with instant fallback to any free eligible worker.
+  - On the worker side, `GitMirrorWorkspace` maintains one shared bare git mirror per repository (`<mirrorsRoot>/<repo>.git`) on a persistent volume, serializes `git clone --bare` / `git fetch` per mirror (in-process Effect semaphore + cross-process lockfile), checks out a clean detached per-task `git worktree` (`git worktree add --detach`) at the fetched commit SHA, and tears down and prunes the worktree unconditionally on success, failure, defect, lease loss, or shutdown without mutating the shared bare mirror.
+
 ## Constraints found (2026-11-27)
 
 - **Confect 10.6.0** needs effect ~4.1 and convex ^1.48; this package and decomp-service are on effect 4.0.0, so both

@@ -1,5 +1,6 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
+import { affinityBranchValidator } from "../src/affinity-branch";
 import { modelChoiceValidator } from "../src/model-selection";
 import {
   activityUsageValidator,
@@ -76,6 +77,8 @@ export default defineSchema({
     files: v.array(taskFileValidator),
     /** Set on a task a sub-workflow step of another workflow created. */
     parent: v.optional(parentRefValidator),
+    /** Optional git repository and branch affinity declared for this task (`<repo>#<branch>`). */
+    affinityBranch: v.optional(affinityBranchValidator),
     /** The end state the task's arrival flow reached and no step consumes, once it has. */
     endedAs: v.optional(v.string()),
     /**

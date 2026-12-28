@@ -1,3 +1,4 @@
+import { affinityBranchValidator } from "../src/affinity-branch";
 import { migrationArgs, migrationOwnerValidator, type TaskSnapshot } from "../src/migration";
 import { compareValues, ConvexError, convexToJson, type Value, v } from "convex/values";
 import { Array as Arr, Option, Predicate, Struct } from "effect";
@@ -36,6 +37,7 @@ export const create = mutation({
     fields: v.any(),
     files: v.optional(v.array(taskFileValidator)),
     parent: v.optional(parentRefValidator),
+    affinityBranch: v.optional(affinityBranchValidator),
   },
   returns: v.id("tasks"),
   handler: (ctx, args) =>
@@ -47,6 +49,7 @@ export const create = mutation({
         fields: args.fields,
         files: Option.getOrElse(Option.fromUndefinedOr(args.files), () => []),
         maybeParent: Option.fromUndefinedOr(args.parent),
+        maybeAffinityBranch: Option.fromUndefinedOr(args.affinityBranch),
       }),
     ),
 });
@@ -95,6 +98,7 @@ export const get = query({
       endedAs: v.optional(v.string()),
       withdrawn: v.optional(withdrawalValidator),
       parent: v.optional(parentRefValidator),
+      affinityBranch: v.optional(affinityBranchValidator),
       places: v.array(v.object({ startedBy: v.string(), place: v.string() })),
       stepRuns: v.array(stepRunValidator),
     }),
@@ -122,6 +126,7 @@ export const get = query({
       ...optionalField("endedAs", Option.fromUndefinedOr(task.endedAs)),
       ...optionalField("withdrawn", Option.fromUndefinedOr(task.withdrawn)),
       ...optionalField("parent", Option.fromUndefinedOr(task.parent)),
+      ...optionalField("affinityBranch", Option.fromUndefinedOr(task.affinityBranch)),
       places: flows.map((flow) => ({ startedBy: flow.startedBy, place: flow.place })),
       stepRuns: runs.map((run) => ({
         step: run.step,

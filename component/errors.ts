@@ -66,6 +66,15 @@ export class EndStateNotFinal extends Data.TaggedError("EndStateNotFinal")<{ rea
   }
 }
 
+export class InvalidAffinityBranch extends Data.TaggedError("InvalidAffinityBranch")<{
+  readonly workflow: string;
+  readonly problems: ReadonlyArray<string>;
+}> {
+  override get message() {
+    return `invalid affinityBranch for workflow ${this.workflow}: ${this.problems.join("; ")}`;
+  }
+}
+
 export type EngineError =
   | WorkflowNotRegistered
   | InvalidGraph
@@ -77,4 +86,5 @@ export type EngineError =
   | StepRunNotRunning
   | TaskInProgress
   | TaskWithdrawn
-  | EndStateNotFinal;
+  | EndStateNotFinal
+  | InvalidAffinityBranch;

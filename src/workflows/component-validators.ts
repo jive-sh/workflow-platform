@@ -17,6 +17,7 @@ import {
   workflowPackageValidator,
   workforceHooksValidator,
 } from "../graph";
+import { affinityBranchValidator } from "../affinity-branch";
 import { modelChoiceValidator } from "../model-selection";
 
 /** What host view, overview, resource-use, and model modules ask a workflow's component and are answered, as JSON. */
@@ -140,6 +141,7 @@ export const taskGetResult = v.union(
     files: v.array(taskFileValidator),
     endedAs: v.optional(v.string()),
     parent: v.optional(parentRefValidator),
+    affinityBranch: v.optional(affinityBranchValidator),
     places: v.array(v.object({ startedBy: v.string(), place: v.string() })),
     stepRuns: v.array(taskStepRun),
   }),
@@ -181,6 +183,7 @@ export const workerTakenTask = v.object({
   }),
   lastFingerprint: v.optional(v.string()),
   modelChoice: v.optional(modelChoiceValidator),
+  affinityBranch: v.optional(affinityBranchValidator),
 });
 
 export const workerTakeResult = v.union(v.null(), workerTakenTask);
@@ -201,6 +204,7 @@ export const taskCreateArgs = v.object({
   fields: v.any(),
   files: v.optional(v.array(taskFileValidator)),
   parent: v.optional(parentRefValidator),
+  affinityBranch: v.optional(affinityBranchValidator),
 });
 
 export const taskFindArgs = v.object({ workflow: v.string(), where: v.optional(v.any()), at: v.optional(placeRefValidator), limit: v.number() });

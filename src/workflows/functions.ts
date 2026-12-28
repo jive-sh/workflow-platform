@@ -14,6 +14,7 @@ import {
 } from "convex/server";
 import { compareValues, ConvexError, v, type ObjectType } from "convex/values";
 import { Array as Arr, Option, Record, Schema, Struct } from "effect";
+import { affinityBranchValidator } from "../affinity-branch";
 import { findSourceRepositoryIdOfEnv, provisionComputeFilesystem } from "../compute/provision";
 import {
   budgetsValidator,
@@ -337,7 +338,13 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       handler: (ctx, { workflow }) => resources.requirementsWithUse(ctx, installed(workflow).definition.name),
     }),
     createTask: internalMutation({
-      args: { workflow: v.string(), event: v.optional(v.string()), fields: v.any(), files: v.optional(v.array(taskFileValidator)) },
+      args: {
+        workflow: v.string(),
+        event: v.optional(v.string()),
+        fields: v.any(),
+        files: v.optional(v.array(taskFileValidator)),
+        affinityBranch: v.optional(affinityBranchValidator),
+      },
       returns: v.string(),
       handler: async (ctx, args) => {
         await resources.refuseUnbound(ctx, args.workflow);

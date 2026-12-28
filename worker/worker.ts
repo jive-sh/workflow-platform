@@ -1,7 +1,7 @@
 import { Array as Arr, Cause, Context, Data, Duration, Effect, Equal, Exit, Option, pipe, Predicate, Record, Result, Schedule, Schema } from "effect";
 import { AgentRunner } from "../src/definition/agent-runner";
 import { NOTHING_USED, type StepReport } from "../src/definition/outcome";
-import type { AnyRunnableStep, StepInput } from "../src/definition/step";
+import type { AnyRunnableStep, GitWorkspaceCheckout, StepInput } from "../src/definition/step";
 import { isOfThisVersion, needsRebuild } from "../src/definition/step-version";
 import { FileStore, type IFileStore } from "../src/definition/file-store";
 import { ProgramBuild } from "../src/definition/program-build";
@@ -20,6 +20,7 @@ import {
   WorkflowPlatformClient,
 } from "./platform-client";
 import { type RunHeartbeats, startThreadedHeartbeats } from "./heartbeats";
+import type { GitMirrorWorkspace } from "./git-workspace";
 import { StepMeter } from "./step-meter";
 import { RunWorkflowComments } from "./run-comments";
 import { RunResources } from "./run-resources";
@@ -53,10 +54,20 @@ export interface WorkerOptions<Workflows extends ReadonlyArray<AnyWorkflow> = Re
    * the `FileStore` the worker was given.
    */
   readonly maybeFileStoreOf: Option.Option<(taken: TakenStep) => IFileStore>;
+  /**
+   * Optional persistent bare-mirror volume manager; when present and a task or step declares an `affinityBranch`, the
+   * worker refreshes the repository mirror, checks out a disposable per-task worktree, and cleans it up on every exit path.
+   */
+  readonly maybeGitWorkspace: Option.Option<GitMirrorWorkspace>;
 }
 
 /** A worker that takes every step of its workflows, offers no model of its own and keeps files in the `FileStore` it is given. */
-export const WORKER_DEFAULTS = { maybeModelOffers: Option.none(), maybeSteps: Option.none(), maybeFileStoreOf: Option.none() } as const;
+export const WORKER_DEFAULTS = {
+  maybeModelOffers: Option.none(),
+  maybeSteps: Option.none(),
+  maybeFileStoreOf: Option.none(),
+  maybeGitWorkspace: Option.none(),
+} as const;
 
 /** A worker refuses to start when a step it serves declares a service it was not given. */
 export class WorkerLacksService extends Data.TaggedError("WorkerLacksService")<{ readonly workflow: string; readonly step: string; readonly service: string }> {
@@ -303,67 +314,77 @@ const runOnce = function* <Services>(input: {
       }),
     onSome: (target) => startThreadedHeartbeats({ ...target, workflow: taken.workflow, run: taken.run, leaseMs: options.leaseMs }),
   });
+  const maybeAffinityBranch = Option.orElse(taken.maybeAffinityBranch, () => step.maybeAffinityBranch);
+  const { maybeGitWorkspace } = options;
   const exit = yield* pipe(
-    Effect.gen(function* () {
-      const fields = yield* pipe(Schema.decodeUnknownEffect(workflow.task.fields)(taken.task.fields), Effect.flatMap(objectOf));
-      const outcome = yield* pipe(
-        Effect.gen(() =>
-          step.run({
-            taskId: taken.task.id,
-            fields,
-            files: taken.task.files,
-            notes: taken.task.notes,
-            lastFingerprint: taken.maybeLastFingerprint,
-            maybeModelChoice: taken.maybeModelChoice,
-            resources: Option.match(taken.maybeResources, { onNone: () => ({}), onSome: Record.filter((_binding, name) => names.includes(name)) }),
-          }),
-        ),
-        Effect.updateContext((_worker: Context.Context<never>) => stepContext),
-        Effect.filterOrFail(isOutcome, () => needsRebuild(`what step ${taken.step} of ${taken.workflow} returned`, workflow.package)),
-      );
-      const encode = Schema.encodeUnknownEffect(workflow.task.fields);
-      const maybeEncodedFields = yield* Effect.transposeOption(
-        Option.map(outcome.maybeFields, (changed) => pipe(encode({ ...fields, ...changed }), Effect.flatMap(objectOf))),
-      );
-      const maybeItems = yield* Effect.transposeOption(
-        Option.map(
-          outcome.maybeListed,
-          Effect.forEach((item) => encode(item)),
-        ),
-      );
-      /** Keeps files in the run's store, one after the other. */
-      const keep = Effect.forEach((file: Parameters<IFileStore["write"]>[0]) => Effect.gen(() => fileStore.write(file)));
-      const written: ReadonlyArray<TaskFile> = yield* keep(outcome.files);
-      const writtenToOthers: Array<TaskFile> = [];
-      const others: Array<ReportedOtherWrite> = [];
-      for (const other of outcome.others) {
-        const files = yield* keep(other.files);
-        writtenToOthers.push(...files);
-        others.push({
-          workflow: Option.getOrElse(other.maybeWorkflow, () => taken.workflow),
-          task: other.taskId,
-          note: other.note,
-          ...optionalField("fields", other.maybeFields),
-          ...(files.length > 0 ? { files } : {}),
-          ...optionalField("requeue", other.maybeRequeue),
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fields = yield* pipe(Schema.decodeUnknownEffect(workflow.task.fields)(taken.task.fields), Effect.flatMap(objectOf));
+        const maybeGitCheckout = yield* Option.match(Option.all({ workspace: maybeGitWorkspace, affinityBranch: maybeAffinityBranch }), {
+          onNone: () => Effect.succeed(Option.none<GitWorkspaceCheckout>()),
+          onSome: ({ workspace, affinityBranch }) => Effect.map(workspace.acquireCheckout({ taskId: taken.task.id, affinityBranch }), Option.some),
         });
-      }
-      const measurements = yield* meter.measurements({
-        files: [...written, ...writtenToOthers].map((file) => file.name),
-        reported: outcome.used,
-        maybeFingerprint: outcome.maybeFingerprint,
-      });
-      const keptBefore = taken.task.files.filter((file) => !written.some((newFile) => newFile.name === file.name));
-      return {
-        endState: outcome.endState,
-        measurements,
-        ...optionalField("fields", maybeEncodedFields),
-        ...(written.length > 0 ? { files: [...keptBefore, ...written] } : {}),
-        ...optionalField("note", outcome.maybeNote),
-        ...optionalField("listed", maybeItems),
-        ...(others.length > 0 ? { others } : {}),
-      };
-    }),
+        const outcome = yield* pipe(
+          Effect.gen(() =>
+            step.run({
+              taskId: taken.task.id,
+              fields,
+              files: taken.task.files,
+              notes: taken.task.notes,
+              lastFingerprint: taken.maybeLastFingerprint,
+              maybeModelChoice: taken.maybeModelChoice,
+              resources: Option.match(taken.maybeResources, { onNone: () => ({}), onSome: Record.filter((_binding, name) => names.includes(name)) }),
+              maybeAffinityBranch,
+              maybeGitCheckout,
+            }),
+          ),
+          Effect.updateContext((_worker: Context.Context<never>) => stepContext),
+          Effect.filterOrFail(isOutcome, () => needsRebuild(`what step ${taken.step} of ${taken.workflow} returned`, workflow.package)),
+        );
+        const encode = Schema.encodeUnknownEffect(workflow.task.fields);
+        const maybeEncodedFields = yield* Effect.transposeOption(
+          Option.map(outcome.maybeFields, (changed) => pipe(encode({ ...fields, ...changed }), Effect.flatMap(objectOf))),
+        );
+        const maybeItems = yield* Effect.transposeOption(
+          Option.map(
+            outcome.maybeListed,
+            Effect.forEach((item) => encode(item)),
+          ),
+        );
+        /** Keeps files in the run's store, one after the other. */
+        const keep = Effect.forEach((file: Parameters<IFileStore["write"]>[0]) => Effect.gen(() => fileStore.write(file)));
+        const written: ReadonlyArray<TaskFile> = yield* keep(outcome.files);
+        const writtenToOthers: Array<TaskFile> = [];
+        const others: Array<ReportedOtherWrite> = [];
+        for (const other of outcome.others) {
+          const files = yield* keep(other.files);
+          writtenToOthers.push(...files);
+          others.push({
+            workflow: Option.getOrElse(other.maybeWorkflow, () => taken.workflow),
+            task: other.taskId,
+            note: other.note,
+            ...optionalField("fields", other.maybeFields),
+            ...(files.length > 0 ? { files } : {}),
+            ...optionalField("requeue", other.maybeRequeue),
+          });
+        }
+        const measurements = yield* meter.measurements({
+          files: [...written, ...writtenToOthers].map((file) => file.name),
+          reported: outcome.used,
+          maybeFingerprint: outcome.maybeFingerprint,
+        });
+        const keptBefore = taken.task.files.filter((file) => !written.some((newFile) => newFile.name === file.name));
+        return {
+          endState: outcome.endState,
+          measurements,
+          ...optionalField("fields", maybeEncodedFields),
+          ...(written.length > 0 ? { files: [...keptBefore, ...written] } : {}),
+          ...optionalField("note", outcome.maybeNote),
+          ...optionalField("listed", maybeItems),
+          ...(others.length > 0 ? { others } : {}),
+        };
+      }),
+    ),
     Effect.raceFirst(heartbeats.lost),
     Effect.ensuring(heartbeats.stop),
     Effect.exit,

@@ -18,6 +18,7 @@ import {
   type WorkforceHooks,
   type WorkflowPackage,
 } from "../src/graph";
+import type { AffinityBranch } from "../src/affinity-branch";
 import { MACHINE_BATCH } from "../src/compute/machine";
 import type { SelectedModel } from "../src/model-selection";
 import { optionalField } from "../src/optional-field";
@@ -91,6 +92,7 @@ export interface IWorkflowStore {
     readonly files: ReadonlyArray<TaskFile>;
     readonly maybeParent: Option.Option<ParentRef>;
     readonly maybeListedAs: Option.Option<{ readonly event: string; readonly key: string }>;
+    readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
   }): Effect.fn.Return<TaskRow>;
   /** Marks a list task whose item left the list after it ended, or clears the mark when its item comes back. */
   setLeftWhileEnded(input: { readonly task: Id<"tasks">; readonly left: boolean }): Effect.fn.Return<void>;
@@ -479,6 +481,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     readonly files: ReadonlyArray<TaskFile>;
     readonly maybeParent: Option.Option<ParentRef>;
     readonly maybeListedAs: Option.Option<{ readonly event: string; readonly key: string }>;
+    readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
   }) {
     const id = yield* Effect.promise(() =>
       this.ctx.db.insert("tasks", {
@@ -487,6 +490,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         files: [...input.files],
         ...optionalField("parent", input.maybeParent),
         ...optionalField("listedAs", input.maybeListedAs),
+        ...optionalField("affinityBranch", input.maybeAffinityBranch),
       }),
     );
     return yield* this.reload(id, "task");

@@ -1,5 +1,6 @@
 import { type ObjectType, v } from "convex/values";
 import { Option } from "effect";
+import { affinityBranchValidator } from "../src/affinity-branch";
 import { modelChoiceValidator } from "../src/model-selection";
 import { isTrue, optionalField } from "../src/optional-field";
 import { outsideFailureValidator, skippedOtherValidator, stepMeasurementsValidator, taskFileValidator, taskNoteValidator } from "../src/graph";
@@ -31,14 +32,20 @@ export const take = mutation({
       task: v.object({ id: v.id("tasks"), fields: v.any(), files: v.array(taskFileValidator), notes: v.array(taskNoteValidator) }),
       lastFingerprint: v.optional(v.string()),
       modelChoice: v.optional(modelChoiceValidator),
+      affinityBranch: v.optional(affinityBranchValidator),
     }),
   ),
   handler: async (ctx, args) => {
     const steps = args.steps.map((step) => ({ ...offeredStepOf(step), maybeModelChoice: Option.fromUndefinedOr(step.modelChoice) }));
     const maybeTaken = await runEngine(ctx, Engine.take({ worker: args.worker, steps, leaseMs: args.leaseMs }));
     if (Option.isNone(maybeTaken)) return;
-    const { maybeModelChoice, maybeLastFingerprint, ...taken } = maybeTaken.value;
-    return { ...taken, ...optionalField("modelChoice", maybeModelChoice), ...optionalField("lastFingerprint", maybeLastFingerprint) };
+    const { maybeModelChoice, maybeLastFingerprint, maybeAffinityBranch, ...taken } = maybeTaken.value;
+    return {
+      ...taken,
+      ...optionalField("modelChoice", maybeModelChoice),
+      ...optionalField("lastFingerprint", maybeLastFingerprint),
+      ...optionalField("affinityBranch", maybeAffinityBranch),
+    };
   },
 });
 

@@ -1,3 +1,4 @@
+import { affinityBranchProblems, affinityBranchValidator } from "./affinity-branch";
 import { runsBundledWorker } from "./compute/command";
 import { machineValidator } from "./compute/machine";
 import { AgentRunner } from "./definition/agent-runner";
@@ -133,6 +134,7 @@ export const stepValidator = v.object({
   modelGroup: v.optional(v.string()),
   kind: stepKindValidator,
   machine: v.optional(machineValidator),
+  affinityBranch: v.optional(affinityBranchValidator),
   endStates: v.array(v.string()),
   /** What this step's records keep, over its workflow's (`retentionOf`). */
   retention: v.optional(retentionValidator),
@@ -485,6 +487,13 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
       problems.push(`step ${step.id} runs a task per entry of ${maybeReturningEach.value[0]}, so it collects their fields rather than returning one's`);
     if (step.kind === "workflow" && Option.isSome(maybeAccess))
       problems.push(`step ${step.id} is a sub-workflow step, whose code runs in its own workflow, so it declares no access`);
+    const maybeAffinityBranch = Option.fromUndefinedOr(step.affinityBranch);
+    if (Option.isSome(maybeAffinityBranch)) {
+      if (step.kind === "workflow") problems.push(`step ${step.id} is a sub-workflow step and cannot declare an affinityBranch`);
+      for (const problem of affinityBranchProblems(maybeAffinityBranch.value)) {
+        problems.push(`step ${step.id} affinityBranch: ${problem}`);
+      }
+    }
     const maybeTasks = Option.flatMap(maybeAccess, (access) => Option.fromUndefinedOr(access.tasks));
     for (const workflow of Option.match(maybeTasks, { onNone: () => [], onSome: ({ read, write }) => [...read, ...write] })) {
       if (workflow.length === 0) problems.push(`step ${step.id} names a workflow with no name in its access`);

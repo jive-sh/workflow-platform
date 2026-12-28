@@ -1,3 +1,4 @@
+import type { AffinityBranch } from "../affinity-branch";
 import type { MachineSpec } from "../compute/machine";
 import { type DeclaredResources, type GroupName, type ModelGroups, modelGroupProblems, modelGroupsOf } from "../model-groups";
 import type { ActivityClassifier } from "../activity";
@@ -113,6 +114,7 @@ export const NO_ACCESS: StepAccess<readonly [], NoTasksGrant> = { services: [], 
 export const STEP_DEFAULTS = {
   maybeActivity: Option.none(),
   maybeMachine: Option.none(),
+  maybeAffinityBranch: Option.none(),
   maybeRetries: Option.none(),
   maybeRetention: Option.none(),
   access: NO_ACCESS,
@@ -158,6 +160,7 @@ export interface DecisionActivity extends StepActivity {
 interface RunnableStepInput<Fields, EndState extends string, Services extends ReadonlyArray<ServiceKey>, Grant extends TasksGrant> {
   readonly endStates: Outcomes<EndState>;
   readonly maybeMachine: Option.Option<MachineSpec>;
+  readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
   readonly access: StepAccess<Services, Grant>;
   readonly run: (input: StepInput<Fields>) => Effect.fn.Return<StepOutcome<NoInfer<EndState>, Fields>, unknown, NoInfer<Granted<Services, Grant>>>;
   readonly maybeRetries: Option.Option<{ readonly limit: number; readonly delayMs: number; readonly giveUp: NoInfer<EndState> }>;
@@ -218,6 +221,7 @@ export interface StepBuilder<Fields, Groups extends ModelGroups = Record<never, 
    */
   inputsChanged<const Services extends ReadonlyArray<ServiceKey>, const Grant extends TasksGrant>(input: {
     readonly maybeMachine: Option.Option<MachineSpec>;
+    readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
     readonly access: StepAccess<Services, Grant>;
     readonly read: (input: StepInput<Fields>) => Effect.fn.Return<string, unknown, NoInfer<Granted<Services, Grant>>>;
     readonly settledBy: ReadonlyArray<string>;
@@ -229,6 +233,7 @@ export interface StepBuilder<Fields, Groups extends ModelGroups = Record<never, 
    */
   syncList<const Services extends ReadonlyArray<ServiceKey>, const Grant extends TasksGrant>(input: {
     readonly maybeMachine: Option.Option<MachineSpec>;
+    readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
     readonly access: StepAccess<Services, Grant>;
     readonly list: string;
     readonly read: (input: StepInput<Fields>) => Effect.fn.Return<ReadonlyArray<Fields>, unknown, NoInfer<Granted<Services, Grant>>>;
@@ -320,6 +325,7 @@ const stepBuilder = <Fields, Groups extends ModelGroups>(): StepBuilder<Fields, 
     endStates: ["synced"],
     access: accessOf(input.access),
     maybeMachine: input.maybeMachine,
+    maybeAffinityBranch: input.maybeAffinityBranch,
     maybeSyncs: Option.some(input.list),
     run: function* (task) {
       return withListed(yield* input.read(task))(outcome("synced"));
@@ -331,6 +337,7 @@ const stepBuilder = <Fields, Groups extends ModelGroups>(): StepBuilder<Fields, 
     endStates: ["changed", "unchanged"],
     access: accessOf(input.access),
     maybeMachine: input.maybeMachine,
+    maybeAffinityBranch: input.maybeAffinityBranch,
     maybeInputsSettledBy: Option.some([...input.settledBy]),
     run: function* (task) {
       const fingerprint = yield* input.read(task);
@@ -345,6 +352,7 @@ const stepBuilder = <Fields, Groups extends ModelGroups>(): StepBuilder<Fields, 
     ...outcomesOf(input.endStates),
     access: accessOf(input.access),
     maybeMachine: input.maybeMachine,
+    maybeAffinityBranch: input.maybeAffinityBranch,
     run: input.run,
     maybeRetries: input.maybeRetries,
     maybeRetention: input.maybeRetention,
@@ -357,6 +365,7 @@ const stepBuilder = <Fields, Groups extends ModelGroups>(): StepBuilder<Fields, 
     ...outcomesOf(input.endStates),
     access: accessOf(input.access),
     maybeMachine: input.maybeMachine,
+    maybeAffinityBranch: input.maybeAffinityBranch,
     run: input.run,
     maybeRetries: input.maybeRetries,
     maybeRetention: input.maybeRetention,
@@ -369,6 +378,7 @@ const stepBuilder = <Fields, Groups extends ModelGroups>(): StepBuilder<Fields, 
     ...outcomesOf(input.endStates),
     access: accessOf(input.access),
     maybeMachine: input.maybeMachine,
+    maybeAffinityBranch: input.maybeAffinityBranch,
     run: input.run,
     maybeRetries: input.maybeRetries,
     maybeRetention: input.maybeRetention,
@@ -487,6 +497,10 @@ const graphStep = <Fields, Services>(id: string, step: RunnableStep<Fields, stri
   ...optionalField("modelGroup", step.maybeModelGroup),
   ...optionalField("activity", Option.map(step.maybeActivity, graphActivity)),
   ...optionalField("machine", Option.map(step.maybeMachine, graphMachine)),
+  ...optionalField(
+    "affinityBranch",
+    Option.map(step.maybeAffinityBranch, ({ repo, branch }) => ({ repo, branch })),
+  ),
   endStates: [...step.endStates],
   access: graphAccess(step.access),
   ...optionalField(
