@@ -331,6 +331,14 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   `(workflow, account, device)` via `by_workflow_account_device` so concurrent multi-device polling on the same account
   never contends on a single row and `workflowFunctions`' `take` skips rewriting unchanged rows until half of their
   3-minute TTL has elapsed, keeping idle worker polls read-only.
+- **Reads that go on past their usual size (5.6.1):** these no longer act as if the rows past a limit were not there.
+  - A step that starts a sub-workflow task for each item of a list goes on once all of them have ended, up to the 8,192
+    items Convex holds in one list.
+  - `tasks.find` answers fewer tasks than its `limit` only after looking at every one it could be. It looks at up to
+    12,000 tasks of a workflow, or 12,000 at one place, and fails with `TooManyRows` past them unless it has found
+    `limit` by then. At a place with more than 2,048 it needs the whole workflow to have no more than 12,000.
+  - `stepStats` covers the newest 10,000 runs that started in its range, as many as a step keeps by default. Ask for
+    narrower ranges to add up more.
 
 ## Importing tasks into a paused workflow
 

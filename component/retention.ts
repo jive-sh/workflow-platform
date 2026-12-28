@@ -7,7 +7,7 @@ import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { action, type ActionCtx, internalAction, internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
 import { recordFlowDeleted } from "./placeCounts";
-import { findWorkflow, PRUNE_EVERY_MS } from "./store";
+import { everyFlowOf, findWorkflow, PRUNE_EVERY_MS } from "./store";
 
 /**
  * RETENTION: once a day each workflow deletes the records it no longer keeps (`retentionOf` in `graph.ts`, where what
@@ -112,10 +112,7 @@ export const deleteTurnTasks = internalMutation({
     for (const id of args.tasks) {
       const maybeTask = Option.fromNullOr(await ctx.db.get(id));
       if (!Option.exists(maybeTask, (task) => Option.isSome(Option.fromUndefinedOr(task.endedAs)))) continue;
-      const flows = await ctx.db
-        .query("flows")
-        .withIndex("by_task_started_by", (q) => q.eq("task", id))
-        .take(256);
+      const flows = await everyFlowOf(ctx.db, id);
       if (!flows.some((flow) => timers.has(flow.startedBy))) continue;
       for (const flow of flows) {
         for (;;) {

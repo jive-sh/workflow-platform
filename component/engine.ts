@@ -277,11 +277,8 @@ export const subWorkflowTaskEnded = function* (input: {
   const maybeParentFlow = yield* store.getFlow(input.flow);
   // A child re-opened after its parent's step took its end, such as one requeued after it matched, is no longer that
   // step's: its parent has moved on (a send-back requeues the parent instead), so its end is kept on the parent as a note.
-  const entries = Option.isNone(maybeParentFlow) ? [] : yield* store.subWorkflowTasksOf(maybeParentFlow.value._id);
-  if (
-    Option.isNone(maybeParentFlow) ||
-    !entries.some((row) => row.entryIndex === input.entryIndex && Option.contains(Option.fromUndefinedOr(row.task), input.task))
-  ) {
+  const maybeEntry = yield* store.findSubWorkflowTask({ flow: input.flow, entryIndex: input.entryIndex });
+  if (Option.isNone(maybeParentFlow) || !Option.exists(maybeEntry, (row) => Option.contains(Option.fromUndefinedOr(row.task), input.task))) {
     const maybeParentTask = Option.isNone(maybeParentFlow) ? Option.none() : yield* store.getTask(maybeParentFlow.value.task);
     if (Option.isSome(maybeParentTask)) {
       yield* store.insertTaskNote({
@@ -315,11 +312,12 @@ export const subWorkflowTaskEnded = function* (input: {
     });
   }
 
-  const subWorkflowTasks = yield* store.subWorkflowTasksOf(parentFlow._id);
-  if (subWorkflowTasks.some((subWorkflowTask) => Option.isNone(Option.fromUndefinedOr(subWorkflowTask.endedAs)))) return;
+  const maybeEnded = yield* store.countOnceAllEnded(parentFlow._id);
+  if (Option.isNone(maybeEnded)) return;
+  const ended = maybeEnded.value;
   // Entries are started in batches (`fanOut`): the step ends only once every one has been started and has ended.
   const maybeStarted = entriesOf({ subWorkflow, task: yield* taskWithId(parentFlow.task) });
-  if (Option.exists(maybeStarted, (started) => subWorkflowTasks.length < started.length)) return;
+  if (Option.exists(maybeStarted, (started) => ended < started.length)) return;
   // The child's fields its parent asked for come back onto the parent as the step ends, starting its change events.
   const isEach = Option.isSome(Option.fromUndefinedOr(subWorkflow.each));
   const returns = Option.getOrElse(Option.fromUndefinedOr(subWorkflow.returns), () => []);
@@ -545,8 +543,8 @@ const fanOut = function* (input: {
 }): Run<void> {
   const store = yield* WorkflowStore;
   const hooks = yield* workforceHooksOf(input.workflow);
-  const recorded = new Set((yield* store.subWorkflowTasksOf(input.flow._id)).map((row) => row.entryIndex));
   const until = Math.min(input.entries.length, input.from + SUB_WORKFLOW_ENTRIES_PER_TRANSACTION);
+  const recorded = yield* store.recordedEntries({ flow: input.flow._id, from: input.from, until });
   const batch: Array<{ entryIndex: number; fields: unknown; files: Array<TaskFile> }> = [];
   for (const [offset, entry] of input.entries.slice(input.from, until).entries()) {
     const entryIndex = input.from + offset;

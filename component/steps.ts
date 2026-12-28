@@ -4,13 +4,13 @@ import { modelChoiceValidator } from "../src/model-selection";
 import { getDocumentSize, v } from "convex/values";
 import { query, type QueryCtx } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
-import { noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph";
+import { defaultRetention, noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph";
 import { lineIdOf, type LineStart, placeAtStartOf } from "../src/graph";
 import { activityOfGraph } from "../src/activity-graph";
 import { summarizeHistory } from "../src/activity-summary";
 import type { ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityTask } from "../src/activity";
 import { isTrue, optionalField } from "../src/optional-field";
-import { findWorkflow } from "./store";
+import { everyRow, findWorkflow } from "./store";
 
 /** The runs that have ended: Convex sorts the ones without the field, given by its missing value, before every time. */
 const encodeEndedAt = Schema.encodeSync(Schema.Tuple([Schema.Literal("endedAt"), Schema.OptionFromUndefinedOr(Schema.Number)]));
@@ -343,7 +343,8 @@ const tokensOf = (run: Doc<"stepRuns">) => run.spend.fresh + run.spend.cacheWrit
 /**
  * One step's figures over the runs that started in `[since, until)`: how many runs, how they ended, what they spent,
  * and, per task (a task's runs added up, retries included), the spread of wall time, CPU and tokens over the tasks
- * whose runs have all finished.
+ * whose runs have all finished. Of more runs than a step keeps by default, 10,000, it covers the newest: `calls` is
+ * then 10,000, and narrower ranges cover the runs before them.
  */
 export const stepStats = query({
   args: { workflow: v.string(), step: v.string(), since: v.number(), until: v.optional(v.number()) },
@@ -372,10 +373,12 @@ export const stepStats = query({
   }),
   handler: async (ctx, args) => {
     const until = Option.getOrElse(Option.fromUndefinedOr(args.until), () => Number.MAX_SAFE_INTEGER);
-    const runs = await ctx.db
+    const newestFirst = await ctx.db
       .query("stepRuns")
       .withIndex("by_workflow_step_started", (q) => q.eq("workflow", args.workflow).eq("step", args.step).gte("startedAt", args.since).lt("startedAt", until))
-      .take(4096);
+      .order("desc")
+      .take(defaultRetention.keepAtLeastRuns);
+    const runs = newestFirst.toReversed();
     const count = (what: (run: Doc<"stepRuns">) => Option.Option<string>) => {
       const counts = new Map<string, number>();
       for (const key of Arr.getSomes(runs.map(what))) counts.set(key, countOf(counts, key) + 1);
@@ -430,20 +433,24 @@ export const subWorkflowSpend = query({
   returns: v.object({ spend: stepSpendValidator, parentTasks: v.number(), perParentTaskTokens: spreadValidator }),
   handler: async (ctx, args) => {
     const until = Option.getOrElse(Option.fromUndefinedOr(args.until), () => Number.MAX_SAFE_INTEGER);
-    const tasks = await ctx.db
-      .query("tasks")
-      .withIndex("by_parent_step", (q) => q.eq("parent.workflow", args.parent.workflow).eq("parent.step", args.parent.step))
-      .take(1024);
+    const tasks = await everyRow(`the tasks step ${args.parent.step} of ${args.parent.workflow} made`, (most) =>
+      ctx.db
+        .query("tasks")
+        .withIndex("by_parent_step", (q) => q.eq("parent.workflow", args.parent.workflow).eq("parent.step", args.parent.step))
+        .take(most),
+    );
     let spend: StepSpend = noSpend;
     const tokensByParentTask = new Map<string, number>();
     for (const task of tasks) {
       const maybeParent = Option.fromUndefinedOr(task.parent);
       if (Option.isNone(maybeParent)) continue;
       const parentTask = maybeParent.value.task;
-      const runs = await ctx.db
-        .query("stepRuns")
-        .withIndex("by_task", (q) => q.eq("task", task._id))
-        .take(512);
+      const runs = await everyRow(`the runs of task ${task._id}`, (most) =>
+        ctx.db
+          .query("stepRuns")
+          .withIndex("by_task", (q) => q.eq("task", task._id))
+          .take(most),
+      );
       for (const run of runs.filter((candidate) => candidate.startedAt >= args.since && candidate.startedAt < until)) {
         spend = {
           fresh: spend.fresh + run.spend.fresh,

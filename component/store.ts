@@ -1,5 +1,6 @@
 import { Array as Arr, Context, Effect, Option, pipe, Schema, Struct } from "effect";
 import { type FunctionHandle, makeFunctionReference } from "convex/server";
+import { ConvexError } from "convex/values";
 import {
   type Budgets,
   errorKept,
@@ -125,6 +126,13 @@ export interface IWorkflowStore {
   }): Effect.fn.Return<void>;
   setSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly task: string }): Effect.fn.Return<void>;
   markSubWorkflowTaskEnded(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly endState: string }): Effect.fn.Return<void>;
+  /** The record of one entry a flow waits on, if any. */
+  findSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number }): Effect.fn.Return<Option.Option<SubWorkflowTaskRow>>;
+  /** Which of the entries `from` up to `until` a flow has a record of. */
+  recordedEntries(input: { readonly flow: Id<"flows">; readonly from: number; readonly until: number }): Effect.fn.Return<ReadonlySet<number>>;
+  /** How many sub-workflow tasks a flow waited on, once every one recorded has ended; none while one has not. */
+  countOnceAllEnded(flow: Id<"flows">): Effect.fn.Return<Option.Option<number>>;
+  /** Every record of a flow, at most one for each item of a list field, which Convex holds to 8,192. */
   subWorkflowTasksOf(flow: Id<"flows">): Effect.fn.Return<ReadonlyArray<SubWorkflowTaskRow>>;
   /** Forgets the sub-workflow tasks a flow waited on, once it leaves their step, so its next sub-workflow step starts with none. */
   clearSubWorkflowTasks(flow: Id<"flows">): Effect.fn.Return<void>;
@@ -254,11 +262,62 @@ export const findWorkflow = async (db: DatabaseReader, name: string): Promise<Op
       .unique(),
   );
 
+/**
+ * The most rows of one index range a transaction reads whole. Convex refuses a transaction that scans 32,000 documents
+ * (https://docs.convex.dev/production/state/limits), so two such ranges and the reads around them fit in one.
+ */
+const MOST_ROWS = 12_000;
+
+const tooManyRows = (what: string) =>
+  new ConvexError({ tag: "TooManyRows", message: `${what} are more than the ${MOST_ROWS} one transaction reads, so this can't tell what is past them` });
+
+/** Every row of an index range. One that holds more than `MOST_ROWS` is refused: rows left out would count as not there. */
+export const everyRow = async <Row>(what: string, take: (most: number) => Promise<ReadonlyArray<Row>>): Promise<ReadonlyArray<Row>> => {
+  const rows = await take(MOST_ROWS + 1);
+  if (rows.length > MOST_ROWS) throw tooManyRows(what);
+  return rows;
+};
+
+/**
+ * The rows of an index range in its order, for a reader that stops at what it looks for. The first `usual` are read, and
+ * the range up to `MOST_ROWS` only when the reader goes on past them; going on past those too is refused, as `everyRow` is.
+ */
+export async function* rowsUntilFound<Row>(input: {
+  readonly what: string;
+  readonly usual: number;
+  readonly take: (most: number) => Promise<ReadonlyArray<Row>>;
+}): AsyncGenerator<Row, void> {
+  const first = await input.take(input.usual);
+  yield* first;
+  if (first.length < input.usual) return;
+  const rows = await input.take(MOST_ROWS + 1);
+  yield* rows.slice(input.usual, MOST_ROWS);
+  if (rows.length > MOST_ROWS) throw tooManyRows(input.what);
+}
+
 /** What a read of one document finds. */
 const found = <Row>(read: () => Promise<Row>) => Effect.map(Effect.promise(read), (row) => Option.fromNullOr(row));
 
+/** Every flow of a task: its arrival's, and one for each change event that started one. */
+export const everyFlowOf = (db: DatabaseReader, task: Id<"tasks">) =>
+  everyRow(`the flows of task ${task}`, (most) =>
+    db
+      .query("flows")
+      .withIndex("by_task_started_by", (q) => q.eq("task", task))
+      .take(most),
+  );
+
 /** The flows of an index range by retry time: Convex finds the ones without the field by its missing value, which sorts first. */
 const encodeNotBefore = Schema.encodeSync(Schema.Tuple([Schema.Literal("notBefore"), Schema.OptionFromUndefinedOr(Schema.Number)]));
+
+/** How many sub-workflow tasks one read looks at for one that has not ended. */
+const ENDED_PAGE = 100;
+
+/** How many of an inputs gate's newest runs are looked at for its last settled turn, before the tasks that settled. */
+const GATE_RUNS = 256;
+
+/** How many of the tasks that ended last at each end state are looked at for an inputs gate's last settled turn. */
+const SETTLED_TASKS = 256;
 
 /** A hook is a function handle the workforce created at registration, which Convex stores as a plain string, or a function's name. */
 const isFunctionHandle = (hook: string): hook is FunctionHandle<"mutation"> => hook.startsWith("function://");
@@ -547,13 +606,17 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     yield* Effect.promise(() => this.ctx.db.insert("subWorkflowTasks", input));
   }
 
-  private *subWorkflowTaskFor(input: { readonly flow: Id<"flows">; readonly entryIndex: number }) {
-    const maybeRow = yield* found(() =>
+  *findSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number }) {
+    return yield* found(() =>
       this.ctx.db
         .query("subWorkflowTasks")
         .withIndex("by_flow_entry", (q) => q.eq("flow", input.flow).eq("entryIndex", input.entryIndex))
         .unique(),
     );
+  }
+
+  private *subWorkflowTaskFor(input: { readonly flow: Id<"flows">; readonly entryIndex: number }) {
+    const maybeRow = yield* this.findSubWorkflowTask(input);
     if (Option.isNone(maybeRow)) return yield* Effect.die(new Error(`flow ${input.flow} waits on no sub-workflow task for entry ${input.entryIndex}`));
     return maybeRow.value;
   }
@@ -568,12 +631,44 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     yield* Effect.promise(() => this.ctx.db.patch(row._id, { endedAs: input.endState }));
   }
 
-  *subWorkflowTasksOf(flow: Id<"flows">) {
-    return yield* Effect.promise(() =>
+  *recordedEntries(input: { readonly flow: Id<"flows">; readonly from: number; readonly until: number }) {
+    const rows = yield* Effect.promise(() =>
       this.ctx.db
         .query("subWorkflowTasks")
-        .withIndex("by_flow_entry", (q) => q.eq("flow", flow))
-        .take(1024),
+        .withIndex("by_flow_entry", (q) => q.eq("flow", input.flow).gte("entryIndex", input.from).lt("entryIndex", input.until))
+        .take(input.until - input.from),
+    );
+    return new Set(rows.map((row) => row.entryIndex));
+  }
+
+  *countOnceAllEnded(flow: Id<"flows">) {
+    return yield* Effect.promise(async (): Promise<Option.Option<number>> => {
+      let ended = 0;
+      let before = Number.MAX_SAFE_INTEGER;
+      // The last entry first: tasks are taken in the order they were made, so while any is open one of the last is, and
+      // the first page almost always answers. Every record is read once, when all have ended.
+      for (;;) {
+        const page = await this.ctx.db
+          .query("subWorkflowTasks")
+          .withIndex("by_flow_entry", (q) => q.eq("flow", flow).lt("entryIndex", before))
+          .order("desc")
+          .take(ENDED_PAGE);
+        if (page.some((row) => Option.isNone(Option.fromUndefinedOr(row.endedAs)))) return Option.none();
+        ended += page.length;
+        if (page.length < ENDED_PAGE) return Option.some(ended);
+        before = page.reduce((lowest, row) => Math.min(lowest, row.entryIndex), before);
+      }
+    });
+  }
+
+  *subWorkflowTasksOf(flow: Id<"flows">) {
+    return yield* Effect.promise(() =>
+      everyRow(`the sub-workflow tasks of flow ${flow}`, (most) =>
+        this.ctx.db
+          .query("subWorkflowTasks")
+          .withIndex("by_flow_entry", (q) => q.eq("flow", flow))
+          .take(most),
+      ),
     );
   }
 
@@ -722,40 +817,44 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *isWaitingStartedBy(input: { readonly workflow: string; readonly place: string; readonly startedBy: string }) {
     return yield* Effect.promise(async () => {
-      const queue = await this.ctx.db
-        .query("flows")
-        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
-        .take(512);
-      for (const flow of queue) if (flow.startedBy === input.startedBy) return true;
+      const queue = rowsUntilFound({
+        what: `the tasks of ${input.workflow} at ${input.place}`,
+        usual: 512,
+        take: (most) =>
+          this.ctx.db
+            .query("flows")
+            .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
+            .take(most),
+      });
+      for await (const flow of queue) if (flow.startedBy === input.startedBy) return true;
       return false;
     });
   }
 
   *flowsAt(input: { readonly workflow: string; readonly place: string }) {
     return yield* Effect.promise(() =>
-      this.ctx.db
-        .query("flows")
-        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
-        .take(2048),
+      everyRow(`the tasks of ${input.workflow} at ${input.place}`, (most) =>
+        this.ctx.db
+          .query("flows")
+          .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", input.place))
+          .take(most),
+      ),
     );
   }
 
   *flowsOfTaskStartedBy(input: { readonly task: Id<"tasks">; readonly startedBy: string }) {
     return yield* Effect.promise(() =>
-      this.ctx.db
-        .query("flows")
-        .withIndex("by_task_started_by", (q) => q.eq("task", input.task).eq("startedBy", input.startedBy))
-        .take(256),
+      everyRow(`the flows ${input.startedBy} started for task ${input.task}`, (most) =>
+        this.ctx.db
+          .query("flows")
+          .withIndex("by_task_started_by", (q) => q.eq("task", input.task).eq("startedBy", input.startedBy))
+          .take(most),
+      ),
     );
   }
 
   *flowsOfTask(task: Id<"tasks">) {
-    return yield* Effect.promise(() =>
-      this.ctx.db
-        .query("flows")
-        .withIndex("by_task_started_by", (q) => q.eq("task", task))
-        .take(256),
-    );
+    return yield* Effect.promise(() => everyFlowOf(this.ctx.db, task));
   }
 
   *flowsOfWorkflow(workflow: string) {
@@ -962,15 +1061,47 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         .query("stepRuns")
         .withIndex("by_workflow_step_status_started", (q) => q.eq("workflow", input.workflow).eq("step", input.step).eq("status", "ended"))
         .order("desc")
-        .take(256);
+        .take(GATE_RUNS);
       for (const run of runs) {
         const maybeFingerprint = Option.fromUndefinedOr(run.fingerprint);
         if (Option.isNone(maybeFingerprint)) continue;
         const maybeEndedAs = Option.flatMap(Option.fromNullOr(await this.ctx.db.get(run.task)), (task) => Option.fromUndefinedOr(task.endedAs));
         if (Option.exists(maybeEndedAs, (endedAs) => input.settledBy.includes(endedAs))) return maybeFingerprint;
       }
-      return Option.none();
+      // A gate that has found nothing changed for longer than those runs: its last settled turn is among the tasks that
+      // ended last where a settled turn ends.
+      return runs.length < GATE_RUNS ? Option.none() : await this.fingerprintOfLastSettledTask(input);
     });
+  }
+
+  private async fingerprintOfLastSettledTask(input: {
+    readonly workflow: string;
+    readonly step: string;
+    readonly settledBy: ReadonlyArray<string>;
+  }): Promise<Option.Option<string>> {
+    let newest = Number.NEGATIVE_INFINITY;
+    let maybeLast = Option.none<string>();
+    for (const endState of input.settledBy) {
+      const settled = await this.ctx.db
+        .query("flows")
+        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", `end:${endState}`))
+        .order("desc")
+        .take(SETTLED_TASKS);
+      for (const { _id, task } of settled) {
+        const runs = await this.ctx.db
+          .query("stepRuns")
+          .withIndex("by_flow_step_started", (q) => q.eq("flow", _id).eq("step", input.step))
+          .order("desc")
+          .take(16);
+        const maybeRun = Arr.findFirst(runs, (run) => run.status === "ended" && Option.isSome(Option.fromUndefinedOr(run.fingerprint)));
+        if (Option.isNone(maybeRun) || maybeRun.value.startedAt <= newest) continue;
+        const maybeEndedAs = Option.flatMap(Option.fromNullOr(await this.ctx.db.get(task)), (row) => Option.fromUndefinedOr(row.endedAs));
+        if (!Option.contains(maybeEndedAs, endState)) continue;
+        newest = maybeRun.value.startedAt;
+        maybeLast = Option.fromUndefinedOr(maybeRun.value.fingerprint);
+      }
+    }
+    return maybeLast;
   }
 
   *notesOfTask(task: TaskRow) {

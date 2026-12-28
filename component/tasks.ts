@@ -17,7 +17,7 @@ import {
   taskNoteValidator,
   type WorkflowGraph,
 } from "../src/graph";
-import type { Doc } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
 import { withdrawalValidator } from "./schema";
 import * as Engine from "./engine";
@@ -25,7 +25,7 @@ import { runEngine } from "./runEngine";
 import { notesOf, stepRunsWithNotes } from "./notes";
 import { recordFlowInserted } from "./placeCounts";
 import { optionalField } from "../src/optional-field";
-import { findWorkflow } from "./store";
+import { everyRow, findWorkflow, rowsUntilFound } from "./store";
 
 /** A task arrives: through the workflow's task event, or through a named request event. Fields are already encoded by the task schema. */
 export const create = mutation({
@@ -280,6 +280,70 @@ const matching =
     return isStoredObject(fields) && compareValues(Struct.pick(fields, wanted), where) === 0;
   };
 
+/** How many rows `find` reads of a range before it has to go on past them. */
+const FIND_USUAL = 2048;
+
+/**
+ * How many tasks `find` reads by id, each an index range of its own, of which Convex allows a transaction 4,096. It picks
+ * the tasks after them out of the workflow's own, read as one range.
+ */
+const FIND_BY_ID = 2048;
+
+/** The flow that brought a task in, looked up by each event that can, whatever other flows the task has. */
+const arrivalOf = async (
+  ctx: QueryCtx,
+  input: { readonly task: Id<"tasks">; readonly arrivalEvents: ReadonlySet<string> },
+): Promise<Option.Option<Doc<"flows">>> => {
+  for (const event of [...input.arrivalEvents].sort()) {
+    const maybeFlow = Option.fromNullOr(
+      await ctx.db
+        .query("flows")
+        .withIndex("by_task_started_by", (q) => q.eq("task", input.task).eq("startedBy", event))
+        .first(),
+    );
+    if (Option.isSome(maybeFlow)) return maybeFlow;
+  }
+  return Option.none();
+};
+
+/** The tasks whose arrival is at one of these places, place by place, the longest there first. */
+async function* tasksArrivedAt(
+  ctx: QueryCtx,
+  input: { readonly workflow: string; readonly places: ReadonlyArray<string>; readonly arrivalEvents: ReadonlySet<string> },
+): AsyncGenerator<Doc<"tasks">, void> {
+  let read = 0;
+  const later: Array<Id<"tasks">> = [];
+  for (const place of input.places) {
+    const flows = rowsUntilFound({
+      what: `the tasks of ${input.workflow} at ${place}`,
+      usual: FIND_USUAL,
+      take: (most) =>
+        ctx.db
+          .query("flows")
+          .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", place))
+          .take(most),
+    });
+    for await (const { startedBy, task } of flows) {
+      if (!input.arrivalEvents.has(startedBy)) continue;
+      if (read === FIND_BY_ID) {
+        later.push(task);
+        continue;
+      }
+      read += 1;
+      yield* Option.toArray(Option.fromNullOr(await ctx.db.get(task)));
+    }
+  }
+  if (later.length === 0) return;
+  const tasks = await everyRow(`the tasks of ${input.workflow}`, (most) =>
+    ctx.db
+      .query("tasks")
+      .withIndex("by_workflow", (q) => q.eq("workflow", input.workflow))
+      .take(most),
+  );
+  const byId = new Map(tasks.map((task) => [task._id, task] as const));
+  for (const id of later) yield* Option.toArray(Option.fromUndefinedOr(byId.get(id)));
+}
+
 /** Where a task is, as `find` reports it: the place of the flow that brought it in. */
 const taskPlaceValidator = v.union(v.object({ line: v.string() }), v.object({ step: v.string() }), v.object({ end: v.string() }));
 
@@ -287,6 +351,9 @@ const taskPlaceValidator = v.union(v.object({ line: v.string() }), v.object({ st
  * Tasks of the workflow whose fields equal every value of `where` (compared as stored), narrowed by `at` to those
  * waiting in front of a step, in a step, at an end state or on one line; at most `limit`. Each comes with its fields,
  * files, notes and where it is now. The workforce checks that the asking step may read this workflow.
+ *
+ * It answers fewer than `limit` only after looking at every task it could be: of the workflow, or at `at`. Where that is
+ * more than one transaction reads, it fails (`TooManyRows`) rather than answer that the rest don't match.
  */
 export const find = query({
   args: { workflow: v.string(), where: v.optional(v.any()), at: v.optional(placeRefValidator), limit: v.number() },
@@ -308,35 +375,25 @@ export const find = query({
             ? [`end:${at.end}`]
             : graph.lines.filter((line) => line.id === at.line).map(placeAtStartOf),
     );
-    const candidates: Array<Doc<"tasks">> = [];
-    if (Option.isNone(maybePlaces)) {
-      candidates.push(
-        ...(await ctx.db
-          .query("tasks")
-          .withIndex("by_workflow", (q) => q.eq("workflow", args.workflow))
-          .take(2048)),
-      );
-    } else {
-      for (const place of maybePlaces.value) {
-        const flows = await ctx.db
-          .query("flows")
-          .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", args.workflow).eq("place", place))
-          .take(2048);
-        for (const flow of flows.filter((candidate) => arrivalEvents.has(candidate.startedBy))) {
-          candidates.push(...Option.toArray(Option.fromNullOr(await ctx.db.get(flow.task))));
-        }
-      }
-    }
+    if (args.limit <= 0) return [];
+    const candidates = Option.match(maybePlaces, {
+      onNone: () =>
+        rowsUntilFound({
+          what: `the tasks of ${args.workflow}`,
+          usual: FIND_USUAL,
+          take: (most) =>
+            ctx.db
+              .query("tasks")
+              .withIndex("by_workflow", (q) => q.eq("workflow", args.workflow))
+              .take(most),
+        }),
+      onSome: (places) => tasksArrivedAt(ctx, { workflow: args.workflow, places, arrivalEvents }),
+    });
     const found = [];
-    for (const task of candidates) {
-      if (found.length >= args.limit) break;
+    for await (const task of candidates) {
       const fields: unknown = task.fields;
       if (!matches(fields)) continue;
-      const flows = await ctx.db
-        .query("flows")
-        .withIndex("by_task_started_by", (q) => q.eq("task", task._id))
-        .take(64);
-      const maybeArrival = Arr.findFirst(flows, (flow) => arrivalEvents.has(flow.startedBy));
+      const maybeArrival = await arrivalOf(ctx, { task: task._id, arrivalEvents });
       if (Option.isNone(maybeArrival)) continue;
       const { place } = maybeArrival.value;
       found.push({
@@ -346,6 +403,7 @@ export const find = query({
         notes: await notesOfTask(ctx, task),
         at: place.startsWith("step:") ? { step: place.slice(5) } : place.startsWith("end:") ? { end: place.slice(4) } : { line: place.slice(5) },
       });
+      if (found.length >= args.limit) break;
     }
     return found;
   },
