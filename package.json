@@ -1,12 +1,12 @@
 {
   "$schema": "./package.schema.json",
   "name": "@jive-sh/workflow-platform",
-  "version": "5.10.1",
+  "version": "5.10.2",
   "license": "MIT",
   "type": "module",
   "description": "Durable workflows in Convex: one workflow primitive with a task schema, queues on every line, workflow budgets, named end states, events and sub-workflows; worker processes run the steps.",
   "scripts": {
-    "jive:cicd:get-config": "jive-library cicd get-config",
+    "jive:cicd:build:plan": "jive-library cicd build-plan",
     "jive:cicd:build": "jive-library cicd build",
     "jive:cicd:audit": "jive-library cicd audit && jive-backend-convex lint-scans && bun scripts/check-package.ts",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
@@ -16,23 +16,6 @@
     "test": "bun test"
   },
   "jive": {
-    "cicd": {
-      "deploy": {
-        "verb": "Publish Tag",
-        "branches": {
-          "main": [
-            "latest"
-          ]
-        },
-        "previews": false,
-        "sequentially": true
-      },
-      "requiredSecrets": [
-        "NPM_TOKEN"
-      ],
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest"
-    },
     "library": {
       "daemons": [],
       "copy": [
@@ -61,7 +44,7 @@
     "effect": "4.1.7",
     "elkjs": "0.12.2",
     "jive-abstract-backend-convex": "0.13.0",
-    "jive-abstract-library": "0.31.0",
+    "jive-abstract-library": "0.32.0",
     "jive-abstract-organization": "0.33.3",
     "typescript": "5.9.3"
   },
