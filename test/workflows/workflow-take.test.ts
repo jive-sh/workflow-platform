@@ -2,7 +2,7 @@ import { describe, expect, setSystemTime, test } from "bun:test";
 import { Array as Arr, Option, Record, Schema } from "effect";
 import type { WorkflowGraph } from "../../src";
 import { boundMachines } from "../../src/compute/bindings";
-import { BOUND, graphOf, NULL, ORGANIZATION, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
+import { BOUND, graphOf, member, NULL, ORGANIZATION, owner, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
 
 /**
  * What a worker is given: the task that has waited longest in front of a step it may run, with what the step's resources
@@ -183,6 +183,50 @@ describe("a workflow whose own workers bring its models", () => {
     const taken = await take(LOCAL, [WRITE], reporting(report()));
     expect(taken.answer).toMatchObject({ modelChoice: { resource: "opus", model: "big", connector: "Codex" } });
     expect(await reportsOf(taken)).toMatchObject([report()]);
+  });
+
+  test("an idle code poll reports both declared writer slots to their owner without claiming a run", async () => {
+    const server: Server = {
+      ...LOCAL,
+      waiting: {},
+      registered: (usual) => ({ ...usual, budgets: { agents: 0, cpu: 1 } }),
+      groups: { writer: { kind: "agent", choices: WRITER.writer.choices.map(({ resource }) => ({ resource, model: "big" })) } },
+    };
+    const windows = [{ window: "Weekly", remainingPercent: 63, resetsAt: 4_000_000 }];
+    const first = {
+      workflow: "review",
+      resource: "opus",
+      model: "big",
+      connector: "First",
+      available: false,
+      windows: [{ window: "Weekly", remainingPercent: 0 }],
+    };
+    const second = { ...first, resource: "spare", connector: "Second", available: true, plan: "Claude Max", windows };
+    const extra = { ...second, model: "undeclared" };
+    setSystemTime(new Date(1_000_000));
+    try {
+      const snapshot = report({ account: owner.subject, offers: [second, first, extra] });
+      const taken = await take(server, [{ workflow: "review", step: "check" }], reporting(snapshot));
+      expect(taken.answer).toEqual(NULL);
+      expect(taken.asked("take")).toEqual([]);
+      expect(await reportsOf(taken)).toMatchObject([{ account: owner.subject, offers: [second, first] }]);
+      const groups = (identity: object) => taken.as(Option.some(identity)).read("modelGroups", { workflow: "review" });
+      expect(await groups(owner)).toMatchObject({
+        writer: {
+          active: 1,
+          choices: [
+            { connector: "First", windows: first.windows },
+            { connector: "Second", subscription: { plan: "Claude Max" }, windows },
+          ],
+        },
+      });
+      const hidden = await groups(member);
+      expect(hidden).toMatchObject({ writer: { active: NULL } });
+      setSystemTime(new Date(1_180_000));
+      expect(await groups(owner)).toEqual(hidden);
+    } finally {
+      setSystemTime();
+    }
   });
 
   test("keeps the newest report of each account for three minutes, and none of a worker that may bring no models", async () => {

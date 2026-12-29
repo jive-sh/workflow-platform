@@ -197,7 +197,15 @@ const runOnce = function* <Services>(input: {
     yield* Effect.logWarning(`worker ${options.worker} could not read the budgets, so it asks for every step: ${read.failure.message}`);
   const steps = admittedSteps({ steps: all, workflows: options.workflows, maybeBudgets: Result.isSuccess(read) ? read.success : Option.none() });
   if (steps.length === 0) return { _tag: "Idle" };
-  const capabilities = yield* modelCapabilities({ options, steps });
+  // A code poll still reports the workflow's writers when their budget is zero. Never poll another workflow or widen the steps we can take.
+  const reportingSteps = Option.match(options.maybeModelOffers, {
+    onNone: () => steps,
+    onSome: () => {
+      const polled = new Set(steps.map(({ workflow }) => workflow));
+      return all.filter(({ workflow }) => polled.has(workflow));
+    },
+  });
+  const capabilities = yield* modelCapabilities({ options, steps: reportingSteps });
   // Workers racing for one queue head can exhaust Convex's own retries; the loser asks again after a jittered wait,
   // for about 5 seconds in all, since a loaded machine can take a second over each take.
   const maybeTaken = yield* pipe(

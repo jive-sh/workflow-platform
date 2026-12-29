@@ -302,6 +302,76 @@ const drafting = {
   modelGroups: { drafting: { kind: "agent", choices: [{ resource: "primary", model: "writer" }] } },
 } as const;
 
+test("a code-only poll still reports a writer this worker serves, without asking for its zero-budget step", async () => {
+  const step = {
+    ...Workflow.STEP_DEFAULTS,
+    endStates: ["done"],
+    run: function* () {
+      return Workflow.outcome("done");
+    },
+  } as const;
+  const review = (name: string) =>
+    Workflow.make({
+      ...Workflow.WORKFLOW_DEFAULTS,
+      ...drafting,
+      name,
+      task: TaskSchema.make({ fields: Schema.Struct({}) }),
+      endStates: ["done"],
+      budgets: { agents: 0, cpu: 1 },
+      events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
+      steps: (steps) => ({ write: steps.agent({ ...step, modelGroup: "drafting" }), check: steps.code(step) }),
+      lines: [
+        { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "write" } },
+        { ...Workflow.LINE_DEFAULTS, from: { step: "write", endState: "done" }, to: { step: "check" } },
+        { ...Workflow.LINE_DEFAULTS, from: { step: "check", endState: "done" }, to: { end: "done" } },
+      ],
+    });
+  const workflow = review("review");
+  const stopped = review("stopped");
+  const check = { workflow: workflow.name, step: "check" };
+  const requests: TakeInput[] = [];
+  const readings: string[] = [];
+  const windows = [{ window: "Weekly", remainingPercent: 63 }];
+  const offer = { resource: "primary", model: "writer", connector: "Writer", available: true, plan: "Pro", windows };
+  class Idle extends QuietOrganization {
+    override *budgets() {
+      return Option.some([
+        { workflow: workflow.name, budgets: { agents: 0, cpu: 1 } },
+        { workflow: stopped.name, budgets: { agents: 0, cpu: 0 } },
+      ]);
+    }
+    override *takeNext(input: TakeInput) {
+      requests.push(input);
+      return Option.none<TakenStep>();
+    }
+  }
+  const poll = (maybeSteps: WorkerOptions["maybeSteps"]) =>
+    Effect.runPromise(
+      pipe(
+        Effect.gen(() =>
+          workOnce({
+            ...WORKER_DEFAULTS,
+            worker: "machine",
+            workflows: [workflow, stopped],
+            leaseMs: 60_000,
+            maybeSteps,
+            maybeModelOffers: Option.some(function* (served) {
+              readings.push(served.name);
+              return [offer];
+            }),
+          }),
+        ),
+        Effect.provideService(WorkflowPlatformClient, new Idle()),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+      ),
+    );
+  expect(await poll(Option.none())).toEqual({ _tag: "Idle" });
+  expect(requests).toEqual([{ worker: "machine", leaseMs: 60_000, steps: [check], modelGroups: true, modelOffers: [{ ...offer, workflow: workflow.name }] }]);
+  expect(await poll(Option.some([check]))).toEqual({ _tag: "Idle" });
+  expect(nth(requests, 1)).toEqual({ worker: "machine", leaseMs: 60_000, steps: [check] });
+  expect(readings).toEqual([workflow.name]);
+});
+
 describe("what a step may use", () => {
   /** A step that asks for the agent runner; whether it declared it decides whether it compiles and whether it gets it. */
   const asksForAgents = function* () {
