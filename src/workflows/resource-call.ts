@@ -1,5 +1,6 @@
 import { Array as Arr, Option, Predicate, Record } from "effect";
-import type { BoundResource } from "../graph";
+import type { BoundResource, ResourceDeclaration } from "../graph";
+import { permissionsOf } from "./declarations";
 
 type Arguments = Readonly<Record<string, unknown>>;
 
@@ -29,8 +30,8 @@ export interface BoundOperationDefinition {
   readonly idArguments: ReadonlyArray<BoundOperationIdArgument>;
 }
 
-/** Structural resource type descriptor compatible with `jive-abstract-connector`'s `ResourceTypeDefinition`. */
-export interface BoundResourceTypeDefinition {
+/** What every resource type descriptor has, of `jive-abstract-resource-provider`'s `ResourceTypeDefinition`. */
+interface BoundResourceTypeFields {
   readonly module: string;
   readonly id: BoundIdFormat;
   readonly createdIn: {
@@ -47,6 +48,13 @@ export interface BoundResourceTypeDefinition {
   };
   readonly operations: Readonly<Record<string, BoundOperationDefinition>>;
 }
+
+/**
+ * Structural resource type descriptor compatible with `jive-abstract-resource-provider`'s `ResourceTypeDefinition`. One
+ * defined with 0.11.0 or later also names the permissions whose grants a binding pins to the resource's immutable id; one
+ * defined earlier names none, and pins none.
+ */
+export type BoundResourceTypeDefinition = BoundResourceTypeFields | (BoundResourceTypeFields & { readonly pinnedPermissions: ReadonlyArray<string> });
 
 /** Structural provider descriptor compatible with `jive-abstract-connector`'s `ProviderDefinition`. */
 export interface BoundProviderDefinition {
@@ -104,6 +112,16 @@ export const canonicalBindingId = (
   const maybeId = Option.flatMap(Record.get(typesOf(providers, declared.provider), declared.type), (type) => type.id.parseId(instance));
   return Option.match(maybeId, { onNone: () => instance, onSome: ({ id }) => id });
 };
+
+/**
+ * The permissions a declaration names whose grants its provider pins to the resource's immutable id, when the binding
+ * gives one: none for a type its provider pins none of, or of a provider the registry doesn't have.
+ */
+export const pinnedPermissionsOf = (declared: ResourceDeclaration, providers: ReadonlyArray<BoundProviderDefinition>): ReadonlyArray<string> =>
+  Option.match(Record.get(typesOf(providers, declared.provider), declared.type), {
+    onNone: () => [],
+    onSome: (type) => ("pinnedPermissions" in type ? type.pinnedPermissions : []).filter((permission) => permissionsOf(declared).includes(permission)),
+  });
 
 /** The arguments of a call on a resource type's own instance, by the provider's mapping from operations to permissions. */
 const findOwnArguments = ({ binding, permissions, operation, args }: BoundCall, type: BoundResourceTypeDefinition): Option.Option<Arguments> => {
@@ -183,9 +201,10 @@ export const findBoundArguments = (call: BoundCall, registry: BoundCallProviders
   );
 };
 
-/** Binds a fixed provider registry into `{ canonicalBindingId, findBoundArguments }` for an organization host. */
+/** Binds a fixed provider registry into `{ canonicalBindingId, pinnedPermissionsOf, findBoundArguments }` for an organization host. */
 export const boundCallResolver = (registry: BoundCallProviders) => ({
   canonicalBindingId: (declared: { readonly provider: string; readonly type: string }, instance: string): string =>
     canonicalBindingId(declared, instance, registry.providers),
+  pinnedPermissionsOf: (declared: ResourceDeclaration): ReadonlyArray<string> => pinnedPermissionsOf(declared, registry.providers),
   findBoundArguments: (call: BoundCall): Option.Option<Arguments> => findBoundArguments(call, registry),
 });

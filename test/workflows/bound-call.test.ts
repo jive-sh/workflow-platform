@@ -3,7 +3,7 @@ import { Array as Arr, Option } from "effect";
 import { boundCallResolver, isSafeBoundId, type BoundCall } from "../../src";
 import { PROVIDERS } from "./providers";
 
-const { canonicalBindingId, findBoundArguments } = boundCallResolver(PROVIDERS);
+const { canonicalBindingId, findBoundArguments, pinnedPermissionsOf } = boundCallResolver(PROVIDERS);
 
 /** What a run's call reaches: only the instance its workflow is bound to, by the operations the workflow declared a permission for. */
 const call =
@@ -125,6 +125,16 @@ test("a repository is kept by the one spelling its host answers to, and anything
   expect(canonicalBindingId({ provider: "git-host", type: "repository" }, "not one")).toBe("not one");
   expect(canonicalBindingId({ provider: "git-host", type: "wiki" }, "Acme/App")).toBe("Acme/App");
   expect(canonicalBindingId({ provider: "compute", type: "filesystem" }, "Pool/Data")).toBe("Pool/Data");
+});
+
+test("a binding pins the grants of the permissions its provider names, of those the workflow declares, and of no other", () => {
+  const repository = { provider: "git-host", type: "repository" };
+  expect(pinnedPermissionsOf({ ...repository, permissions: ["read", "write-source"] })).toEqual(["write-source"]);
+  expect(pinnedPermissionsOf({ ...repository, permissions: ["read"] })).toEqual([]);
+  expect(pinnedPermissionsOf({ provider: "compute", type: "filesystem", permissions: ["mount", "administer"] })).toEqual(["mount"]);
+  expect(pinnedPermissionsOf({ provider: "object-store", type: "bucket", permissions: ["read", "write"] })).toEqual([]);
+  expect(pinnedPermissionsOf({ provider: "git-host", type: "wiki", permissions: ["write-source"] })).toEqual([]);
+  expect(pinnedPermissionsOf({ provider: "wiki-host", type: "repository", permissions: ["write-source"] })).toEqual([]);
 });
 
 test("isSafeBoundId rejects traversal, wildcards, URL delimiters, and slash inside parts", () => {

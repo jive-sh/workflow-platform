@@ -253,7 +253,7 @@ export const boundResourceValidator = v.object({
   provider: v.string(),
   type: v.string(),
   instance: v.string(),
-  /** The organization can pin a filesystem mount grant to the provider's immutable share ID. */
+  /** The resource's immutable id, which the grants of the permissions its provider pins are pinned to (`pinnedPermissionsOf`). */
   immutableId: v.optional(v.string()),
 });
 export type BoundResource = Infer<typeof boundResourceValidator>;

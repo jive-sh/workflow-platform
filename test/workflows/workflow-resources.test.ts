@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { componentsGeneric, defineSchema, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
-import { Array as Arr, Option, Record, Schema } from "effect";
+import { Array as Arr, Option, Record, Schema, Struct } from "effect";
 import {
   AgentRunner,
   MODEL_BINDING_DEFAULTS,
@@ -10,6 +10,7 @@ import {
   TaskSchema,
   Workflow,
   WorkflowDeclarations,
+  boundCallResolver,
   computeLauncherTables,
   installedWorkflowsOf,
   machineLaunchUses,
@@ -27,6 +28,7 @@ import {
   type ResourceWrites,
 } from "../../src";
 import { jsonNull, nulls } from "../nulls";
+import { PROVIDERS } from "./providers";
 
 const ORGANIZATION = "acme";
 const NULL = jsonNull;
@@ -119,6 +121,8 @@ interface Server {
   };
   readonly provides: ReadonlyArray<{ readonly provider: string; readonly type: string }>;
   readonly workerModels: ReadonlyArray<string>;
+  /** Whether the organization's providers name the permissions they pin, as those defined with 0.11.0 of their abstract do. */
+  readonly providersPin: boolean;
 }
 const SERVER: Server = {
   resources: RESOURCES,
@@ -138,11 +142,13 @@ const SERVER: Server = {
     { provider: "classifier", type: "classifier" },
   ],
   workerModels: [],
+  providersPin: true,
 };
 const WRITING: Server = { ...SERVER, maybeGroup: Option.some("writer"), groups: { ...WRITER, ...JUDGING }, lists: ["opus", "spare"] };
 
 const canonicalizeGitHost = (declared: { readonly provider: string; readonly type: string }, instance: string): string =>
   declared.provider === "git-host" && declared.type === "repository" ? instance.toLowerCase() : instance;
+const { pinnedPermissionsOf } = boundCallResolver(PROVIDERS);
 
 interface RecordedGrant {
   readonly connection: string;
@@ -226,7 +232,13 @@ const start = async (server: Server) => {
     },
   };
 
-  const orgResources = new OrganizationResources(declarations, inventory, [machineLaunchUses], canonicalizeGitHost);
+  const orgResources = new OrganizationResources(
+    declarations,
+    inventory,
+    [machineLaunchUses],
+    canonicalizeGitHost,
+    server.providersPin ? pinnedPermissionsOf : () => [],
+  );
   const orgModels = new OrganizationModels(declarations, inventory);
 
   const schema = defineSchema({ ...resourceTables, ...computeLauncherTables });
@@ -430,6 +442,52 @@ describe("binding a resource", () => {
     );
   });
 
+  test("pins a repository's source writes to the id it is bound with, and leaves its reads on its name", async () => {
+    const { orgResources, runWrite, grantsOn, rows } = await start({ ...SERVER, bindings: [] });
+    await runWrite((ctx) =>
+      orgResources.bind(ctx, { workflow: "review", resource: "code", connection: "github:g1", instance: "Acme/App", immutableId: "1515672628" }),
+    );
+    expect(grantsOn("github:g1")).toEqual(
+      given(grant("repository", "acme/app", "read"), grant("repository", "acme/app", "write-source", Option.some("1515672628"))),
+    );
+    expect(await rows()).toEqual([{ ...BOUND.code, immutableId: "1515672628" }]);
+    await runWrite((ctx) => orgResources.moveBindings(ctx, { from: "github:g1", to: "github:g2" }));
+    expect(grantsOn("github:g2")).toEqual(
+      given(grant("repository", "acme/app", "read"), grant("repository", "acme/app", "write-source", Option.some("1515672628"))),
+    );
+  });
+
+  test("keeps a mount pinned that was bound before pins came from the provider, without a migration", async () => {
+    const { orgResources, runRead, runWrite, grantsOn } = await start({ ...SERVER, bindings: [{ ...BOUND.data, immutableId: SHARE }] });
+    const requirements = await runRead((ctx) => orgResources.requirementsFor(ctx, "review"));
+    expect(Arr.findFirst(requirements, ({ name }) => name === "data")).toEqual(
+      Option.some(expect.objectContaining({ status: "bound", binding: { ...Struct.omit(BOUND.data, ["workflow", "resource"]), immutableId: SHARE } })),
+    );
+    await runWrite((ctx) => orgResources.bind(ctx, { workflow: "review", resource: "machines", connection: "compute:c1", instance: "pool" }));
+    expect(grantsOn("compute:c1")).toEqual(
+      given(grant("worker", "pool", "run"), grant("filesystem", "pool/data", "mount", Option.some(SHARE)), grant("filesystem", "pool/data", "administer")),
+    );
+  });
+
+  test("is refused, granting nothing, where a mount is pinned and the organization's providers name no pins", async () => {
+    const { orgResources, runWrite, allowCalls } = await start({ ...SERVER, providersPin: false, bindings: [{ ...BOUND.data, immutableId: SHARE }] });
+    await expect(
+      runWrite((ctx) => orgResources.bind(ctx, { workflow: "review", resource: "machines", connection: "compute:c1", instance: "pool" })),
+    ).rejects.toMatchObject(refused("ResourcePinInvalid", "Resource data of review is pinned to an immutable id, and its provider pins none"));
+    expect(allowCalls).toEqual([]);
+  });
+
+  test("is refused where two resources pin one repository to different ids", async () => {
+    const { orgResources, runWrite } = await start({
+      ...SERVER,
+      resources: { ...RESOURCES, mirror: { provider: "git-host", type: "repository", permissions: ["write-source"] } },
+      bindings: [{ ...BOUND.code, immutableId: "11" }],
+    });
+    await expect(
+      runWrite((ctx) => orgResources.bind(ctx, { workflow: "review", resource: "mirror", connection: "github:g1", instance: "acme/app", immutableId: "12" })),
+    ).rejects.toMatchObject(refused("ResourcePinConflict", "Bindings that pin acme/app on github:g1 must agree on its immutable ID."));
+  });
+
   test("takes the grant away from the connection it was bound to before", async () => {
     const { orgResources, runWrite, grantsOn, rows } = await start({ ...SERVER, bindings: [BOUND.code] });
     await runWrite((ctx) => orgResources.bind(ctx, { workflow: "review", resource: "code", connection: "github:g2", instance: "Acme/App" }));
@@ -477,8 +535,21 @@ describe("binding a resource", () => {
       tag: "ResourcePinInvalid",
       message: "to a share UUID",
     },
+    {
+      name: "a pin on a repository read only",
+      args: { resource: "reader", connection: "github:g1", instance: "acme/app", immutableId: "11" },
+      tag: "ResourcePinInvalid",
+      message: "resource reader of review declares no permission its provider pins to an immutable id",
+    },
+    {
+      name: "a repository pin that is no plain text",
+      args: { resource: "code", connection: "github:g1", instance: "acme/app", immutableId: "1/2" },
+      tag: "ResourcePinInvalid",
+      message: "resource code of review is pinned to an immutable id that is no plain text",
+    },
   ])("is refused for $name, and grants nothing", async ({ args, tag, message }) => {
-    const { orgResources, runWrite, allowCalls, rows } = await start({ ...SERVER, bindings: [] });
+    const reader = { provider: "git-host", type: "repository", permissions: ["read"] };
+    const { orgResources, runWrite, allowCalls, rows } = await start({ ...SERVER, resources: { ...RESOURCES, reader }, bindings: [] });
     await expect(runWrite((ctx) => orgResources.bind(ctx, { workflow: "review", ...args }))).rejects.toMatchObject(refused(tag, message));
     expect(allowCalls).toEqual([]);
     expect(await rows()).toEqual([]);
@@ -501,7 +572,7 @@ describe("binding a resource", () => {
     for (const pin of [{}, { immutableId: OTHER_SHARE }]) {
       await expect(
         runWrite((ctx) => orgResources.bind(ctx, { workflow: "review", resource: "twin", connection: "compute:c1", instance: "pool/data", ...pin })),
-      ).rejects.toMatchObject(refused("ResourcePinConflict", "must agree on the immutable share ID"));
+      ).rejects.toMatchObject(refused("ResourcePinConflict", "must agree on its immutable ID"));
     }
     await runWrite((ctx) =>
       orgResources.bind(ctx, { workflow: "review", resource: "twin", connection: "compute:c1", instance: "pool/data", immutableId: SHARE }),

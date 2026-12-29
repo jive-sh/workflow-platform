@@ -59,6 +59,7 @@ export const gitHost: BoundProviderDefinition = {
         return repoId.parseId(`${organization}/${maybeName.value}`);
       },
       permissions: ["read", "write-source", "administer"],
+      pinnedPermissions: ["write-source"],
       requires: { create: "administer", get: "read", update: "administer", remove: "administer" },
       operations: {
         compare: {
@@ -86,6 +87,7 @@ export const compute: BoundProviderDefinition = {
       },
       idAfterChanges: () => "unchanged",
       permissions: ["mount", "administer"],
+      pinnedPermissions: ["mount"],
       requires: { create: "administer", get: "mount", update: "administer", remove: "administer" },
       operations: {},
     },

@@ -52,7 +52,7 @@ export const workflowInstallation = (input: WorkflowInstallation) => {
   const { list, byName, installed } = installedWorkflowsOf({ workflows, components });
   const boundCalls = boundCallResolver(input.boundCalls);
   const declarations = new WorkflowDeclarations(byName, workerModelResources);
-  const resources = new OrganizationResources(declarations, inventory, otherUses, boundCalls.canonicalBindingId);
+  const resources = new OrganizationResources(declarations, inventory, otherUses, boundCalls.canonicalBindingId, boundCalls.pinnedPermissionsOf);
   const models = new OrganizationModels(declarations, inventory);
   /** Task fields as Convex stores them, refused where the workflow's task schema does. */
   const checkedFields = (workflow: string, fields: unknown): object =>

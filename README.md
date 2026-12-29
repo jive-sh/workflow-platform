@@ -727,6 +727,19 @@ run: function* () {
 4. The connector checks the grant, opens its sealed credential, does the work, and answers. The answer, a
    `{ status: "refused", reason }` included, is the step's to read, typically through its provider's typed client.
 
+A binding can carry the resource's immutable id (`immutableId` on `bindResource`). The grants of the permissions its
+provider's resource type names in `pinnedPermissions` are then pinned to that id, and the grants of the others stay on the
+resource's name (5.9.0). For example, the skill refinement workflow declares
+`{ provider: "git-host", type: "repository", permissions: ["read", "write-source"] }`. git-host pins `write-source`, so its
+commits reach only that repository, while its reads still work without a pin. The platform reads `pinnedPermissions` from
+the providers in `boundCalls` (`pinnedPermissionsOf`) and names no provider itself. A provider defined before
+`jive-abstract-resource-provider` 0.11.0 has no `pinnedPermissions`, so it pins nothing, and a binding of one of its resources
+that gives an id is refused. A binding stored with an id whose provider no longer names a pin is refused too, whenever its
+connection's grants are written again (`ResourcePinInvalid`), rather than granted by name. That happens to a compute mount
+pinned under 5.8.0 when the organization's provider registry still has `jive-resource-provider-compute` 0.3.0 or earlier.
+Move the organization to `jive-abstract-organization` 0.79.0 together with 5.9.0. Compute keeps the rules it had
+before 5.9.0: only a declared filesystem `mount` on a DigitalOcean connection is pinned, to a share UUID.
+
 ### Agent models and Decision models
 
 Declare `modelGroups` alongside `resources` in `Workflow.make`. Each choice pairs a workflow resource with an exact
@@ -891,7 +904,7 @@ circular dependency on `jive-abstract-organization`:
 - **Resource declarations, bindings, models & bound calls:** `resourceTables` (sharing `computePreparation` with
   `computeLauncherTables`, plus `modelRunClaims`, `workerModelReports`, `resourceBindings`), `WorkflowDeclarations`,
   `OrganizationResources`, `OrganizationModels`, `isGeneration`, `isClassifier`, `StepRunUses`, `findNewest`, `permittedOffers`, `deviceResources`,
-  `groupsOf`, `boundCallResolver`, `findBoundArguments`, `canonicalBindingId`, `isSafeBoundId`, and
+  `groupsOf`, `boundCallResolver`, `findBoundArguments`, `canonicalBindingId`, `pinnedPermissionsOf`, `isSafeBoundId`, and
   `validDigitalOceanShareId`.
 
 ## Developing it

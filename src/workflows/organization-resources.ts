@@ -5,6 +5,7 @@ import { validComputeInstance, validDigitalOceanShareId } from "../compute/insta
 import { workflowHolder } from "../compute/tables";
 import { computeWorker, isModelAlternative, type BoundResource, type ResourceDeclaration } from "../graph";
 import { permissionsOf, resourcesOfStep, type WorkflowDeclarations } from "./declarations";
+import { isSafeBoundId } from "./resource-call";
 import { findNewest, StepRunUses, type ResourceUseRecords } from "./resource-uses";
 import type {
   ConnectorConnection,
@@ -36,10 +37,11 @@ const inWords = ({ provider, type }: Pick<ResourceDeclaration, "provider" | "typ
 const isSameType = (one: Pick<ResourceDeclaration, "provider" | "type">, other: Pick<ResourceDeclaration, "provider" | "type">): boolean =>
   one.provider === other.provider && one.type === other.type;
 const isComputeWorker = (declared: Pick<ResourceDeclaration, "provider" | "type">): boolean => isSameType(declared, computeWorker);
-/** Whether a declaration mounts a filesystem, the one use that may be pinned to a share. */
-const mountsFilesystem = (declared: ResourceDeclaration): boolean =>
-  declared.provider === "compute" && declared.type === "filesystem" && permissionsOf(declared).includes("mount");
 const refusal = (tag: string, message: string) => new ConvexError({ tag, message });
+/** An immutable id a binding is pinned to is text a grant can hold, as an instance's id is (`isSafeBoundId`). */
+const isPlainImmutableId = (id: string): boolean => isSafeBoundId({ id, reach: id, parts: {} }) && !id.includes("/");
+/** The one compute connector's system that compares a share pin, and names each share by UUID. */
+const DIGITALOCEAN = "digitalocean";
 
 /**
  * Which resources the organization's workflows depend on, and what the organization bound each to. `declarations` is what
@@ -58,6 +60,8 @@ export class OrganizationResources {
       _declared,
       instance,
     ) => instance,
+    /** The permissions of a declaration whose grants its provider pins to a bound resource's immutable id (`pinnedPermissionsOf`). */
+    private readonly pinnedPermissionsOf: (declared: ResourceDeclaration) => ReadonlyArray<string> = () => [],
   ) {}
 
   private async findBinding(
@@ -109,7 +113,7 @@ export class OrganizationResources {
     const maybeImmutableId = Option.fromUndefinedOr(binding.immutableId);
     const bound = { connection, provider, type, instance, ...Record.getSomes({ immutableId: maybeImmutableId }) };
     if (provider === "compute") {
-      const maySupportPin = Option.exists(this.inventory.findAddress(connection), ({ connector }) => connector.identity.system === "digitalocean");
+      const maySupportPin = Option.exists(this.inventory.findAddress(connection), ({ connector }) => connector.identity.system === DIGITALOCEAN);
       if (Option.isSome(maybeImmutableId) && !maySupportPin) return Result.fail("the installed connector does not support the filesystem mount pin");
       return (await this.computeAvailable(ctx, bound, permissionsOf(declared)))
         ? Result.succeed(bound)
@@ -280,16 +284,25 @@ export class OrganizationResources {
     for (const { declared, binding } of await this.boundOn(ctx, input)) {
       const { instance, connection, provider } = binding;
       const permissions = permissionsOf(declared);
-      const maybePin = Option.filter(Option.fromUndefinedOr(binding.immutableId), () => mountsFilesystem(declared));
-      if (mountsFilesystem(declared)) {
-        if (Option.isSome(maybePin) && system !== "digitalocean") {
-          throw refusal("ResourcePinInvalid", "The installed connector does not support the filesystem mount pin.");
+      const pinned = this.pinnedPermissionsOf(declared);
+      const maybePin = Option.fromUndefinedOr(binding.immutableId);
+      // Granting by name what was bound to one resource would let the workflow reach another that later has its name.
+      if (Option.isSome(maybePin) && pinned.length === 0) {
+        throw refusal(
+          "ResourcePinInvalid",
+          `Resource ${binding.resource} of ${input.workflow} is pinned to an immutable id, and its provider pins none of the permissions it declares.`,
+        );
+      }
+      if (provider === "compute" && Option.isSome(maybePin) && system !== DIGITALOCEAN) {
+        throw refusal("ResourcePinInvalid", "The installed connector does not support the filesystem mount pin.");
+      }
+      if (pinned.length > 0) {
+        // The connector combines matching grants. A second grant must authorize the same resource.
+        const key = JSON.stringify([declared.type, instance]);
+        if (Option.exists(Option.fromUndefinedOr(pins.get(key)), (maybeOther) => !Equal.equals(maybeOther, maybePin))) {
+          throw refusal("ResourcePinConflict", `Bindings that pin ${instance} on ${connection} must agree on its immutable ID.`);
         }
-        // The connector combines matching grants. A second grant must authorize the same share.
-        if (Option.exists(Option.fromUndefinedOr(pins.get(instance)), (maybeOther) => !Equal.equals(maybeOther, maybePin))) {
-          throw refusal("ResourcePinConflict", `Mount bindings for ${instance} on ${connection} must agree on the immutable share ID.`);
-        }
-        pins.set(instance, maybePin);
+        pins.set(key, maybePin);
       }
       if (provider === "compute" && !(await this.computeAvailable(ctx, binding, permissions))) continue;
       grants.push(
@@ -297,7 +310,7 @@ export class OrganizationResources {
           resourceType: declared.type,
           instance,
           permission,
-          maybeImmutableId: Option.filter(maybePin, () => permission === "mount"),
+          maybeImmutableId: Option.filter(maybePin, () => pinned.includes(permission)),
         })),
       );
     }
@@ -340,9 +353,18 @@ export class OrganizationResources {
       throw refusal("ResourceInstanceInvalid", `${what} is bound to one resource, named by its id, never to ${instance === "*" ? "every one" : "none"}`);
     }
     const maybeImmutableId = Option.fromUndefinedOr(input.immutableId);
-    const mayPin = account.system === "digitalocean" && mountsFilesystem(declared);
-    if (Option.exists(maybeImmutableId, (id) => !mayPin || !validDigitalOceanShareId(id))) {
-      throw refusal("ResourcePinInvalid", `${what} can pin only a declared DigitalOcean filesystem mount to a share UUID.`);
+    if (Option.isSome(maybeImmutableId)) {
+      const id = maybeImmutableId.value;
+      const pinned = this.pinnedPermissionsOf(declared);
+      if (declared.provider === "compute") {
+        if (pinned.length === 0 || account.system !== DIGITALOCEAN || !validDigitalOceanShareId(id)) {
+          throw refusal("ResourcePinInvalid", `${what} can pin only a declared DigitalOcean filesystem mount to a share UUID.`);
+        }
+      } else if (pinned.length === 0) {
+        throw refusal("ResourcePinInvalid", `${what} declares no permission its provider pins to an immutable id, so it is bound by its name alone.`);
+      } else if (!isPlainImmutableId(id)) {
+        throw refusal("ResourcePinInvalid", `${what} is pinned to an immutable id that is no plain text.`);
+      }
     }
     if (declared.provider === "compute" && !(await this.computeAvailable(ctx, { connection, type: declared.type, instance }, permissionsOf(declared)))) {
       throw refusal("ResourceInstanceInvalid", "The compute resource is unavailable on this connection.");
