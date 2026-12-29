@@ -1,7 +1,19 @@
 import { Array as Arr, Option } from "effect";
 import type { VisibleRange } from "./activity";
 import { tooltipMargin, type Box } from "./activity-tooltip";
-import { centerOnSymbol, entryView, gridOrigin, gridSpacing, maxScale, minScale, panView, revealBox, zoomView, type Point } from "./activity-transform";
+import {
+  centerOnSymbol,
+  entryView,
+  gridOrigin,
+  gridSpacing,
+  maxScale,
+  minScale,
+  panView,
+  revealBox,
+  visibleCanvas,
+  zoomView,
+  type Point,
+} from "./activity-transform";
 import { element } from "./activity-legend";
 import { findIn, isOn, isSame, targetOf } from "./dom";
 import { type DiagramPanGroup, linkDiagramPanning } from "./linked-panning";
@@ -183,13 +195,12 @@ export function activityViewport({
   plus.onclick = zoomIn;
   out.onclick = zoomOut;
   reset.onclick = start;
-  /** Move once the visible part of the canvas is known, unless the reader moves first. */
-  function moveTo(target: Element, viewFor: (boxes: { canvas: DOMRect; target: DOMRect; visible: Visible }) => typeof view) {
+  /** A new request or a manual pan supersedes a pending measurement from the host. */
+  function whenVisible(target: Element, use: (boxes: { canvas: DOMRect; target: DOMRect; visible: Visible }) => void) {
     const request = ++revision;
     const settle = (visible: Visible) => {
       if (signal.aborted || request !== revision || !target.isConnected) return;
-      const next = viewFor({ canvas: canvas.getBoundingClientRect(), target: target.getBoundingClientRect(), visible });
-      if (next !== view) link.locally(() => apply(next));
+      use({ canvas: canvas.getBoundingClientRect(), target: target.getBoundingClientRect(), visible });
     };
     if (Option.isSome(maybeVisibleRange)) {
       maybeVisibleRange.value(window.innerHeight).then((maybeRange) => {
@@ -206,8 +217,19 @@ export function activityViewport({
     });
     observer.observe(canvas);
   }
-  const reveal = (target: Element) =>
-    moveTo(target, ({ target: box, ...boxes }) => (box.width ? revealBox({ view, box, margin: tooltipMargin, ...boxes }) : view));
+  function inspectRegion(use: (box: Box) => void) {
+    whenVisible(stage, (boxes) => {
+      const { left, top, right, bottom } = visibleCanvas(boxes);
+      use(region({ left, top, width: right - left, height: bottom - top }));
+    });
+  }
+  function reveal(target: Element) {
+    whenVisible(target, ({ target: box, ...boxes }) => {
+      if (!box.width) return;
+      const next = revealBox({ view, box, margin: tooltipMargin, ...boxes });
+      if (next !== view) link.locally(() => apply(next));
+    });
+  }
   for (const destination of destinations) {
     destination.button.onclick = () => {
       // The stage contains only the displayed layout, in workflow order. A merge shares one end symbol.
@@ -215,13 +237,19 @@ export function activityViewport({
       if (symbols.length === 0) return;
       const index = destination.next % symbols.length;
       destination.next = index + 1;
-      moveTo(Option.getOrThrow(Arr.get(symbols, index)), ({ target, ...boxes }) => centerOnSymbol({ view, symbol: target, ...boxes }));
+      whenVisible(Option.getOrThrow(Arr.get(symbols, index)), ({ target, ...boxes }) =>
+        link.locally(() => apply(centerOnSymbol({ view, symbol: target, ...boxes }))),
+      );
     };
+  }
+  function scrollsUsage(event: Event) {
+    const maybeUsage = Option.flatMap(targetOf(event), (target) => Option.fromNullOr(target.closest<HTMLElement>(".subscription-usage")));
+    return Option.exists(maybeUsage, (usage) => usage.scrollHeight > usage.clientHeight);
   }
   canvas.addEventListener(
     "wheel",
     (event) => {
-      if (!stage.isConnected || (!event.deltaY && !event.deltaX)) return;
+      if (!stage.isConnected || (!event.deltaY && !event.deltaX) || (!event.ctrlKey && scrollsUsage(event))) return;
       event.preventDefault();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
       if (!event.deltaY) return pan({ dx: -event.deltaX * unit, dy: 0 });
@@ -287,7 +315,7 @@ export function activityViewport({
     (event) => {
       const maybeFocused = Option.filter(
         targetOf(event),
-        (target) => target instanceof HTMLElement && stage.contains(target) && target.matches(":focus-visible"),
+        (target) => target instanceof HTMLElement && stage.contains(target) && target.matches(":focus-visible:not(.model)"),
       );
       if (Option.isNone(maybeFocused)) return;
       const box = maybeFocused.value.getBoundingClientRect();
@@ -317,6 +345,7 @@ export function activityViewport({
     (event) => {
       const maybeTarget = targetOf(event);
       if (event.button !== 0 || pointers.size >= 2 || Option.isNone(maybeTarget)) return;
+      if (event.pointerType === "touch" && scrollsUsage(event)) return;
       if (!pointers.size) dragged = false;
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       maybeTarget.value.setPointerCapture(event.pointerId);
@@ -360,5 +389,5 @@ export function activityViewport({
     },
     { capture: true, signal },
   );
-  return { controls, stage, region, canvasRegion, reveal, show, hold, clear };
+  return { controls, stage, region, canvasRegion, inspectRegion, reveal, show, hold, clear };
 }

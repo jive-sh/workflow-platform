@@ -6,9 +6,9 @@ import { durationText, findTaskCount, taskCountText, taskStatusLabel, type TaskS
 import { icon, type SymbolName } from "./activity-icons";
 import { subscriptionUsageHtml } from "./activity-usage-table";
 import { adoptNothing, reconcileChildren } from "./activity-reconcile";
-import { placeTooltip, positionStackTooltip, positionTooltip, type TooltipPlacement, type TooltipSide } from "./activity-tooltip";
+import { placeTooltip, positionStackTooltip, positionTooltip, tooltipMargin, type Box, type TooltipPlacement } from "./activity-tooltip";
 import type { activityViewport } from "./activity-viewport";
-import { findIn, isOn, isSame } from "./dom";
+import { findIn, isOn, isSame, parentOf } from "./dom";
 
 interface TaskList {
   label: string;
@@ -26,7 +26,6 @@ const sameStack = (button: HTMLElement, other: Element) =>
 interface Tooltip {
   readonly title: string;
   readonly content: () => HTMLElement;
-  readonly side: TooltipSide;
 }
 
 export function activityDetails({
@@ -36,7 +35,7 @@ export function activityDetails({
 }: {
   editor: HTMLElement;
   signal: AbortSignal;
-  viewport: Pick<ReturnType<typeof activityViewport>, "stage" | "region" | "canvasRegion" | "reveal">;
+  viewport: Pick<ReturnType<typeof activityViewport>, "stage" | "region" | "canvasRegion" | "inspectRegion" | "reveal">;
 }) {
   const { stage } = viewport;
   const hint = element("div");
@@ -55,7 +54,8 @@ export function activityDetails({
   const taskLists = new WeakMap<Element, TaskList>();
   /** The element whose tooltip is open, and where the tooltip went when it opened. */
   let maybeActive = Option.none<HTMLElement>();
-  let maybePlacement = Option.none<TooltipPlacement & { openingHeight: number; roomBelow: number }>();
+  let maybePlacement = Option.none<TooltipPlacement>();
+  let maybeStackPlacement = Option.none<{ element: HTMLElement; relativeView: Box; openingHeight: number }>();
   let maybePinned = Option.none<HTMLElement>();
   /** The element whose tasks are listed. */
   let maybeListed = Option.none<HTMLElement>();
@@ -69,9 +69,11 @@ export function activityDetails({
     maybeActive.value.removeAttribute("aria-describedby");
     maybeActive = Option.none();
     maybePlacement = Option.none();
+    maybeStackPlacement = Option.none();
     maybePinned = Option.none();
     hint.hidden = true;
     hint.style.removeProperty("max-width");
+    hint.style.removeProperty("max-height");
     hint.classList.remove("pinned");
     hint.replaceChildren();
     return true;
@@ -79,22 +81,27 @@ export function activityDetails({
 
   function place() {
     if (Option.isNone(maybeActive)) return;
-    const active = maybeActive.value;
-    const maybeStack = stackOf(active);
-    const anchor = Option.getOrElse(maybeStack, () => active);
-    const target = viewport.region(anchor.getBoundingClientRect());
     // offsetWidth rounds to whole pixels, which would shift the triangle off its element.
-    const { width, height } = viewport.region(hint.getBoundingClientRect());
-    const size = { width, height };
-    const placement = Option.getOrElse(maybePlacement, () => {
-      const view = viewport.canvasRegion();
-      return { ...placeTooltip({ target, size, view, side: tooltipOf(active).side }), openingHeight: height, roomBelow: view.y + view.height - target.y };
-    });
+    const size = viewport.region(hint.getBoundingClientRect());
+    const target = viewport.region(maybeActive.value.getBoundingClientRect());
+    if (Option.isSome(maybeStackPlacement)) {
+      const { element, relativeView, openingHeight } = maybeStackPlacement.value;
+      const stack = viewport.region(element.getBoundingClientRect());
+      const label = Option.getOrThrow(findIn(parentOf(element), ".model-group-label"));
+      const labelTop = viewport.region(label.getBoundingClientRect()).y;
+      const view = { ...relativeView, x: relativeView.x + stack.x, y: relativeView.y + stack.y };
+      const panel = positionStackTooltip({ stack, labelTop, chip: target, size, view, openingHeight });
+      hint.style.maxHeight = panel.maxHeight + "px";
+      position(panel);
+      return;
+    }
+    const placement = Option.getOrElse(maybePlacement, () => placeTooltip({ target, size, view: viewport.canvasRegion() }));
     maybePlacement = Option.some(placement);
-    const { x, y, pointer } = Option.isSome(maybeStack)
-      ? positionStackTooltip({ stack: target, chip: viewport.region(active.getBoundingClientRect()), size, placement })
-      : positionTooltip({ target, size, placement });
-    hint.dataset["side"] = placement.side;
+    position({ ...positionTooltip({ target, size, placement }), side: placement.side });
+  }
+
+  function position({ side, x, y, pointer }: { side: string; x: number; y: number; pointer: number }) {
+    hint.dataset["side"] = side;
     hint.style.left = x + "px";
     hint.style.top = y + "px";
     hint.style.setProperty("--pointer", pointer + "px");
@@ -106,15 +113,38 @@ export function activityDetails({
     if (Option.isSome(maybePrevious)) maybePrevious.value.removeAttribute("aria-describedby");
     else dismiss();
     maybeActive = Option.some(button);
-    const { title, content, side } = tooltipOf(button);
+    const { title, content } = tooltipOf(button);
     button.setAttribute("aria-describedby", hint.id);
-    // The width limit follows the side, so set it before measuring.
-    hint.dataset["side"] = side;
     hint.replaceChildren(element("strong", "", title), content());
     hint.hidden = false;
-    // The limit follows the canvas. Keep the one it opened with, so entering fullscreen never widens it off the screen.
+    const maybeStack = stackOf(button);
+    if (Option.isSome(maybeStack)) {
+      const fit = (view: Box) => {
+        if (!isActive(button)) return;
+        hint.style.maxWidth = Math.max(0, view.width - 2 * tooltipMargin) + "px";
+        hint.style.removeProperty("max-height");
+        const openingHeight = Option.match(maybeStackPlacement, {
+          onNone: () => viewport.region(hint.getBoundingClientRect()).height,
+          onSome: (previous) => previous.openingHeight,
+        });
+        // The layout can move the whole stack when the diagram enters fullscreen.
+        const stack = viewport.region(maybeStack.value.getBoundingClientRect());
+        const relativeView = { ...view, x: view.x - stack.x, y: view.y - stack.y };
+        maybeStackPlacement = Option.some({ element: maybeStack.value, relativeView, openingHeight });
+        place();
+      };
+      fit(viewport.canvasRegion());
+      viewport.inspectRegion(fit);
+      return;
+    }
+    // Preserve the opening width when entering fullscreen.
     hint.style.maxWidth = getComputedStyle(hint).maxWidth;
     place();
+  }
+
+  function inspect(button: HTMLElement) {
+    show(button);
+    if (Option.isNone(maybeStackPlacement)) viewport.reveal(hint);
   }
 
   function canPreview(button: HTMLElement) {
@@ -142,7 +172,6 @@ export function activityDetails({
     detail: Detail,
     tooltip: Tooltip = {
       title: detail.title,
-      side: "vertical",
       content: () => element("span", "", detail.description),
     },
   ) {
@@ -157,8 +186,7 @@ export function activityDetails({
     button.onfocus = (event) => {
       const target = buttonOf(event);
       if (!canPreview(target) || !target.matches(":focus-visible")) return;
-      show(target);
-      viewport.reveal(hint);
+      inspect(target);
     };
     button.onblur = endPreview;
     button.onclick = (event) => {
@@ -167,10 +195,9 @@ export function activityDetails({
         dismiss();
         return;
       }
-      show(target);
+      inspect(target);
       maybePinned = Option.some(target);
       hint.classList.add("pinned");
-      viewport.reveal(hint);
     };
     return button;
   }
@@ -185,9 +212,11 @@ export function activityDetails({
   function modelStack(choices: readonly ModelReadout[]) {
     const stack = element("div", "model-stack");
     const group = Option.getOrThrow(Arr.head(choices)).group;
-    const title = group + " · " + choices.length + (choices.length === 1 ? " model" : " models");
+    const title = choices.length + (choices.length === 1 ? " model" : " models");
+    const label = element("span", "model-group-label", group);
+    label.setAttribute("aria-hidden", "true");
     stack.setAttribute("role", "group");
-    stack.setAttribute("aria-label", title);
+    stack.setAttribute("aria-label", group + " · " + title);
     const models = choices.map(({ model }) => model);
     for (const [index, { symbol, active, detail, model }] of choices.entries()) {
       const chip = element("button", "badge model");
@@ -200,7 +229,6 @@ export function activityDetails({
       stack.append(
         withTooltip(chip, detail, {
           title,
-          side: "left",
           content() {
             const usage = element("div", "subscription-usage");
             usage.innerHTML = subscriptionUsageHtml({ choices: models, model, now: Date.now() });
@@ -209,7 +237,7 @@ export function activityDetails({
         }),
       );
     }
-    return stack;
+    return { label, stack };
   }
 
   function clearTasks() {

@@ -76,6 +76,17 @@ test("a decision group uses its declaration, including the first position and un
   });
 });
 
+test("only the reported slot in a four-model stack is active, including repeated models", () => {
+  const models = [...choices, { ...opus, connector: "Fourth account" }];
+  const definition = { modelGroups: { writing: { ...workflow.modelGroups.writing, choices: models } } };
+  for (const active of [0, 1, 2, 3]) {
+    const maybeRuntime = Option.some({ modelGroups: { writing: { choices: models, active } } });
+    const readouts = stepModelReadouts({ step, workflow: definition, maybeRuntime });
+    expect(readouts.filter((readout) => readout.active).map((readout) => readout.model.connector)).toEqual([nth(models, active).connector]);
+  }
+  expect(stepModelReadouts({ step, workflow: definition, maybeRuntime: Option.none() }).some((readout) => readout.active)).toBe(false);
+});
+
 test("missing routing and an explicit lack of eligible choices are different", () => {
   const unknown = stepModelReadouts({ step, workflow, maybeRuntime: Option.none() });
   expect(unknown.map((badge) => badge.symbol)).toEqual(["anthropic", "anthropic", "openai"]);

@@ -3,9 +3,9 @@ import { placeTooltip, positionStackTooltip, positionTooltip } from "../../dashb
 
 const view = { x: 0, y: 0, width: 390, height: 600 };
 const size = { width: 200, height: 80 };
-const open = (target: { x: number; y: number }, side: "vertical" | "left" = "vertical") => {
+const open = (target: { x: number; y: number }) => {
   const box = { ...target, width: 32, height: 32 };
-  const placement = placeTooltip({ target: box, size, view, side });
+  const placement = placeTooltip({ target: box, size, view });
   return { ...placement, ...positionTooltip({ target: box, size, placement }) };
 };
 
@@ -24,17 +24,50 @@ test("a tooltip near an edge slides into view while its triangle stays on the el
   expect(open({ x: -300, y: 300 }).pointer).toBe(14);
 });
 
-test("a model group opens to the left, level with the icons, whatever room it has", () => {
-  expect(open({ x: 300, y: 300 }, "left")).toEqual({ side: "left", shift: 0, x: 90, y: 276, pointer: 40 });
-  const edge = open({ x: 10, y: 10 }, "left");
-  expect(edge).toMatchObject({ side: "left", x: -200, y: 8 });
-  expect(edge.y + edge.pointer).toBe(26);
+test.each([
+  { edge: "right", x: 300, y: 300, side: "left", left: 90, top: 276 },
+  { edge: "top left", x: 10, y: 10, side: "right", left: 52, top: 8 },
+  { edge: "bottom left", x: 10, y: 560, side: "right", left: 52, top: 512 },
+])("the model panel fits at the $edge edge and points at the inspected model", ({ x, y, side, left, top }) => {
+  const stack = { x, y, width: 32, height: 32 };
+  const panel = positionStackTooltip({ stack, labelTop: y - 25, chip: stack, size, view, openingHeight: size.height });
+  expect(panel).toMatchObject({ side, x: left, y: top });
+  expect(panel.y + panel.pointer).toBe(y + 16);
+});
+
+test.each([
+  { y: 40, side: "below", top: 125 },
+  { y: 470, side: "above", top: 195 },
+])("a four-model stack on a phone leaves every choice visible with the panel $side", ({ y, side, top }) => {
+  const stack = { x: 48, y, width: 32, height: 75 };
+  const size = { width: 320, height: 240 };
+  for (const offset of [2, 17, 38, 53]) {
+    const chip = { x: stack.x + 6, y: y + offset, width: 20, height: 20 };
+    const panel = positionStackTooltip({ stack, labelTop: y - 25, chip, view, size, openingHeight: size.height });
+    expect(panel).toMatchObject({ side, x: 8, y: top, pointer: 56 });
+    expect(panel.maxHeight).toBeGreaterThanOrEqual(size.height);
+  }
+});
+
+test("keyboard focus on a model outside the canvas keeps its tooltip inside the visible area", () => {
+  const stack = { x: 760, y: 820, width: 32, height: 75 };
+  const panel = positionStackTooltip({ stack, labelTop: stack.y - 25, chip: stack, size, view, openingHeight: size.height });
+  expect(panel).toMatchObject({ side: "left", x: 182, y: 512, pointer: 66 });
+});
+
+test("a tall subscription is limited to the visible slice of a panned diagram", () => {
+  const view = { x: -140, y: 500, width: 320, height: 360 };
+  const stack = { x: 40, y: 600, width: 32, height: 75 };
+  const size = { width: 304, height: 410 };
+  const panel = positionStackTooltip({ stack, labelTop: stack.y - 25, chip: stack, size, view, openingHeight: size.height });
+  expect(panel).toEqual({ side: "below", x: -132, y: 685, maxHeight: 167, pointer: 188 });
+  expect(panel.y + panel.maxHeight).toBe(852);
 });
 
 test("switching subscriptions keeps the panel still and points to the inspected chip", () => {
   const stack = { x: 300, y: 250, width: 32, height: 45 };
-  const placement = { ...placeTooltip({ target: stack, size, view, side: "left" }), openingHeight: size.height, roomBelow: view.height - stack.y };
-  const at = (chip: typeof stack, height: number) => positionStackTooltip({ stack, chip, size: { ...size, height }, placement });
+  const at = (chip: typeof stack, height: number) =>
+    positionStackTooltip({ stack, labelTop: stack.y - 25, chip, size: { ...size, height }, view, openingHeight: size.height });
   const first = at({ x: 306, y: 252, width: 20, height: 20 }, 80);
   const second = at({ x: 303, y: 267, width: 26, height: 26 }, 120);
   expect(second).toMatchObject({ x: first.x, y: first.y });
@@ -50,7 +83,7 @@ test("switching subscriptions keeps the panel still and points to the inspected 
 
 test("new readings can resize an open tooltip without changing its side or losing its element", () => {
   const target = { x: 20, y: 300, width: 32, height: 32 };
-  const placement = placeTooltip({ target, size, view, side: "vertical" });
+  const placement = placeTooltip({ target, size, view });
   const next = positionTooltip({ target, size: { width: 60, height: 200 }, placement });
   expect(next.y + 200 + 10).toBe(target.y);
   expect(next.x + next.pointer).toBe(36);

@@ -199,9 +199,10 @@ export function renderActivity({
       const card = parentOf(badges);
       const countHeight = Option.match(findIn(card, ".step-count"), { onNone: () => 0, onSome: (count) => count.offsetHeight });
       // The model stack sits beside the title and ends above the comment button.
-      if (Option.isSome(findIn(badges, ".model-stack"))) card.style.minHeight = badges.offsetHeight + 8 + "px";
-      const kind = Option.getOrThrow(findIn(badges, ".kind"));
-      card.style.setProperty("--badge-room", Math.max(kind.offsetHeight, countHeight) - 6 + "px");
+      const maybeStack = findIn(badges, ".model-stack");
+      if (Option.isSome(maybeStack)) card.style.minHeight = badges.offsetHeight + 8 + "px";
+      const headingHeight = Option.match(maybeStack, { onNone: () => badges.offsetHeight, onSome: (stack) => stack.offsetTop });
+      card.style.setProperty("--badge-room", Math.max(headingHeight, countHeight) - 6 + "px");
     }
     const measured = Array.from(boxes, ([id, box]) => {
       const bounds = box.getBoundingClientRect();

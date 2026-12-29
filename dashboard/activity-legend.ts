@@ -169,7 +169,7 @@ export function activityLegend(maybeOverlay: Option.Option<{ signal: AbortSignal
     element(
       "p",
       "",
-      "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Model logos run down the left in preference order. A green dot marks the active model for new tasks. Select the stack to see its connectors and remaining subscriptions.",
+      "Start icons show triggers. Each step shows who performs it at the top left and external actions below. Models appear in priority order under their group name. The larger icon with a dot marks the active model for new tasks. Select a model to see its subscription usage.",
     ),
     element("p", "", "In progress shows tasks waiting on paths and running in steps, regardless of when they started. Select a count to inspect the tasks."),
     element(

@@ -42,11 +42,10 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 #hint.pinned { pointer-events:auto }
 #hint[data-side=below]::after { bottom:auto; top:-6px; transform:translateX(-50%) rotate(225deg) }
 #hint[data-side=left]::after { left:auto; right:-6px; bottom:auto; top:var(--pointer); transform:translateY(-50%) rotate(-45deg) }
-/* Leave the element it points at beside it on a phone. */
-#hint[data-side=left] { max-width:min(450px,calc(100cqw - 64px)) }
-#hint:has(.subscription-usage) { width:320px; padding:12px 14px; font-variant-numeric:tabular-nums }
+#hint[data-side=right]::after { left:-6px; bottom:auto; top:var(--pointer); transform:translateY(-50%) rotate(135deg) }
+#hint:has(.subscription-usage) { display:flex; flex-direction:column; width:320px; padding:12px 14px; font-variant-numeric:tabular-nums }
 #hint:has(.subscription-usage) > strong { font-size:14px }
-.subscription-usage { --track:#414961; --fill:#55a7ff; margin-top:8px }
+.subscription-usage { --track:#414961; --fill:#55a7ff; margin-top:8px; overflow:auto; overscroll-behavior:contain; touch-action:pan-y }
 .light .subscription-usage { --track:#dce4f0; --fill:#186ccc }
 .usage-plan { font-size:13px; font-weight:600 }
 .usage-model,.usage-note,.usage-now,.usage-reset { color:var(--muted) }
@@ -82,11 +81,14 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 /* Half of each 32px control sits outside the box, whose outline is 1px outside the padding edge. */
 .badges { left:-17px; top:-17px; z-index:1; flex-direction:column; align-items:center }
 .badges .kind { width:32px; height:32px; border-radius:9px }
+.badges:has(.model-stack) { align-items:flex-start; max-width:calc(50% + 10px); pointer-events:none }
+.badges:has(.model-stack) button { pointer-events:auto }
+.model-group-label { max-width:100% }
 .model-stack { display:flex; flex-direction:column; align-items:center; width:32px; padding-block:2px; isolation:isolate }
 .model { width:20px; height:20px; border-radius:50%; font-size:13px; background:#202031; z-index:var(--priority) }
 .model::before { border-radius:inherit; inset:0 }
 .model + .model { margin-top:-5px }
-.model[data-active=true] { width:26px; height:26px; font-size:17px }
+.model[data-active=true] { width:26px; height:26px; font-size:17px; z-index:1 }
 .model .glyph { color:#e6deff }
 .model [data-symbol=anthropic] { color:#fc966b }
 .model :is([data-symbol=anthropic],[data-symbol=typesafe]) { font-size:1.2em }
@@ -95,7 +97,7 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
   border-radius:50%; background:var(--running-highlight); box-shadow:0 0 0 1.5px var(--panel); pointer-events:none
 }
 .model:focus-visible { outline-color:var(--accent); outline-offset:0 }
-.model[aria-describedby] { z-index:1 }
+.model[aria-describedby] { z-index:2 }
 .badge:not(.model):is(:hover,:focus-visible), .comment:is(:hover,:focus-visible), .badge[aria-describedby] {
   --outline:var(--accent); background:#3b3454
 }
@@ -112,9 +114,10 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
 .settings button { white-space:nowrap; font-size:12px; padding:0 11px; height:30px }
 #hint ul { list-style:none; padding:0; margin:0 }
 #hint li+li { margin-top:8px; border-top:1px solid #4e4a63; padding-top:8px }
-.step-count, .count { font-variant-numeric:tabular-nums; font-size:11px; border-radius:7px; border:var(--line) solid var(--outline); padding:4px 8px }
-.step-count, .count { line-height:1; font-weight:550 }
-.step-count { position:absolute; right:var(--badge-right); top:-11px; max-width:calc(50% - 12px - var(--badge-right)); overflow-wrap:anywhere; color:#c2bfd6; background:#232230; z-index:1 }
+.step-count, .count, .model-group-label { font-variant-numeric:tabular-nums; font-size:11px; border-radius:7px; border:var(--line) solid var(--outline); padding:4px 8px }
+.step-count, .count, .model-group-label { line-height:1; font-weight:550 }
+.step-count, .model-group-label { overflow-wrap:anywhere; color:#c2bfd6; background:#232230 }
+.step-count { position:absolute; right:var(--badge-right); top:-11px; max-width:calc(50% - 12px - var(--badge-right)); z-index:1 }
 .step-count.finished { display:grid; min-width:min-content; gap:2px; text-align:center; line-height:1.25 }
 .step-count.finished > :is(.visits,.measurement) { white-space:nowrap }
 .running:enabled:not(.zero) { color:#95ebce; background:#113632; border-color:var(--running-edge) }
@@ -329,7 +332,7 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
   .branch .copy { padding:23px 10px 8px }
   .branch .name { font-size:13px }
   .branch .description { font-size:12px }
-  .branch .step-count { padding-inline:5px }
+  .branch :is(.step-count,.model-group-label) { padding-inline:5px }
   .count .wait { flex-basis:100%; border:none; padding-left:0 }
 }
 @container (max-width:540px) {
@@ -366,7 +369,7 @@ button:focus-visible { outline: 2px solid #c3b4ff; outline-offset: 3px }
   --running-edge:#73c1a6; --waiting-edge:#d58f9e; --running-highlight:#00865f; --waiting-highlight:#d02145
 }
 .light :is(.toolbar,.settings,.context,#definition,#key,#tasks,#tasks header,.segmented,#hint,#definition pre,#tasks header button) { background:var(--panel); border-color:var(--border); color:var(--ink) }
-.light :is(.count,.step-count,.badge) { background:var(--panel); color:var(--ink) }
+.light :is(.count,.step-count,.model-group-label,.badge) { background:var(--panel); color:var(--ink) }
 .light .canvas { --dot:#d9d6e8; background:#f6f5fd }
 .light .task-outline { fill:white }
 .light .activity:has(.copy:hover,.copy[aria-pressed=true]) > .task-outline { fill:#eae3ff }

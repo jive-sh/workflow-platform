@@ -41,7 +41,7 @@ If a native page scrolls around a WebView, pass `maybeGetVisibleRange` to `mount
 their targets in the part of the WebView that the page shows.
 
 Hover over an icon to preview its tooltip, or select the icon to keep the tooltip open. It belongs to the diagram, so it pans
-and zooms with its icon. If part of it opens out of view, the canvas moves just far enough to show it. Select the icon again,
+and zooms with its icon. For icons other than models, the canvas moves just far enough to show a clipped tooltip. Select the icon again,
 tap elsewhere or press `Escape` to close it.
 
 Select **Key** to open a scrollable legend over the diagram. The canvas stays in place.
@@ -98,12 +98,14 @@ Call `destroy()` on each view when removing it.
 
 ### Model groups and step assignments
 
-Model icons overlap down the left edge of a task in priority order, first choice at the top. The larger icon with
-a dot marks the active choice for new tasks. Hover over an icon or use **Tab** to bring it forward without changing
+The gray label above the model icons names the group. Icons overlap down the left edge of a task in priority order,
+first choice at the top. A larger icon with a dot at the upper right marks the active choice for new tasks.
+If the workflow reports no active choice, all icons stay the same size. Hover over an icon or use **Tab** to bring it forward without changing
 the order or the active choice. Click or tap an icon to keep its tooltip open. Select another icon to switch
 subscriptions, or tap the same icon again or press **Escape** to close the tooltip.
 
-The tooltip shows the group name, model count and the selected model’s subscription. Each limit has its own line.
+Inspecting a model keeps the diagram still. The tooltip opens beside the icons, or above or below them when space
+is tight. It shows the model count and the selected model’s subscription. Each limit has its own line.
 The fill and percentage show how much of the limit the subscription has used. For a fixed window with a known
 reset time, a marker shows how much time has elapsed. For example, **Now: day 4 of 7** marks the fourth day of
 a weekly window. The reset time appears below the line in local time.

@@ -35,7 +35,7 @@ export function panView({ view, dx, dy }: { view: View; dx: number; dy: number }
 
 type Bounds = Pick<DOMRectReadOnly, "top" | "right" | "bottom" | "left">;
 
-function visibleCanvas({ canvas, visible }: { canvas: Bounds; visible: Bounds }): Bounds {
+export function visibleCanvas({ canvas, visible }: { canvas: Bounds; visible: Bounds }): Bounds {
   const left = Math.max(canvas.left, visible.left);
   const right = Math.min(canvas.right, visible.right);
   const top = Math.max(canvas.top, visible.top);

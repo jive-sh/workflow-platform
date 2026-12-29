@@ -201,7 +201,10 @@ export function activityCard(shape: ActivityShape, scene: Scene): HTMLElement {
         ),
       );
       const models = stepModelReadouts({ step, workflow, maybeRuntime });
-      if (models.length) badges.append(details.modelStack(models));
+      if (models.length) {
+        const { label, stack } = details.modelStack(models);
+        badges.append(label, stack);
+      }
       node.append(badges);
       const copy = element("button", "copy");
       if (Option.isSome(maybeRuntime)) {

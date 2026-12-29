@@ -1,8 +1,5 @@
 import type { Point } from "./activity-transform";
 
-/** `vertical` picks above or below the element when the tooltip opens. */
-export type TooltipSide = "vertical" | "left";
-
 export interface Size {
   readonly width: number;
   readonly height: number;
@@ -10,7 +7,7 @@ export interface Size {
 export interface Box extends Point, Size {}
 
 export interface TooltipPlacement {
-  readonly side: "above" | "below" | "left";
+  readonly side: "above" | "below";
   /** How far the panel slides along its element's edge from the centered position. */
   readonly shift: number;
 }
@@ -35,39 +32,58 @@ export function positionTooltip({ target, size, placement }: { target: Box; size
     const shift = Math.max(-reach, Math.min(placement.shift, reach));
     return { start: center - length / 2 + shift, pointer: length / 2 - shift };
   };
-  if (placement.side === "left") {
-    const { start, pointer } = along(target.y + target.height / 2, size.height);
-    return { x: target.x - gap - size.width, y: start, pointer };
-  }
   const { start, pointer } = along(target.x + target.width / 2, size.width);
   return { x: start, y: placement.side === "above" ? target.y - gap - size.height : target.y + target.height + gap, pointer };
 }
 
-/** Keep the panel still unless the new reading needs room or its triangle would miss the inspected chip. */
+/** Prefer the side of the stack that leaves every choice exposed. On a narrow canvas use the space above or below. */
 export function positionStackTooltip({
   stack,
+  labelTop,
   chip,
   size,
-  placement,
+  openingHeight,
+  view,
 }: {
   stack: Box;
+  labelTop: number;
   chip: Box;
   size: Size;
-  placement: TooltipPlacement & { openingHeight: number; roomBelow: number };
+  openingHeight: number;
+  view: Box;
 }) {
-  const { x, y: top } = positionTooltip({ target: stack, size: { width: size.width, height: placement.openingHeight }, placement });
-  const inset = Math.min(corner, size.height / 2);
-  const center = chip.y + chip.height / 2;
-  const latest = stack.y + placement.roomBelow - tooltipMargin - size.height;
-  const y = Math.max(center - size.height + inset, Math.min(top, latest, center - inset));
-  return { x, y, pointer: center - y };
+  const left = view.x + tooltipMargin;
+  const right = view.x + view.width - tooltipMargin;
+  const top = view.y + tooltipMargin;
+  const bottom = view.y + view.height - tooltipMargin;
+  const before = stack.x - gap - size.width;
+  const after = stack.x + stack.width + gap;
+  const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
+  if (before >= left || after + size.width <= right) {
+    const side = before >= left ? "left" : "right";
+    const maxHeight = Math.max(0, bottom - top);
+    const height = Math.min(size.height, maxHeight);
+    const inset = Math.min(corner, height / 2);
+    const center = chip.y + chip.height / 2;
+    // Changing subscriptions can resize the panel. Keep its top still while its pointer can reach the inspected chip.
+    const initial = stack.y + (stack.height - openingHeight) / 2;
+    const y = clamp(clamp(initial, center - height + inset, center - inset), top, bottom - height);
+    const x = clamp(side === "left" ? before : after, left, right - size.width);
+    return { side, x, y, pointer: clamp(center - y, inset, height - inset), maxHeight };
+  }
+  const above = labelTop - gap - top;
+  const below = bottom - stack.y - stack.height - gap;
+  const side = above >= below ? "above" : "below";
+  const maxHeight = clamp(Math.max(above, below), 0, bottom - top);
+  const center = chip.x + chip.width / 2;
+  const x = clamp(center - size.width / 2, left, right - size.width);
+  const height = Math.min(size.height, maxHeight);
+  const y = clamp(side === "above" ? labelTop - gap - height : stack.y + stack.height + gap, top, bottom - height);
+  return { side, x, y, pointer: clamp(center - x, corner, size.width - corner), maxHeight };
 }
 
 /** Choose once, on opening, from the part of the diagram in view. */
-export function placeTooltip({ target, size, view, side }: { target: Box; size: Size; view: Box; side: TooltipSide }): TooltipPlacement {
-  if (side === "left") {
-    return { side, shift: slide({ center: target.y + target.height / 2, length: size.height, from: view.y, to: view.y + view.height }) };
-  }
+export function placeTooltip({ target, size, view }: { target: Box; size: Size; view: Box }): TooltipPlacement {
   const shift = slide({ center: target.x + target.width / 2, length: size.width, from: view.x, to: view.x + view.width });
   const hidden = (choice: "above" | "below") =>
     overflow(positionTooltip({ target, size, placement: { side: choice, shift } }).y, size.height, view.y, view.y + view.height);
