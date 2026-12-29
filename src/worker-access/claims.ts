@@ -2,15 +2,20 @@ import { ConvexError } from "convex/values";
 import { Option } from "effect";
 
 /**
- * WHO A WORKER IS: a token Jive's server signed for one machine of the organization's owner, for one purpose, which lasts
- * 10 minutes; or a token the organization's own server signed for a compute worker its launcher started
- * (`organization-tokens.ts`), which names that worker as its device and lasts until its deadline. The organization's
- * server checks the signature, issuer, audience and expiry (`auth.config.ts`), then `workerOf` checks what it says.
- * Nothing here accepts a key, a session or another purpose's token.
+ * WHO A WORKER IS (Phase 1 dual-accept):
+ * - A local machine worker proxied through `jive-daemon`, authenticated via push-synced per-organization session
+ *   (`syncedSessions`) and authorized locally via organization team permissions (`issuedBy: "session"`).
+ * - A legacy Jive-signed worker JWT (`WORKER_ISSUER`, `issuedBy: "jive"`) or managed org-signed JWT (`workerKind:
+ *   "managed"`, `issuedBy: "organization"`), accepted ONLY when `sessionToken` is omitted during rollout.
+ * - Or a compute worker the organization's own launcher started (`organization-tokens.ts`), signed by this server's
+ *   `WORKER_SIGNING_KEY` (`issuedBy: "organization"`, `device: "compute:..."`).
  */
 
-/** Jive's issuer: the only one a worker's token may have, and the one `organizationAuthConfig` trusts. */
+/** Jive's issuer: kept during Phase 1 rollout alongside synced-session auth. */
 export const WORKER_ISSUER = "https://api.jive.sh";
+
+/** Prefix of derived per-organization session credentials (`jive_org_...`). */
+export const ORG_SESSION_TOKEN_PREFIX = "jive_org_";
 
 /** What a token for this organization is made for (a worker's, or a job's for the CI gate), so a token of one organization opens no other. */
 export const organizationAudience = (organization: string): string => `jive-organization:${organization}`;
@@ -19,35 +24,38 @@ export const organizationAudience = (organization: string): string => `jive-orga
 export const organizationAccessAudience = (organization: string): string => `jive-organization-access:${organization}`;
 
 /**
- * What a token may do. `work` takes tasks and reports on them; `intake` adds feedback items, nothing else. A token has
- * exactly one, and a purpose Jive adds later (such as a reader's) opens nothing here.
+ * What a worker call may do. `work` takes tasks and reports on them; `intake` adds or retracts feedback items. A token
+ * has exactly one, and a purpose added later (such as a reader's) opens nothing here.
  */
 export const WORKER_PURPOSES = ["work", "intake"] as const;
 export type WorkerPurpose = (typeof WORKER_PURPOSES)[number];
 
-export interface Worker {
-  /** Who signed the token: Jive's server, for a person's machine, or this organization's server, for a compute worker. */
-  readonly issuedBy: "jive" | "organization";
-  /** The machine: Jive's id of the device the token was issued to, never what a caller passes. */
+interface BaseWorker {
+  /** The machine: synced session's `deviceId` (or `account:<id>` fallback), Jive's device id, or `compute:<id>`. Never caller-supplied. */
   readonly device: string;
-  /** Its name as Jive knows it, for records. */
+  /** Human-readable device label for records. */
   readonly deviceName: string;
-  /** The workflows the purpose may touch, as Jive's server decided them. */
+  /** The workflows the worker may touch (`["*"]` permits any installed workflow for an authorized synced session). */
   readonly workflows: ReadonlyArray<string>;
 }
 
-const isName = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 200;
-const isWorkflowList = (value: unknown): value is ReadonlyArray<string> =>
-  Array.isArray(value) && value.length > 0 && value.length <= 20 && value.every(isName);
+/** An authenticated worker: either a synced-session local worker (`issuedBy: "session"`) or a JWT worker (`"jive"` or `"organization"`). */
+export type Worker =
+  (BaseWorker & { readonly issuedBy: "session"; readonly maybeAccount: Option.Option<string> }) | (BaseWorker & { readonly issuedBy: "jive" | "organization" });
 
-/** What a caller is told it may not do: one answer, so a token of another organization or purpose learns nothing. */
+const isName = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 200;
+const isJwtWorkflowName = (value: unknown): value is string => isName(value) && value !== "*";
+const isWorkflowList = (value: unknown): value is ReadonlyArray<string> =>
+  Array.isArray(value) && value.length > 0 && value.length <= 20 && value.every(isJwtWorkflowName);
+
+/** What a caller is told it may not do: one answer, so a credential of another organization or purpose learns nothing. */
 export const WORKER_REFUSED = "This worker's token doesn't allow this.";
 
 const refuse = (): never => {
   throw new ConvexError({ tag: "WorkerRefused", message: WORKER_REFUSED });
 };
 
-const findIssuedBy = (issuer: unknown, maybeOwnIssuer: Option.Option<string>): Option.Option<Worker["issuedBy"]> => {
+const findIssuedBy = (issuer: unknown, maybeOwnIssuer: Option.Option<string>): Option.Option<"jive" | "organization"> => {
   if (issuer === WORKER_ISSUER) return Option.some("jive");
   return Option.map(
     Option.filter(maybeOwnIssuer, (own) => own === issuer),
@@ -56,7 +64,7 @@ const findIssuedBy = (issuer: unknown, maybeOwnIssuer: Option.Option<string>): O
 };
 
 /**
- * The worker a token names, for one organization and purpose. The identity is Convex's, already checked against the
+ * The worker a JWT names, for one organization and purpose. The identity is Convex's, already checked against the
  * issuer's keys, the audience and the expiry: this checks what it claims, before anything is read or written.
  */
 export const workerOf = (
@@ -64,7 +72,7 @@ export const workerOf = (
   expected: {
     readonly organization: string;
     readonly purpose: WorkerPurpose;
-    /** This server's own issuer (`CONVEX_SITE_URL`), whose tokens name only a compute worker; with none, it signs none. */
+    /** This server's own issuer (`CONVEX_SITE_URL`), whose tokens name compute or managed workers; with none, it signs none. */
     readonly maybeOwnIssuer: Option.Option<string>;
   },
 ): Worker => {
@@ -85,10 +93,14 @@ export const workerOf = (
   return { issuedBy, device, deviceName, workflows };
 };
 
-/** Whether the token names a workflow: what every call checks of each workflow it names, its own and any it reads or writes. */
-export const namesWorkflow = (worker: Worker, workflow: string): boolean => worker.workflows.includes(workflow);
+/** Whether `worker` is allowed to operate on `workflow`. Wildcard `"*"` applies only to synced-session local workers. */
+export const allowsWorkflow = (worker: Worker, workflow: string): boolean =>
+  (worker.issuedBy === "session" && worker.workflows.includes("*")) || worker.workflows.includes(workflow);
 
-/** Refuses a workflow the token doesn't name (`namesWorkflow`). */
+/** Backwards-compatible alias for `allowsWorkflow`. */
+export const namesWorkflow = (worker: Worker, workflow: string): boolean => allowsWorkflow(worker, workflow);
+
+/** Refuses a workflow the worker may not touch (`allowsWorkflow`); used for every workflow a call names, its own and any it reads or writes. */
 export const refuseWorkflow = (worker: Worker, workflow: string): void => {
-  if (!namesWorkflow(worker, workflow)) refuse();
+  if (!allowsWorkflow(worker, workflow)) refuse();
 };

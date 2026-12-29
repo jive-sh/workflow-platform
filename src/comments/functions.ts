@@ -1,7 +1,6 @@
 import {
   mutationGeneric,
   queryGeneric,
-  type Auth,
   type DataModelFromSchemaDefinition,
   type DocumentByName,
   type GenericDatabaseReader,
@@ -13,10 +12,11 @@ import {
 } from "convex/server";
 import { ConvexError, v, type GenericId } from "convex/values";
 import { Array as Arr, Equal, Option, Order, Record, Schema } from "effect";
-import { workerChecks, type WorkerModel, type WorkerRun } from "../worker-access/checks";
+import { workerChecks, type AuthorizeWorkerSession, type WorkerModel, type WorkerRun } from "../worker-access/checks";
+import type { WorkerPurpose } from "../worker-access/claims";
 import { servicesOfStep } from "../worker-access/registered";
 import type { WorkerFunctionReference } from "../worker-access/settings";
-import { requireWorkflowAccount, type AuthorizeWorkflowAccount } from "../workflows/access";
+import { requireWorkflowAccount, type AuthorizeWorkflowAccount, type WorkflowAuthCtx } from "../workflows/access";
 import type { proposalTables } from "../workflows/proposals";
 import { isThumbsUp, refuseAgentName, refuseCommentText, refuseElementKey, refuseEmoji, refuseReplyKey, refuseVersion, refuseWorkflowName } from "./checks";
 import { type commentTables, type Reactor, type WorkflowVersion, workflowVersionValidator } from "./tables";
@@ -42,6 +42,17 @@ export interface WorkflowCommentsInput {
   readonly organization: string;
   /** Authorizes a person (owner or member) calling member comment functions and returns their account id. */
   readonly authorizePerson: AuthorizeWorkflowAccount;
+  /**
+   * Authorizes a local worker's derived per-organization `sessionToken` for comment worker calls.
+   * Defaults to `Option.none()` in `WORKFLOW_COMMENTS_DEFAULTS`, failing closed for synced-session worker calls while
+   * allowing JWT fallback when `sessionToken` is omitted.
+   */
+  readonly maybeAuthorizeWorkerSession: Option.Option<AuthorizeWorkerSession>;
+  /**
+   * Optional per-purpose workflow allowlist for synced-session local workers; with none, authorized local workers may
+   * serve any installed workflow.
+   */
+  readonly maybeWorkerWorkflows: Option.Option<Readonly<Record<WorkerPurpose, ReadonlyArray<string>>>>;
   /** The organization's own workflow functions (`workflowFunctions`), as its app's generated `internal` names them. */
   readonly workflows: {
     readonly createTask: WorkerFunctionReference<"mutation">;
@@ -58,6 +69,12 @@ export interface WorkflowCommentsInput {
     readonly comment: string;
   }) => string;
 }
+
+/** Defaults for `workflowCommentFunctions`: synced-session worker calls fail closed and no workflow allowlist is applied. */
+export const WORKFLOW_COMMENTS_DEFAULTS: Pick<WorkflowCommentsInput, "maybeAuthorizeWorkerSession" | "maybeWorkerWorkflows"> = {
+  maybeAuthorizeWorkerSession: Option.none(),
+  maybeWorkerWorkflows: Option.none(),
+};
 
 type CommentTables = DataModelFromSchemaDefinition<SchemaDefinition<typeof commentTables, true>>;
 type ProposalTables = DataModelFromSchemaDefinition<SchemaDefinition<typeof proposalTables, true>>;
@@ -137,23 +154,41 @@ const setReaction = async (
 };
 
 /**
- * The comments people leave on the elements of a workflow's diagram, and the functions over them. Members (a person's
- * token from Jive's server, owner or member) list, add, react to and edit their own comments; a comment or a newly put 👍
- * makes a task in `maybeAnsweredBy` in the same transaction. The steps of that workflow that list `WorkflowComments` read a
- * conversation and post, react and edit as named agents, with a worker's token for a run their device took. Each row is
- * written only by the person or agent it names.
+ * The comments people leave on the elements of a workflow's diagram, and the functions over them. Members (authorized
+ * via `authorizePerson`) list, add, react to and edit their own comments; a comment or a newly put 👍 makes a task in
+ * `maybeAnsweredBy` in the same transaction. The steps of that workflow that list `WorkflowComments` read a
+ * conversation and post, react and edit as named agents, authenticated via `maybeAuthorizeWorkerSession` (synced-session
+ * local worker) or an org-signed compute JWT for a run their device took. Each row is written only by the person or
+ * agent it names.
  */
-export const workflowCommentFunctions = ({ organization, authorizePerson, workflows, maybeAnsweredBy, linkOf }: WorkflowCommentsInput) => {
-  const { worker, ownRun } = workerChecks({ organization });
+export const workflowCommentFunctions = ({
+  organization,
+  authorizePerson,
+  maybeAuthorizeWorkerSession,
+  maybeWorkerWorkflows,
+  workflows,
+  maybeAnsweredBy,
+  linkOf,
+}: WorkflowCommentsInput) => {
+  const { worker, ownRun } = workerChecks({
+    organization,
+    maybeAuthorizeSession: maybeAuthorizeWorkerSession,
+    maybeWorkerWorkflows,
+  });
 
-  const person = (ctx: { readonly auth: Auth }): Promise<string> => requireWorkflowAccount(ctx, authorizePerson, false, "CommentAccessRefused");
+  const person = (ctx: WorkflowAuthCtx, maybeSessionToken: Option.Option<string>): Promise<string> =>
+    requireWorkflowAccount(ctx, authorizePerson, { ownerOnly: false, maybeSessionToken }, "CommentAccessRefused");
 
   /**
    * The run a worker's call is made as, when all three hold: this device took it, it is a run of `maybeAnsweredBy`, and its
    * step lists `WorkflowComments` in the graph the workflow registered.
    */
-  const commentingRun = async (ctx: Pick<GenericQueryCtx<CommentModel>, "auth" | "db" | "runQuery">, run: string): Promise<WorkerRun> => {
-    const own = await ownRun(ctx, await worker(ctx, "work"), run);
+  const commentingRun = async (
+    ctx: Pick<GenericQueryCtx<CommentModel>, "auth" | "db" | "runQuery">,
+    run: string,
+    maybeSessionToken: Option.Option<string>,
+  ): Promise<WorkerRun> => {
+    const own = await ownRun(ctx, await worker(ctx, "work", maybeSessionToken), run);
     const { workflow, step } = own;
     if (!Option.contains(maybeAnsweredBy, workflow)) {
       throw refusal("WorkerRefused", `only runs of the workflow that answers comments may use them, and ${workflow} isn't it`);
@@ -203,9 +238,10 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
   return {
     /** Each element's conversations on one version of a workflow, each with its comments root first and their reactions, oldest first. */
     list: query({
-      args: { workflow: v.string(), version: workflowVersionValidator },
-      handler: async (ctx, { workflow, version }) => {
-        await person(ctx);
+      args: { workflow: v.string(), version: workflowVersionValidator, sessionToken: v.optional(v.string()) },
+      handler: async (ctx, args) => {
+        const { workflow, version } = args;
+        await person(ctx, Option.fromUndefinedOr(args.sessionToken));
         const rows = await ctx.db
           .query("workflowComments")
           .withIndex("by_place", (q) =>
@@ -245,10 +281,11 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
         element: v.string(),
         conversation: v.optional(v.id("workflowComments")),
         text: v.string(),
+        sessionToken: v.optional(v.string()),
       },
       handler: async (ctx, args) => {
         const { workflow, version, element, text } = args;
-        const account = await person(ctx);
+        const account = await person(ctx, Option.fromUndefinedOr(args.sessionToken));
         refuseWorkflowName(workflow);
         refuseVersion(version);
         refuseElementKey(element);
@@ -276,9 +313,10 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
     }),
     /** Puts the person's own reaction on a comment or takes it off. A 👍 newly put on makes a task, with `maybeAnsweredBy`, in the same transaction. */
     react: mutation({
-      args: { comment: v.id("workflowComments"), emoji: v.string(), on: v.boolean() },
-      handler: async (ctx, { comment, emoji, on }) => {
-        const account = await person(ctx);
+      args: { comment: v.id("workflowComments"), emoji: v.string(), on: v.boolean(), sessionToken: v.optional(v.string()) },
+      handler: async (ctx, args) => {
+        const { comment, emoji, on } = args;
+        const account = await person(ctx, Option.fromUndefinedOr(args.sessionToken));
         const isNew = await setReaction(ctx, { comment, emoji, by: { kind: "person", account }, on });
         if (isNew && isThumbsUp(emoji)) await createAnsweringTask(ctx, { comment, event: "reaction" });
         return answerNull();
@@ -286,9 +324,10 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
     }),
     /** Replaces the text of the person's own comment. */
     edit: mutation({
-      args: { comment: v.id("workflowComments"), text: v.string() },
-      handler: async (ctx, { comment, text }) => {
-        const account = await person(ctx);
+      args: { comment: v.id("workflowComments"), text: v.string(), sessionToken: v.optional(v.string()) },
+      handler: async (ctx, args) => {
+        const { comment, text } = args;
+        const account = await person(ctx, Option.fromUndefinedOr(args.sessionToken));
         const { author } = await commentOf(ctx, comment);
         if (author.kind !== "person" || author.account !== account) throw refuse("only a comment's author may edit it");
         refuseCommentText(text);
@@ -301,9 +340,10 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
 
     /** One comment, where it is (with its version's graph and a link a person opens), and its whole conversation, root first. */
     commentGet: query({
-      args: { run: v.string(), comment: v.id("workflowComments") },
-      handler: async (ctx, { run, comment }) => {
-        await commentingRun(ctx, run);
+      args: { run: v.string(), comment: v.id("workflowComments"), sessionToken: v.optional(v.string()) },
+      handler: async (ctx, args) => {
+        const { run, comment } = args;
+        await commentingRun(ctx, run, Option.fromUndefinedOr(args.sessionToken));
         const row = await commentOf(ctx, comment);
         const maybeConversation = Option.fromNullOr(row.conversation);
         const root = Option.isSome(maybeConversation) ? await commentOf(ctx, maybeConversation.value) : row;
@@ -329,9 +369,17 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
     }),
     /** Puts the agent's reaction on a comment or takes it off. An agent's reaction never makes a task. */
     commentReact: mutation({
-      args: { run: v.string(), comment: v.id("workflowComments"), agent: v.string(), emoji: v.string(), on: v.boolean() },
-      handler: async (ctx, { run, comment, agent, emoji, on }) => {
-        await commentingRun(ctx, run);
+      args: {
+        run: v.string(),
+        comment: v.id("workflowComments"),
+        agent: v.string(),
+        emoji: v.string(),
+        on: v.boolean(),
+        sessionToken: v.optional(v.string()),
+      },
+      handler: async (ctx, args) => {
+        const { run, comment, agent, emoji, on } = args;
+        await commentingRun(ctx, run, Option.fromUndefinedOr(args.sessionToken));
         refuseAgentName(agent);
         await setReaction(ctx, { comment, emoji, by: { kind: "agent", agent }, on });
         return answerNull();
@@ -342,9 +390,17 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
      * posted, with `created: false`, and writes nothing. An agent's post never makes a task: it is not new work.
      */
     commentReply: mutation({
-      args: { run: v.string(), conversation: v.id("workflowComments"), agent: v.string(), text: v.string(), key: v.string() },
-      handler: async (ctx, { run, conversation, agent, text, key }) => {
-        const { workflow: ownWorkflow } = await commentingRun(ctx, run);
+      args: {
+        run: v.string(),
+        conversation: v.id("workflowComments"),
+        agent: v.string(),
+        text: v.string(),
+        key: v.string(),
+        sessionToken: v.optional(v.string()),
+      },
+      handler: async (ctx, args) => {
+        const { run, conversation, agent, text, key } = args;
+        const { workflow: ownWorkflow } = await commentingRun(ctx, run, Option.fromUndefinedOr(args.sessionToken));
         refuseAgentName(agent);
         refuseReplyKey(key);
         refuseCommentText(text);
@@ -366,9 +422,10 @@ export const workflowCommentFunctions = ({ organization, authorizePerson, workfl
     }),
     /** Replaces the text of a comment an agent of the run's own workflow posted; any other comment is refused. */
     commentEdit: mutation({
-      args: { run: v.string(), comment: v.id("workflowComments"), text: v.string() },
-      handler: async (ctx, { run, comment, text }) => {
-        const own = await commentingRun(ctx, run);
+      args: { run: v.string(), comment: v.id("workflowComments"), text: v.string(), sessionToken: v.optional(v.string()) },
+      handler: async (ctx, args) => {
+        const { run, comment, text } = args;
+        const own = await commentingRun(ctx, run, Option.fromUndefinedOr(args.sessionToken));
         const { author } = await commentOf(ctx, comment);
         if (author.kind !== "agent" || author.workflow !== own.workflow) throw refuse("a run edits only comments its own workflow's agents posted");
         refuseCommentText(text);

@@ -8,6 +8,7 @@ import {
   TaskSchema,
   WORKER_ACCESS_DEFAULTS,
   WORKER_ISSUER,
+  WORKFLOW_COMMENTS_DEFAULTS,
   Workflow,
   WorkflowComments,
   commentTables,
@@ -162,6 +163,7 @@ const SERVER: Server = {
 const start = async (server: Server) => {
   const tasks: Array<unknown> = [];
   const functions = workflowCommentFunctions({
+    ...WORKFLOW_COMMENTS_DEFAULTS,
     organization: ORGANIZATION,
     authorizePerson: server.authorizePerson,
     workflows: workflowReferences,
@@ -644,6 +646,7 @@ test("over the platform's real component, a worker takes a comment's task, and t
     workflows: workflowReferences,
   });
   const comments = workflowCommentFunctions({
+    ...WORKFLOW_COMMENTS_DEFAULTS,
     organization: ORGANIZATION,
     authorizePerson,
     workflows: workflowReferences,

@@ -1,12 +1,18 @@
-import { httpActionGeneric, type Auth } from "convex/server";
+import { httpActionGeneric } from "convex/server";
 import { Option, Record, Result, Schema } from "effect";
-import { namesWorkflow, WORKER_REFUSED, workerOf, type Worker, type WorkerPurpose } from "./claims";
+import { findSessionWorker, type WorkerSessionCtx } from "./checks";
+import { ORG_SESSION_TOKEN_PREFIX, WORKER_REFUSED, allowsWorkflow, workerOf, type Worker, type WorkerPurpose } from "./claims";
 import { MAX_FEEDBACK_BYTES, MAX_FEEDBACK_ID, MAX_FILE_BYTES, MAX_FILE_NAME } from "./limits";
+import { ownIssuerOfServer } from "./own-issuer";
 import { attempt, findRefusalTag } from "./refusals";
 import { FeedbackRetraction, RETRACTION_NOT_OFFERED, statusOfRetraction } from "./retraction";
-import { ownIssuerOfServer } from "./own-issuer";
 import type { WorkerAccessInput, WorkerFunctionReference } from "./settings";
 import { sha256 } from "./sha256";
+
+export { ORG_SESSION_TOKEN_PREFIX };
+
+/** Dedicated HTTP header carrying a derived per-organization session credential (`jive_org_...`). */
+export const ORG_SESSION_TOKEN_HEADER = "x-jive-session-token";
 
 /** The references the HTTP routes call, as an app's generated API or `workerFunctions(...).references` gives them. */
 export interface WorkerHttpReferences {
@@ -46,42 +52,97 @@ const findBody = async (request: Request, limit: number): Promise<Option.Option<
 const textOfQuery = (request: Request, name: string): string => Option.getOrElse(Option.fromNullOr(new URL(request.url).searchParams.get(name)), () => "");
 
 /**
- * The HTTP routes a worker uses: `POST /worker/files?run=&name=` keeps a file for the run, `GET /worker/files?run=&ref=`
- * reads one, and `POST /worker/feedback` adds a feedback item. The token is the request's `Authorization: Bearer`, checked
- * by Convex before the action runs and again by `workerOf`. No address anywhere works without it, so no file has a URL.
+ * Extracts an explicitly supplied synced-session token from either `X-Jive-Session-Token` (preferred; any presence of
+ * this header forces session auth with zero JWT fallback) or `Authorization: Bearer jive_org_...`.
  */
-export const workerHttp = ({ organization, maybeFeedback }: Pick<WorkerAccessInput, "organization" | "maybeFeedback">, references: WorkerHttpReferences) => {
-  /** The worker that calls, or none. A token Convex refuses outright (a wrong audience, an expired one) makes reading it throw. */
-  const findWorker = async ({ auth }: { readonly auth: Auth }, purpose: WorkerPurpose): Promise<Option.Option<Worker>> =>
-    Result.getSuccess(
-      await attempt(async () => workerOf(Option.fromNullOr(await auth.getUserIdentity()), { organization, purpose, maybeOwnIssuer: ownIssuerOfServer() })),
-    );
+const findSessionToken = (request: Request): Option.Option<string> => {
+  const maybeHeaderToken = Option.fromNullOr(request.headers.get(ORG_SESSION_TOKEN_HEADER));
+  if (Option.isSome(maybeHeaderToken)) return Option.some(maybeHeaderToken.value.trim());
+  return Option.flatMap(Option.fromNullOr(request.headers.get("authorization")), (header) =>
+    Option.filter(
+      Option.flatMap(Option.fromNullOr(/^Bearer\s+(\S+)$/i.exec(header.trim())), (found) => Option.fromUndefinedOr(found[1])),
+      (token) => token.startsWith(ORG_SESSION_TOKEN_PREFIX),
+    ),
+  );
+};
 
-  /** Whether the caller's token is an intake token for the workflow feedback goes to: what both feedback routes require. */
-  const takesFeedback = async (ctx: { readonly auth: Auth }): Promise<boolean> =>
-    Option.exists(Option.all({ who: await findWorker(ctx, "intake"), feedback: maybeFeedback }), ({ who, feedback }) => namesWorkflow(who, feedback.workflow));
+/**
+ * The HTTP routes a worker uses: `POST /worker/files?run=&name=` keeps a file for the run, `GET /worker/files?run=&ref=`
+ * reads one, `POST /worker/feedback` adds a feedback item, and `POST /worker/feedback/retract` retracts one.
+ *
+ * Accepts either:
+ * - `X-Jive-Session-Token: jive_org_...` or `Authorization: Bearer jive_org_...` (a derived per-organization session
+ *   token authenticated via `maybeAuthorizeSession`, failing closed with no JWT fallback when present), OR
+ * - `Authorization: Bearer <jwt>` verified by Convex `auth.config.ts` and `workerOf` when no session token is supplied.
+ */
+export const workerHttp = (
+  {
+    organization,
+    maybeFeedback,
+    maybeAuthorizeSession,
+    maybeWorkerWorkflows,
+  }: Pick<WorkerAccessInput, "organization" | "maybeFeedback" | "maybeAuthorizeSession" | "maybeWorkerWorkflows">,
+  references: WorkerHttpReferences,
+) => {
+  interface AuthenticatedWorker {
+    readonly worker: Worker;
+    readonly maybeSessionToken: Option.Option<string>;
+  }
+
+  const findWorker = async (ctx: WorkerSessionCtx, request: Request, purpose: WorkerPurpose): Promise<Option.Option<AuthenticatedWorker>> => {
+    const maybeSessionToken = findSessionToken(request);
+    if (Option.isSome(maybeSessionToken)) {
+      const resolved = await attempt(() =>
+        findSessionWorker(ctx, {
+          organization,
+          purpose,
+          sessionToken: maybeSessionToken.value,
+          maybeAuthorizeSession,
+          maybeWorkerWorkflows,
+        }),
+      );
+      return Option.map(Option.flatten(Result.getSuccess(resolved)), (worker) => ({ worker, maybeSessionToken }));
+    }
+    const maybeJwt = Result.getSuccess(
+      await attempt(async () => workerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), { organization, purpose, maybeOwnIssuer: ownIssuerOfServer() })),
+    );
+    return Option.map(maybeJwt, (worker) => ({ worker, maybeSessionToken: Option.none() }));
+  };
+
+  /** The authenticated intake worker when its credential may act on the feedback workflow: what both feedback routes require. */
+  const findFeedbackWorker = async (ctx: WorkerSessionCtx, request: Request): Promise<Option.Option<AuthenticatedWorker>> =>
+    Option.map(
+      Option.filter(Option.all({ auth: await findWorker(ctx, request, "intake"), feedback: maybeFeedback }), ({ auth, feedback }) =>
+        allowsWorkflow(auth.worker, feedback.workflow),
+      ),
+      ({ auth }) => auth,
+    );
 
   return {
     storeFile: httpActionGeneric(async (ctx, request) => {
-      if (Option.isNone(await findWorker(ctx, "work"))) return refuseWorker();
+      const maybeAuth = await findWorker(ctx, request, "work");
+      if (Option.isNone(maybeAuth)) return refuseWorker();
+      const sessionArgs = Record.getSomes({ sessionToken: maybeAuth.value.maybeSessionToken });
       const run = textOfQuery(request, "run");
       const name = textOfQuery(request, "name");
       if (run === "" || name === "" || name.length > MAX_FILE_NAME) return refuse(400, "a file needs a run and a name");
-      if (Result.isFailure(await attempt(() => ctx.runQuery(references.runAllowed, { run })))) return refuseWorker();
+      if (Result.isFailure(await attempt(() => ctx.runQuery(references.runAllowed, { run, ...sessionArgs })))) return refuseWorker();
       const maybeBody = await findBody(request, MAX_FILE_BYTES);
       if (Option.isNone(maybeBody)) return refuse(413, "the file is too large");
       const ref = await ctx.storage.store(new Blob([maybeBody.value]));
-      const recorded = await attempt(() => ctx.runMutation(references.recordFile, { run, ref, name, size: maybeBody.value.byteLength }));
+      const recorded = await attempt(() => ctx.runMutation(references.recordFile, { run, ref, name, size: maybeBody.value.byteLength, ...sessionArgs }));
       if (Result.isSuccess(recorded)) return answer(200, { name, ref });
       await ctx.runMutation(references.forgetFile, { ref });
       return refuseWorker();
     }),
     readFile: httpActionGeneric(async (ctx, request) => {
-      if (Option.isNone(await findWorker(ctx, "work"))) return refuseWorker();
+      const maybeAuth = await findWorker(ctx, request, "work");
+      if (Option.isNone(maybeAuth)) return refuseWorker();
+      const sessionArgs = Record.getSomes({ sessionToken: maybeAuth.value.maybeSessionToken });
       const run = textOfQuery(request, "run");
       const ref = textOfQuery(request, "ref");
       if (run === "" || ref === "") return refuse(400, "a file read needs a run and a file");
-      const allowed = await attempt(() => ctx.runQuery(references.fileAllowed, { run, ref }));
+      const allowed = await attempt(() => ctx.runQuery(references.fileAllowed, { run, ref, ...sessionArgs }));
       if (Result.isFailure(allowed) || Option.isNone(Option.fromNullOr(allowed.success))) return refuseWorker();
       return Option.match(Option.fromNullOr(await ctx.storage.get(ref)), {
         onNone: () => refuse(404, "no such file"),
@@ -89,7 +150,9 @@ export const workerHttp = ({ organization, maybeFeedback }: Pick<WorkerAccessInp
       });
     }),
     addFeedback: httpActionGeneric(async (ctx, request) => {
-      if (!(await takesFeedback(ctx))) return refuseWorker();
+      const maybeAuth = await findFeedbackWorker(ctx, request);
+      if (Option.isNone(maybeAuth)) return refuseWorker();
+      const sessionArgs = Record.getSomes({ sessionToken: maybeAuth.value.maybeSessionToken });
       const maybeBody = await findBody(request, MAX_FEEDBACK_BYTES * 2);
       if (Option.isNone(maybeBody)) return refuse(413, "the item is too large");
       const maybeItem = Schema.decodeUnknownOption(FeedbackItem)(new TextDecoder().decode(maybeBody.value));
@@ -111,6 +174,7 @@ export const workerHttp = ({ organization, maybeFeedback }: Pick<WorkerAccessInp
             ref,
             size: text.length,
             ...Record.getSomes({ earlierRef: maybeEarlierRef }),
+            ...sessionArgs,
           }),
         ),
       );
@@ -128,13 +192,15 @@ export const workerHttp = ({ organization, maybeFeedback }: Pick<WorkerAccessInp
      * answers 404 with a refusal and no outcome.
      */
     retractFeedback: httpActionGeneric(async (ctx, request) => {
-      if (!(await takesFeedback(ctx))) return refuseWorker();
+      const maybeAuth = await findFeedbackWorker(ctx, request);
+      if (Option.isNone(maybeAuth)) return refuseWorker();
+      const sessionArgs = Record.getSomes({ sessionToken: maybeAuth.value.maybeSessionToken });
       const maybeBody = await findBody(request, MAX_FEEDBACK_ID * 4);
       if (Option.isNone(maybeBody)) return refuse(413, "the request is too large");
       const maybeItem = Schema.decodeUnknownOption(RetractedItem)(new TextDecoder().decode(maybeBody.value));
       if (Option.isNone(maybeItem)) return refuse(400, "not a feedback item's id");
       const { item } = maybeItem.value;
-      const retracted = await attempt(() => ctx.runMutation(references.retractFeedback, { item }));
+      const retracted = await attempt(() => ctx.runMutation(references.retractFeedback, { item, ...sessionArgs }));
       if (Result.isFailure(retracted)) {
         if (Option.contains(findRefusalTag(retracted.failure), RETRACTION_NOT_OFFERED.tag)) return refuse(404, RETRACTION_NOT_OFFERED.message);
         return refuseWorker();

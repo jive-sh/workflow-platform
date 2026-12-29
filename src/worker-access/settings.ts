@@ -1,6 +1,8 @@
 import type { DefaultFunctionArgs, FunctionReference, FunctionType, FunctionVisibility } from "convex/server";
 import { Option } from "effect";
 import type { WorkerModelResources } from "../workflows/model-offers";
+import type { AuthorizeWorkerSession } from "./checks";
+import type { WorkerPurpose } from "./claims";
 
 /** A function by its app's generated API, or by `makeFunctionReference`, whose type calls every function public. */
 export type WorkerFunctionReference<Type extends FunctionType> = FunctionReference<Type, FunctionVisibility, DefaultFunctionArgs, unknown>;
@@ -64,14 +66,27 @@ export interface WorkerAccessInput {
   readonly workerModelResources: WorkerModelResources;
   /** With none, no feedback item is taken. */
   readonly maybeFeedback: Option.Option<FeedbackSettings>;
+  /**
+   * Authorizes a local worker's derived per-organization `sessionToken` (`syncedSessions` + local team permissions).
+   * With none, synced-session worker calls fail closed and JWT auth is accepted only when `sessionToken` is omitted.
+   */
+  readonly maybeAuthorizeSession: Option.Option<AuthorizeWorkerSession>;
+  /**
+   * Optional per-purpose workflow allowlist for synced-session local workers; with none, authorized local workers may
+   * serve any installed workflow.
+   */
+  readonly maybeWorkerWorkflows: Option.Option<Readonly<Record<WorkerPurpose, ReadonlyArray<string>>>>;
 }
 
 /**
- * What an organization that says nothing else gives its workers: no feedback items and no models of their own. Spread it
- * first: `{ ...WORKER_ACCESS_DEFAULTS, organization, … }`. It leaves out `maybeWorkerScopedPool` and
+ * What an organization that says nothing else gives its workers: no feedback items, no models of their own, no synced
+ * session authorizer (failing closed for session tokens), and no per-purpose workflow restriction. Spread it first:
+ * `{ ...WORKER_ACCESS_DEFAULTS, organization, … }`. It leaves out `maybeWorkerScopedPool` and
  * `requirePackageVersionFor`, since a worker may do more without them: an organization always says which it means.
  */
-export const WORKER_ACCESS_DEFAULTS: Pick<WorkerAccessInput, "workerModelResources" | "maybeFeedback"> = {
+export const WORKER_ACCESS_DEFAULTS: Pick<WorkerAccessInput, "workerModelResources" | "maybeFeedback" | "maybeAuthorizeSession" | "maybeWorkerWorkflows"> = {
   workerModelResources: {},
   maybeFeedback: Option.none(),
+  maybeAuthorizeSession: Option.none(),
+  maybeWorkerWorkflows: Option.none(),
 };

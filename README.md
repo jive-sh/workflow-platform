@@ -868,21 +868,28 @@ circular dependency on `jive-abstract-organization`:
 - **Member views & owner controls:** `workflowViewFunctions` (`WORKFLOW_VIEW_DEFAULTS`) exposes `list`, `workflow`,
   `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`, `workflowPause`, `spendingLimit`, and
   owner-only `setWorkflowPause`, `setRunLimit`, `setBudgets`, and `setSpendingLimit`, decoupled from organization
-  authentication via `authorizePerson: AuthorizeWorkflowPerson`.
+  authentication via `authorizePerson: AuthorizeWorkflowPerson` (each public function accepts optional `sessionToken`,
+  and `activityRuntime` passes the authorized person's `account` to `modelGroups`).
 - **Workflow proposals:** `proposalTables` (`workflowProposals`) and `proposalFunctions` (`list`, `get`, and internal
-  deployment-only `put` and `remove`), decoupled via `authorizePerson`.
+  deployment-only `put` and `remove`), decoupled via `authorizePerson` (accepting optional `sessionToken`).
 - **Worker access & token issuance (`src/worker-access`):** `workerTables` (`workerRuns`, `workerFiles`,
-  `feedbackItems`), `workerFunctions`, `workerHttp`, `WORKER_ACCESS_DEFAULTS`, `workerChecks`, `workerOf`,
-  `WORKER_ISSUER`, `WORKER_PURPOSES`, `organizationAudience`, `organizationAccessAudience`,
+  `feedbackItems`), `workerFunctions`, `workerHttp`, `WORKER_ACCESS_DEFAULTS`, `workerChecks`, `findSessionWorker`,
+  `workerOf`, `allowsWorkflow`, `namesWorkflow`, `WORKER_ISSUER`, `WORKER_PURPOSES`, `WORKER_REFUSED`,
+  `ORG_SESSION_TOKEN_PREFIX`, `ORG_SESSION_TOKEN_HEADER`, `organizationAudience`, `organizationAccessAudience`,
   `ORGANIZATION_WORKER_JWKS_PATH`, `organizationWorkerAudience`, `organizationWorkerJwks`, `ownIssuerOfServer`,
   `WORKER_SIGNING_KEY_VARIABLE`, `newWorkerSigningKey`, `findSigningKey`, `workerJwksOf`, `computeDevice`,
   `signWorkerToken`, `signOrganizationWorkerJwt`, `managedWorkerIssuer`, `MANAGED_ISSUER_DEFAULTS`,
   `deviceWorkerAuthority`, `managedWorkerTokenHttp`, `readsOfStep`, `servicesOfStep`, `findRegisteredVersion`,
-  `stepsActingOutside`, `FeedbackRetraction`, and request/size/lease limit helpers.
+  `stepsActingOutside`, `FeedbackRetraction`, and request/size/lease limit helpers. In `5.10.0` (Phase 1 dual-accept),
+  local machine workers prefer derived per-organization session tokens (`sessionToken` argument on Convex functions;
+  `X-Jive-Session-Token: jive_org_...` or `Authorization: Bearer jive_org_...` on `workerHttp`) verified by the
+  organization's injected `maybeAuthorizeSession: Option.Option<AuthorizeWorkerSession>` (defaulting fail-closed in
+  `WORKER_ACCESS_DEFAULTS` with zero JWT fallback when a session token is supplied), and fall back to the existing
+  `ctx.auth.getUserIdentity()` JWT / `POST /worker/token` path only when `sessionToken` is omitted.
 - **Retracting feedback (5.4.0):** `workerHttp`'s `retractFeedback` serves `POST /worker/feedback/retract` with
-  `{ "item": "<id>" }`, beside `POST /worker/feedback`, under the same intake token. The internal `retractFeedback`
-  works in one transaction:
-  - It finds the task by the token's device and the item, so only the device that added an item retracts it.
+  `{ "item": "<id>" }`, beside `POST /worker/feedback`, under the same intake session credential. The internal
+  `retractFeedback` works in one transaction:
+  - It finds the task by the credential's device and the item, so only the device that added an item retracts it.
   - It refuses a task that ended at one of `maybeFeedback`'s `maybeRetraction.keepWhenEndedAs`.
   - Otherwise it withdraws the task to `maybeRetraction.endState`, through `workflows.maybeWithdrawTask`, which calls
     the component's `tasks.withdraw`.
@@ -895,12 +902,12 @@ circular dependency on `jive-abstract-organization`:
     `router.route({ path: "/worker/feedback/retract", method: "POST", handler: routes.retractFeedback })`.
   - Upgrading from 5.3: `FeedbackSettings.maybeRetraction` and `WorkflowReferences.maybeWithdrawTask` are required,
     so an organization that doesn't retract feedback sets both to `Option.none()`.
-  - The note on a withdrawn task names the device that retracted it, by its name and ID. A worker's token carries no
-    account.
+  - The note on a withdrawn task names the device that retracted it, by its name and ID.
 - **Workflow comments (`src/comments`):** `commentTables` (`workflowComments`, `workflowCommentReactions`),
   `workflowVersionValidator`, `commentAuthorValidator`, `reactorValidator`, `WORKFLOW_COMMENTS_SERVICE`,
-  `COMMENT_TASK_EVENT`, and `workflowCommentFunctions` (`list`, `add`, `react`, `edit`, `commentGet`, `commentReact`,
-  `commentReply`, `commentEdit`), decoupled from organization authentication via `authorizePerson: AuthorizeWorkflowAccount`.
+  `WORKFLOW_COMMENTS_DEFAULTS`, `COMMENT_TASK_EVENT`, and `workflowCommentFunctions` (`list`, `add`, `react`, `edit`,
+  `commentGet`, `commentReact`, `commentReply`, `commentEdit`), decoupled from organization authentication via
+  `authorizePerson: AuthorizeWorkflowAccount` and `maybeAuthorizeWorkerSession: Option.Option<AuthorizeWorkerSession>`.
 - **Resource declarations, bindings, models & bound calls:** `resourceTables` (sharing `computePreparation` with
   `computeLauncherTables`, plus `modelRunClaims`, `workerModelReports`, `resourceBindings`), `WorkflowDeclarations`,
   `OrganizationResources`, `OrganizationModels`, `isGeneration`, `isClassifier`, `StepRunUses`, `findNewest`, `permittedOffers`, `deviceResources`,

@@ -1,7 +1,10 @@
 export {
+  ORG_SESSION_TOKEN_PREFIX,
   WORKER_ISSUER,
   WORKER_PURPOSES,
   WORKER_REFUSED,
+  allowsWorkflow,
+  namesWorkflow,
   organizationAccessAudience,
   organizationAudience,
   refuseWorkflow,
@@ -9,10 +12,21 @@ export {
   type Worker,
   type WorkerPurpose,
 } from "./claims";
-export { isComputeWorker, workerChecks, type WorkerCtx, type WorkerModel, type WorkerRun } from "./checks";
+export {
+  findSessionWorker,
+  isComputeWorker,
+  workerChecks,
+  type AuthorizeWorkerSession,
+  type WorkerCtx,
+  type WorkerModel,
+  type WorkerRun,
+  type WorkerSession,
+  type WorkerSessionAnswer,
+  type WorkerSessionCtx,
+} from "./checks";
 export { deviceWorkerAuthority, managedWorkerTokenHttp, type DeviceProof } from "./device-authority";
 export { workerFunctions } from "./functions";
-export { workerHttp, type WorkerHttpReferences } from "./http";
+export { ORG_SESSION_TOKEN_HEADER, workerHttp, type WorkerHttpReferences } from "./http";
 export {
   MAX_COMMENT_AGENT,
   MAX_COMMENT_EMOJI,

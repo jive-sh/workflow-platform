@@ -9,7 +9,14 @@ export {
   refuseVersion,
   refuseWorkflowName,
 } from "./checks";
-export { COMMENT_TASK_EVENT, WORKFLOW_COMMENTS_SERVICE, workflowCommentFunctions, type CommentTaskFields, type WorkflowCommentsInput } from "./functions";
+export {
+  COMMENT_TASK_EVENT,
+  WORKFLOW_COMMENTS_DEFAULTS,
+  WORKFLOW_COMMENTS_SERVICE,
+  workflowCommentFunctions,
+  type CommentTaskFields,
+  type WorkflowCommentsInput,
+} from "./functions";
 export {
   commentAuthorValidator,
   commentTables,

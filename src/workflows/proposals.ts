@@ -2,7 +2,6 @@ import {
   defineTable,
   internalMutationGeneric,
   queryGeneric,
-  type Auth,
   type DataModelFromSchemaDefinition,
   type GenericQueryCtx,
   type MutationBuilder,
@@ -12,7 +11,7 @@ import {
 import { ConvexError, v } from "convex/values";
 import { Option } from "effect";
 import { graphValidator, problemsOf } from "../graph";
-import { requireWorkflowPerson, type AuthorizeWorkflowPerson } from "./access";
+import { requireWorkflowPerson, type AuthorizeWorkflowPerson, type WorkflowAuthCtx } from "./access";
 
 /**
  * PROPOSED VERSIONS of the organization's workflows: another definition of a workflow, kept beside the one it runs so a
@@ -64,14 +63,15 @@ export interface ProposalFunctionsInput {
 
 /** The member reads and the internal writes over `workflowProposals`; the app exports them from its `proposals` module. */
 export const proposalFunctions = (input: ProposalFunctionsInput) => {
-  const member = (ctx: { readonly auth: Auth }) => requireWorkflowPerson(ctx, input.authorizePerson, false);
+  const member = (ctx: WorkflowAuthCtx, maybeSessionToken: Option.Option<string>) =>
+    requireWorkflowPerson(ctx, input.authorizePerson, { ownerOnly: false, maybeSessionToken });
   return {
     /** A workflow's proposals, newest first, without their graphs. */
     list: query({
-      args: { workflow: v.string() },
+      args: { workflow: v.string(), sessionToken: v.optional(v.string()) },
       returns: v.array(proposalSummary),
       handler: async (ctx, args) => {
-        await member(ctx);
+        await member(ctx, Option.fromUndefinedOr(args.sessionToken));
         const rows = await ctx.db
           .query("workflowProposals")
           .withIndex("by_workflow_ref", (q) => q.eq("workflow", args.workflow))
@@ -83,9 +83,9 @@ export const proposalFunctions = (input: ProposalFunctionsInput) => {
     }),
     /** One proposal with its graph, or null when there is none. */
     get: query({
-      args: { workflow: v.string(), ref: v.string() },
+      args: { workflow: v.string(), ref: v.string(), sessionToken: v.optional(v.string()) },
       handler: async (ctx, args) => {
-        await member(ctx);
+        await member(ctx, Option.fromUndefinedOr(args.sessionToken));
         const maybeProposal = await findProposal(ctx, args);
         if (Option.isNone(maybeProposal)) return;
         const { workflow, ref, title, source, graph, updatedAt } = maybeProposal.value;
