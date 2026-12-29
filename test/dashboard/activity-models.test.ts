@@ -82,7 +82,7 @@ test("only the reported slot in a four-model stack is active, including repeated
   for (const active of [0, 1, 2, 3]) {
     const maybeRuntime = Option.some({ modelGroups: { writing: { choices: models, active } } });
     const readouts = stepModelReadouts({ step, workflow: definition, maybeRuntime });
-    expect(readouts.filter((readout) => readout.active).map((readout) => readout.model.connector)).toEqual([nth(models, active).connector]);
+    expect(readouts.map((readout) => readout.active)).toEqual(models.map((_, index) => index === active));
   }
   expect(stepModelReadouts({ step, workflow: definition, maybeRuntime: Option.none() }).some((readout) => readout.active)).toBe(false);
 });
