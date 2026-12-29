@@ -2,6 +2,7 @@ import type { AffinityBranch } from "../affinity-branch";
 import type { MachineSpec } from "../compute/machine";
 import { type DeclaredResources, type GroupName, type ModelGroups, modelGroupProblems, modelGroupsOf } from "../model-groups";
 import type { ActivityClassifier } from "../activity";
+import type { ResourceEventMapper } from "../resource-events";
 import { Array as Arr, Cause, Effect, Exit, Option, Record, Schema, type Types } from "effect";
 import {
   type Budgets,
@@ -54,6 +55,8 @@ export interface WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, 
   readonly endStates: ReadonlyArray<EndState>;
   readonly graph: WorkflowGraph;
   readonly runnableSteps: Readonly<Record<string, RunnableStep<Fields["Type"], string, Services>>>;
+  /** Pure mappers from incoming resource provider events to raw task fields, keyed by start event id. */
+  readonly eventMappers: Readonly<Record<string, ResourceEventMapper>>;
 }
 
 /** A workflow whatever its fields and services are, for code that runs or reads all of them. */
@@ -74,7 +77,11 @@ export const turnWith = <const Named extends object>(fields: Named): TurnFields<
 
 /** Every event is one of these with `...EVENT_DEFAULTS` before it. */
 export type EventDefinition<Fields, Encoded = Record<string, unknown>> = { readonly maybeTitle: Option.Option<string> } & (
-  | { readonly kind: "task" | "request"; readonly maybeSource: Option.Option<{ readonly resource: string; readonly eventTypes: readonly string[] }> }
+  | {
+      readonly kind: "task" | "request";
+      readonly maybeSource: Option.Option<{ readonly resource: string; readonly eventTypes: readonly string[] }>;
+      readonly maybeMapEvent: Option.Option<ResourceEventMapper>;
+    }
   | { readonly kind: "change"; readonly field: keyof Fields & string; readonly maybeResumes: Option.Option<string> }
   /**
    * A turn every `everyMs`: a new task whose fields are what the task schema decodes from `turnFields`, as stored (encoded),
@@ -91,8 +98,14 @@ export type EventDefinition<Fields, Encoded = Record<string, unknown>> = { reado
   | { readonly kind: "list"; readonly key: StringFieldOf<Fields>; readonly leftAs: string }
 );
 
-/** What an event has unless it says otherwise: no title, no source, no end state it resumes, and a turn of `{}`. */
-export const EVENT_DEFAULTS = { maybeTitle: Option.none(), maybeSource: Option.none(), maybeResumes: Option.none(), turnFields: turnWith({}) } as const;
+/** What an event has unless it says otherwise: no title, no source, no event mapper, no end state it resumes, and a turn of `{}`. */
+export const EVENT_DEFAULTS = {
+  maybeTitle: Option.none(),
+  maybeSource: Option.none(),
+  maybeMapEvent: Option.none<ResourceEventMapper>(),
+  maybeResumes: Option.none(),
+  turnFields: turnWith({}),
+} as const;
 
 /** The fields of `Fields` that hold a string. */
 type StringFieldOf<Fields> = { [K in keyof Fields]: Fields[K] extends string ? K : never }[keyof Fields] & string;
@@ -566,6 +579,12 @@ export const make = <
   const steps = input.steps(stepBuilder<Fields["Type"], Groups>());
   const modelGroups = modelGroupsOf(input.modelGroups);
   const runnableSteps: Record<string, RunnableStep<Fields["Type"], string, ServicesOfSteps<Steps>>> = {};
+  const eventMappers: Record<string, ResourceEventMapper> = {};
+  for (const [id, event] of Object.entries(input.events)) {
+    if (event.kind !== "task" && event.kind !== "request") continue;
+    const maybeMapper = Option.flatten(Option.fromUndefinedOr(event.maybeMapEvent));
+    if (Option.isSome(maybeMapper)) eventMappers[id] = maybeMapper.value;
+  }
   const events = Object.entries(input.events).map(([id, event]) => graphEvent(id, event, input.task.fields));
   const graphSteps: Array<GraphStep> = Object.entries(steps).map(([id, step]): GraphStep => {
     if (!isOfThisVersion(step)) throw new TypeError(needsRebuild(`step ${id} of ${input.name}`, input.maybePackage));
@@ -601,6 +620,7 @@ export const make = <
     task: input.task,
     endStates: input.endStates,
     runnableSteps,
+    eventMappers,
     graph: {
       name: input.name,
       ...optionalField("title", input.maybeTitle),
@@ -648,3 +668,34 @@ export const make = <
   if (problems.length) throw new TypeError(problems.join("\n"));
   return definition;
 };
+
+/**
+ * Attaches or replaces a pure resource-event mapper on a workflow's `task` or `request` start event without changing
+ * its serialized `graph`. Useful for workflows compiled from BPMN diagrams.
+ */
+export const withEventMapper = <W extends Pick<WorkflowDefinition, "name" | "graph" | "eventMappers">>(
+  workflow: W,
+  eventId: string,
+  mapper: ResourceEventMapper,
+): W => {
+  const maybeEvent = Arr.findFirst(workflow.graph.events, (candidate) => candidate.id === eventId);
+  if (Option.isNone(maybeEvent)) {
+    throw new TypeError(`Cannot attach event mapper to unknown event ${eventId} of workflow ${workflow.name}`);
+  }
+  if (maybeEvent.value.kind !== "task" && maybeEvent.value.kind !== "request") {
+    throw new TypeError(
+      `Cannot attach event mapper to ${maybeEvent.value.kind} event ${eventId} of workflow ${workflow.name}; only task and request events accept resource events`,
+    );
+  }
+  return {
+    ...workflow,
+    eventMappers: {
+      ...Option.getOrElse(Option.fromUndefinedOr(workflow.eventMappers), () => Record.empty<string, ResourceEventMapper>()),
+      [eventId]: mapper,
+    },
+  };
+};
+
+/** The optional resource-event mapper attached to a workflow's start event, if any. */
+export const eventMapperOf = (workflow: Pick<WorkflowDefinition, "eventMappers">, eventId: string): Option.Option<ResourceEventMapper> =>
+  Option.flatMap(Option.fromUndefinedOr(workflow.eventMappers), (mappers) => Record.get(mappers, eventId));

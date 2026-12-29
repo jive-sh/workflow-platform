@@ -75,6 +75,15 @@ export class InvalidAffinityBranch extends Data.TaggedError("InvalidAffinityBran
   }
 }
 
+export class InvalidResourceEvent extends Data.TaggedError("InvalidResourceEvent")<{
+  readonly workflow: string;
+  readonly reason: string;
+}> {
+  override get message() {
+    return `invalid resource event for workflow ${this.workflow}: ${this.reason}`;
+  }
+}
+
 export type EngineError =
   | WorkflowNotRegistered
   | InvalidGraph
@@ -87,4 +96,5 @@ export type EngineError =
   | TaskInProgress
   | TaskWithdrawn
   | EndStateNotFinal
-  | InvalidAffinityBranch;
+  | InvalidAffinityBranch
+  | InvalidResourceEvent;

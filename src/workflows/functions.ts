@@ -12,9 +12,10 @@ import {
   type QueryBuilder,
 } from "convex/server";
 import { compareValues, ConvexError, v, type ObjectType } from "convex/values";
-import { Array as Arr, Option, Record, Schema, Struct } from "effect";
+import { Array as Arr, Option, Record, Result, Schema, Struct } from "effect";
 import { affinityBranchValidator } from "../affinity-branch";
 import { findSourceRepositoryIdOfEnv, provisionComputeFilesystem } from "../compute/provision";
+import { eventMapperOf } from "../definition/workflow";
 import {
   budgetsValidator,
   findEntryStep,
@@ -29,6 +30,7 @@ import {
   type WorkflowGraph,
 } from "../graph";
 import * as SpendingLimit from "../spending-limit";
+import { deliverResourceEventResultValidator, resourceEventEnvelopeValidator, type DeliverResourceEventResult } from "../resource-events";
 import { requireWorkflowPerson, type AuthorizeWorkflowPerson, type WorkflowAuthCtx } from "./access";
 import { workflowsPaused } from "./admission";
 import { findGroup } from "./declarations";
@@ -42,6 +44,7 @@ import { resourceBindingArgs, resourceBindingValidator, resourceRequirementWithU
 import { callResourceArguments, resourceOfRunArguments, runResourceCaller, runResourceReader, type FindConnectorResourceFunction } from "./run-resources";
 import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit";
 import { takeArguments, taskTaker } from "./take";
+import { encodedTaskFields } from "./task-fields";
 import { buildStepTelemetryMetrics, stepTelemetryEventValidator, type EmitStepTelemetry } from "./telemetry";
 
 const query: QueryBuilder<WorkflowModel, "public"> = queryGeneric;
@@ -360,6 +363,95 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       handler: async (ctx, args) => {
         await resources.refuseUnbound(ctx, args.workflow);
         return ctx.runMutation(installed(args.workflow).component.tasks.create, { ...args, fields: checkedFields(args.workflow, args.fields) });
+      },
+    }),
+    /**
+     * Delivers a typed resource provider event to a workflow's sourced `task` or `request` start event with atomic
+     * deduplication by `(workflow, event, eventId)`. Never throws uncaught for unknown workflows, non-matching event
+     * types, unbound resources, or schema-invalid payloads — returns `{ status: "refused", reason }` instead, or
+     * `{ status: "ignored" }` when the workflow's event mapper returns `Option.none()`.
+     */
+    deliverResourceEvent: internalMutation({
+      args: {
+        workflow: v.string(),
+        event: v.string(),
+        resourceEvent: resourceEventEnvelopeValidator,
+        files: v.optional(v.array(taskFileValidator)),
+        affinityBranch: v.optional(affinityBranchValidator),
+      },
+      returns: deliverResourceEventResultValidator,
+      handler: async (ctx, args): Promise<DeliverResourceEventResult> => {
+        const maybeInstalled = declarations.findInstalled(args.workflow);
+        if (Option.isNone(maybeInstalled)) {
+          return { status: "refused", reason: `workflow ${args.workflow} is not installed in this organization` };
+        }
+        const { component, definition } = maybeInstalled.value;
+        if (args.resourceEvent.eventId.trim().length === 0) {
+          return { status: "refused", reason: "resourceEvent.eventId must be a non-empty string" };
+        }
+        if (!Number.isFinite(args.resourceEvent.occurredAt)) {
+          return { status: "refused", reason: "resourceEvent.occurredAt must be a finite timestamp" };
+        }
+        const maybeEvent = Arr.findFirst(definition.graph.events, (candidate) => candidate.id === args.event);
+        if (Option.isNone(maybeEvent)) {
+          return { status: "refused", reason: `workflow ${args.workflow} has no event ${args.event}` };
+        }
+        const event = maybeEvent.value;
+        if (event.kind !== "task" && event.kind !== "request") {
+          return { status: "refused", reason: `event ${args.event} of ${args.workflow} is a ${event.kind} event, not a task or request start event` };
+        }
+        const maybeSource = Option.fromUndefinedOr(event.source);
+        if (Option.isNone(maybeSource)) {
+          return { status: "refused", reason: `event ${args.event} of ${args.workflow} has no resource event source` };
+        }
+        const source = maybeSource.value;
+        if (!source.eventTypes.includes(args.resourceEvent.eventType)) {
+          return {
+            status: "refused",
+            reason: `event ${args.event} of ${args.workflow} does not accept resource event type ${args.resourceEvent.eventType}`,
+          };
+        }
+        const maybeDeclaredResource = declarations.findResource(definition.name, source.resource);
+        if (
+          Option.isSome(maybeDeclaredResource) &&
+          (maybeDeclaredResource.value.provider !== args.resourceEvent.provider || maybeDeclaredResource.value.type !== args.resourceEvent.resourceType)
+        ) {
+          return {
+            status: "refused",
+            reason: `event ${args.event} of ${args.workflow} expects ${maybeDeclaredResource.value.provider} ${maybeDeclaredResource.value.type} events, not ${args.resourceEvent.provider} ${args.resourceEvent.resourceType}`,
+          };
+        }
+        const maybeMapper = eventMapperOf(definition, event.id);
+        let rawFields: Readonly<Record<string, unknown>>;
+        if (Option.isSome(maybeMapper)) {
+          let maybeMapped: Option.Option<Readonly<Record<string, unknown>>>;
+          try {
+            maybeMapped = maybeMapper.value(args.resourceEvent);
+          } catch (error) {
+            return { status: "refused", reason: `event mapper for ${args.workflow}.${args.event} failed: ${describeRefusal(error)}` };
+          }
+          if (Option.isNone(maybeMapped)) return { status: "ignored" };
+          rawFields = maybeMapped.value;
+        } else {
+          rawFields = args.resourceEvent.payload;
+        }
+        const encoded = encodedTaskFields({ workflow: definition, fields: rawFields });
+        if (Result.isFailure(encoded)) return { status: "refused", reason: encoded.failure };
+        const maybeUnbound = await resources.findUnboundReason(ctx, args.workflow);
+        if (Option.isSome(maybeUnbound)) return { status: "refused", reason: maybeUnbound.value };
+        try {
+          return await ctx.runMutation(component.events.deliverResourceEvent, {
+            workflow: args.workflow,
+            event: event.id,
+            eventId: args.resourceEvent.eventId,
+            fields: encoded.success,
+            occurredAt: args.resourceEvent.occurredAt,
+            ...Record.getSomes({ files: Option.fromUndefinedOr(args.files) }),
+            ...Record.getSomes({ affinityBranch: Option.fromUndefinedOr(args.affinityBranch) }),
+          });
+        } catch (error) {
+          return { status: "refused", reason: describeRefusal(error) };
+        }
       },
     }),
     /** Scheduled by the platform to check organization-wide admission before a timer creates its task. */

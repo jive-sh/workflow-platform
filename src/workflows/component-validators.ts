@@ -19,6 +19,7 @@ import {
 } from "../graph";
 import { affinityBranchValidator } from "../affinity-branch";
 import { modelChoiceValidator } from "../model-selection";
+import { componentDeliverResourceEventResultValidator } from "../resource-events";
 
 /** What host view, overview, resource-use, and model modules ask a workflow's component and are answered, as JSON. */
 
@@ -252,6 +253,16 @@ export const sweepSubWorkflowStepsResult = v.object({ restarted: v.number(), con
 const timerTurn = { workflow: v.string(), event: v.string(), generation: v.optional(v.number()) };
 export const timerTurnArgs = v.object(timerTurn);
 export const refuseTimerTurnArgs = v.object({ ...timerTurn, reason: v.string() });
+export const deliverResourceEventArgs = v.object({
+  workflow: v.string(),
+  event: v.string(),
+  eventId: v.string(),
+  fields: v.any(),
+  files: v.optional(v.array(taskFileValidator)),
+  occurredAt: v.optional(v.number()),
+  affinityBranch: v.optional(affinityBranchValidator),
+});
+export const deliverResourceEventResult = componentDeliverResourceEventResultValidator;
 
 export const workerCompleteArgs = v.object({
   run: v.string(),

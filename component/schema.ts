@@ -231,4 +231,17 @@ export default defineSchema({
   })
     .index("by_flow", ["flow"])
     .index("by_workflow", ["workflow"]),
+
+  /**
+   * Idempotent deduplication receipts for tasks started from typed resource provider events (`events.deliverResourceEvent`),
+   * indexed by `(workflow, event, eventId)` so webhook replays never create duplicate tasks.
+   */
+  resourceEventDeliveries: defineTable({
+    workflow: v.string(),
+    event: v.string(),
+    eventId: v.string(),
+    taskId: v.id("tasks"),
+    deliveredAt: v.number(),
+    occurredAt: v.optional(v.number()),
+  }).index("by_workflow_event_id", ["workflow", "event", "eventId"]),
 });

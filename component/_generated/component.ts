@@ -24,6 +24,22 @@ import type { FunctionReference } from "convex/server";
 export type ComponentApi<Name extends string | undefined = string | undefined> =
   {
     events: {
+      deliverResourceEvent: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          affinityBranch?: { branch: string; repo: string };
+          event: string;
+          eventId: string;
+          fields: any;
+          files?: Array<{ name: string; ref: string }>;
+          occurredAt?: number;
+          workflow: string;
+        },
+        | { status: "started"; taskId: string }
+        | { status: "duplicate"; taskId: string },
+        Name
+      >;
       refuseTimerTurn: FunctionReference<
         "mutation",
         "internal",

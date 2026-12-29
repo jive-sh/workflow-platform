@@ -51,6 +51,12 @@ export interface WorkflowComponentApi {
   readonly events: {
     readonly startTimerTurn: FunctionReference<"mutation", "internal", Infer<typeof Wire.timerTurnArgs>, NullValue>;
     readonly refuseTimerTurn: FunctionReference<"mutation", "internal", Infer<typeof Wire.refuseTimerTurnArgs>, NullValue>;
+    readonly deliverResourceEvent: FunctionReference<
+      "mutation",
+      "internal",
+      Infer<typeof Wire.deliverResourceEventArgs>,
+      Infer<typeof Wire.deliverResourceEventResult>
+    >;
   };
   readonly worker: {
     readonly runOf: FunctionReference<"query", "internal", { run: string }, Infer<typeof Wire.workerRunOfResult>>;

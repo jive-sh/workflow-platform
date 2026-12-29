@@ -46,6 +46,7 @@ export type FlowRow = Doc<"flows">;
 export type StepRunRow = Doc<"stepRuns">;
 export type BudgetName = StepRunRow["budget"];
 export type SubWorkflowTaskRow = Doc<"subWorkflowTasks">;
+export type ResourceEventDeliveryRow = Doc<"resourceEventDeliveries">;
 
 /**
  * The component's tables, as the state transitions the engine makes. The one place Convex's promise API is
@@ -84,6 +85,20 @@ export interface IWorkflowStore {
   recordSkippedTimerTurn(input: { readonly workflow: string; readonly event: string; readonly reason: string }): Effect.fn.Return<void>;
   /** Clears a timer event's skipped turns, once one of its turns starts a task. */
   clearSkippedTimerTurns(input: { readonly workflow: string; readonly event: string }): Effect.fn.Return<void>;
+  /** The delivery receipt recorded for `(workflow, event, eventId)`, if this resource event already started a task. */
+  findResourceEventDelivery(input: {
+    readonly workflow: string;
+    readonly event: string;
+    readonly eventId: string;
+  }): Effect.fn.Return<Option.Option<ResourceEventDeliveryRow>>;
+  /** Records that `(workflow, event, eventId)` started `taskId` so webhook replays are deduplicated atomically. */
+  recordResourceEventDelivery(input: {
+    readonly workflow: string;
+    readonly event: string;
+    readonly eventId: string;
+    readonly taskId: Id<"tasks">;
+    readonly maybeOccurredAt: Option.Option<number>;
+  }): Effect.fn.Return<void>;
 
   getTask(id: Id<"tasks">): Effect.fn.Return<Option.Option<TaskRow>>;
   insertTask(input: {
@@ -478,6 +493,34 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   *clearSkippedTimerTurns(input: { readonly workflow: string; readonly event: string }) {
     const maybeSkipped = yield* this.skippedTurnOf(input);
     if (Option.isSome(maybeSkipped)) yield* Effect.promise(() => this.ctx.db.delete(maybeSkipped.value._id));
+  }
+
+  *findResourceEventDelivery(input: { readonly workflow: string; readonly event: string; readonly eventId: string }) {
+    return yield* found(() =>
+      this.ctx.db
+        .query("resourceEventDeliveries")
+        .withIndex("by_workflow_event_id", (q) => q.eq("workflow", input.workflow).eq("event", input.event).eq("eventId", input.eventId))
+        .unique(),
+    );
+  }
+
+  *recordResourceEventDelivery(input: {
+    readonly workflow: string;
+    readonly event: string;
+    readonly eventId: string;
+    readonly taskId: Id<"tasks">;
+    readonly maybeOccurredAt: Option.Option<number>;
+  }) {
+    yield* Effect.promise(() =>
+      this.ctx.db.insert("resourceEventDeliveries", {
+        workflow: input.workflow,
+        event: input.event,
+        eventId: input.eventId,
+        taskId: input.taskId,
+        deliveredAt: this.now,
+        ...optionalField("occurredAt", input.maybeOccurredAt),
+      }),
+    );
   }
 
   *getTask(id: Id<"tasks">) {
@@ -1199,6 +1242,16 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       );
       if (skipped.length === 0) break;
       for (const row of skipped) yield* Effect.promise(() => this.ctx.db.delete(row._id));
+    }
+    for (;;) {
+      const deliveries = yield* Effect.promise(() =>
+        this.ctx.db
+          .query("resourceEventDeliveries")
+          .withIndex("by_workflow_event_id", (q) => q.eq("workflow", name))
+          .take(256),
+      );
+      if (deliveries.length === 0) break;
+      for (const row of deliveries) yield* Effect.promise(() => this.ctx.db.delete(row._id));
     }
     yield* Effect.promise(() => this.ctx.db.delete(workflow._id));
   }

@@ -422,6 +422,7 @@ export const start = async (server: Server) => {
         Promise.resolve({
           startTimerTurn: mutationGeneric(recording("startTimerTurn", () => NULL)),
           refuseTimerTurn: mutationGeneric(recording("refuseTimerTurn", () => NULL)),
+          deliverResourceEvent: mutationGeneric(recording("deliverResourceEvent", () => ({ status: "started", taskId: "made" }))),
         }),
       [`./${name}/tasks.ts`]: () =>
         Promise.resolve({

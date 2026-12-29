@@ -41,6 +41,7 @@ import {
   type EngineError,
   InvalidAffinityBranch,
   InvalidGraph,
+  InvalidResourceEvent,
   InvalidTaskFields,
   StepNotFound,
   StepRunNotRunning,
@@ -897,6 +898,68 @@ export const createTask = function* (
     workflow,
     event: maybeFound.value.id,
   });
+};
+
+export type ResourceEventDeliveryResult =
+  { readonly status: "started"; readonly taskId: Id<"tasks"> } | { readonly status: "duplicate"; readonly taskId: Id<"tasks"> };
+
+/**
+ * Starts a task on a workflow's sourced `task` or `request` start event with atomic idempotent deduplication on
+ * `(workflow, event, eventId)` inside the same Convex mutation.
+ */
+export const deliverResourceEvent = function* (input: {
+  readonly workflow: string;
+  readonly event: string;
+  readonly eventId: string;
+  readonly fields: unknown;
+  readonly files: ReadonlyArray<TaskFile>;
+  readonly maybeOccurredAt: Option.Option<number>;
+  readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
+}): Run<ResourceEventDeliveryResult> {
+  const store = yield* WorkflowStore;
+  if (input.eventId.trim().length === 0) {
+    return yield* Effect.fail(new InvalidResourceEvent({ workflow: input.workflow, reason: "eventId must be a non-empty string" }));
+  }
+  if (Option.exists(input.maybeOccurredAt, (occurredAt) => !Number.isFinite(occurredAt))) {
+    return yield* Effect.fail(new InvalidResourceEvent({ workflow: input.workflow, reason: "occurredAt must be a finite timestamp" }));
+  }
+  const workflow = yield* workflowNamed(input.workflow);
+  const maybeFound = Arr.findFirst(
+    workflow.graph.events,
+    (candidate): candidate is Extract<GraphEvent, { readonly kind: "task" | "request" }> =>
+      candidate.id === input.event && (candidate.kind === "task" || candidate.kind === "request"),
+  );
+  if (Option.isNone(maybeFound)) {
+    return yield* Effect.fail(new UnknownEvent({ workflow: input.workflow, event: input.event }));
+  }
+  const event = maybeFound.value;
+  if (Option.isNone(Option.fromUndefinedOr(event.source))) {
+    return yield* Effect.fail(new InvalidResourceEvent({ workflow: input.workflow, reason: `event ${input.event} has no resource event source` }));
+  }
+  const maybeExisting = yield* store.findResourceEventDelivery({
+    workflow: workflow.name,
+    event: event.id,
+    eventId: input.eventId,
+  });
+  if (Option.isSome(maybeExisting)) {
+    return { status: "duplicate", taskId: maybeExisting.value.taskId };
+  }
+  const taskId = yield* startTaskAtEvent({
+    workflow,
+    event: event.id,
+    fields: input.fields,
+    files: input.files,
+    maybeParent: Option.none(),
+    maybeAffinityBranch: input.maybeAffinityBranch,
+  });
+  yield* store.recordResourceEventDelivery({
+    workflow: workflow.name,
+    event: event.id,
+    eventId: input.eventId,
+    taskId,
+    maybeOccurredAt: input.maybeOccurredAt,
+  });
+  return { status: "started", taskId };
 };
 
 export const timerFired = function* (input: TimerTurn): Run<void> {
