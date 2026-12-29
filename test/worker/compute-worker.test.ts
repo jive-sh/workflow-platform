@@ -63,7 +63,7 @@ const environment = (site: string): ComputeWorkerEnvironment => ({
   JIVE_ORGANIZATION_URL: "https://unused.convex.cloud",
   JIVE_ORGANIZATION_SITE_URL: site,
   JIVE_WORKER_MODULE: "workers",
-  JIVE_WORKER_TOKEN: "the-token",
+  JIVE_ORG_SESSION_TOKEN: "jive_org_machine",
   JIVE_WORKER_ID: "compute:checks/one",
   JIVE_WORKFLOW: "checked",
   JIVE_WORKFLOW_MODULE: "checked-package/workflows",
@@ -79,7 +79,7 @@ const fakeOrganizationSite = () => {
     hostname: "127.0.0.1",
     async fetch(request) {
       const url = new URL(request.url);
-      const isWorker = Option.contains(Option.fromNullOr(request.headers.get("authorization")), "Bearer the-token");
+      const isWorker = Option.contains(Option.fromNullOr(request.headers.get("authorization")), "Bearer jive_org_machine");
       if (url.pathname !== "/worker/files" || !isWorker) return new Response("", { status: 401 });
       const named = (name: string) => Option.getOrElse(Option.fromNullOr(url.searchParams.get(name)), () => "");
       if (request.method === "POST") {
@@ -146,8 +146,8 @@ describe("WorkerRouteFileStore", () => {
         pipe(
           Effect.gen(function* () {
             const http = yield* HttpClient.HttpClient;
-            const mine = new WorkerRouteFileStore(http, site.site, "the-token", "run-a");
-            const theirs = new WorkerRouteFileStore(http, site.site, "the-token", "run-b");
+            const mine = new WorkerRouteFileStore(http, site.site, "jive_org_machine", "run-a");
+            const theirs = new WorkerRouteFileStore(http, site.site, "jive_org_machine", "run-b");
             const file = yield* Effect.gen(() => mine.write({ name: "a.txt", bytes: new TextEncoder().encode("hello") }));
             const read = yield* Effect.gen(() => mine.read(file));
             const other = yield* Effect.result(Effect.gen(() => theirs.read(file)));

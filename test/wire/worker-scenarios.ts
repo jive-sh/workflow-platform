@@ -15,7 +15,7 @@ import { jsonNull } from "../nulls";
 
 /**
  * Everything a worker sends an organization and gives a step, one scenario per kind of step. worker-transcript.json holds
- * what version 4.3.0 sent and gave.
+ * the expected requests and step inputs.
  */
 
 const spend = { fresh: 1, cacheWrite: 2, cacheRead: 3, output: 4, requests: 1, costUsd: 0.25 };
@@ -398,7 +398,7 @@ const environment = (more: object): ComputeWorkerEnvironment =>
     JIVE_ORGANIZATION_URL: "https://organization.example",
     JIVE_ORGANIZATION_SITE_URL: URL_OF_ROUTES,
     JIVE_WORKER_MODULE: "workers",
-    JIVE_WORKER_TOKEN: TOKEN,
+    JIVE_ORG_SESSION_TOKEN: TOKEN,
     JIVE_WORKER_ID: "compute:one",
     JIVE_WORKFLOW: "computing",
     JIVE_WORKFLOW_MODULE: "a-package/workflows",

@@ -10,6 +10,7 @@ import {
 } from "convex/server";
 import { compareValues, type ObjectType, v } from "convex/values";
 import { Array as Arr, Option, Predicate, Schema, Struct } from "effect";
+import { isOrganizationSessionToken } from "../session";
 import { computeWorker } from "../graph";
 import { allows, declaredResource, resourcesOf } from "../graph-reads";
 import { isTrue, optionalField } from "../optional-field";
@@ -546,25 +547,18 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           }
           const { assignment, step } = maybeClaim.value;
           const maybeAddresses = Option.all({
-            issuer: named(input.findOrganizationIssuer()),
+            siteUrl: named(input.findOrganizationSiteUrl()),
             url: named(Option.fromUndefinedOr(process.env["CONVEX_CLOUD_URL"])),
           });
           if (Option.isNone(maybeAddresses)) throw new Error("missing organization addresses");
-          const { issuer, url } = maybeAddresses.value;
-          const token = await input.signWorkerToken({
-            issuer,
-            maybeSigningKey: input.findSigningKey(),
-            organization,
-            worker,
-            workflow,
-            expiresAt: deadline,
-            now: Date.now(),
-          });
+          const { siteUrl, url } = maybeAddresses.value;
+          const token = await input.getWorkerSessionToken({ organization, worker, workflow, expiresAt: deadline });
+          if (!isOrganizationSessionToken(token)) throw new Error("Invalid compute session.");
           const environment = {
             JIVE_ORGANIZATION_URL: url,
-            JIVE_ORGANIZATION_SITE_URL: issuer,
+            JIVE_ORGANIZATION_SITE_URL: siteUrl,
             JIVE_WORKER_MODULE: input.workerModule,
-            JIVE_WORKER_TOKEN: token,
+            JIVE_ORG_SESSION_TOKEN: token,
             JIVE_WORKER_ID: worker,
             JIVE_WORKFLOW: workflow,
             JIVE_WORKFLOW_MODULE: assignment.module,

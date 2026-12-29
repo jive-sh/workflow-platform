@@ -107,7 +107,7 @@ loses that part, so the workflow gets another version when it is rebuilt.
 | `entryStepOfEvent`, `firstAvailableModel` | `findEntryStep`, `selectModel`: each answers an `Option`. A check that reads one must follow, such as refusing a timer's agent turn over the spending limit |
 | `ActivityModelBinding`'s `windows`, `plan`, `account` | `...MODEL_BINDING_DEFAULTS`, then `maybeWindows`, `maybePlan`, `maybeAccount`. `resolve` answers an `Option` of one |
 | `computeTakeAllowed({ workerScopedPool, registered })` | `maybeWorkerScopedPool`, `maybeRegistered` |
-| `computeLauncherFunctions({ workerScopedPool, organizationIssuer, signingKey })` | `maybeWorkerScopedPool`, `findOrganizationIssuer`, `findSigningKey`. `signWorkerToken` is given `maybeSigningKey` |
+| `computeLauncherFunctions({ workerScopedPool })` | `maybeWorkerScopedPool`, `findOrganizationSiteUrl`, `getWorkerSessionToken` |
 | Its `resources.firstAvailableModel` and `workerCapability` | `findAvailableModel` and `findWorkerCapability`. `modelChoiceAvailable` is required |
 | `definition.review` | `definition.maybeReview` |
 | `workflow.task.fields` encodes to a `Record<string, unknown>` | It encodes to an `object`. Check it with `Predicate.isObject` to read a field by its name |
@@ -398,7 +398,7 @@ const task = await ctx.runMutation(internal.migration.importReview, {
 
 Keep the migration and component references out of public functions, worker routes and workflow hooks. The internal
 mutation rejects authenticated user and worker identities. A deployment admin credential grants migration authority, including direct access to installed components.
-Never distribute it to workers. Use scoped worker tokens.
+Never distribute it to workers. Use a synced session scoped to the worker.
 
 ## Steps on compute workers (2.3.0)
 
@@ -468,8 +468,8 @@ The optional `machine.module` defaults to `<registered package name>/workflows`.
 an unpackaged workflow. Set `machine.most` to preserve a lower resource cap. All machine declarations on one
 worker resource must agree on that cap. Without a cap the workflow budgets apply. The provider receives neither field.
 
-The organization supplies installed workflows and components, active bindings, a spending check and a worker
-token signer to `computeLauncherFunctions` (or `computeHostLauncherFunctions`, which adds `prepareCompute`,
+The organization supplies installed workflows and components, active bindings, a spending check and a launch-scoped
+session provider to `computeLauncherFunctions` (or `computeHostLauncherFunctions`, which adds `prepareCompute`,
 `requireActiveCompute` gating, and bound-worker capability resolution). Spread `computeLauncherTables`
 (`computePreparation`, `computeSchedules`, `computeLaunches`) into the app schema. Export
 `wake`, `launch`, `worker`, `launched`, `claim` and `settle` (plus `prepare` when using
@@ -487,10 +487,9 @@ For organization-server compute host integration, the package also exports:
   compute filesystems exist using only the source repository's existing connector grants.
 - `computeFunctions`, `workerReportPath`, and `COMPUTE_PROVIDER`: public/CI compute worker and filesystem
   dispatch actions, owner-only `allow`, and the single-use `workerReport` HTTP action, decoupled from
-  organization auth via `authorizeCaller`.
+  organization auth via `authorizeCaller`. Public actions pass `{ sessionToken }` for a person. Only the CI routes pass `{ ci: true }` for a verified job.
 - `findLiveLaunch`, `isLiveComputeLaunch`, `machineLaunchUses`, `findLatestMachineLaunchUse`, `workflowHolder`,
-  `validComputeInstance`, and `parseComputeFilesystemId`: live launch verification (including for pluggable
-  key/passkey worker authorization), failed-launch inspection, and compute resource ID validation.
+  `validComputeInstance`, and `parseComputeFilesystemId`: live launch verification, failed-launch inspection, and compute resource ID validation.
 
 After binding the resources and registering the graphs, call the platform helper in the mutation that
 activates the installation. For an app with `computeLauncher.ts`, the call is
@@ -533,8 +532,8 @@ them using Convex function handles.
 
 A claim writes the reservation and schedules dispatch in one transaction. Its receipt records the original
 organization, caller, connection, pool, worker ID and bound read and removal handles. The assignment records
-the workflow module and resolved machine, including filesystem IDs. Worker tokens are signed at dispatch
-and never stored on the receipt. The connector checks creator ownership on each lifecycle operation.
+the workflow module and resolved machine, including filesystem IDs. At dispatch, `getWorkerSessionToken({ organization, worker, workflow, expiresAt })`
+returns a synced session restricted to that launch. The launcher passes it in `JIVE_ORG_SESSION_TOKEN` and never stores it on the receipt. The connector checks creator ownership on each lifecycle operation.
 
 For grouped steps, supply `resources.modelChoiceAvailable(ctx, workflow, group, bound)`. Return true
 when an authorized choice has capacity for its exact model.
@@ -563,9 +562,10 @@ in batches and still count against capacity until cleanup or expiry.
 
 The platform counts running steps and pending machines against the corresponding CPU or agent budget. Pauses,
 retry delays, run limits and the machine cap still apply. A step takes one budget unit regardless of its CPU size.
-The worker calls the organization's usual authenticated `take`, file and result functions. Its token names the
-worker and workflow and expires at the recorded deadline. Authenticate the worker first. Only organization-issued
-tokens can use a `compute:` device. Pass the authenticated device to the internal take mutation.
+The worker calls the organization's authenticated `take`, file and result functions. Verify the session against
+the organization's synced sessions. Return `{ status: "allowed", session: { worker, workflow } }` only for a
+machine session restricted to that launch until its deadline. The platform checks the launch and reserves
+`compute:` device IDs for these machines. Never give a machine a person's session.
 
 Before taking any task for that device, read the installed definition, registration and current bindings in the
 same mutation. Use the pool scope from the trusted installation.
@@ -624,7 +624,7 @@ Drain them in the deployment that owns the pool before switching.
 1. Fence the old launcher against new starts. Leave heartbeat and completion enabled for runs that workers
    already own. Drain the old workers and standalone diagnostics under the old installation.
 2. Verify zero unfinished launch actions, zero active old launches and zero remaining workers at the connector,
-   including retired resources. Preserve the records, connector mount, signing key, filesystem IDs and worker routes.
+   including retired resources. Preserve the records, connector mount, session authorization, filesystem IDs and worker routes.
 3. Add `permissions: ["run"]` to the named worker declaration. Bind it to the intended pool and verify the three
    bound actions. Replace the old launcher exports, remove its cron and register the graphs before activating
    the platform scheduler. Never run the two launchers together.
@@ -868,24 +868,17 @@ circular dependency on `jive-abstract-organization`:
 - **Member views & owner controls:** `workflowViewFunctions` (`WORKFLOW_VIEW_DEFAULTS`) exposes `list`, `workflow`,
   `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`, `workflowPause`, `spendingLimit`, and
   owner-only `setWorkflowPause`, `setRunLimit`, `setBudgets`, and `setSpendingLimit`, decoupled from organization
-  authentication via `authorizePerson: AuthorizeWorkflowPerson` (each public function accepts optional `sessionToken`,
-  and `activityRuntime` passes the authorized person's `account` to `modelGroups`).
-- **Workflow proposals:** `proposalTables` (`workflowProposals`) and `proposalFunctions` (`list`, `get`, and internal
-  deployment-only `put` and `remove`), decoupled via `authorizePerson` (accepting optional `sessionToken`).
-- **Worker access & token issuance (`src/worker-access`):** `workerTables` (`workerRuns`, `workerFiles`,
-  `feedbackItems`), `workerFunctions`, `workerHttp`, `WORKER_ACCESS_DEFAULTS`, `workerChecks`, `findSessionWorker`,
-  `workerOf`, `allowsWorkflow`, `namesWorkflow`, `WORKER_ISSUER`, `WORKER_PURPOSES`, `WORKER_REFUSED`,
-  `ORG_SESSION_TOKEN_PREFIX`, `ORG_SESSION_TOKEN_HEADER`, `organizationAudience`, `organizationAccessAudience`,
-  `ORGANIZATION_WORKER_JWKS_PATH`, `organizationWorkerAudience`, `organizationWorkerJwks`, `ownIssuerOfServer`,
-  `WORKER_SIGNING_KEY_VARIABLE`, `newWorkerSigningKey`, `findSigningKey`, `workerJwksOf`, `computeDevice`,
-  `signWorkerToken`, `signOrganizationWorkerJwt`, `managedWorkerIssuer`, `MANAGED_ISSUER_DEFAULTS`,
-  `deviceWorkerAuthority`, `managedWorkerTokenHttp`, `readsOfStep`, `servicesOfStep`, `findRegisteredVersion`,
-  `stepsActingOutside`, `FeedbackRetraction`, and request/size/lease limit helpers. In `5.10.0` (Phase 1 dual-accept),
-  local machine workers prefer derived per-organization session tokens (`sessionToken` argument on Convex functions;
-  `X-Jive-Session-Token: jive_org_...` or `Authorization: Bearer jive_org_...` on `workerHttp`) verified by the
-  organization's injected `maybeAuthorizeSession: Option.Option<AuthorizeWorkerSession>` (defaulting fail-closed in
-  `WORKER_ACCESS_DEFAULTS` with zero JWT fallback when a session token is supplied), and fall back to the existing
-  `ctx.auth.getUserIdentity()` JWT / `POST /worker/token` path only when `sessionToken` is omitted.
+  authentication via `authorizePerson: AuthorizeWorkflowPerson`. Each public function requires `sessionToken: string`.
+  The internal `modelGroups({ workflow, sessionToken })` query uses only the account returned by the authorizer.
+- **Workflow proposals:** `proposalFunctions` requires a session for `list` and `get`. The deployment writes through
+  the internal `put` and `remove` mutations.
+- **Worker access:** Pass the derived organization session as `sessionToken` on every Convex call. For
+  `workerHttp`, send `X-Jive-Session-Token: jive_org_...` or `Authorization: Bearer jive_org_...`. An explicit
+  session header takes precedence. Set `maybeAuthorizeSession` to `Option.some(authorize)` in the settings for
+  `workerFunctions` and `workerHttp`. The default denies access. The authorizer checks the synced session and
+  local permissions for the requested organization and purpose (`work` or `intake`). Supply the same authorizer
+  as `maybeAuthorizeWorkerSession` for worker comments. For people, `authorizePerson(ctx, { ownerOnly, sessionToken })`
+  checks membership and any required management permission. Return the verified account for comments and model reports.
 - **Retracting feedback (5.4.0):** `workerHttp`'s `retractFeedback` serves `POST /worker/feedback/retract` with
   `{ "item": "<id>" }`, beside `POST /worker/feedback`, under the same intake session credential. The internal
   `retractFeedback` works in one transaction:

@@ -1,3 +1,4 @@
+import { sessionOf, testCredential } from "../sessions";
 import { describe, expect, test } from "bun:test";
 import { componentsGeneric, defineSchema, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { convexTest } from "convex-test";
@@ -63,8 +64,8 @@ const IdentitySchema = Schema.Struct({
 });
 const decodePerson = Schema.decodeUnknownOption(IdentitySchema);
 
-const authorizePerson: AuthorizeWorkflowPerson = async (ctx, { ownerOnly }) => {
-  const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
+const authorizePerson: AuthorizeWorkflowPerson = async (_ctx, { ownerOnly, sessionToken }) => {
+  const maybeIdentity = sessionOf(sessionToken);
   const maybePerson = Option.flatMap(maybeIdentity, (identity) => decodePerson(identity));
   const allowed = Option.exists(maybePerson, (caller) => caller.organization === ORGANIZATION && (!ownerOnly || caller.role === "owner"));
   if (allowed) return { status: "allowed" };
@@ -186,12 +187,18 @@ const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [rev
     });
   }
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const credential = testCredential(maybeIdentity);
     return {
       read: (name: string, args: object = {}): Promise<unknown> =>
-        caller.query(makeFunctionReference<"query">(name.includes(":") ? name : `workflowView:${name}`), { ...args }),
+        app.query(makeFunctionReference<"query">(name.includes(":") ? name : `workflowView:${name}`), {
+          ...args,
+          ...(name === "proposals:put" || name === "proposals:remove" ? {} : credential),
+        }),
       set: (name: string, args: object): Promise<unknown> =>
-        caller.mutation(makeFunctionReference<"mutation">(name.includes(":") ? name : `workflowView:${name}`), { ...args }),
+        app.mutation(makeFunctionReference<"mutation">(name.includes(":") ? name : `workflowView:${name}`), {
+          ...args,
+          ...(name === "proposals:put" || name === "proposals:remove" ? {} : credential),
+        }),
     };
   };
   return { app, calls, as, member: as(Option.some(member)), owner: as(Option.some(owner)) };
@@ -261,7 +268,7 @@ describe("a member", () => {
     expect(calls).toEqual([
       { workflow: "the organization", name: "counts", args: { workflow: "writing" } },
       { workflow: "writing", name: "steps.activityRuntime", args: { workflow: "writing", asOf: 5 } },
-      { workflow: "the organization", name: "modelGroups", args: { workflow: "writing" } },
+      { workflow: "the organization", name: "modelGroups", args: { workflow: "writing", sessionToken: expect.stringMatching(/^jive_org_/) } },
     ]);
     expect(await start().member.read("activityRuntime", { workflow: "writing", asOf: 5 })).toEqual({ asOf: 5, steps: {}, edges: {} });
     const unregistered = start({ "steps.activityRuntime": NULL, "own.modelGroups": modelGroups });

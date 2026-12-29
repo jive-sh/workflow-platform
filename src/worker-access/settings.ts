@@ -68,7 +68,7 @@ export interface WorkerAccessInput {
   readonly maybeFeedback: Option.Option<FeedbackSettings>;
   /**
    * Authorizes a local worker's derived per-organization `sessionToken` (`syncedSessions` + local team permissions).
-   * With none, synced-session worker calls fail closed and JWT auth is accepted only when `sessionToken` is omitted.
+   * With none, synced-session worker calls fail closed.
    */
   readonly maybeAuthorizeSession: Option.Option<AuthorizeWorkerSession>;
   /**

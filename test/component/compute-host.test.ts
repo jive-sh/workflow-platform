@@ -595,7 +595,7 @@ describe("computeFunctions", () => {
 
   test("enforces caller authorization, connection disambiguation, and owner-only allow rules", async () => {
     const refusedCaller = setup({ connections: ["owned"], caller: { status: "refused", reason: "denied" }, reportAnswer: { status: "accepted" } });
-    expect(await refusedCaller.app.action(makeFunctionReference<"action">("compute:get"), { id: `${POOL}/w1` })).toEqual({
+    expect(await refusedCaller.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", id: `${POOL}/w1` })).toEqual({
       status: "refused",
       reason: "denied",
     });
@@ -605,7 +605,7 @@ describe("computeFunctions", () => {
       caller: { status: "allowed", caller: { kind: "person", holder: "account:a", role: "owner" } },
       reportAnswer: { status: "accepted" },
     });
-    expect(await empty.app.action(makeFunctionReference<"action">("compute:get"), { id: `${POOL}/w1` })).toEqual({
+    expect(await empty.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", id: `${POOL}/w1` })).toEqual({
       status: "refused",
       reason: "The organization has no digitalocean connection.",
     });
@@ -615,15 +615,23 @@ describe("computeFunctions", () => {
       caller: { status: "allowed", caller: { kind: "person", holder: "account:a", role: "owner" } },
       reportAnswer: { status: "accepted" },
     });
-    expect(await multi.app.action(makeFunctionReference<"action">("compute:get"), { id: `${POOL}/w1` })).toEqual({
+    expect(await multi.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", id: `${POOL}/w1` })).toEqual({
       status: "refused",
       reason: "The organization has several digitalocean connections; name one.",
     });
-    expect(await multi.app.action(makeFunctionReference<"action">("compute:get"), { connection: `${MOUNT}:missing`, id: `${POOL}/w1` })).toEqual({
+    expect(
+      await multi.app.action(makeFunctionReference<"action">("compute:get"), {
+        sessionToken: "jive_org_person",
+        connection: `${MOUNT}:missing`,
+        id: `${POOL}/w1`,
+      }),
+    ).toEqual({
       status: "refused",
       reason: "That isn't one of the organization's digitalocean connections.",
     });
-    expect(await multi.app.action(makeFunctionReference<"action">("compute:get"), { connection: `${MOUNT}:two`, id: `${POOL}/w1` })).toEqual({
+    expect(
+      await multi.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", connection: `${MOUNT}:two`, id: `${POOL}/w1` }),
+    ).toEqual({
       status: "found",
     });
     expect(multi.calls).toEqual([
@@ -631,12 +639,11 @@ describe("computeFunctions", () => {
     ]);
 
     const grants = [{ resourceType: "worker", instance: POOL, permission: "run" }];
-    for (const nonOwner of [
-      { kind: "person" as const, holder: "account:m", role: "member" as const },
-      { kind: "job" as const, holder: "repository:42" },
-    ]) {
+    for (const nonOwner of [{ kind: "person" as const, holder: "account:m", role: "member" as const }]) {
       const f = setup({ connections: ["owned"], caller: { status: "allowed", caller: nonOwner }, reportAnswer: { status: "accepted" } });
-      expect(await f.app.action(makeFunctionReference<"action">("compute:allow"), { holder: { repository: "42" }, grants })).toEqual({
+      expect(
+        await f.app.action(makeFunctionReference<"action">("compute:allow"), { sessionToken: "jive_org_person", holder: { repository: "42" }, grants }),
+      ).toEqual({
         status: "refused",
         reason: "Only an owner of this organization may grant compute.",
       });
@@ -650,19 +657,26 @@ describe("computeFunctions", () => {
     });
     expect(
       await owner.app.action(makeFunctionReference<"action">("compute:allow"), {
+        sessionToken: "jive_org_person",
         holder: { repository: "42" },
         grants: [{ resourceType: "filesystem", instance: INSTANCE, permission: "mount", immutableId: "pin" }],
       }),
     ).toEqual({ status: "refused", reason: "digitalocean compute grants accept resource names only." });
-    expect(await owner.app.action(makeFunctionReference<"action">("compute:allow"), { holder: { repository: "org/repo" }, grants })).toEqual({
+    expect(
+      await owner.app.action(makeFunctionReference<"action">("compute:allow"), { sessionToken: "jive_org_person", holder: { repository: "org/repo" }, grants }),
+    ).toEqual({
       status: "refused",
       reason: "A repository is named by its GitHub repository id.",
     });
-    expect(await owner.app.action(makeFunctionReference<"action">("compute:allow"), { holder: { repository: "42" }, grants })).toEqual({
+    expect(
+      await owner.app.action(makeFunctionReference<"action">("compute:allow"), { sessionToken: "jive_org_person", holder: { repository: "42" }, grants }),
+    ).toEqual({
       status: "allowed",
       holder: "repository:42",
     });
-    expect(await owner.app.action(makeFunctionReference<"action">("compute:allow"), { holder: { account: "self" }, grants })).toEqual({
+    expect(
+      await owner.app.action(makeFunctionReference<"action">("compute:allow"), { sessionToken: "jive_org_person", holder: { account: "self" }, grants }),
+    ).toEqual({
       status: "allowed",
       holder: "account:owner",
     });
@@ -679,6 +693,10 @@ describe("computeFunctions", () => {
       reportAnswer: { status: "accepted" },
     });
     const invokeCi = (path: string, payload: Record<string, unknown>) => f.app.action(makeFunctionReference<"action">("compute:invokeCi"), { path, payload });
+    expect(await f.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", id: "w1" })).toEqual({
+      status: "refused",
+      reason: "Wrong caller type.",
+    });
     // Excess properties such as a spoofed caller must be rejected (undefined -> HTTP 400 in installCiHttp).
     expect(await invokeCi("/ci/compute/get", { id: `${POOL}/w1`, caller: { holder: "account:owner" } })).toEqual({ status: "badArgs" });
     expect(await invokeCi("/ci/compute/get", { id: "" })).toEqual({ status: "badArgs" });
@@ -689,14 +707,25 @@ describe("computeFunctions", () => {
     expect(await invokeCi("/ci/compute/run", { spec: { pool: POOL } })).toEqual({ status: "ready" });
     expect(await invokeCi("/ci/compute/create-volume", { connection: `${MOUNT}:owned`, spec: { name: "data" } })).toEqual({ status: "ready" });
     expect(await invokeCi("/ci/compute/remove-volume", { id: INSTANCE })).toEqual({ status: "removed" });
-    expect(await f.app.action(makeFunctionReference<"action">("compute:createVolume"), { spec: { name: "data" } })).toEqual({ status: "ready" });
-    expect(await f.app.action(makeFunctionReference<"action">("compute:removeVolume"), { id: INSTANCE })).toEqual({ status: "removed" });
+    const person = setup({
+      connections: ["owned"],
+      caller: { status: "allowed", caller: { kind: "person", holder: "account:a", role: "member" } },
+      reportAnswer: { status: "accepted" },
+    });
+    expect(
+      await person.app.action(makeFunctionReference<"action">("compute:createVolume"), { sessionToken: "jive_org_person", spec: { name: "data" } }),
+    ).toEqual({ status: "ready" });
+    expect(await person.app.action(makeFunctionReference<"action">("compute:removeVolume"), { sessionToken: "jive_org_person", id: INSTANCE })).toEqual({
+      status: "removed",
+    });
     expect(f.calls).toEqual([
       { target: "workers:create", args: { connection: "owned", caller: { holder: "repository:42", organization: ORGANIZATION }, spec: { pool: POOL } } },
       { target: "filesystems:create", args: { connection: "owned", caller: { holder: "repository:42", organization: ORGANIZATION }, spec: { name: "data" } } },
       { target: "filesystems:remove", args: { connection: "owned", caller: { holder: "repository:42", organization: ORGANIZATION }, id: INSTANCE } },
-      { target: "filesystems:create", args: { connection: "owned", caller: { holder: "repository:42", organization: ORGANIZATION }, spec: { name: "data" } } },
-      { target: "filesystems:remove", args: { connection: "owned", caller: { holder: "repository:42", organization: ORGANIZATION }, id: INSTANCE } },
+    ]);
+    expect(person.calls).toEqual([
+      { target: "filesystems:create", args: { connection: "owned", caller: { holder: "account:a", organization: ORGANIZATION }, spec: { name: "data" } } },
+      { target: "filesystems:remove", args: { connection: "owned", caller: { holder: "account:a", organization: ORGANIZATION }, id: INSTANCE } },
     ]);
   });
 
@@ -788,9 +817,8 @@ describe("computeHostLauncherFunctions", () => {
         modelChoiceAvailable: async () => false,
       },
       readSpendingLimit: async () => ({ holds: false }),
-      findOrganizationIssuer: () => Option.some("https://fixture.convex.site"),
-      findSigningKey: () => Option.some("synthetic"),
-      signWorkerToken: async () => "token",
+      findOrganizationSiteUrl: () => Option.some("https://fixture.convex.site"),
+      getWorkerSessionToken: async () => "jive_org_machine",
       maybeMigrateLegacyBindings: Option.none(),
     };
     const built = computeHostLauncherFunctions(base);
@@ -841,9 +869,8 @@ describe("computeHostLauncherFunctions", () => {
         modelChoiceAvailable: async () => false,
       },
       readSpendingLimit: async () => ({ holds: false }),
-      findOrganizationIssuer: () => Option.some("https://fixture.convex.site"),
-      findSigningKey: () => Option.some("synthetic"),
-      signWorkerToken: async () => "synthetic-token",
+      findOrganizationSiteUrl: () => Option.some("https://fixture.convex.site"),
+      getWorkerSessionToken: async () => "jive_org_machine",
       maybeMigrateLegacyBindings: Option.none(),
     });
     const app = convexTest(defineSchema(computeLauncherTables), {

@@ -13,6 +13,7 @@ import { makeFunctionReference } from "convex/server";
 import type { Infer } from "convex/values";
 import { Option } from "effect";
 import type { Immutable } from "../src/immutable";
+import { optionalField } from "../src/optional-field";
 import { adminClient } from "./admin-client";
 import type { heartbeatsOfRun } from "./wire-validators";
 
@@ -30,7 +31,6 @@ export type FromHeartbeatThread =
 
 declare const self: { onmessage: (event: { readonly data: ToHeartbeatThread }) => void; postMessage: (message: FromHeartbeatThread) => void };
 
-const clients = new Map<string, ConvexHttpClient>();
 const running = new Map<string, { stopped: boolean }>();
 
 /** A client for a run's heartbeats, with the deployment's admin key where the run has one. */
@@ -42,10 +42,7 @@ const clientFor = (start: StartHeartbeats): ConvexHttpClient =>
 
 /** One run's heartbeats: one every third of the lease, each tried again until the lease it extended would run out. */
 const keepAlive = async (start: StartHeartbeats, state: { stopped: boolean }) => {
-  const client = Option.getOrElse(Option.fromUndefinedOr(clients.get(start.url)), () => clientFor(start));
-  const maybeToken = Option.fromUndefinedOr(start.authToken);
-  if (Option.isSome(maybeToken)) client.setAuth(maybeToken.value);
-  clients.set(start.url, client);
+  const client = clientFor(start);
   const reference = makeFunctionReference<"mutation">(start.heartbeat);
   const every = Math.max(1, Math.floor(start.leaseMs / 3));
   let covered = Date.now() + start.leaseMs;
@@ -54,7 +51,12 @@ const keepAlive = async (start: StartHeartbeats, state: { stopped: boolean }) =>
     for (let wait = 250; !state.stopped; wait = Math.min(wait * 2, every)) {
       const sent = Date.now();
       try {
-        await client.mutation(reference, { workflow: start.workflow, run: start.run, leaseMs: start.leaseMs });
+        await client.mutation(reference, {
+          workflow: start.workflow,
+          run: start.run,
+          leaseMs: start.leaseMs,
+          ...optionalField("sessionToken", Option.fromUndefinedOr(start.sessionToken)),
+        });
         covered = Date.now() + start.leaseMs;
         self.postMessage({ kind: "beat", run: start.run, at: sent, ms: Date.now() - sent });
         break;

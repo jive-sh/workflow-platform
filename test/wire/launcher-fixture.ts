@@ -10,7 +10,6 @@ import * as Workflow from "../../src/definition/workflow";
 import { type ComputeLauncherInput, type Requirement } from "../../src/compute/bindings";
 import { activateComputeScheduler, computeLauncherFunctions } from "../../src/compute/launcher";
 import { computeLauncherTables, computeTakeAllowed, type Launch, type LauncherModel } from "../../src/compute/tables";
-import { optionalField } from "../../src/optional-field";
 import { connectorOf, workflowOf } from "../components";
 import { modulePaths } from "../component/modules";
 import { journal, START, thisVersion } from "./backend";
@@ -134,9 +133,8 @@ export interface Control {
   holder: string;
   holdsAgents: boolean;
   models: ReadonlyArray<string>;
-  issuer: Option.Option<string>;
-  signingKey: Option.Option<string>;
-  whileSigning: () => void;
+  siteUrl: Option.Option<string>;
+  whileResolvingSession: () => void;
   /** What the connector answers, by operation; an Error is thrown. */
   answers: Readonly<Record<"createBound" | "getBound" | "removeBound", unknown>>;
 }
@@ -176,9 +174,8 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
     holder: "installed-reports",
     holdsAgents: false,
     models: ["writer", "second"],
-    issuer: Option.some(URL_OF_ORGANIZATION),
-    signingKey: Option.some("a-key"),
-    whileSigning: () => {},
+    siteUrl: Option.some(URL_OF_ORGANIZATION),
+    whileResolvingSession: () => {},
     answers: { createBound: { status: "ready" }, getBound: found("running"), removeBound: { status: "removed" } },
   };
   const asked: Array<unknown> = [];
@@ -218,12 +215,11 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
       },
     },
     readSpendingLimit: async () => ({ holds: control.holdsAgents }),
-    findOrganizationIssuer: () => control.issuer,
-    findSigningKey: () => control.signingKey,
-    signWorkerToken: async ({ maybeSigningKey, ...claims }) => {
-      asked.push({ signed: { ...claims, ...optionalField("signingKey", maybeSigningKey) } });
-      control.whileSigning();
-      return "a-token";
+    findOrganizationSiteUrl: () => control.siteUrl,
+    getWorkerSessionToken: async (launch) => {
+      asked.push({ session: launch });
+      control.whileResolvingSession();
+      return "jive_org_machine";
     },
   };
   const launcher = computeLauncherFunctions(input);

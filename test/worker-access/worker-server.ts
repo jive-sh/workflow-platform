@@ -1,8 +1,8 @@
-import { afterAll, beforeAll } from "bun:test";
+import { authorizeWorkerFor, testCredential } from "../sessions";
 import { defineSchema, httpRouter, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array as Arr, Option } from "effect";
-import { WORKER_ACCESS_DEFAULTS, WORKER_ISSUER, computeLauncherTables, workerFunctions, workerHttp, workerTables, type WorkerAccessInput } from "../../src";
+import { WORKER_ACCESS_DEFAULTS, computeLauncherTables, workerFunctions, workerHttp, workerTables, type WorkerAccessInput } from "../../src";
 import { jsonNull } from "../nulls";
 import { workflowReferences } from "./workflow-references";
 
@@ -14,22 +14,8 @@ const ORGANIZATION = "acme";
 export const NULL = jsonNull;
 const OWN_ISSUER = "https://acme.convex.site";
 
-/** Has the server sign tokens as `OWN_ISSUER` while a file's tests run. */
-export const signAsServer = (): void => {
-  const variable = "CONVEX_SITE_URL";
-  const maybeBefore = Option.fromUndefinedOr(process.env[variable]);
-  beforeAll(() => {
-    process.env[variable] = OWN_ISSUER;
-  });
-  afterAll(() => {
-    if (Option.isSome(maybeBefore)) process.env[variable] = maybeBefore.value;
-    else Reflect.deleteProperty(process.env, variable);
-  });
-};
-
-/** A person's machine, by the token Jive's server signs for it: to work, and to add feedback. */
 export const machine = {
-  issuer: WORKER_ISSUER,
+  issuer: "https://api.jive.sh",
   subject: "account-1",
   organization: ORGANIZATION,
   purpose: "work",
@@ -89,6 +75,8 @@ export const TAKEN = {
 export const SERVER: Server = {
   settings: {
     ...WORKER_ACCESS_DEFAULTS,
+    maybeAuthorizeSession: Option.some(authorizeWorkerFor("review")),
+    maybeWorkerWorkflows: Option.some({ work: machine.workflows, intake: intake.workflows }),
     maybeWorkerScopedPool: Option.some("pool"),
     requirePackageVersionFor: [],
     maybeFeedback: Option.some({
@@ -165,15 +153,16 @@ export const start = async (server: Server) => {
 
   /** The functions and routes as one caller reaches them: with their token, or with none. */
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const { sessionToken } = testCredential(maybeIdentity);
     return {
       call: (name: string, args: object): Promise<unknown> => {
-        if (name === "resourceCall") return caller.action(makeFunctionReference<"action">("workers:resourceCall"), { ...args });
+        if (name === "resourceCall") return app.action(makeFunctionReference<"action">("workers:resourceCall"), { ...args, sessionToken });
         return name === "findTasks" || name === "budgets"
-          ? caller.query(makeFunctionReference<"query">(`workers:${name}`), { ...args })
-          : caller.mutation(makeFunctionReference<"mutation">(`workers:${name}`), { ...args });
+          ? app.query(makeFunctionReference<"query">(`workers:${name}`), { ...args, sessionToken })
+          : app.mutation(makeFunctionReference<"mutation">(`workers:${name}`), { ...args, sessionToken });
       },
-      fetch: (path: string, init: RequestInit): Promise<Response> => caller.fetch(path, init),
+      fetch: (path: string, init: RequestInit): Promise<Response> =>
+        app.fetch(path, { ...init, headers: { ...Option.getOrElse(Option.fromUndefinedOr(init.headers), () => ({})), "x-jive-session-token": sessionToken } }),
     };
   };
   /** The rows of one table, without what Convex adds and when they were written. */

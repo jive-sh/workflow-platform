@@ -1,3 +1,4 @@
+import { authorizeWorkerFor, sessionFor } from "../sessions";
 import { expect, test } from "bun:test";
 import { componentsGeneric, defineSchema, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
@@ -8,7 +9,6 @@ import platformSchema from "../../component/schema";
 import {
   TaskSchema,
   WORKER_ACCESS_DEFAULTS,
-  WORKER_ISSUER,
   Workflow,
   WorkflowComments,
   computeLauncherTables,
@@ -78,12 +78,11 @@ const reviewing = Workflow.make({
 const source = { name: "review-package", version: "1.0.0" };
 const review = { workflow: reviewing.name, step: "review" };
 const tally = { workflow: commentAnswering.name, step: "tally" };
-const offer = { steps: [review], leaseMs: 60_000 };
 const exact = { reviewing: source.version };
 const take = makeFunctionReference<"mutation">("workers:take");
 const create = makeFunctionReference<"mutation">("workflows:createTask");
 const identity = {
-  issuer: WORKER_ISSUER,
+  issuer: "https://api.jive.sh",
   subject: "device",
   organization: "acme",
   purpose: "work",
@@ -92,11 +91,15 @@ const identity = {
   workflows: [review.workflow, tally.workflow],
 };
 
+const offer = { steps: [review], leaseMs: 60_000, sessionToken: sessionFor(identity) };
+
 async function fixture(requirePackageVersionFor: ReadonlyArray<string> = [review.workflow]) {
   const reads: Array<string> = [];
   const components: Record<string, object> = componentsGeneric();
   const access: WorkerAccessInput = {
     ...WORKER_ACCESS_DEFAULTS,
+    maybeAuthorizeSession: Option.some(authorizeWorkerFor("reviewing")),
+    maybeWorkerWorkflows: Option.some({ work: identity.workflows, intake: [] }),
     organization: identity.organization,
     module: "workers",
     requirePackageVersionFor,
@@ -153,7 +156,7 @@ async function fixture(requirePackageVersionFor: ReadonlyArray<string> = [review
   await app.mutation(makeFunctionReference<"mutation">("workflows:register"), {});
   await app.finishAllScheduledFunctions(() => {});
   const task = await app.mutation(create, { workflow: review.workflow, fields: { name: "queued" } });
-  const worker = app.withIdentity(identity);
+  const worker = app;
   const runs = () => app.run((ctx) => ctx.db.query("workerRuns").withIndex("by_creation_time").take(256));
   return { app, component, comments, worker, task, reads, runs };
 }
@@ -213,11 +216,14 @@ test("two version checks in one request admit only the workflow with a matching 
 test("a request checks every authorization and lease before looking up even an allowed workflow", async () => {
   const { app, reads, runs } = await fixture([review.workflow, tally.workflow]);
   const request = { ...offer, steps: [review, tally], packageVersions: exact };
-  for (const change of [{ workflows: [review.workflow] }, { purpose: "intake" }, { organization: "other" }]) {
-    await expect(app.withIdentity({ ...identity, ...change }).mutation(take, request)).rejects.toThrow("This worker's token doesn't allow this.");
+  await expect(app.mutation(take, { ...request, steps: [review, { workflow: "outside", step: "write" }] })).rejects.toThrow("token");
+  for (const change of [{ purpose: "intake" }, { organization: "other" }]) {
+    await expect(app.mutation(take, { ...request, sessionToken: sessionFor({ ...identity, ...change }) })).rejects.toThrow(
+      "This worker's token doesn't allow this.",
+    );
   }
-  await expect(app.withIdentity(identity).mutation(take, { ...request, leaseMs: 1 })).rejects.toThrow("a lease");
-  expect(await app.withIdentity({ ...identity, device: "compute:forged" }).mutation(take, request)).toEqual(jsonNull);
+  await expect(app.mutation(take, { ...request, leaseMs: 1 })).rejects.toThrow("a lease");
+  await expect(app.mutation(take, { ...request, sessionToken: sessionFor({ ...identity, device: "compute:forged" }) })).rejects.toThrow("token");
   expect(reads).toEqual([]);
   expect(await runs()).toEqual([]);
 });

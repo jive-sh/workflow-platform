@@ -1,3 +1,4 @@
+import { authorizeWorkerFor, sessionFor } from "../sessions";
 import { expect, test } from "bun:test";
 import { componentsGeneric, defineSchema, httpRouter, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
@@ -5,7 +6,7 @@ import { convexTest } from "convex-test";
 import { Option, Schema } from "effect";
 import type { ComponentApi } from "../../component/_generated/component";
 import platformSchema from "../../component/schema";
-import { TaskSchema, WORKER_ACCESS_DEFAULTS, WORKER_ISSUER, Workflow, workerFunctions, workerHttp, workerTables, type WorkerAccessInput } from "../../src";
+import { TaskSchema, WORKER_ACCESS_DEFAULTS, Workflow, workerFunctions, workerHttp, workerTables, type WorkerAccessInput } from "../../src";
 import { modules } from "../component/modules";
 import { workflowOf } from "../components";
 import { workflowReferences } from "./workflow-references";
@@ -52,7 +53,7 @@ const RETRACTION = {
   changesThatStay: { retire: "the A/B cases it retired stay retired", install: "the skill files it wrote before it stopped stay as written" },
 };
 const intake = {
-  issuer: WORKER_ISSUER,
+  issuer: "https://api.jive.sh",
   subject: "account-1",
   organization: "acme",
   purpose: "intake",
@@ -70,6 +71,7 @@ async function organization(input: { readonly endStates: ReadonlyArray<string>; 
   const workflow = refining(input.endStates);
   const access: WorkerAccessInput = {
     ...WORKER_ACCESS_DEFAULTS,
+    maybeAuthorizeSession: Option.some(authorizeWorkerFor("refine")),
     organization: "acme",
     module: "workers",
     requirePackageVersionFor: [],
@@ -117,7 +119,7 @@ async function organization(input: { readonly endStates: ReadonlyArray<string>; 
   await app.mutation(makeFunctionReference<"mutation">("workflows:register"), {});
   await app.finishAllScheduledFunctions(() => {});
   const post = async (identity: object, path: string, body: object) => {
-    const response = await app.withIdentity(identity).fetch(path, { method: "POST", body: JSON.stringify(body) });
+    const response = await app.fetch(path, { headers: { "x-jive-session-token": sessionFor(identity) }, method: "POST", body: JSON.stringify(body) });
     return { status: response.status, body: await response.json() };
   };
   const add = async (item = ITEM) =>
@@ -213,7 +215,7 @@ test.each([{ item: "" }, { item: "../../x" }, { item: "a b" }, { item: "x".repea
 test("a body that names no item is refused as 400, and one larger than an item's id could need as 413", async () => {
   const org = await organization();
   const send = async (body: string) => {
-    const response = await org.app.withIdentity(intake).fetch("/worker/feedback/retract", { method: "POST", body });
+    const response = await org.app.fetch("/worker/feedback/retract", { headers: { "x-jive-session-token": sessionFor(intake) }, method: "POST", body });
     return { status: response.status, body: await response.json() };
   };
   expect(await send("not json")).toEqual({ status: 400, body: { refused: true, reason: "not a feedback item's id" } });

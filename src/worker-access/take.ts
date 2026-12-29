@@ -11,7 +11,7 @@ import { findRegisteredVersion } from "./registered";
 import type { WorkerAccessInput } from "./settings";
 
 export const takeArguments = {
-  sessionToken: v.optional(v.string()),
+  sessionToken: v.string(),
   worker: v.optional(v.string()),
   modelPriority: v.optional(v.boolean()),
   modelGroups: v.optional(v.boolean()),
@@ -34,11 +34,10 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
   const versioned = new Set(input.requirePackageVersionFor);
 
   /**
-   * Only an organization-signed compute worker can enter the compute namespace. The internal take checks the launch
+   * Only a launcher-bound compute session can enter the compute namespace. The internal take checks the launch
    * against the installed workflow and its live bindings in this transaction.
    */
-  const mayNameCompute = ({ issuedBy, device }: Worker): boolean =>
-    issuedBy === "organization" &&
+  const mayNameCompute = ({ device }: Worker): boolean =>
     Option.getOrElse(
       Option.map(maybeWorkerScopedPool, (pool) => device.startsWith(`compute:${pool}/`)),
       () => true,
@@ -49,7 +48,7 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
     const offers = Option.getOrElse(Option.fromUndefinedOr(args.modelOffers), () => []);
     refuseMoreThan("the list of model offers", offers.length, 200);
     const versions = Option.getOrElse(Option.fromUndefinedOr(args.packageVersions), () => ({}));
-    const mayOffer = (who.issuedBy === "session" || who.issuedBy === "organization") && isTrue(Option.fromUndefinedOr(args.modelGroups));
+    const mayOffer = isTrue(Option.fromUndefinedOr(args.modelGroups));
     const admitted = new Set<string>();
     const reports: Array<ModelReport> = [];
     for (const workflow of new Set(args.steps.map((step) => step.workflow))) {
@@ -64,13 +63,7 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
       if (!Option.contains(findRegisteredVersion(await ctx.runQuery(workflows.workflow, { workflow })), version)) continue;
       admitted.add(workflow);
       if (grants.length === 0 || isComputeWorker(who)) continue;
-      const maybeAccount =
-        who.issuedBy === "session"
-          ? Option.filter(who.maybeAccount, (account) => account.trim() !== "")
-          : Option.filter(
-              Option.map(Option.fromNullOr(await ctx.auth.getUserIdentity()), ({ subject }) => subject),
-              (subject) => subject !== "",
-            );
+      const maybeAccount = who.maybeAccount;
       if (Option.isNone(maybeAccount)) continue;
       reports.push({
         workflow,
@@ -91,7 +84,6 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
     // Read only authorized offers, once per workflow, in the transaction that claims the task.
     const { admitted, reports } = await admit(ctx, who, args);
     if (admitted.size === 0) return Option.none();
-    const isManaged = (who.issuedBy === "session" || who.issuedBy === "organization") && reports.length > 0;
     const maybeAnswer = Option.fromNullishOr(
       await ctx.runMutation(workflows.take, {
         worker: who.device,
@@ -99,8 +91,7 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
         leaseMs: args.leaseMs,
         ...(isTrue(Option.fromUndefinedOr(args.modelPriority)) ? { modelPriority: true } : {}),
         ...(isTrue(Option.fromUndefinedOr(args.modelGroups)) ? { modelGroups: true } : {}),
-        ...(reports.length > 0 ? { modelReports: reports } : {}),
-        ...(isManaged ? { managed: true } : {}),
+        ...(reports.length > 0 ? { modelReports: reports, managed: true } : {}),
       }),
     );
     if (Option.isNone(maybeAnswer)) return Option.none();

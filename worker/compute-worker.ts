@@ -2,7 +2,7 @@
  * A COMPUTE WORKER: the process a compute connector's machine runs for one workflow of an organization. The organization's
  * server runs the platform launcher with everything this needs in its
  * environment, and this takes that workflow's tasks for the steps on the machine's compute resource until none is left,
- * then exits, so the machine is removed. It calls the organization's worker functions with the worker's own token, which
+ * then exits, so the machine is removed. It calls the organization's worker functions with the worker's synced session, which
  * names only this worker and this workflow, keeps each run's files through the organization's worker file routes, and
  * sends each run's `Resources` calls to the organization's `resourceCall`, which passes them to the connector the
  * resource is bound to. What the machine itself holds (a toolchain on its image) is the step's to use directly.
@@ -25,8 +25,8 @@ export const ComputeWorkerEnvironment = Schema.Struct({
   JIVE_ORGANIZATION_SITE_URL: Schema.String,
   /** The app module exporting the organization's worker functions (`workerFunctions`), such as `workers`. */
   JIVE_WORKER_MODULE: Schema.String,
-  /** This worker's token, which the organization's server signed for this worker and this workflow only. */
-  JIVE_WORKER_TOKEN: Schema.String,
+  /** This worker's session token, restricted to this worker and this workflow only. */
+  JIVE_ORG_SESSION_TOKEN: Schema.String,
   /** This worker's id, recorded on every run it takes. */
   JIVE_WORKER_ID: Schema.String,
   /** The workflow this worker serves, and the module that exports its definition. */
@@ -126,10 +126,9 @@ const noSharedFileStore: IFileStore = {
   },
 };
 
-/** The organization's worker functions, called with the worker's own token. */
+/** The organization's worker functions, called with the worker's synced session. */
 export const organizationWorkerPlatform = (env: ComputeWorkerEnvironment): ConvexWorkflowPlatformClient => {
   const convex = new ConvexHttpClient(env.JIVE_ORGANIZATION_URL, { logger: false });
-  convex.setAuth(env.JIVE_WORKER_TOKEN);
   const functionOf = <Kind extends "mutation" | "query" | "action">(name: string) => makeFunctionReference<Kind>(`${env.JIVE_WORKER_MODULE}:${name}`);
   return new ConvexWorkflowPlatformClient(
     convex,
@@ -148,7 +147,7 @@ export const organizationWorkerPlatform = (env: ComputeWorkerEnvironment): Conve
       }),
       maybeResourceCall: Option.some(functionOf<"action">("resourceCall")),
     },
-    { authToken: env.JIVE_WORKER_TOKEN },
+    { sessionToken: env.JIVE_ORG_SESSION_TOKEN },
   );
 };
 
@@ -184,7 +183,9 @@ export const runComputeWorker = function* (input: {
         workflows: [workflow],
         maybeSteps: Option.some(steps),
         leaseMs: LEASE_MS,
-        maybeFileStoreOf: Option.some((taken: TakenStep) => new WorkerRouteFileStore(http, env.JIVE_ORGANIZATION_SITE_URL, env.JIVE_WORKER_TOKEN, taken.run)),
+        maybeFileStoreOf: Option.some(
+          (taken: TakenStep) => new WorkerRouteFileStore(http, env.JIVE_ORGANIZATION_SITE_URL, env.JIVE_ORG_SESSION_TOKEN, taken.run),
+        ),
       }),
     ),
     Effect.provideService(FileStore, noSharedFileStore),

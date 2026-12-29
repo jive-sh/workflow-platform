@@ -74,8 +74,8 @@ export const findingTasks = v.object({
   limit: v.number(),
 });
 
-/** At most one is there: the deployment's admin key where the functions are internal, or the worker's own token. */
-const credentialFields = { adminKey: v.optional(v.string()), authToken: v.optional(v.string()) };
+/** At most one is there: the deployment's admin key where the functions are internal, or the worker's synced session. */
+const credentialFields = { adminKey: v.optional(v.string()), sessionToken: v.optional(v.string()) };
 export const credentials = v.object(credentialFields);
 
 const heartbeatTargetFields = { url: v.string(), heartbeat: v.string(), ...credentialFields };

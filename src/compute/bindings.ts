@@ -40,7 +40,7 @@ export interface WorkerRequest {
 export type Requirement = { name: string } & ({ status: "bound"; binding: BoundResource } | { status: "unbound"; reason: string });
 type RegisteredGroup = NonNullable<WorkflowGraph["modelGroups"]>[string];
 
-/** The app owns its resource inventory and signing key. Nothing from a task supplies a binding or a function. */
+/** The app owns its resource inventory and worker sessions. Nothing from a task supplies a binding or a function. */
 export interface ComputeLauncherInput {
   readonly organization: string;
   readonly module: string;
@@ -70,18 +70,9 @@ export interface ComputeLauncherInput {
     findWorkerCapability(ctx: GenericMutationCtx<GenericDataModel>, request: WorkerRequest): Promise<Option.Option<WorkerCapability>>;
   };
   readSpendingLimit(ctx: GenericMutationCtx<GenericDataModel>): Promise<{ holds: boolean }>;
-  readonly findOrganizationIssuer: () => Option.Option<string>;
-  readonly findSigningKey: () => Option.Option<string>;
-  /** Signs a machine's token, and fails without a key to sign it with. */
-  readonly signWorkerToken: (claims: {
-    organization: string;
-    worker: string;
-    workflow: string;
-    expiresAt: number;
-    now: number;
-    issuer: string;
-    maybeSigningKey: Option.Option<string>;
-  }) => Promise<string>;
+  readonly findOrganizationSiteUrl: () => Option.Option<string>;
+  /** Resolve a synced session restricted to this launch. Never pass a person's session to a machine. */
+  readonly getWorkerSessionToken: (launch: { organization: string; worker: string; workflow: string; expiresAt: number }) => Promise<string>;
 }
 
 export type Registration = Infer<typeof Wire.registration>;

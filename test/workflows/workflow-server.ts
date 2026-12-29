@@ -1,3 +1,4 @@
+import { sessionOf, testCredential } from "../sessions";
 import { actionGeneric, componentsGeneric, defineSchema, internalMutationGeneric, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import { convexTest } from "convex-test";
@@ -58,15 +59,22 @@ export const OUTSIDE: ReadonlyArray<{ readonly name: string; readonly maybeIdent
   { name: "a CI job", maybeIdentity: Option.some(job) },
 ];
 
-const Person = Schema.Struct({ organization: Schema.String, kind: Schema.Literal("person"), role: Schema.Literals(["owner", "member"]) });
+const Person = Schema.Struct({
+  subject: Schema.String,
+  organization: Schema.String,
+  kind: Schema.Literal("person"),
+  role: Schema.Literals(["owner", "member"]),
+});
 const decodePerson = Schema.decodeUnknownOption(Person);
 export const READ_REFUSED = "Only a member of this organization may read its workflows.";
 export const CHANGE_REFUSED = "Only an owner of this organization may change its workflows.";
-/** A person of this organization, by the token Jive's server signed for them; an owner for what changes its workflows. */
-const authorizePerson: AuthorizeWorkflowPerson = async (ctx, { ownerOnly }) => {
-  const maybePerson = Option.flatMap(Option.fromNullOr(await ctx.auth.getUserIdentity()), decodePerson);
+/** A person of this organization, by their synced session; an owner for what changes its workflows. */
+const authorizePerson: AuthorizeWorkflowPerson = async (_ctx, { ownerOnly, sessionToken }) => {
+  const maybePerson = Option.flatMap(sessionOf(sessionToken), decodePerson);
   const isAllowed = Option.exists(maybePerson, (caller) => caller.organization === ORGANIZATION && (!ownerOnly || caller.role === "owner"));
-  return isAllowed ? { status: "allowed" } : { status: "refused", reason: ownerOnly ? CHANGE_REFUSED : READ_REFUSED };
+  return isAllowed
+    ? { status: "allowed", account: Option.getOrThrow(maybePerson).subject }
+    : { status: "refused", reason: ownerOnly ? CHANGE_REFUSED : READ_REFUSED };
 };
 
 const step = {
@@ -476,11 +484,14 @@ export const start = async (server: Server) => {
 
   /** The functions as one caller reaches them: with their token, or with none. The server's own code calls the internal ones. */
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const credential = testCredential(maybeIdentity);
+    const authenticated = (name: string, args: object) =>
+      ["list", "requirements", "checkNeeds", "bind", "unbind", "modelGroups"].includes(name) ? { ...args, ...credential } : { ...args };
     return {
-      read: (name: string, args: object = {}): Promise<unknown> => caller.query(makeFunctionReference<"query">(`workflows:${name}`), { ...args }),
-      change: (name: string, args: object = {}): Promise<unknown> => caller.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), { ...args }),
-      act: (name: string, args: object = {}): Promise<unknown> => caller.action(makeFunctionReference<"action">(`workflows:${name}`), { ...args }),
+      read: (name: string, args: object = {}): Promise<unknown> => app.query(makeFunctionReference<"query">(`workflows:${name}`), authenticated(name, args)),
+      change: (name: string, args: object = {}): Promise<unknown> =>
+        app.mutation(makeFunctionReference<"mutation">(`workflows:${name}`), authenticated(name, args)),
+      act: (name: string, args: object = {}): Promise<unknown> => app.action(makeFunctionReference<"action">(`workflows:${name}`), authenticated(name, args)),
     };
   };
   const rows = async () =>

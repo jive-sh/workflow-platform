@@ -11,7 +11,7 @@ export type Answers = Readonly<Record<string, (args: unknown) => unknown>>;
 
 const URL_OF_FUNCTIONS = "https://organization.example";
 export const URL_OF_ROUTES = "https://organization-site.example";
-export const TOKEN = "the-worker-token";
+export const TOKEN = "jive_org_worker";
 
 const Call = Schema.fromJsonString(Schema.Struct({ path: Schema.String, args: Schema.Tuple([Schema.Unknown]) }));
 const Measured = Schema.Struct({ ownCpuSeconds: Schema.Number, peakMemoryMb: Schema.Number });
@@ -86,7 +86,6 @@ const FUNCTIONS = {
 
 const convex = () => {
   const client = new ConvexHttpClient(URL_OF_FUNCTIONS, { logger: false });
-  client.setAuth(TOKEN);
   return client;
 };
 /** The client a worker makes of an organization that has every function, and of one that has only those every version had. */
@@ -99,6 +98,6 @@ export const wholeClient = () =>
       maybeComments: Option.some({ get: query("commentGet"), react: mutation("commentReact"), reply: mutation("commentReply"), edit: mutation("commentEdit") }),
       maybeResourceCall: Option.some(makeFunctionReference<"action">("workers:resourceCall")),
     },
-    { authToken: TOKEN },
+    { sessionToken: TOKEN },
   );
-export const bareClient = () => new ConvexWorkflowPlatformClient(convex(), { ...WORKER_FUNCTION_DEFAULTS, ...FUNCTIONS });
+export const bareClient = () => new ConvexWorkflowPlatformClient(convex(), { ...WORKER_FUNCTION_DEFAULTS, ...FUNCTIONS }, { sessionToken: TOKEN });

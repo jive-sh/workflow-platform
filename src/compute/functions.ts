@@ -1,6 +1,7 @@
 import { actionGeneric, httpActionGeneric, type ActionBuilder, type GenericActionCtx, type GenericDataModel } from "convex/server";
 import { v } from "convex/values";
 import { Array as Arr, Option, Predicate, Result, Schema } from "effect";
+import { isOrganizationSessionToken } from "../session";
 import { componentFunction, findComponentFunction } from "./component-function";
 import { workerReportPath } from "./worker-report";
 
@@ -56,19 +57,21 @@ interface Resolved {
   readonly connection: string;
 }
 
+type ComputeCredential = { readonly sessionToken: string } | { readonly ci: true };
+
 export interface ComputeFunctionsInput {
   readonly organization: string;
   /** The name the compute connector is mounted under (`computeDigitalOcean`) and the system it connects to (`digitalocean`). */
   readonly mount: string;
   readonly system: string;
   readonly components: Readonly<Record<string, object>>;
-  /** Authenticates the caller of an action (synced-session person via `maybeSessionToken` or verified CI pipeline job) for this organization. */
-  readonly authorizeCaller: (ctx: Context, input: { readonly maybeSessionToken: Option.Option<string> }) => Promise<ComputeCallerAnswer>;
+  /** Authenticates the caller of an action (synced-session person via `sessionToken` or verified CI pipeline job) for this organization. */
+  readonly authorizeCaller: (ctx: Context, input: ComputeCredential) => Promise<ComputeCallerAnswer>;
 }
 
 /**
  * Running a compute connector's workers and filesystems through one of the organization's compute connections, for a
- * job the CI gate lets in or a person Jive signed a token for. Each call acts as its caller's holder, and the connector
+ * job the CI gate lets in or a person with a synced session. Each call acts as its caller's holder, and the connector
  * enforces grants. Only an owner may replace a holder's grants via `allow`.
  */
 export const computeFunctions = (input: ComputeFunctionsInput) => {
@@ -81,10 +84,12 @@ export const computeFunctions = (input: ComputeFunctionsInput) => {
   const resolve = async (
     ctx: Context,
     maybeNamed: Option.Option<string>,
-    maybeSessionToken: Option.Option<string>,
+    credential: ComputeCredential,
   ): Promise<Result.Result<Resolved, ReturnType<typeof refused>>> => {
-    const who = await authorizeCaller(ctx, { maybeSessionToken });
+    if ("sessionToken" in credential && !isOrganizationSessionToken(credential.sessionToken)) return Result.fail(refused("Invalid organization session."));
+    const who = await authorizeCaller(ctx, credential);
     if (who.status !== "allowed") return Result.fail(refused(who.reason));
+    if ("ci" in credential !== (who.caller.kind === "job")) return Result.fail(refused("Wrong caller type."));
     const connections = Schema.decodeUnknownSync(Connections)(
       await ctx.runQuery(componentFunction<"query">(components, { mount, module: "connection", name: "forOrganization" }), { organization }),
     );
@@ -100,17 +105,12 @@ export const computeFunctions = (input: ComputeFunctionsInput) => {
     );
   };
 
-  const identity = { connection: v.optional(v.string()), sessionToken: v.optional(v.string()) };
+  const identity = { connection: v.optional(v.string()), sessionToken: v.string() };
   /** One of the connector's functions, run on the connection the call names, or the only one, as the caller's holder. */
   const asCaller =
     (module: "workers" | "filesystems", name: "create" | "get" | "remove") =>
-    async (
-      ctx: Context,
-      maybeConnection: Option.Option<string>,
-      own: Readonly<Record<string, unknown>>,
-      maybeSessionToken: Option.Option<string> = Option.none(),
-    ): Promise<unknown> => {
-      const found = await resolve(ctx, maybeConnection, maybeSessionToken);
+    async (ctx: Context, maybeConnection: Option.Option<string>, own: Readonly<Record<string, unknown>>, credential: ComputeCredential): Promise<unknown> => {
+      const found = await resolve(ctx, maybeConnection, credential);
       if (Result.isFailure(found)) return found.failure;
       return await ctx.runAction(componentFunction<"action">(components, { mount, module, name }), {
         connection: found.success.connection,
@@ -138,7 +138,7 @@ export const computeFunctions = (input: ComputeFunctionsInput) => {
       },
       handler: async (ctx, args) => {
         const { holder, grants } = args;
-        const found = await resolve(ctx, Option.fromUndefinedOr(args.connection), Option.fromUndefinedOr(args.sessionToken));
+        const found = await resolve(ctx, Option.fromUndefinedOr(args.connection), { sessionToken: args.sessionToken });
         if (Result.isFailure(found)) return found.failure;
         const { caller, connection } = found.success;
         if (caller.kind !== "person" || caller.role !== "owner") return refused("Only an owner of this organization may grant compute.");
@@ -158,29 +158,28 @@ export const computeFunctions = (input: ComputeFunctionsInput) => {
     /** Starts a worker from `spec`, the compute provider's worker spec, passed to the connector, which checks it, unchanged. */
     run: action({
       args: { ...identity, spec: v.any() },
-      handler: async (ctx, args) => await run(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, Option.fromUndefinedOr(args.sessionToken)),
+      handler: async (ctx, args) => await run(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, { sessionToken: args.sessionToken }),
     }),
     /** A worker: its state, exit code and output, before and after its machine is gone. */
     get: action({
       args: { ...identity, id: v.string() },
-      handler: async (ctx, args) => await get(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, Option.fromUndefinedOr(args.sessionToken)),
+      handler: async (ctx, args) => await get(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, { sessionToken: args.sessionToken }),
     }),
     /** Removes a worker at once. */
     remove: action({
       args: { ...identity, id: v.string() },
-      handler: async (ctx, args) => await remove(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, Option.fromUndefinedOr(args.sessionToken)),
+      handler: async (ctx, args) => await remove(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, { sessionToken: args.sessionToken }),
     }),
     /** Makes a filesystem, which workers granted `mount` on it may mount. */
     createFilesystem: action({
       args: { ...identity, spec: v.any() },
       handler: async (ctx, args) =>
-        await createFilesystem(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, Option.fromUndefinedOr(args.sessionToken)),
+        await createFilesystem(ctx, Option.fromUndefinedOr(args.connection), { spec: args.spec }, { sessionToken: args.sessionToken }),
     }),
     /** Removes a filesystem. */
     removeFilesystem: action({
       args: { ...identity, id: v.string() },
-      handler: async (ctx, args) =>
-        await removeFilesystem(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, Option.fromUndefinedOr(args.sessionToken)),
+      handler: async (ctx, args) => await removeFilesystem(ctx, Option.fromUndefinedOr(args.connection), { id: args.id }, { sessionToken: args.sessionToken }),
     }),
     /** The path `workerReport` is routed at in the app's `http.ts`. */
     workerReportPath: workerReportPath(system),
@@ -205,7 +204,7 @@ export const computeFunctions = (input: ComputeFunctionsInput) => {
       const maybeDecoded = decodeIdCiArgs(args, { onExcessProperty: "error" });
       if (Option.isNone(maybeDecoded)) return;
       const { connection: maybeConnection, id } = maybeDecoded.value;
-      return await call(ctx, maybeConnection, { id });
+      return await call(ctx, maybeConnection, { id }, { ci: true });
     };
   const routeBySpec =
     (call: Call): ComputeCiOperation =>
@@ -214,7 +213,7 @@ export const computeFunctions = (input: ComputeFunctionsInput) => {
       const maybeDecoded = decodeSpecCiArgs(args, { onExcessProperty: "error" });
       if (Option.isNone(maybeDecoded)) return;
       const { connection: maybeConnection, spec } = maybeDecoded.value;
-      return await call(ctx, maybeConnection, { spec });
+      return await call(ctx, maybeConnection, { spec }, { ci: true });
     };
 
   const createShare = routeBySpec(createFilesystem);

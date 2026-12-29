@@ -202,7 +202,7 @@ async function fixture(
   const lookups: Array<{ connection: string; caller: { holder: string; organization: string }; id: string; worker: string }> = [];
   const inspected: string[] = [];
   const removed: string[] = [];
-  const signed: Array<{ worker: string; workflow: string; expiresAt: number }> = [];
+  const sessions: Array<{ worker: string; workflow: string; expiresAt: number }> = [];
   const result = {
     state: "running",
     wrongWorker: false,
@@ -276,12 +276,11 @@ async function fixture(
       },
     },
     readSpendingLimit: async () => ({ holds: false }),
-    findOrganizationIssuer: () => Option.some("https://fixture.convex.site"),
-    findSigningKey: () => Option.some("synthetic"),
-    signWorkerToken: async ({ worker, workflow, expiresAt }) => {
-      signed.push({ worker, workflow, expiresAt });
+    findOrganizationSiteUrl: () => Option.some("https://fixture.convex.site"),
+    getWorkerSessionToken: async ({ worker, workflow, expiresAt }) => {
+      sessions.push({ worker, workflow, expiresAt });
       control.beforeCreate();
-      return "synthetic-token";
+      return "jive_org_machine";
     },
   });
   const t = convexTest(defineSchema(computeLauncherTables), {
@@ -369,7 +368,7 @@ async function fixture(
   return {
     t,
     created,
-    signed,
+    sessions,
     requests,
     removed,
     inspected,
@@ -524,7 +523,7 @@ test("overlapping turns reserve once, resolve mounts, sign for the exact claim a
   await f.finish();
   expect(f.created).toHaveLength(1);
   const row = nth(await f.rows(), 0);
-  expect(f.signed).toEqual([{ worker: row.worker, workflow, expiresAt: row.deadline }]);
+  expect(f.sessions).toEqual([{ worker: row.worker, workflow, expiresAt: row.deadline }]);
   expect(row.deadline - row.startedAt).toBe(600000);
   expect(nth(f.created, 0)).toMatchObject({
     connection: "fixture",
@@ -535,7 +534,7 @@ test("overlapping turns reserve once, resolve mounts, sign for the exact claim a
       pool: workerScopedPool,
       name: row.worker.slice(workerScopedPool.length + 1),
       filesystems: machine.filesystems.map((one) => ({ ...one, filesystem: `${workerScopedPool}/data` })),
-      environment: { JIVE_WORKER_ID: row.worker, JIVE_WORKER_TOKEN: "synthetic-token", JIVE_COMPUTE_STEP: "render", JIVE_WORKFLOW: workflow },
+      environment: { JIVE_WORKER_ID: row.worker, JIVE_ORG_SESSION_TOKEN: "jive_org_machine", JIVE_COMPUTE_STEP: "render", JIVE_WORKFLOW: workflow },
     },
   });
   expect(nth(nth(f.created, 0).spec.filesystems, 0)).not.toHaveProperty("readOnly");
@@ -548,7 +547,7 @@ test("overlapping turns reserve once, resolve mounts, sign for the exact claim a
   });
   expect(itemOf(row, "receipt")).toMatchObject({ organization: "org", pool: workerScopedPool });
   expect(itemOf(row, "receipt")).not.toHaveProperty("createBound");
-  expect(JSON.stringify(row)).not.toContain("synthetic-token");
+  expect(JSON.stringify(row)).not.toContain("jive_org_machine");
   expect(nth(f.created, 0).spec).not.toHaveProperty("most");
   expect(itemOf(nth(f.created, 0).spec.environment, "JIVE_WORKFLOW_MODULE")).toBe("reports/workflows");
   await f.enqueue("send");
@@ -579,14 +578,14 @@ test("an old diagnostic remains visible for cutover and cannot initiate a provid
   expect(await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker: historic.worker })).toMatchObject({ status: "refused" });
   expect(f.created).toEqual([]);
   expect(f.lookups).toEqual([]);
-  expect(f.signed).toEqual([]);
+  expect(f.sessions).toEqual([]);
 });
 
 test("a mismatched provider result cannot reveal or remove a sibling worker", async () => {
   const f = await fixture();
   await f.enqueue();
   await f.turn();
-  const worker = nth(f.signed, 0).worker;
+  const worker = nth(f.sessions, 0).worker;
   f.result.wrongWorker = true;
   f.result.state = "succeeded";
   const reply = await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker });
@@ -629,7 +628,7 @@ test("a receiptless workflow row fences starts and authorizes no provider action
   for (const args of [{}, { operation: "start" }, { operation: "refresh" }]) {
     expect(await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker: legacy.worker, ...args })).toMatchObject({ status: "refused" });
   }
-  expect(f.signed).toEqual([]);
+  expect(f.sessions).toEqual([]);
   expect(f.lookups).toEqual([]);
   expect(f.requests).toEqual([]);
   expect(f.created).toEqual([]);
@@ -651,7 +650,7 @@ test("a cross-connection mount fails closed and leaves the task queued", async (
   await f.enqueue();
   await f.turn();
   expect(f.created).toEqual([]);
-  expect(f.signed).toEqual([]);
+  expect(f.sessions).toEqual([]);
   expect(nth((await f.t.query(f.component.workflows.counts, { workflow })).lines, 0).tasks).toBe(1);
 });
 
@@ -711,7 +710,7 @@ test.each(["denied", "foreign caller"])("the installed worker capability fails c
   await f.turn();
   expect(await f.rows()).toEqual([]);
   expect(f.created).toEqual([]);
-  expect(f.signed).toEqual([]);
+  expect(f.sessions).toEqual([]);
   f.control.permitted = true;
   f.control.organization = "org";
   await f.turn();
@@ -860,7 +859,7 @@ test.each([
   await f.turn();
   expect(f.created).toEqual([]);
   expect(f.requests).toEqual([]);
-  expect(f.signed).toEqual([]);
+  expect(f.sessions).toEqual([]);
 });
 
 test("a machine whose assignment is good takes only where the deployment is scoped to its own pool", async () => {
@@ -1052,7 +1051,7 @@ test.each(["rebind", "deactivate", "model occupied", "permission revoked", "call
       if (change === "caller changed") f.control.holder = "other-installation";
     };
     await f.turn();
-    expect(f.signed).toHaveLength(1);
+    expect(f.sessions).toHaveLength(1);
     expect(f.created).toEqual([]);
     expect(nth(await f.rows(), 0)).toMatchObject({ state: "ended", result: "not started: assignment unavailable" });
     f.control.active = true;
@@ -1084,7 +1083,7 @@ test.each(["pause", "cpu", "agents", "managed take"])("a scheduled reservation l
     }
   });
   await f.finish();
-  expect(f.signed).toHaveLength(1);
+  expect(f.sessions).toHaveLength(1);
   expect(f.created).toEqual([]);
   expect(nth(await f.rows(), 0)).toMatchObject({ state: "ended", result: "not started: assignment unavailable" });
 });
@@ -1327,7 +1326,7 @@ test("the next launch preserves authorized connector output for a finished machi
   const f = await fixture();
   await f.enqueue();
   await f.turn();
-  const worker = nth(f.signed, 0).worker;
+  const worker = nth(f.sessions, 0).worker;
   f.result.state = "succeeded";
   await f.turn();
   expect(nth(await f.rows(), 0).state).toBe("ended");
@@ -1344,7 +1343,7 @@ for (const continuation of [false, true])
     const f = await fixture();
     await f.enqueue();
     await f.turn();
-    const worker = nth(f.signed, 0).worker;
+    const worker = nth(f.sessions, 0).worker;
     const taken = Option.getOrThrow(await f.take(`compute:${worker}`, "render"));
     await f.t.mutation(f.component.worker.complete, { workflow, run: taken.run, endState: "done" });
     const count = MACHINE_BATCH * 2 + 1;

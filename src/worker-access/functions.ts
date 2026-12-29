@@ -12,7 +12,7 @@ import {
   type QueryBuilder,
 } from "convex/server";
 import { ConvexError, v, type GenericId, type ObjectType } from "convex/values";
-import { Array as Arr, Option, Record, Result, Schema, Struct } from "effect";
+import { Array as Arr, Option, Result, Schema, Struct } from "effect";
 import { outsideFailureValidator, stepOfPlace } from "../graph";
 import { workerChecks, type WorkerCtx, type WorkerModel, type WorkerRun } from "./checks";
 import { allowsWorkflow, refuseWorkflow, type Worker } from "./claims";
@@ -80,25 +80,25 @@ const answerNull = (): void => {};
  * The functions an organization's workers call: `take`, `complete`, `fail`, `heartbeat`, `findTasks`, `budgets` and
  * `resourceCall` (purpose `work`), plus the internal helpers for `workerHttp` (`POST /worker/files`, `GET /worker/files`,
  * `POST /worker/feedback`, `POST /worker/feedback/retract`). Local workers reach these through `jive-daemon` with a
- * derived per-organization `sessionToken` (`maybeAuthorizeSession`); compute workers authenticate with org-signed JWTs.
+ * derived per-organization `sessionToken` (`maybeAuthorizeSession`).
  * Exported under their own names by the app module `input.module`; every other workflow function stays internal.
  */
 export const workerFunctions = (input: WorkerAccessInput) => {
   const { organization, workflows, module, maybeFeedback, maybeAuthorizeSession, maybeWorkerWorkflows } = input;
   const { worker, ownRun } = workerChecks({ organization, maybeAuthorizeSession, maybeWorkerWorkflows });
   const findTask = taskFinder(input);
-  const runAllowedArgs = { run: v.string(), sessionToken: v.optional(v.string()) };
-  const fileAllowedArgs = { run: v.string(), ref: v.string(), sessionToken: v.optional(v.string()) };
-  const recordFileArgs = { run: v.string(), ref: v.string(), name: v.string(), size: v.number(), sessionToken: v.optional(v.string()) };
+  const runAllowedArgs = { run: v.string(), sessionToken: v.string() };
+  const fileAllowedArgs = { run: v.string(), ref: v.string(), sessionToken: v.string() };
+  const recordFileArgs = { run: v.string(), ref: v.string(), name: v.string(), size: v.number(), sessionToken: v.string() };
   const recordFeedbackArgs = {
     item: v.string(),
     contentHash: v.string(),
     ref: v.string(),
     size: v.number(),
     earlierRef: v.optional(v.string()),
-    sessionToken: v.optional(v.string()),
+    sessionToken: v.string(),
   };
-  const retractFeedbackArgs = { item: v.string(), sessionToken: v.optional(v.string()) };
+  const retractFeedbackArgs = { item: v.string(), sessionToken: v.string() };
   const references = {
     runAllowed: makeFunctionReference<"query", ObjectType<typeof runAllowedArgs>, { workflow: string; step: string }>(`${module}:runAllowed`),
     fileAllowed: makeFunctionReference<"query", ObjectType<typeof fileAllowedArgs>>(`${module}:fileAllowed`),
@@ -111,16 +111,16 @@ export const workerFunctions = (input: WorkerAccessInput) => {
   /** The worker that calls, when the run it names is its own and of the workflow it names. */
   const workerOfRun = async (
     ctx: WorkerCtx,
-    { workflow, run, maybeSessionToken }: { readonly workflow: string; readonly run: string; readonly maybeSessionToken: Option.Option<string> },
+    { workflow, run, sessionToken }: { readonly workflow: string; readonly run: string; readonly sessionToken: string },
   ): Promise<Worker> => {
-    const who = await worker(ctx, "work", maybeSessionToken);
+    const who = await worker(ctx, "work", sessionToken);
     refuseOtherWorkflow(await ownRun(ctx, who, run), workflow);
     return who;
   };
 
   /** The intake worker that calls, with the feedback settings, when its credential may hand items to their workflow. */
-  const intakeOf = async (ctx: WorkerCtx, maybeSessionToken: Option.Option<string>): Promise<{ readonly who: Worker; readonly feedback: FeedbackSettings }> => {
-    const who = await worker(ctx, "intake", maybeSessionToken);
+  const intakeOf = async (ctx: WorkerCtx, sessionToken: string): Promise<{ readonly who: Worker; readonly feedback: FeedbackSettings }> => {
+    const who = await worker(ctx, "intake", sessionToken);
     const feedback = Option.getOrThrowWith(maybeFeedback, () => refusal("WorkerRefused", "this organization takes no feedback items"));
     refuseWorkflow(who, feedback.workflow);
     return { who, feedback };
@@ -139,7 +139,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     take: mutation({
       args: takeArguments,
       handler: async (ctx, args) => {
-        const who = await worker(ctx, "work", Option.fromUndefinedOr(args.sessionToken));
+        const who = await worker(ctx, "work", args.sessionToken);
         const maybeTaken = await findTask(ctx, who, args);
         if (Option.isNone(maybeTaken)) return;
         return maybeTaken.value;
@@ -147,7 +147,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     }),
     complete: mutation({
       args: {
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
         workflow: v.string(),
         run: v.string(),
         endState: v.string(),
@@ -159,7 +159,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         others: v.optional(v.array(v.any())),
       },
       handler: async (ctx, args) => {
-        const who = await worker(ctx, "work", Option.fromUndefinedOr(args.sessionToken));
+        const who = await worker(ctx, "work", args.sessionToken);
         const run = await ownRun(ctx, who, args.run);
         refuseWorkflow(who, args.workflow);
         refuseOtherWorkflow(run, args.workflow);
@@ -193,7 +193,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     }),
     fail: mutation({
       args: {
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
         workflow: v.string(),
         run: v.string(),
         error: v.string(),
@@ -201,7 +201,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         outside: v.optional(outsideFailureValidator),
       },
       handler: async (ctx, args) => {
-        await workerOfRun(ctx, { workflow: args.workflow, run: args.run, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
+        await workerOfRun(ctx, { workflow: args.workflow, run: args.run, sessionToken: args.sessionToken });
         refuseOver("the error", args.error, MAX_ERROR_BYTES);
         Option.map(Option.fromUndefinedOr(args.outside), (outside) => refuseOver("the outside failure", outside, MAX_ERROR_BYTES));
         refuseOver("the measurements", args.measurements, MAX_FIELDS_BYTES);
@@ -210,9 +210,9 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       },
     }),
     heartbeat: mutation({
-      args: { sessionToken: v.optional(v.string()), workflow: v.string(), run: v.string(), leaseMs: v.number() },
+      args: { sessionToken: v.string(), workflow: v.string(), run: v.string(), leaseMs: v.number() },
       handler: async (ctx, args) => {
-        await workerOfRun(ctx, { workflow: args.workflow, run: args.run, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
+        await workerOfRun(ctx, { workflow: args.workflow, run: args.run, sessionToken: args.sessionToken });
         refuseLease(args.leaseMs);
         await ctx.runMutation(workflows.heartbeat, Struct.omit(args, ["sessionToken"]));
         return answerNull();
@@ -220,7 +220,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     }),
     findTasks: query({
       args: {
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
         workflow: v.string(),
         run: v.string(),
         in: v.string(),
@@ -229,7 +229,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         limit: v.number(),
       },
       handler: async (ctx, args) => {
-        const who = await workerOfRun(ctx, { workflow: args.workflow, run: args.run, maybeSessionToken: Option.fromUndefinedOr(args.sessionToken) });
+        const who = await workerOfRun(ctx, { workflow: args.workflow, run: args.run, sessionToken: args.sessionToken });
         refuseWorkflow(who, args.in);
         refuseOver("the filter", args.where, MAX_FILTER_BYTES);
         if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 500) throw refusal("WorkerRefused", "a limit is from 1 to 500");
@@ -237,9 +237,9 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       },
     }),
     budgets: query({
-      args: { sessionToken: v.optional(v.string()) },
+      args: { sessionToken: v.string() },
       handler: async (ctx, args) => {
-        const who = await worker(ctx, "work", Option.fromUndefinedOr(args.sessionToken));
+        const who = await worker(ctx, "work", args.sessionToken);
         const rows = Schema.decodeUnknownSync(Schema.Array(Schema.Unknown))(await ctx.runQuery(workflows.budgets, {}));
         return rows.filter(isOfWorkflow).filter(({ workflow }) => allowsWorkflow(who, workflow));
       },
@@ -252,7 +252,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
      */
     resourceCall: action({
       args: {
-        sessionToken: v.optional(v.string()),
+        sessionToken: v.string(),
         run: v.string(),
         resource: v.string(),
         module: v.string(),
@@ -262,7 +262,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       handler: async (ctx, args): Promise<unknown> => {
         const { workflow, step } = await ctx.runQuery(references.runAllowed, {
           run: args.run,
-          ...Record.getSomes({ sessionToken: Option.fromUndefinedOr(args.sessionToken) }),
+          sessionToken: args.sessionToken,
         });
         if (Option.isNone(workflows.maybeCallResource)) return { status: "refused", reason: "this organization gives its workers no resource calls" };
         refuseOver("the call's arguments", args.args, MAX_FIELDS_BYTES);
@@ -284,7 +284,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     runAllowed: internalQuery({
       args: runAllowedArgs,
       handler: async (ctx, args) => {
-        const { workflow, step } = await ownRun(ctx, await worker(ctx, "work", Option.fromUndefinedOr(args.sessionToken)), args.run);
+        const { workflow, step } = await ownRun(ctx, await worker(ctx, "work", args.sessionToken), args.run);
         return { workflow, step };
       },
     }),
@@ -293,7 +293,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     fileAllowed: internalQuery({
       args: fileAllowedArgs,
       handler: async (ctx, args) => {
-        const who = await worker(ctx, "work", Option.fromUndefinedOr(args.sessionToken));
+        const who = await worker(ctx, "work", args.sessionToken);
         const run = await ownRun(ctx, who, args.run);
         const isReadable = async (file: Pick<WorkerRun, "workflow" | "task">): Promise<boolean> => {
           if (isOfTask(file, run)) return true;
@@ -311,7 +311,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       args: recordFileArgs,
       handler: async (ctx, args) => {
         const { run, ref, name, size } = args;
-        const who = await worker(ctx, "work", Option.fromUndefinedOr(args.sessionToken));
+        const who = await worker(ctx, "work", args.sessionToken);
         const { workflow, task } = await ownRun(ctx, who, run);
         if (name.length > MAX_FILE_NAME || size > MAX_FILE_BYTES) throw refusal("WorkerRequestTooLarge", "the file is too large");
         await ctx.db.insert("workerFiles", { ref: storageIdOf(ctx, ref), name, size, workflow, task, device: who.device, writtenAt: Date.now() });
@@ -323,7 +323,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       args: recordFeedbackArgs,
       handler: async (ctx, args) => {
         const { item, contentHash, ref, size } = args;
-        const { who, feedback } = await intakeOf(ctx, Option.fromUndefinedOr(args.sessionToken));
+        const { who, feedback } = await intakeOf(ctx, args.sessionToken);
         const { device, deviceName } = who;
         const { workflow, textFile, earlierTriesFile, fieldsOf } = feedback;
         refuseFeedbackItemName(item);
@@ -362,7 +362,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       args: retractFeedbackArgs,
       handler: async (ctx, args): Promise<FeedbackRetraction> => {
         const { item } = args;
-        const { who, feedback } = await intakeOf(ctx, Option.fromUndefinedOr(args.sessionToken));
+        const { who, feedback } = await intakeOf(ctx, args.sessionToken);
         const { workflow } = feedback;
         const notOffered = () => refusal(RETRACTION_NOT_OFFERED.tag, RETRACTION_NOT_OFFERED.message);
         const retraction = Option.getOrThrowWith(feedback.maybeRetraction, notOffered);

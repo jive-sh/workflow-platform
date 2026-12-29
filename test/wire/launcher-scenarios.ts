@@ -118,19 +118,18 @@ const whatMayStart = async (org: Launching) => {
 /** Between its reservation and its creation a machine is checked again, and is created at most once. */
 const beforeCreation = async (org: Launching) => {
   const { control } = org;
-  control.issuer = Option.none();
+  control.siteUrl = Option.none();
   const nameless = await startOne(org);
   await org.worker({ worker: nameless, operation: "start" });
   await org.claim({ beforeCreate: nameless, workflow: "other" });
-  control.issuer = Option.some("https://organization-site.example");
-  control.signingKey = Option.none();
+  control.siteUrl = Option.some("https://organization-site.example");
   await org.claim({ beforeCreate: `${POOL}/none` });
   control.holder = "somebody else";
   await org.claim({ beforeCreate: nameless });
   control.holder = "installed-reports";
-  control.whileSigning = () => (control.permitted = false);
+  control.whileResolvingSession = () => (control.permitted = false);
   await org.worker({ worker: nameless, operation: "start" });
-  Object.assign(control, { permitted: true, whileSigning: () => {} });
+  Object.assign(control, { permitted: true, whileResolvingSession: () => {} });
   control.answers = { ...control.answers, createBound: { status: "refused", reason: "no room" } };
   await startOne(org, "send");
   control.answers = { ...control.answers, createBound: { status: "failed" } };

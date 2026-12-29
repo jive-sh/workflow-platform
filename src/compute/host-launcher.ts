@@ -36,9 +36,8 @@ export interface ComputeHostLauncherInput extends Pick<
   | "workflows"
   | "components"
   | "readSpendingLimit"
-  | "findOrganizationIssuer"
-  | "findSigningKey"
-  | "signWorkerToken"
+  | "findOrganizationSiteUrl"
+  | "getWorkerSessionToken"
 > {
   readonly connectors: {
     readonly organization: string;
@@ -111,9 +110,8 @@ export const computeHostLauncherFunctions = (input: ComputeHostLauncherInput) =>
       },
     },
     readSpendingLimit: input.readSpendingLimit,
-    findOrganizationIssuer: input.findOrganizationIssuer,
-    findSigningKey: input.findSigningKey,
-    signWorkerToken: input.signWorkerToken,
+    findOrganizationSiteUrl: input.findOrganizationSiteUrl,
+    getWorkerSessionToken: input.getWorkerSessionToken,
   });
 
   return {

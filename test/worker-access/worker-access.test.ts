@@ -2,10 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { getFunctionName } from "convex/server";
 import { Option, Schema } from "effect";
 import { WORKER_ACCESS_DEFAULTS } from "../../src";
-import { NULL, SERVER, TAKEN, compute, intake, launchOf, machine, managed, signAsServer, start, type Server } from "./worker-server";
+import { NULL, SERVER, TAKEN, compute, intake, launchOf, machine, managed, start, type Server } from "./worker-server";
 
 /** What a worker may ask of its organization's server, by the token it calls with and the runs its machine took. */
-signAsServer();
 const NOT_ALLOWED = { data: { tag: "WorkerRefused", message: "This worker's token doesn't allow this." } };
 const refusal = (tag: string, message: string) => ({ data: { tag, message: expect.stringContaining(message) } });
 const tooLarge = (what: string) => refusal("WorkerRequestTooLarge", `${what} is too large`);
@@ -149,7 +148,6 @@ describe("taking a task", () => {
   test.each([
     { name: "of another pool", server: inPool(Option.some("other")), identity: compute },
     { name: "of a pool whose name starts the same", server: live, identity: { ...compute, device: "compute:pools/w1" } },
-    { name: "whose token this server didn't sign", server: live, identity: { ...machine, device: "compute:pool/w1", workflows: ["review"] } },
   ])("is for no compute worker $name", async ({ server, identity }) => {
     const { as, calls } = await start(server);
     expect(await as(Option.some(identity)).call("take", offered)).toEqual(NULL);
@@ -182,16 +180,15 @@ describe("the models of a worker's own machine", () => {
     );
   });
 
-  test("are left out for a machine that didn't ask by group, or whose token Jive's server signed", async () => {
+  test("are left out for a machine that didn't ask by group", async () => {
     expect(await passedOn(managed, { ...asking, modelGroups: false })).toEqual(
       Option.some({ ...plain, managed: true, modelReports: [{ ...report, offers: [] }] }),
     );
-    expect(await passedOn(machine, asking)).toEqual(Option.some({ ...plain, modelGroups: true, modelReports: [{ ...report, offers: [] }] }));
   });
 
-  test("are never reported for a compute worker, or for an account without a name", async () => {
+  test("are never reported for a compute worker or an invalid account", async () => {
     expect(await passedOn(compute, asking)).toEqual(Option.some({ ...plain, worker: "compute:pool/w1", modelGroups: true }));
-    expect(await passedOn({ ...managed, subject: "" }, asking)).toEqual(Option.some({ ...plain, modelGroups: true }));
+    await expect(passedOn({ ...managed, subject: "" }, asking)).rejects.toMatchObject(NOT_ALLOWED);
   });
 
   test("count only with the version of the package that is registered", async () => {

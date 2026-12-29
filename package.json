@@ -1,7 +1,7 @@
 {
   "$schema": "./package.schema.json",
   "name": "@jive-sh/workflow-platform",
-  "version": "5.10.2",
+  "version": "6.0.0",
   "license": "MIT",
   "type": "module",
   "description": "Durable workflows in Convex: one workflow primitive with a task schema, queues on every line, workflow budgets, named end states, events and sub-workflows; worker processes run the steps.",
@@ -45,7 +45,6 @@
     "elkjs": "0.12.2",
     "jive-abstract-backend-convex": "0.13.0",
     "jive-abstract-library": "0.32.0",
-    "jive-abstract-organization": "0.33.3",
     "typescript": "5.9.3"
   },
   "dependencies": {

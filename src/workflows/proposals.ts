@@ -63,15 +63,14 @@ export interface ProposalFunctionsInput {
 
 /** The member reads and the internal writes over `workflowProposals`; the app exports them from its `proposals` module. */
 export const proposalFunctions = (input: ProposalFunctionsInput) => {
-  const member = (ctx: WorkflowAuthCtx, maybeSessionToken: Option.Option<string>) =>
-    requireWorkflowPerson(ctx, input.authorizePerson, { ownerOnly: false, maybeSessionToken });
+  const member = (ctx: WorkflowAuthCtx, sessionToken: string) => requireWorkflowPerson(ctx, input.authorizePerson, { ownerOnly: false, sessionToken });
   return {
     /** A workflow's proposals, newest first, without their graphs. */
     list: query({
-      args: { workflow: v.string(), sessionToken: v.optional(v.string()) },
+      args: { workflow: v.string(), sessionToken: v.string() },
       returns: v.array(proposalSummary),
       handler: async (ctx, args) => {
-        await member(ctx, Option.fromUndefinedOr(args.sessionToken));
+        await member(ctx, args.sessionToken);
         const rows = await ctx.db
           .query("workflowProposals")
           .withIndex("by_workflow_ref", (q) => q.eq("workflow", args.workflow))
@@ -83,9 +82,9 @@ export const proposalFunctions = (input: ProposalFunctionsInput) => {
     }),
     /** One proposal with its graph, or null when there is none. */
     get: query({
-      args: { workflow: v.string(), ref: v.string(), sessionToken: v.optional(v.string()) },
+      args: { workflow: v.string(), ref: v.string(), sessionToken: v.string() },
       handler: async (ctx, args) => {
-        await member(ctx, Option.fromUndefinedOr(args.sessionToken));
+        await member(ctx, args.sessionToken);
         const maybeProposal = await findProposal(ctx, args);
         if (Option.isNone(maybeProposal)) return;
         const { workflow, ref, title, source, graph, updatedAt } = maybeProposal.value;

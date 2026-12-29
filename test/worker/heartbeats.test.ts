@@ -21,7 +21,7 @@ test("a process whose only work is one run with threaded heartbeats finishes tha
 }, 20_000);
 
 test.each([
-  { name: "the worker's token", credentials: { authToken: "a-token" }, by: "Bearer a-token" },
+  { name: "the worker's session token", credentials: { sessionToken: "jive_org_machine" }, by: "jive_org_machine" },
   { name: "the deployment's admin key", credentials: { adminKey: "a-key" }, by: "Convex a-key" },
   { name: "nothing where the client has neither", credentials: {}, by: "nobody" },
 ])("a run's heartbeats carry $name", async ({ credentials, by }) => {

@@ -6,7 +6,7 @@ import { workerScenarios } from "./worker-scenarios";
 
 /**
  * What a worker sends an organization, and what it gives a step, pinned value by value in worker-transcript.json. Version
- * 4.3.0 wrote that file, and organizations of other versions answer these requests: a difference here is a change to what
+ * 6.0.0 wrote that file, and organizations of other versions answer these requests: a difference here is a change to what
  * they receive.
  *
  * `WRITE_TRANSCRIPT=true bun test test/wire` writes the file again.
@@ -43,7 +43,7 @@ if (Option.contains(Option.fromUndefinedOr(process.env["WRITE_TRANSCRIPT"]), "tr
 } else {
   const transcript = Schema.decodeUnknownSync(Schema.fromJsonString(Transcript))(await Bun.file(TRANSCRIPT).text());
   test.each(names)(
-    "%s: a worker sends and gives what version 4.3.0 did",
+    "%s: a worker sends and gives what version 6.0.0 did",
     async (name) => {
       const { entries } = await play(name);
       const pinned = Option.getOrElse(Record.get(transcript, name), () => []);

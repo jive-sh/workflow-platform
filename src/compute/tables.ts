@@ -32,7 +32,7 @@ export const computeLauncherTables = {
     /** Original connector-local connection and caller, supplied by the organization. */
     connection: v.string(),
     holder: v.string(),
-    /** Stable Convex function handles. Never store a create handle or worker token. */
+    /** Stable Convex function handles. Never store a create handle or session token. */
     receipt: v.optional(v.object({ organization: v.string(), pool: v.string(), getBound: v.string(), removeBound: v.string() })),
     workflow: v.union(v.string(), v.null()),
     resource: v.union(v.string(), v.null()),
@@ -115,7 +115,7 @@ export const findLiveLaunch = async (db: LaunchReader, device: string, workflows
 };
 
 /**
- * Checks whether an organization-signed `compute:` worker still has a live launch row for `organization`. Fails closed
+ * Checks whether an session-authenticated `compute:` worker still has a live launch row for `organization`. Fails closed
  * when the organization does not install `computeLauncherTables` or when the launch is missing, ended, expired or
  * belongs to another organization.
  */

@@ -151,7 +151,7 @@ export interface ICommentCalls {
 }
 
 /**
- * Where a heartbeat thread sends a run's heartbeats; `adminKey` where the workforce's functions are internal, `authToken`
+ * Where a heartbeat thread sends a run's heartbeats; `adminKey` where the workforce's functions are internal, `sessionToken`
  * where a worker calls the organization's worker functions with its own token.
  */
 export type HeartbeatTarget = Immutable<Infer<typeof Wire.heartbeatTarget>>;
@@ -188,16 +188,17 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
   constructor(
     private readonly client: ConvexHttpClient,
     private readonly functions: WorkerFunctions,
-    /**
-     * The deployment's admin key, when `client` is an `adminClient`, or the worker's token, when `client` carries one
-     * (`setAuth`): the heartbeat thread's own client needs it too.
-     */
+    /** Threaded heartbeats use the same credentials as the calling worker. */
     private readonly options: Immutable<Infer<typeof Wire.credentials>> = {},
   ) {}
 
+  private get session() {
+    return optionalField("sessionToken", Option.fromUndefinedOr(this.options.sessionToken));
+  }
+
   private call(name: "take" | "complete" | "fail" | "heartbeat", args: Record<string, unknown>) {
     return Effect.tryPromise({
-      try: (): Promise<unknown> => this.client.mutation(this.functions[name], args),
+      try: (): Promise<unknown> => this.client.mutation(this.functions[name], { ...args, ...this.session }),
       catch: (cause) => new PlatformCallFailed({ call: name, cause }),
     });
   }
@@ -206,7 +207,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     const { maybeBudgets } = this.functions;
     if (Option.isNone(maybeBudgets)) return Option.none<WorkflowBudgets>();
     const read = yield* Effect.tryPromise({
-      try: (): Promise<unknown> => this.client.query(maybeBudgets.value, {}),
+      try: (): Promise<unknown> => this.client.query(maybeBudgets.value, this.session),
       catch: (cause) => new PlatformCallFailed({ call: "budgets", cause }),
     });
     return Option.some(yield* Effect.mapError(decodeBudgets(read), (cause) => new PlatformCallFailed({ call: "budgets", cause })));
@@ -232,7 +233,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
       url: this.client.url,
       heartbeat: getFunctionName(this.functions.heartbeat),
       ...optionalField("adminKey", Option.fromUndefinedOr(this.options.adminKey)),
-      ...optionalField("authToken", Option.fromUndefinedOr(this.options.authToken)),
+      ...this.session,
     };
     return Option.some(target);
   }
@@ -243,7 +244,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
 
   *findTasks(input: FindTasksInput) {
     const found = yield* Effect.tryPromise({
-      try: (): Promise<unknown> => this.client.query(this.functions.findTasks, { ...input }),
+      try: (): Promise<unknown> => this.client.query(this.functions.findTasks, { ...input, ...this.session }),
       catch: (cause) => new PlatformCallFailed({ call: "findTasks", cause }),
     });
     return yield* Effect.mapError(decodeFound(found), (cause) => new PlatformCallFailed({ call: "findTasks", cause }));
@@ -251,12 +252,16 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
 
   commentCalls(): Option.Option<ICommentCalls> {
     const client = this.client;
+    const session = this.session;
     return Option.map(this.functions.maybeComments, (functions): ICommentCalls => {
       const query = (call: string, args: Record<string, unknown>) =>
-        Effect.tryPromise({ try: (): Promise<unknown> => client.query(functions.get, args), catch: (cause) => new PlatformCallFailed({ call, cause }) });
+        Effect.tryPromise({
+          try: (): Promise<unknown> => client.query(functions.get, { ...args, ...session }),
+          catch: (cause) => new PlatformCallFailed({ call, cause }),
+        });
       const mutation = (call: "react" | "reply" | "edit", args: Record<string, unknown>) =>
         Effect.tryPromise({
-          try: (): Promise<unknown> => client.mutation(functions[call], args),
+          try: (): Promise<unknown> => client.mutation(functions[call], { ...args, ...session }),
           catch: (cause) => new PlatformCallFailed({ call: `comment ${call}`, cause }),
         });
       return {
@@ -278,10 +283,11 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
 
   resourceCalls(): Option.Option<IResourceCalls> {
     const client = this.client;
+    const session = this.session;
     return Option.map(this.functions.maybeResourceCall, (resourceCall): IResourceCalls => ({
       *call(input) {
         return yield* Effect.tryPromise({
-          try: (): Promise<unknown> => client.action(resourceCall, { ...input, args: { ...input.args } }),
+          try: (): Promise<unknown> => client.action(resourceCall, { ...input, ...session, args: { ...input.args } }),
           catch: (cause) => new PlatformCallFailed({ call: `resource call ${input.module}.${input.function}`, cause }),
         });
       },

@@ -1,10 +1,10 @@
-import type { Auth, GenericActionCtx, GenericDataModel } from "convex/server";
+import type { GenericActionCtx, GenericDataModel } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Option } from "effect";
+import { isOrganizationSessionToken } from "../session";
 
 /** Convex context surface shared by queries, mutations, and actions when authorizing a workflow person. */
 export interface WorkflowAuthCtx {
-  readonly auth: Auth;
   readonly runQuery: GenericActionCtx<GenericDataModel>["runQuery"];
 }
 
@@ -18,15 +18,15 @@ export type WorkflowAccountAnswer = { readonly status: "allowed"; readonly accou
 /** Inputs passed to `AuthorizeWorkflowPerson` and `AuthorizeWorkflowAccount`. */
 export interface AuthorizeWorkflowPersonInput {
   readonly ownerOnly: boolean;
-  /** Derived per-organization session token (`jive_org_...`) supplied by the caller, or none when absent. */
-  readonly maybeSessionToken: Option.Option<string>;
+  /** Derived per-organization session token (`jive_org_...`) supplied by the caller. */
+  readonly sessionToken: string;
 }
 
 /**
  * Authorizes a person calling a workflow, workflow view, or proposal function for this organization. When `ownerOnly` is
  * true, only an owner (or a caller holding `workflows:manage`) may proceed; otherwise any authorized member may proceed.
  * Workers and CI jobs must be refused. Returning `account` lets `activityRuntime` and `modelGroups` attribute per-account
- * worker model reports without reading `ctx.auth.getUserIdentity()`.
+ * worker model reports.
  */
 export type AuthorizeWorkflowPerson = (ctx: WorkflowAuthCtx, input: AuthorizeWorkflowPersonInput) => Promise<WorkflowPersonAnswer>;
 
@@ -46,6 +46,7 @@ export const requireWorkflowPerson = async (
   authorizePerson: AuthorizeWorkflowPerson,
   input: AuthorizeWorkflowPersonInput,
 ): Promise<Option.Option<string>> => {
+  if (!isOrganizationSessionToken(input.sessionToken)) throw new ConvexError({ tag: "WorkflowAccessRefused", message: "Invalid organization session." });
   const answer = await authorizePerson(ctx, input);
   if (answer.status !== "allowed") {
     throw new ConvexError({ tag: "WorkflowAccessRefused", message: answer.reason });
@@ -60,6 +61,7 @@ export const requireWorkflowAccount = async (
   input: AuthorizeWorkflowPersonInput,
   tag = "WorkflowAccessRefused",
 ): Promise<string> => {
+  if (!isOrganizationSessionToken(input.sessionToken)) throw new ConvexError({ tag, message: "Invalid organization session." });
   const answer = await authorizePerson(ctx, input);
   if (answer.status !== "allowed") {
     throw new ConvexError({ tag, message: answer.reason });

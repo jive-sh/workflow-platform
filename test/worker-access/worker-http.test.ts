@@ -1,11 +1,11 @@
+import { sessionFor } from "../sessions";
 import { describe, expect, test } from "bun:test";
 import { makeFunctionReference } from "convex/server";
 import { Option, Schema } from "effect";
 import { nth } from "../present";
-import { SERVER, compute, intake, launchOf, machine, run, signAsServer, start, type Server } from "./worker-server";
+import { SERVER, compute, intake, launchOf, machine, run, start, type Server } from "./worker-server";
 
 /** The routes a worker keeps and reads files by, and adds feedback by. */
-signAsServer();
 const REFUSED = { status: 403, body: { refused: true, reason: "This worker's token doesn't allow this." } };
 const refused = (status: number, reason: string) => ({ status, body: { refused: true, reason } });
 const read = async (response: Response) => ({ status: response.status, body: await response.json() });
@@ -144,7 +144,7 @@ describe("a file of a run", () => {
     const { app } = await start(SERVER);
     const ref = await app.run(({ storage }) => storage.store(new Blob(["x"])));
     const record = (file: { readonly name: string; readonly size: number }) =>
-      app.withIdentity(machine).mutation(makeFunctionReference<"mutation">("workers:recordFile"), { run: "r1", ref, ...file });
+      app.mutation(makeFunctionReference<"mutation">("workers:recordFile"), { sessionToken: sessionFor(machine), run: "r1", ref, ...file });
     for (const file of [
       { name: "x".repeat(121), size: 1 },
       { name: "a", size: MAX_FILE + 1 },
@@ -230,7 +230,13 @@ describe("a feedback item", () => {
     const { app, calls } = await start(SERVER);
     const ref = await app.run(({ storage }) => storage.store(new Blob(["x"])));
     const record = (identity: object) =>
-      app.withIdentity(identity).mutation(makeFunctionReference<"mutation">("workers:recordFeedback"), { item: "one", contentHash: "a", ref, size: 1 });
+      app.mutation(makeFunctionReference<"mutation">("workers:recordFeedback"), {
+        sessionToken: sessionFor(identity),
+        item: "one",
+        contentHash: "a",
+        ref,
+        size: 1,
+      });
     for (const wrong of [{ ...intake, workflows: ["tally"] }, machine]) {
       await expect(record(wrong)).rejects.toMatchObject({ data: { tag: "WorkerRefused" } });
     }

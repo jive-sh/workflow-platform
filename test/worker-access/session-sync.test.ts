@@ -20,7 +20,6 @@ import {
   ORG_SESSION_TOKEN_PREFIX,
   TaskSchema,
   WORKER_ACCESS_DEFAULTS,
-  WORKER_ISSUER,
   WORKER_REFUSED,
   WORKFLOW_COMMENTS_DEFAULTS,
   WORKFLOW_FUNCTIONS_DEFAULTS,
@@ -38,7 +37,6 @@ import {
   spendingLimitTables,
   workerFunctions,
   workerHttp,
-  workerOf,
   workerTables,
   workflowAdmissionTables,
   workflowCommentFunctions,
@@ -56,10 +54,8 @@ import {
 import { modules } from "../component/modules";
 import { workflowOf } from "../components";
 import { jsonNull } from "../nulls";
-import { SERVER, TAKEN, compute, intake, launchOf, machine, managed, run, signAsServer, type Server } from "./worker-server";
+import { SERVER, TAKEN, compute, intake, launchOf, machine, managed, run, type Server } from "./worker-server";
 import { workflowReferences } from "./workflow-references";
-
-signAsServer();
 
 const ORGANIZATION = "acme";
 const NULL = jsonNull;
@@ -155,21 +151,21 @@ const wrongOrgWorkToken = encodeWorkerSession({
 
 const readJson = async (response: Response) => ({ status: response.status, body: await response.json() });
 
-interface DualServerOptions {
+interface SessionServerOptions {
   readonly server: Server;
   readonly maybeAuthorizeSession: Option.Option<AuthorizeWorkerSession>;
   readonly maybeWorkerWorkflows: Option.Option<Readonly<Record<WorkerPurpose, ReadonlyArray<string>>>>;
   readonly withRetraction: boolean;
 }
 
-const DEFAULT_DUAL_OPTIONS: DualServerOptions = {
+const DEFAULT_SESSION_OPTIONS: SessionServerOptions = {
   server: SERVER,
   maybeAuthorizeSession: Option.some(authorizeTestSession),
   maybeWorkerWorkflows: Option.some({ work: ["review", "tally"], intake: ["review", "tally"] }),
   withRetraction: false,
 };
 
-const startDualWorkerServer = async (options: DualServerOptions = DEFAULT_DUAL_OPTIONS) => {
+const startWorkerServer = async (options: SessionServerOptions = DEFAULT_SESSION_OPTIONS) => {
   const calls: Array<{ readonly name: string; readonly args: unknown }> = [];
   const record = (name: string, answer: unknown) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
     calls.push({ name, args });
@@ -259,13 +255,8 @@ const startDualWorkerServer = async (options: DualServerOptions = DEFAULT_DUAL_O
   return { app, calls, keepFile, invoke };
 };
 
-describe("Phase 1 dual-accept primitives", () => {
+describe("Synced session primitives", () => {
   const fakeCtx: WorkerSessionCtx = {
-    auth: {
-      getUserIdentity: async () => {
-        throw new Error("unexpected getUserIdentity");
-      },
-    },
     runQuery: async () => {
       throw new Error("unexpected runQuery");
     },
@@ -278,7 +269,7 @@ describe("Phase 1 dual-accept primitives", () => {
     expect(Option.isNone(WORKFLOW_COMMENTS_DEFAULTS.maybeWorkerWorkflows)).toBe(true);
   });
 
-  test("allowsWorkflow honors wildcard only for synced-session workers, never JWT workers", () => {
+  test("allowsWorkflow honors wildcard for authorized sessions", () => {
     const sessionWildcard: Worker = {
       issuedBy: "session",
       device: "d1",
@@ -286,14 +277,8 @@ describe("Phase 1 dual-accept primitives", () => {
       workflows: ["*"],
       maybeAccount: Option.some("account-1"),
     };
-    const jiveWildcard: Worker = { issuedBy: "jive", device: "d1", deviceName: "laptop", workflows: ["*"] };
-    const orgWildcard: Worker = { issuedBy: "organization", device: "compute:pool/w1", deviceName: "c1", workflows: ["*"] };
     expect(allowsWorkflow(sessionWildcard, "anything")).toBe(true);
-    expect(allowsWorkflow(jiveWildcard, "anything")).toBe(false);
-    expect(allowsWorkflow(orgWildcard, "anything")).toBe(false);
-    expect(() =>
-      workerOf(Option.some({ ...machine, workflows: ["*"] }), { organization: ORGANIZATION, purpose: "work", maybeOwnIssuer: Option.none() }),
-    ).toThrow(WORKER_REFUSED);
+    expect(allowsWorkflow({ ...sessionWildcard, workflows: ["review"] }, "other")).toBe(false);
   });
 
   test("findSessionWorker validates prefix, fail-closed default, account, device namespace, and workflows", async () => {
@@ -375,7 +360,7 @@ describe("Phase 1 dual-accept primitives", () => {
   });
 });
 
-describe("Phase 1 dual-accept workerFunctions", () => {
+describe("Synced session workerFunctions", () => {
   const WORKER_CALLS: ReadonlyArray<{ readonly name: string; readonly args: Readonly<Record<string, unknown>> }> = [
     { name: "take", args: { steps: [{ workflow: "review", step: "write" }], leaseMs: 60_000 } },
     { name: "complete", args: { workflow: "review", run: "r1", endState: "done" } },
@@ -386,17 +371,17 @@ describe("Phase 1 dual-accept workerFunctions", () => {
     { name: "resourceCall", args: { run: "r1", resource: "code", module: "repositories", function: "get" } },
   ];
 
-  test("(a) synced-session auth succeeds for all workerFunctions when sessionToken is supplied", async () => {
+  test("synced-session auth succeeds for all workerFunctions when sessionToken is supplied", async () => {
     for (const { name, args } of WORKER_CALLS) {
-      const { app, calls, invoke } = await startDualWorkerServer();
+      const { app, calls, invoke } = await startWorkerServer();
       await invoke(app, name, { ...args, sessionToken: validWorkToken });
       expect(calls.map((c) => c.name)).toEqual([name === "resourceCall" ? "callResource" : name]);
     }
   });
 
-  test("(a) synced-session take reports per-account model offers without reading ctx.auth", async () => {
-    const { app, calls, invoke } = await startDualWorkerServer({
-      ...DEFAULT_DUAL_OPTIONS,
+  test("synced-session take reports per-account model offers without reading ctx.auth", async () => {
+    const { app, calls, invoke } = await startWorkerServer({
+      ...DEFAULT_SESSION_OPTIONS,
       server: {
         ...SERVER,
         workerRuns: [],
@@ -437,8 +422,8 @@ describe("Phase 1 dual-accept workerFunctions", () => {
     );
   });
 
-  test("(a) wildcard maybeWorkerWorkflows (Option.none) lets authorized session worker see all workflows", async () => {
-    const { app, invoke } = await startDualWorkerServer({ ...DEFAULT_DUAL_OPTIONS, maybeWorkerWorkflows: Option.none() });
+  test("wildcard maybeWorkerWorkflows (Option.none) lets authorized session worker see all workflows", async () => {
+    const { app, invoke } = await startWorkerServer({ ...DEFAULT_SESSION_OPTIONS, maybeWorkerWorkflows: Option.none() });
     const budgets = await invoke(app, "budgets", { sessionToken: validWorkToken });
     expect(budgets).toEqual([
       { workflow: "review", budgets: { agents: 1, cpu: 1 } },
@@ -447,9 +432,9 @@ describe("Phase 1 dual-accept workerFunctions", () => {
     ]);
   });
 
-  test("(b) fail-closed default rejects sessionToken when maybeAuthorizeSession is not wired, even with valid JWT on ctx.auth", async () => {
-    const { app, calls, invoke } = await startDualWorkerServer({
-      ...DEFAULT_DUAL_OPTIONS,
+  test("fail-closed default rejects sessionToken when maybeAuthorizeSession is not wired, even with valid JWT on ctx.auth", async () => {
+    const { app, calls, invoke } = await startWorkerServer({
+      ...DEFAULT_SESSION_OPTIONS,
       server: { ...SERVER, computeLaunches: [launchOf({})] },
       maybeAuthorizeSession: Option.none(),
     });
@@ -460,9 +445,9 @@ describe("Phase 1 dual-accept workerFunctions", () => {
     expect(calls).toEqual([]);
   });
 
-  test("(c) revoked or invalid sessionToken is refused and NEVER falls back to JWT on ctx.auth", async () => {
-    const { app, calls, invoke } = await startDualWorkerServer({
-      ...DEFAULT_DUAL_OPTIONS,
+  test("revoked or invalid sessionToken is refused and NEVER falls back to JWT on ctx.auth", async () => {
+    const { app, calls, invoke } = await startWorkerServer({
+      ...DEFAULT_SESSION_OPTIONS,
       server: {
         ...SERVER,
         workerRuns: [run(), run({ run: "rc", device: compute.device })],
@@ -479,27 +464,22 @@ describe("Phase 1 dual-accept workerFunctions", () => {
     expect(calls).toEqual([]);
   });
 
-  test("(d) omitting sessionToken keeps legacy Jive JWT, managed JWT, and live compute JWT working on the same server", async () => {
-    const { app, invoke } = await startDualWorkerServer({
-      ...DEFAULT_DUAL_OPTIONS,
+  test("all worker calls reject missing sessionToken even with a valid legacy identity and live launch", async () => {
+    const { app, invoke, calls } = await startWorkerServer({
+      ...DEFAULT_SESSION_OPTIONS,
       server: { ...SERVER, computeLaunches: [launchOf({})] },
     });
-    expect(await invoke(app.withIdentity(machine), "budgets", {})).toEqual([
-      { workflow: "review", budgets: { agents: 1, cpu: 1 } },
-      { workflow: "tally", budgets: NULL },
-    ]);
-    expect(await invoke(app.withIdentity(managed), "budgets", {})).toEqual([
-      { workflow: "review", budgets: { agents: 1, cpu: 1 } },
-      { workflow: "tally", budgets: NULL },
-    ]);
-    expect(await invoke(app.withIdentity(compute), "budgets", {})).toEqual([{ workflow: "review", budgets: { agents: 1, cpu: 1 } }]);
+    for (const caller of [app, app.withIdentity(machine), app.withIdentity(managed), app.withIdentity(compute)]) {
+      for (const { name, args } of WORKER_CALLS) await expect(invoke(caller, name, args)).rejects.toThrow("sessionToken");
+    }
+    expect(calls).toEqual([]);
   });
 });
 
-describe("Phase 1 dual-accept workerHttp", () => {
-  test("(a) accepts X-Jive-Session-Token and Authorization: Bearer jive_org_... for files, feedback, and retraction", async () => {
+describe("Synced session workerHttp", () => {
+  test("accepts X-Jive-Session-Token and Authorization: Bearer jive_org_... for files, feedback, and retraction", async () => {
     for (const headerMode of ["header", "bearer"] as const) {
-      const { app } = await startDualWorkerServer({ ...DEFAULT_DUAL_OPTIONS, withRetraction: true });
+      const { app } = await startWorkerServer({ ...DEFAULT_SESSION_OPTIONS, withRetraction: true });
       const workHeaders: Record<string, string> =
         headerMode === "header" ? { [ORG_SESSION_TOKEN_HEADER]: validWorkToken } : { authorization: `Bearer ${validWorkToken}` };
       const intakeHeaders: Record<string, string> =
@@ -527,9 +507,9 @@ describe("Phase 1 dual-accept workerHttp", () => {
     }
   });
 
-  test("(b) fail-closed default rejects X-Jive-Session-Token and Bearer jive_org_... even with valid JWT on ctx.auth", async () => {
-    const { app, keepFile } = await startDualWorkerServer({
-      ...DEFAULT_DUAL_OPTIONS,
+  test("fail-closed default rejects X-Jive-Session-Token and Bearer jive_org_... even with valid JWT on ctx.auth", async () => {
+    const { app, keepFile } = await startWorkerServer({
+      ...DEFAULT_SESSION_OPTIONS,
       maybeAuthorizeSession: Option.none(),
       withRetraction: true,
     });
@@ -553,9 +533,9 @@ describe("Phase 1 dual-accept workerHttp", () => {
     }
   });
 
-  test("(c) invalid or revoked X-Jive-Session-Token or Bearer jive_org_... is refused and NEVER falls back to JWT", async () => {
-    const { app, keepFile } = await startDualWorkerServer({
-      ...DEFAULT_DUAL_OPTIONS,
+  test("invalid or revoked X-Jive-Session-Token or Bearer jive_org_... is refused and NEVER falls back to JWT", async () => {
+    const { app, keepFile } = await startWorkerServer({
+      ...DEFAULT_SESSION_OPTIONS,
       server: { ...SERVER, feedbackItems: [{ item: "fb-1" }] },
       withRetraction: true,
     });
@@ -601,19 +581,19 @@ describe("Phase 1 dual-accept workerHttp", () => {
     }
   });
 
-  test("(d) omitting session token headers keeps legacy JWT auth working on workerHttp", async () => {
-    const { app } = await startDualWorkerServer();
+  test("rejects identity alone on HTTP routes", async () => {
+    const { app } = await startWorkerServer();
     const stored = await app.withIdentity(machine).fetch("/worker/files?run=r1&name=legacy.txt", { method: "POST", body: "jwt-ok" });
-    expect(stored.status).toBe(200);
+    expect(await readJson(stored)).toEqual(HTTP_REFUSED);
     const added = await app.withIdentity(intake).fetch("/worker/feedback", {
       method: "POST",
       body: JSON.stringify({ item: "fb-jwt", text: "from legacy intake jwt" }),
     });
-    expect(await readJson(added)).toEqual({ status: 200, body: { task: "made", added: true } });
+    expect(await readJson(added)).toEqual(HTTP_REFUSED);
   });
 });
 
-describe("Phase 1 dual-accept workflowCommentFunctions", () => {
+describe("Synced session workflowCommentFunctions", () => {
   const AddedComment = Schema.Struct({ comment: Schema.String });
   const GotComment = Schema.Struct({ comment: Schema.Struct({ text: Schema.String }) });
   const RepliedComment = Schema.Struct({ comment: Schema.String, created: Schema.Boolean });
@@ -643,20 +623,11 @@ describe("Phase 1 dual-accept workflowCommentFunctions", () => {
 
   const personToken = `${ORG_SESSION_TOKEN_PREFIX}person_alice`;
   const revokedPersonToken = `${ORG_SESSION_TOKEN_PREFIX}person_revoked`;
-  const jwtPerson = { issuer: WORKER_ISSUER, subject: "account-jwt", organization: ORGANIZATION, role: "member" };
+  const jwtPerson = { issuer: "https://api.jive.sh", subject: "account-jwt", organization: ORGANIZATION, role: "member" };
   const jwtWorker = { ...machine, workflows: ["answer"] };
 
-  const authorizePerson: AuthorizeWorkflowAccount = async (ctx, { maybeSessionToken }) => {
-    if (Option.isSome(maybeSessionToken)) {
-      if (maybeSessionToken.value === personToken) return { status: "allowed", account: "account-alice" };
-      return { status: "refused", reason: "invalid session" };
-    }
-    const maybeIdentity = Option.fromNullOr(await ctx.auth.getUserIdentity());
-    if (Option.isSome(maybeIdentity) && maybeIdentity.value["subject"] === "account-jwt") {
-      return { status: "allowed", account: "account-jwt" };
-    }
-    return { status: "refused", reason: "unauthenticated" };
-  };
+  const authorizePerson: AuthorizeWorkflowAccount = async (_ctx, { sessionToken }) =>
+    sessionToken === personToken ? { status: "allowed", account: "account-alice" } : { status: "refused", reason: "invalid session" };
 
   const setupComments = async (maybeAuthorizeWorkerSession: Option.Option<AuthorizeWorkerSession>) => {
     const components: Record<string, object> = componentsGeneric();
@@ -703,11 +674,11 @@ describe("Phase 1 dual-accept workflowCommentFunctions", () => {
     return app;
   };
 
-  test("(a,c,d) member and worker comment functions support sessionToken, refuse invalid sessionToken without JWT fallback, and keep JWT fallback when omitted", async () => {
+  test("member and worker comments require a valid session even with a Convex identity", async () => {
     const app = await setupComments(Option.some(authorizeTestSession));
     const version = { kind: "current" as const };
 
-    // (a) Synced-session member add/list
+    // Synced-session member add/list
     const added = Schema.decodeUnknownSync(AddedComment)(
       await app.mutation(makeFunctionReference<"mutation">("comments:add"), {
         workflow: "answer",
@@ -724,7 +695,7 @@ describe("Phase 1 dual-accept workflowCommentFunctions", () => {
     });
     expect(list).toHaveLength(1);
 
-    // (c) Invalid sessionToken never falls back to JWT for member calls
+    // Invalid sessionToken never falls back to JWT for member calls
     await expect(
       app.withIdentity(jwtPerson).query(makeFunctionReference<"query">("comments:list"), {
         workflow: "answer",
@@ -733,7 +704,7 @@ describe("Phase 1 dual-accept workflowCommentFunctions", () => {
       }),
     ).rejects.toMatchObject({ data: { tag: "CommentAccessRefused" } });
 
-    // (a) Synced-session worker commentGet + commentReply
+    // Synced-session worker commentGet + commentReply
     const got = Schema.decodeUnknownSync(GotComment)(
       await app.query(makeFunctionReference<"query">("comments:commentGet"), {
         run: "r-comment",
@@ -755,7 +726,7 @@ describe("Phase 1 dual-accept workflowCommentFunctions", () => {
     );
     expect(replied.created).toBe(true);
 
-    // (c) Revoked sessionToken on worker commentGet NEVER falls back to valid worker JWT
+    // Revoked sessionToken on worker commentGet NEVER falls back to valid worker JWT
     await expect(
       app.withIdentity(jwtWorker).query(makeFunctionReference<"query">("comments:commentGet"), {
         run: "r-comment",
@@ -764,18 +735,18 @@ describe("Phase 1 dual-accept workflowCommentFunctions", () => {
       }),
     ).rejects.toMatchObject(WORKER_REFUSAL);
 
-    // (d) Omitting sessionToken continues to accept legacy JWT for both member and worker
-    expect(await app.withIdentity(jwtPerson).query(makeFunctionReference<"query">("comments:list"), { workflow: "answer", version })).toHaveLength(1);
-    const gotByJwt = Schema.decodeUnknownSync(GotComment)(
-      await app.withIdentity(jwtWorker).query(makeFunctionReference<"query">("comments:commentGet"), {
+    await expect(app.withIdentity(jwtPerson).query(makeFunctionReference<"query">("comments:list"), { workflow: "answer", version })).rejects.toThrow(
+      "sessionToken",
+    );
+    await expect(
+      app.withIdentity(jwtWorker).query(makeFunctionReference<"query">("comments:commentGet"), {
         run: "r-comment",
         comment: added.comment,
       }),
-    );
-    expect(gotByJwt.comment.text).toBe("hello from session");
+    ).rejects.toThrow("sessionToken");
   });
 
-  test("(b) fail-closed default rejects worker comment sessionToken when maybeAuthorizeWorkerSession is none", async () => {
+  test("fail-closed default rejects worker comment sessionToken when maybeAuthorizeWorkerSession is none", async () => {
     const app = await setupComments(Option.none());
     const added = Schema.decodeUnknownSync(AddedComment)(
       await app.mutation(makeFunctionReference<"mutation">("comments:add"), {
@@ -796,7 +767,7 @@ describe("Phase 1 dual-accept workflowCommentFunctions", () => {
   });
 });
 
-describe("Phase 1 dual-accept workflowViewFunctions, proposalFunctions, workflowFunctions, and computeFunctions", () => {
+describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunctions, and computeFunctions", () => {
   const simpleWorkflow = Workflow.make({
     ...Workflow.WORKFLOW_DEFAULTS,
     name: "writing",
@@ -819,45 +790,30 @@ describe("Phase 1 dual-accept workflowViewFunctions, proposalFunctions, workflow
     ],
   });
 
-  test("forwards maybeSessionToken across workflowViewFunctions, proposalFunctions, and computeFunctions without JWT fallback", async () => {
+  test("forwards sessionToken across workflowViewFunctions, proposalFunctions, and computeFunctions without JWT fallback", async () => {
     const ownerToken = `${ORG_SESSION_TOKEN_PREFIX}owner_1`;
     const memberToken = `${ORG_SESSION_TOKEN_PREFIX}member_1`;
     const badToken = `${ORG_SESSION_TOKEN_PREFIX}revoked`;
     const jwtOwner = { subject: "jwt-owner", role: "owner" };
 
-    const authorizePerson: AuthorizeWorkflowPerson = async (ctx, { ownerOnly, maybeSessionToken }) => {
-      if (Option.isSome(maybeSessionToken)) {
-        if (maybeSessionToken.value === ownerToken) return { status: "allowed", account: "session-owner" };
-        if (!ownerOnly && maybeSessionToken.value === memberToken) return { status: "allowed", account: "session-member" };
-        return { status: "refused", reason: "session refused" };
-      }
-      const maybeId = Option.fromNullOr(await ctx.auth.getUserIdentity());
-      if (Option.isSome(maybeId) && maybeId.value["subject"] === "jwt-owner") {
-        return { status: "allowed", account: "jwt-owner" };
-      }
-      return { status: "refused", reason: "jwt refused" };
+    const authorizePerson: AuthorizeWorkflowPerson = async (_ctx, { ownerOnly, sessionToken }) => {
+      if (sessionToken === ownerToken) return { status: "allowed", account: "session-owner" };
+      if (!ownerOnly && sessionToken === memberToken) return { status: "allowed", account: "session-member" };
+      return { status: "refused", reason: "session refused" };
     };
 
     const components: Record<string, object> = componentsGeneric();
-    const seenComputeTokens: Array<Option.Option<string>> = [];
+    const seenComputeTokens: Array<string> = [];
     const computeMod = computeFunctions({
       organization: ORGANIZATION,
       mount: "computeDo",
       system: "digitalocean",
       components,
-      authorizeCaller: async (ctx, { maybeSessionToken }) => {
-        seenComputeTokens.push(maybeSessionToken);
-        if (Option.isSome(maybeSessionToken)) {
-          if (maybeSessionToken.value === ownerToken) {
-            return { status: "allowed", caller: { kind: "person", holder: "account:session-owner", role: "owner" } };
-          }
-          return { status: "refused", reason: "invalid compute session" };
-        }
-        const maybeId = Option.fromNullOr(await ctx.auth.getUserIdentity());
-        if (Option.isSome(maybeId) && maybeId.value["subject"] === "jwt-owner") {
-          return { status: "allowed", caller: { kind: "person", holder: "account:jwt-owner", role: "owner" } };
-        }
-        return { status: "refused", reason: "unauthenticated" };
+      authorizeCaller: async (_ctx, credential) => {
+        if ("ci" in credential) return { status: "refused", reason: "no job" };
+        seenComputeTokens.push(credential.sessionToken);
+        if (credential.sessionToken === ownerToken) return { status: "allowed", caller: { kind: "person", holder: "account:session-owner", role: "owner" } };
+        return { status: "refused", reason: "invalid compute session" };
       },
     });
 
@@ -908,7 +864,7 @@ describe("Phase 1 dual-accept workflowViewFunctions, proposalFunctions, workflow
         }),
     });
 
-    // (a) Synced-session succeeds on workflowView, proposals, compute
+    // Synced-session succeeds on workflowView, proposals, compute
     expect(await app.query(makeFunctionReference<"query">("workflowView:workflowPause"), { sessionToken: memberToken })).toBe(false);
     await app.mutation(makeFunctionReference<"mutation">("workflowView:setWorkflowPause"), { paused: true, sessionToken: ownerToken });
     expect(await app.query(makeFunctionReference<"query">("workflowView:workflowPause"), { sessionToken: memberToken })).toBe(true);
@@ -918,7 +874,7 @@ describe("Phase 1 dual-accept workflowViewFunctions, proposalFunctions, workflow
       caller: { holder: "account:session-owner", organization: ORGANIZATION },
     });
 
-    // (c) Revoked sessionToken refuses even when valid JWT is present on ctx.auth
+    // Revoked sessionToken refuses even when valid JWT is present on ctx.auth
     await expect(
       app.withIdentity(jwtOwner).query(makeFunctionReference<"query">("workflowView:workflowPause"), { sessionToken: badToken }),
     ).rejects.toMatchObject({ data: { tag: "WorkflowAccessRefused" } });
@@ -930,33 +886,32 @@ describe("Phase 1 dual-accept workflowViewFunctions, proposalFunctions, workflow
       reason: "invalid compute session",
     });
 
-    // (d) Omitting sessionToken falls back to JWT
-    expect(await app.withIdentity(jwtOwner).query(makeFunctionReference<"query">("workflowView:workflowPause"), {})).toBe(true);
-    expect(await app.withIdentity(jwtOwner).query(makeFunctionReference<"query">("proposals:list"), { workflow: "writing" })).toEqual([]);
-    expect(await app.withIdentity(jwtOwner).action(makeFunctionReference<"action">("compute:get"), { id: "w1" })).toEqual({
-      ok: true,
-      caller: { holder: "account:jwt-owner", organization: ORGANIZATION },
-    });
-    expect(seenComputeTokens).toEqual([Option.some(ownerToken), Option.some(badToken), Option.none()]);
+    const caller = app.withIdentity(jwtOwner);
+    for (const sessionToken of ["", ORG_SESSION_TOKEN_PREFIX, "some.jwt.token", "jive_org_ bad"]) {
+      await expect(caller.query(makeFunctionReference<"query">("workflowView:workflowPause"), { sessionToken })).rejects.toThrow(
+        "Invalid organization session",
+      );
+      expect(await caller.action(makeFunctionReference<"action">("compute:get"), { id: "w1", sessionToken })).toEqual({
+        status: "refused",
+        reason: "Invalid organization session.",
+      });
+    }
+    await expect(caller.query(makeFunctionReference<"query">("workflowView:workflowPause"), {})).rejects.toThrow("sessionToken");
+    await expect(caller.query(makeFunctionReference<"query">("proposals:list"), { workflow: "writing" })).rejects.toThrow("sessionToken");
+    await expect(caller.action(makeFunctionReference<"action">("compute:get"), { id: "w1" })).rejects.toThrow("sessionToken");
+    expect(seenComputeTokens).toEqual([ownerToken, badToken]);
   });
 
-  test("workflowFunctions supports sessionToken, refuses revoked sessionToken without JWT fallback, and preserves JWT fallback when omitted", async () => {
+  test("workflowFunctions supports sessionToken, refuses revoked sessionToken without JWT fallback, and rejects omission", async () => {
     const ownerToken = `${ORG_SESSION_TOKEN_PREFIX}wf_owner`;
     const memberToken = `${ORG_SESSION_TOKEN_PREFIX}wf_member`;
     const badToken = `${ORG_SESSION_TOKEN_PREFIX}wf_revoked`;
     const jwtOwner = { subject: "jwt-owner", role: "owner" };
 
-    const authorizePerson: AuthorizeWorkflowPerson = async (ctx, { ownerOnly, maybeSessionToken }) => {
-      if (Option.isSome(maybeSessionToken)) {
-        if (maybeSessionToken.value === ownerToken) return { status: "allowed", account: "session-owner" };
-        if (!ownerOnly && maybeSessionToken.value === memberToken) return { status: "allowed", account: "session-member" };
-        return { status: "refused", reason: "session refused" };
-      }
-      const maybeId = Option.fromNullOr(await ctx.auth.getUserIdentity());
-      if (Option.isSome(maybeId) && maybeId.value["subject"] === "jwt-owner") {
-        return { status: "allowed" };
-      }
-      return { status: "refused", reason: "jwt refused" };
+    const authorizePerson: AuthorizeWorkflowPerson = async (_ctx, { ownerOnly, sessionToken }) => {
+      if (sessionToken === ownerToken) return { status: "allowed", account: "session-owner" };
+      if (!ownerOnly && sessionToken === memberToken) return { status: "allowed", account: "session-member" };
+      return { status: "refused", reason: "session refused" };
     };
 
     const components: Record<string, object> = componentsGeneric();
@@ -1000,13 +955,13 @@ describe("Phase 1 dual-accept workflowViewFunctions, proposalFunctions, workflow
         }),
     });
 
-    // (a) Synced session succeeds
+    // Synced session succeeds
     const listedBySession = await app.query(makeFunctionReference<"query">("workflows:list"), { sessionToken: memberToken });
     expect(listedBySession).toHaveLength(1);
     expect(await app.query(makeFunctionReference<"query">("workflows:requirements"), { workflow: "writing", sessionToken: memberToken })).toEqual([]);
     expect(await app.query(makeFunctionReference<"query">("workflows:checkNeeds"), { workflows: [], sessionToken: memberToken })).toEqual([]);
 
-    // (c) Revoked session refuses even when valid JWT is on ctx.auth (never falls back)
+    // Revoked session refuses even when valid JWT is on ctx.auth (never falls back)
     await expect(app.withIdentity(jwtOwner).query(makeFunctionReference<"query">("workflows:list"), { sessionToken: badToken })).rejects.toMatchObject({
       data: { tag: "WorkflowAccessRefused" },
     });
@@ -1018,8 +973,6 @@ describe("Phase 1 dual-accept workflowViewFunctions, proposalFunctions, workflow
       }),
     ).rejects.toMatchObject({ data: { tag: "WorkflowAccessRefused" } });
 
-    // (d) Omitting sessionToken falls back to JWT
-    const listedByJwt = await app.withIdentity(jwtOwner).query(makeFunctionReference<"query">("workflows:list"), {});
-    expect(listedByJwt).toHaveLength(1);
+    await expect(app.withIdentity(jwtOwner).query(makeFunctionReference<"query">("workflows:list"), {})).rejects.toThrow("sessionToken");
   });
 });

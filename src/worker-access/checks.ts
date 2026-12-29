@@ -1,9 +1,9 @@
-import type { Auth, DataModelFromSchemaDefinition, GenericActionCtx, GenericDataModel, QueryInitializer, SchemaDefinition } from "convex/server";
+import type { DataModelFromSchemaDefinition, GenericActionCtx, GenericDataModel, QueryInitializer, SchemaDefinition } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Option } from "effect";
-import { findLiveLaunch, type LaunchReader, type LauncherModel } from "../compute/tables";
-import { ORG_SESSION_TOKEN_PREFIX, WORKER_REFUSED, refuseWorkflow, workerOf, type Worker, type WorkerPurpose } from "./claims";
-import { ownIssuerOfServer } from "./own-issuer";
+import { isLiveComputeLaunch, type LaunchReader, type LauncherModel } from "../compute/tables";
+import { computeDevice, WORKER_REFUSED, refuseWorkflow, type Worker, type WorkerPurpose } from "./claims";
+import { isOrganizationSessionToken } from "../session";
 import type { workerTables } from "./tables";
 
 type WorkerTables = DataModelFromSchemaDefinition<SchemaDefinition<typeof workerTables, true>>;
@@ -12,11 +12,10 @@ export type WorkerModel = WorkerTables & Pick<LauncherModel, "computeLaunches">;
 
 /** Convex context surface shared by queries, mutations, and HTTP actions when authorizing a synced worker session. */
 export interface WorkerSessionCtx {
-  readonly auth: Auth;
   readonly runQuery: GenericActionCtx<GenericDataModel>["runQuery"];
 }
 
-/** What the checks read: the caller's identity, `runQuery`, the runs devices took, and the compute workers that were started. */
+/** What the checks read: `runQuery`, the runs devices took, and the compute workers that were started. */
 export interface WorkerCtx extends WorkerSessionCtx {
   readonly db: LaunchReader & { query(table: "workerRuns"): QueryInitializer<WorkerTables["workerRuns"]> };
 }
@@ -38,13 +37,15 @@ export interface WorkerSession {
 }
 
 /** Result of authorizing a local worker's derived per-organization `sessionToken`. */
-export type WorkerSessionAnswer = { readonly status: "allowed"; readonly session: WorkerSession } | { readonly status: "refused"; readonly reason: string };
+export type WorkerSessionAnswer =
+  | { readonly status: "allowed"; readonly session: WorkerSession | { readonly worker: string; readonly workflow: string } }
+  | { readonly status: "refused"; readonly reason: string };
 
 /**
  * Authorizes a local worker's derived per-organization `sessionToken` (`jive_org_...`) for `purpose` (`"work"` or `"intake"`).
  * Called from both Convex query/mutation contexts (`workerFunctions`, `workflowCommentFunctions`) and HTTP action
  * contexts (`workerHttp`). Must fail closed whenever the session is missing, expired, revoked, stale, or lacks the
- * organization team capability for `purpose`.
+ * organization team capability for `purpose`. Only return `{ worker, workflow }` for a verified launch-bound session.
  */
 export type AuthorizeWorkerSession = (
   ctx: WorkerSessionCtx,
@@ -75,8 +76,8 @@ export const findSessionWorker = async (
     readonly maybeWorkerWorkflows: Option.Option<Readonly<Record<WorkerPurpose, ReadonlyArray<string>>>>;
   },
 ): Promise<Option.Option<Worker>> => {
-  const token = input.sessionToken.trim();
-  if (Option.isNone(input.maybeAuthorizeSession) || !token.startsWith(ORG_SESSION_TOKEN_PREFIX) || token.length <= ORG_SESSION_TOKEN_PREFIX.length) {
+  const token = input.sessionToken;
+  if (Option.isNone(input.maybeAuthorizeSession) || !isOrganizationSessionToken(token)) {
     return Option.none();
   }
   const answer = await input.maybeAuthorizeSession.value(ctx, {
@@ -85,6 +86,18 @@ export const findSessionWorker = async (
     sessionToken: token,
   });
   if (answer.status !== "allowed") return Option.none();
+  const workflows = Option.match(input.maybeWorkerWorkflows, {
+    onNone: (): ReadonlyArray<string> => ["*"],
+    onSome: (byPurpose) => byPurpose[input.purpose],
+  });
+  if (workflows.length === 0 || !workflows.every(isWorkerName)) return Option.none();
+  if ("worker" in answer.session) {
+    const { worker, workflow } = answer.session;
+    const device = computeDevice(worker);
+    if (input.purpose !== "work" || !isWorkerName(worker) || !isWorkerName(device) || !isWorkerName(workflow) || workflow === "*") return Option.none();
+    if (!workflows.includes("*") && !workflows.includes(workflow)) return Option.none();
+    return Option.some({ issuedBy: "session", device, deviceName: device, workflows: [workflow], maybeAccount: Option.none() });
+  }
   const { accountId, maybeDeviceId, maybeDeviceName } = answer.session;
   if (accountId.trim().length === 0 || !isWorkerName(accountId)) return Option.none();
   const device = Option.getOrElse(
@@ -93,11 +106,6 @@ export const findSessionWorker = async (
   );
   if (!isWorkerName(device) || device.startsWith("compute:")) return Option.none();
   const deviceName = Option.getOrElse(Option.filter(maybeDeviceName, isWorkerName), () => device);
-  const workflows = Option.match(input.maybeWorkerWorkflows, {
-    onNone: (): ReadonlyArray<string> => ["*"],
-    onSome: (byPurpose) => byPurpose[input.purpose],
-  });
-  if (workflows.length === 0 || !workflows.every(isWorkerName)) return Option.none();
   return Option.some({
     issuedBy: "session",
     device,
@@ -107,14 +115,7 @@ export const findSessionWorker = async (
   });
 };
 
-/**
- * The two checks every function a worker calls makes before it reads or writes anything:
- * 1. `worker`: prefers `sessionToken` (`jive_org_...`) via `maybeAuthorizeSession` whenever supplied (failing closed
- *    without falling back to `ctx.auth.getUserIdentity()`), and falls back to the JWT path (`workerOf` + live
- *    `computeLaunches` check for compute workers) only when `sessionToken` is omitted.
- * 2. `ownRun`: ensures the run named is one this device took.
- * `workerFunctions` and the worker functions of `workflowCommentFunctions` both use these, so a worker is let in by one rule.
- */
+/** Worker and comment functions enforce the same session, launch and run ownership checks. */
 export const workerChecks = ({
   organization,
   maybeAuthorizeSession,
@@ -124,32 +125,11 @@ export const workerChecks = ({
   readonly maybeAuthorizeSession: Option.Option<AuthorizeWorkerSession>;
   readonly maybeWorkerWorkflows: Option.Option<Readonly<Record<WorkerPurpose, ReadonlyArray<string>>>>;
 }) => {
-  /**
-   * The worker the call's credential names. When `maybeSessionToken` is present, authenticates strictly via
-   * `maybeAuthorizeSession` (failing closed without falling back to `ctx.auth.getUserIdentity()`). Otherwise verifies
-   * the JWT identity via `workerOf` and confirms compute worker launches are still live.
-   */
-  const worker = async (ctx: WorkerCtx, purpose: WorkerPurpose, maybeSessionToken: Option.Option<string> = Option.none()): Promise<Worker> => {
-    if (Option.isSome(maybeSessionToken)) {
-      const maybeSession = await findSessionWorker(ctx, {
-        organization,
-        purpose,
-        sessionToken: maybeSessionToken.value,
-        maybeAuthorizeSession,
-        maybeWorkerWorkflows,
-      });
-      if (Option.isNone(maybeSession)) return refuseWorker();
-      return maybeSession.value;
-    }
-    const who = workerOf(Option.fromNullOr(await ctx.auth.getUserIdentity()), { organization, purpose, maybeOwnIssuer: ownIssuerOfServer() });
-    if (who.issuedBy === "organization" && isComputeWorker(who)) {
-      const isAnothers = (maybeOwner: Option.Option<string>) => Option.exists(maybeOwner, (owner) => owner !== organization);
-      const maybeLaunch = Option.filter(
-        await findLiveLaunch(ctx.db, who.device, who.workflows),
-        (launch) => !isAnothers(Option.map(Option.fromUndefinedOr(launch.receipt), (one) => one.organization)),
-      );
-      if (Option.isNone(maybeLaunch)) return refuseWorker();
-    }
+  const worker = async (ctx: WorkerCtx, purpose: WorkerPurpose, sessionToken: string): Promise<Worker> => {
+    const maybeWorker = await findSessionWorker(ctx, { organization, purpose, sessionToken, maybeAuthorizeSession, maybeWorkerWorkflows });
+    if (Option.isNone(maybeWorker)) return refuseWorker();
+    const who = maybeWorker.value;
+    if (isComputeWorker(who) && !(await isLiveComputeLaunch(ctx.db, organization, who.device, who.workflows))) return refuseWorker();
     return who;
   };
 

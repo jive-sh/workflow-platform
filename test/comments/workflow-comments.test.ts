@@ -1,3 +1,4 @@
+import { authorizeWorkerFor, sessionFor, sessionOf, testCredential } from "../sessions";
 import { describe, expect, test } from "bun:test";
 import { componentsGeneric, defineSchema, internalMutationGeneric, internalQueryGeneric, makeFunctionReference, type GenericSchema } from "convex/server";
 import { ConvexError, v, type GenericId } from "convex/values";
@@ -7,7 +8,6 @@ import platformSchema from "../../component/schema";
 import {
   TaskSchema,
   WORKER_ACCESS_DEFAULTS,
-  WORKER_ISSUER,
   WORKFLOW_COMMENTS_DEFAULTS,
   Workflow,
   WorkflowComments,
@@ -32,10 +32,10 @@ import { workflowReferences } from "../worker-access/workflow-references";
  */
 const ORGANIZATION = "acme";
 const NULL = jsonNull;
-const author = { issuer: WORKER_ISSUER, subject: "account-author", organization: ORGANIZATION, role: "member" };
+const author = { issuer: "https://api.jive.sh", subject: "account-author", organization: ORGANIZATION, role: "member" };
 const reader = { ...author, subject: "account-reader", role: "owner" };
 const worker = {
-  issuer: WORKER_ISSUER,
+  issuer: "https://api.jive.sh",
   subject: "account-author",
   organization: ORGANIZATION,
   purpose: "work",
@@ -50,18 +50,18 @@ const ciJob = {
 };
 
 const PersonIdentity = Schema.Struct({
-  issuer: Schema.Literal(WORKER_ISSUER),
+  issuer: Schema.Literal("https://api.jive.sh"),
   organization: Schema.Literal(ORGANIZATION),
   subject: Schema.String,
   role: Schema.Literals(["owner", "member"]),
 });
 
-const authorizePerson: AuthorizeWorkflowAccount = async ({ auth }, { ownerOnly }) => {
-  const maybeIdentity = Option.fromNullOr(await auth.getUserIdentity());
+const authorizePerson: AuthorizeWorkflowAccount = async (_ctx, { ownerOnly, sessionToken }) => {
+  const maybeIdentity = sessionOf(sessionToken);
   const refused = { status: "refused" as const, reason: "Only a member of this organization may read or write its workflow comments." };
   if (Option.isNone(maybeIdentity)) return refused;
   const raw = maybeIdentity.value;
-  if (["purpose", "device"].some((claim) => Option.isSome(Option.fromUndefinedOr(raw[claim])))) return refused;
+  if (["purpose", "device"].some((claim) => Object.hasOwn(raw, claim))) return refused;
   const maybePerson = Schema.decodeUnknownOption(PersonIdentity)(raw);
   if (Option.isNone(maybePerson)) return refused;
   const { subject, role } = maybePerson.value;
@@ -164,6 +164,7 @@ const start = async (server: Server) => {
   const tasks: Array<unknown> = [];
   const functions = workflowCommentFunctions({
     ...WORKFLOW_COMMENTS_DEFAULTS,
+    maybeAuthorizeWorkerSession: Option.some(authorizeWorkerFor("answering")),
     organization: ORGANIZATION,
     authorizePerson: server.authorizePerson,
     workflows: workflowReferences,
@@ -194,11 +195,11 @@ const start = async (server: Server) => {
   });
   /** The functions as one caller reaches them: with their token, or with none. */
   const as = (maybeIdentity: Option.Option<object>) => {
-    const caller = Option.match(maybeIdentity, { onNone: () => app, onSome: (identity) => app.withIdentity(identity) });
+    const credential = testCredential(maybeIdentity);
     return (name: string, args: object): Promise<unknown> =>
       name === "list" || name === "commentGet"
-        ? caller.query(makeFunctionReference<"query">(`comments:${name}`), { ...args })
-        : caller.mutation(makeFunctionReference<"mutation">(`comments:${name}`), { ...args });
+        ? app.query(makeFunctionReference<"query">(`comments:${name}`), { ...args, ...credential })
+        : app.mutation(makeFunctionReference<"mutation">(`comments:${name}`), { ...args, ...credential });
   };
   const byAuthor = as(Option.some(author));
   /** Adds the author's comment on one step, and answers its id. */
@@ -639,6 +640,7 @@ test("over the platform's real component, a worker takes a comment's task, and t
   const components: Record<string, object> = componentsGeneric();
   const workers = workerFunctions({
     ...WORKER_ACCESS_DEFAULTS,
+    maybeAuthorizeSession: Option.some(authorizeWorkerFor("commentAnswering")),
     maybeWorkerScopedPool: Option.none(),
     requirePackageVersionFor: [],
     organization: ORGANIZATION,
@@ -647,6 +649,7 @@ test("over the platform's real component, a worker takes a comment's task, and t
   });
   const comments = workflowCommentFunctions({
     ...WORKFLOW_COMMENTS_DEFAULTS,
+    maybeAuthorizeWorkerSession: Option.some(authorizeWorkerFor("commentAnswering")),
     organization: ORGANIZATION,
     authorizePerson,
     workflows: workflowReferences,
@@ -694,24 +697,32 @@ test("over the platform's real component, a worker takes a comment's task, and t
   await app.mutation(makeFunctionReference<"mutation">("workflows:register"), {});
   await app.finishAllScheduledFunctions(() => {});
   const comment = idOf(
-    await app
-      .withIdentity(author)
-      .mutation(makeFunctionReference<"mutation">("workflowComments:add"), { ...PLACE, workflow: "commentAnswering", text: "Why this step?" }),
+    await app.mutation(makeFunctionReference<"mutation">("workflowComments:add"), {
+      sessionToken: sessionFor(author),
+      ...PLACE,
+      workflow: "commentAnswering",
+      text: "Why this step?",
+    }),
   );
-  const machine = app.withIdentity({ ...worker, workflows: ["commentAnswering"] });
+  const sessionToken = sessionFor({ ...worker, workflows: ["commentAnswering"] });
   const take = async (): Promise<unknown> =>
-    await machine.mutation(makeFunctionReference<"mutation">("workers:take"), { steps: [{ workflow: "commentAnswering", step: "answer" }], leaseMs: 60_000 });
+    await app.mutation(makeFunctionReference<"mutation">("workers:take"), {
+      sessionToken,
+      steps: [{ workflow: "commentAnswering", step: "answer" }],
+      leaseMs: 60_000,
+    });
   const taken = await take();
   expect(taken).toMatchObject({ task: { fields: { source: "workflow-diagram", comment, event: "comment" } } });
   const { run } = Schema.decodeUnknownSync(Schema.Struct({ run: Schema.String }))(taken);
   const registered: unknown = await app.query(makeFunctionReference<"query">("workflows:workflow"), { workflow: "commentAnswering" });
   const { graph } = Schema.decodeUnknownSync(Schema.Struct({ graph: Schema.Unknown }))(registered);
-  expect(await machine.query(makeFunctionReference<"query">("workflowComments:commentGet"), { run, comment })).toMatchObject({
+  expect(await app.query(makeFunctionReference<"query">("workflowComments:commentGet"), { sessionToken, run, comment })).toMatchObject({
     comment: { id: comment, text: "Why this step?" },
     place: { graph },
   });
   expect(
-    await machine.mutation(makeFunctionReference<"mutation">("workflowComments:commentReply"), {
+    await app.mutation(makeFunctionReference<"mutation">("workflowComments:commentReply"), {
+      sessionToken,
       run,
       conversation: comment,
       agent: "helper",

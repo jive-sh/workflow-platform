@@ -126,7 +126,7 @@ const environment = (resource: string): ComputeWorkerEnvironment => ({
   JIVE_ORGANIZATION_URL: "https://unused.convex.cloud",
   JIVE_ORGANIZATION_SITE_URL: "http://127.0.0.1:1",
   JIVE_WORKER_MODULE: "workers",
-  JIVE_WORKER_TOKEN: "the-token",
+  JIVE_ORG_SESSION_TOKEN: "jive_org_machine",
   JIVE_WORKER_ID: "compute:fixture/one",
   JIVE_WORKFLOW: "computeServicesFixture",
   JIVE_WORKFLOW_MODULE: "fixture-package/workflows",

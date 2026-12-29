@@ -9,7 +9,7 @@ declare const self: {
   postMessage: (message: unknown) => void;
 };
 
-const Called = Schema.Struct({ path: Schema.String });
+const Called = Schema.Struct({ path: Schema.String, args: Schema.Tuple([Schema.Struct({ sessionToken: Schema.OptionFromOptionalKey(Schema.String) })]) });
 /** What a mutation that returns nothing answers. */
 const answered = Schema.encodeSync(Schema.Struct({ value: Schema.OptionFromNullOr(Schema.Never) }))({ value: Option.none() });
 const arrived: Array<{ readonly path: string; readonly at: number; readonly by: string }> = [];
@@ -19,7 +19,11 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   fetch: async (request) => {
     const body = Schema.decodeUnknownSync(Called)(await request.json());
-    arrived.push({ path: body.path, at: Date.now(), by: Option.getOrElse(Option.fromNullOr(request.headers.get("authorization")), () => "nobody") });
+    arrived.push({
+      path: body.path,
+      at: Date.now(),
+      by: Option.getOrElse(Option.fromNullOr(request.headers.get("authorization")), () => Option.getOrElse(body.args[0].sessionToken, () => "nobody")),
+    });
     return Response.json({ status: "success", ...answered, logLines: [] });
   },
 });
