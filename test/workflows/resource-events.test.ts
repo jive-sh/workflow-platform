@@ -368,4 +368,60 @@ describe("workflowFunctions.deliverResourceEvent", () => {
       reason: expect.stringContaining("WorkflowNotRegistered"),
     });
   });
+
+  test("delivers resource events to a pre-6.1.0 workflow definition without an eventMappers property", async () => {
+    const legacyDirect = {
+      name: direct.name,
+      maybeReview: direct.maybeReview,
+      package: direct.package,
+      task: direct.task,
+      endStates: direct.endStates,
+      graph: direct.graph,
+      runnableSteps: direct.runnableSteps,
+    };
+    const inventory: WorkflowConnectorInventory = {
+      findAddress: () => Option.none(),
+      findConnection: async () => Option.none(),
+      connections: async () => [],
+      providing: async () => [],
+      findComputeConnection: async () => Option.none(),
+      allow: async () => {},
+      inferenceAvailable: async () => false,
+      findModelCapacity: async () => Option.none(),
+    };
+    const functions = workflowFunctions({
+      ...WORKFLOW_FUNCTIONS_DEFAULTS,
+      organization: "acme",
+      workflowNames: ["direct"],
+      workflows: [legacyDirect],
+      components: componentsGeneric(),
+      workerModelResources: {},
+      inventory,
+      otherUses: [],
+      boundCalls: PROVIDERS,
+      authorizePerson: async () => ({ status: "refused", reason: "test" }),
+      findResourceFunction: async () => ({ status: "refused", reason: "test" }),
+    });
+    const app = convexTest(defineSchema({ ...resourceTables, ...computeLauncherTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/workflows.ts": () => Promise.resolve(functions),
+    });
+    app.registerComponent("direct", componentSchema, modules);
+    await app.action(makeFunctionReference<"action">("workflows:register"), {});
+
+    const result = await app.mutation(deliverRef, {
+      workflow: "direct",
+      event: "ticketCreated",
+      resourceEvent: {
+        provider: "support",
+        resourceType: "ticket",
+        instance: "helpdesk/main",
+        eventType: "ticket.created",
+        eventId: "legacy-evt-1",
+        occurredAt: 1_700_000_002_000,
+        payload: { title: "Legacy package event", priority: 3 },
+      },
+    });
+    expect(result).toEqual({ status: "started", taskId: expect.any(String) });
+  });
 });

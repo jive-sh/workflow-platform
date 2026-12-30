@@ -1,6 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { Option, Schema } from "effect";
-import { eventMapperOf, matchingResourceStartEvents, TaskSchema, versionOf, withEventMapper, Workflow, type ResourceEventEnvelope } from "../../src";
+import {
+  eventMapperOf,
+  matchingResourceStartEvents,
+  TaskSchema,
+  versionOf,
+  withEventMapper,
+  Workflow,
+  type InstalledWorkflow,
+  type OrganizationWorkflow,
+  type ResourceEventEnvelope,
+} from "../../src";
 
 const run = function* () {
   return Workflow.outcome("done");
@@ -162,5 +172,50 @@ describe("event mappers on workflow definitions", () => {
 
     expect(() => withEventMapper(base, "missing", mapper)).toThrow("Cannot attach event mapper to unknown event missing of workflow compiled");
     expect(() => withEventMapper(base, "changed", mapper)).toThrow("Cannot attach event mapper to change event changed of workflow compiled");
+  });
+
+  test("accepts pre-6.1.0 workflow definitions constructed without an eventMappers property", () => {
+    const built = makeWorkflow({
+      name: "legacy",
+      resources: { repo: { provider: "git-host", type: "repository" } },
+      events: {
+        prOpened: { ...Workflow.EVENT_DEFAULTS, kind: "task", maybeSource: Option.some({ resource: "repo", eventTypes: ["pull_request.opened"] }) },
+      },
+      lines: [{ event: "prOpened" }],
+    });
+    const legacy = {
+      name: built.name,
+      maybeReview: built.maybeReview,
+      package: built.package,
+      task: built.task,
+      endStates: built.endStates,
+      graph: built.graph,
+      runnableSteps: built.runnableSteps,
+    };
+
+    const asDefinition: Workflow.WorkflowDefinition<typeof PrTask.fields, "done", never> = legacy;
+    const asOrganizationWorkflow: OrganizationWorkflow = legacy;
+    const asInstalledDefinition: InstalledWorkflow["definition"] = legacy;
+
+    expect("eventMappers" in asDefinition).toBe(false);
+    expect(eventMapperOf(asDefinition, "prOpened")).toEqual(Option.none());
+    expect(asOrganizationWorkflow.name).toBe("legacy");
+    expect(asInstalledDefinition.name).toBe("legacy");
+    expect(eventMapperOf(legacy, "prOpened")).toEqual(Option.none());
+    expect(matchingResourceStartEvents([legacy], { provider: "git-host", resourceType: "repository", eventType: "pull_request.opened" })).toEqual([
+      {
+        workflow: "legacy",
+        event: "prOpened",
+        resource: "repo",
+        maybeDeclaredResource: Option.some({ provider: "git-host", type: "repository" }),
+      },
+    ]);
+
+    const wrapped = withEventMapper(legacy, "prOpened", mapper);
+    expect(wrapped.graph).toEqual(legacy.graph);
+    expect(eventMapperOf(legacy, "prOpened")).toEqual(Option.none());
+    expect(Option.flatMap(eventMapperOf(wrapped, "prOpened"), (fn) => fn(sampleEvent))).toEqual(
+      Option.some({ repo: "jive-sh/workflow-platform", prNumber: 42, branch: "renovate/deps" }),
+    );
   });
 });
