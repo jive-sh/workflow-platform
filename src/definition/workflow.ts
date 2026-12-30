@@ -9,6 +9,7 @@ import {
   everySubWorkflowTaskEnded,
   type GraphEvent,
   type GraphStep,
+  type KeepWarm,
   lineIdOf,
   outcomeProblemsOf,
   resumableEndsOf,
@@ -141,13 +142,17 @@ export const ACTIVITY_DEFAULTS = { maybeQuestion: Option.none(), effects: [], cl
 /** What a line has unless it says otherwise. */
 export const LINE_DEFAULTS = { maybeLimit: Option.none() } as const;
 
-/** The settings of a workflow that says nothing about them: no resource, no model group, and the platform's own retention. */
+/**
+ * The settings of a workflow that says nothing about them: no resource, no model group, the platform's own retention, and
+ * machines removed once nothing waits for them.
+ */
 export const WORKFLOW_DEFAULTS = {
   maybeTitle: Option.none(),
   maybeDescription: Option.none(),
   maybePackage: Option.none(),
   maybeRetention: Option.none(),
   maybeInProgress: Option.none(),
+  keepWarm: { kind: "never" },
   maybeReview: Option.none(),
   resources: Record.empty<never, never>(),
   modelGroups: Record.empty<never, never>(),
@@ -560,6 +565,13 @@ export const make = <
    * to its end, such as one on each function that every workflow touching it goes through as a sub-workflow step.
    */
   readonly maybeInProgress: Option.Option<{ readonly limit: number; readonly maybePer: Option.Option<keyof Fields["Type"] & string> }>;
+  /**
+   * How long the machines of its steps that declare one stay available for its tasks: `never` (the default) removes a
+   * machine once nothing waits for it; `idle` keeps one waiting `seconds` after its last task; `always` keeps one machine
+   * of each such step available, even with no task waiting. A warm machine has no fixed lifetime, and its step's
+   * `timeoutSeconds` limits each task instead.
+   */
+  readonly keepWarm: KeepWarm;
   /** The resources it depends on, by the name its steps' `access.resources` uses; the organization binds each. */
   readonly resources: Resources;
   /** Steps choose a group by name. Each choice identifies one declared resource and one exact model. */
@@ -647,6 +659,8 @@ export const make = <
         "inProgress",
         Option.map(input.maybeInProgress, ({ limit, maybePer }) => ({ limit, ...optionalField("per", maybePer) })),
       ),
+      // Left out for `never`, so a workflow that keeps no machine warm keeps the graph, and so the version, it had.
+      ...(input.keepWarm.kind === "never" ? {} : { keepWarm: { ...input.keepWarm } }),
       // Left out when empty, so a workflow that depends on none keeps the graph, and so the version, it had.
       ...(Record.isEmptyReadonlyRecord(input.resources)
         ? {}

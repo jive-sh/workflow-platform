@@ -15,6 +15,9 @@ export const providerMachineValidator = v.object({
   filesystems: v.array(v.object({ filesystem: v.string(), path: v.string(), readOnly: v.optional(v.boolean()) })),
 });
 
+/** What a connector is asked to create: a warm workflow's machine has no `timeoutSeconds`, and runs until it is removed. */
+export const createdMachineValidator = v.object({ ...providerMachineValidator.fields, timeoutSeconds: v.optional(v.number()) });
+
 export const machineValidator = v.object({
   ...providerMachineValidator.fields,
   module: v.optional(v.string()),
@@ -27,3 +30,28 @@ export type MachineNetwork = MachineSpec["network"];
 
 /** Maximum starts and maximum refreshes in one launcher mutation, independent of workflow limits. */
 export const MACHINE_BATCH = 32;
+
+/**
+ * How far past one task's `timeoutSeconds` a warm machine's session reaches when the launcher starts or renews it. The
+ * machine renews it between tasks once less than a task's limit and `WARM_RENEWAL_MARGIN_MS` is left, so it writes its
+ * launch row about every 25 minutes (about 58 writes a day), and one that stops renewing is removed at most this long plus
+ * one task's limit after its last renewal.
+ */
+export const WARM_SESSION_EXTENSION_MS = 30 * 60_000;
+
+/**
+ * How much more than one task's limit a warm machine keeps on its session before it asks for a task: enough for the
+ * renewal, the take and the report around the task itself. The launcher's take check asks for the task's limit alone.
+ */
+export const WARM_RENEWAL_MARGIN_MS = 5 * 60_000;
+
+/**
+ * How often a warm machine asks `take` again while the launcher's answer still shows a task it gave nothing for: `take`
+ * may refuse for what the answer doesn't show (no model free, the spending hold, an in-progress limit per value), and the
+ * launcher counts that machine as the one for the task. The launcher's own turn comes every 60 seconds too.
+ */
+export const WARM_RETAKE_AFTER_MS = 60_000;
+
+/** The session deadline of a warm machine started or renewed `now` whose step's tasks may take `timeoutSeconds`. Pure. */
+export const warmSessionDeadline = (input: { readonly now: number; readonly timeoutSeconds: number }): number =>
+  input.now + input.timeoutSeconds * 1000 + WARM_SESSION_EXTENSION_MS;

@@ -2,6 +2,7 @@ import { defineTable, type DataModelFromSchemaDefinition, type GenericDatabaseRe
 import { v } from "convex/values";
 import { Option } from "effect";
 import type { AnyWorkflow } from "../definition/workflow";
+import { warmKeepingOf } from "../graph";
 import { isTrue } from "../optional-field";
 import { isAssigned } from "./assignment";
 import { boundMachines, type Registration, type Requirement } from "./bindings";
@@ -229,6 +230,8 @@ export async function computeTakeAllowed(input: {
   if (Option.isNone(maybeAssigned) || isTrue(Option.fromUndefinedOr(row.awaitingCreate)) || isOver) return false;
   const { assignment, step } = maybeAssigned.value;
   const { name } = input.definition;
+  // A warm machine has no fixed lifetime, so its session must still cover a whole task, its step's `timeoutSeconds`.
+  if (Option.isSome(warmKeepingOf(input.definition.graph)) && row.deadline - Date.now() < assignment.machine.timeoutSeconds * 1000) return false;
   if (!Option.contains(Option.fromNullOr(row.workflow), name) || !input.steps.every((asked) => asked.workflow === name && asked.step === step)) return false;
   const { byStep } = await boundMachines({
     definition: input.definition,

@@ -678,6 +678,19 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         Name
       >;
+      waiting: FunctionReference<
+        "query",
+        "internal",
+        { step: string; workflow: string },
+        null | {
+          heads: Array<string>;
+          inProgress?: number;
+          limit: number;
+          paused: boolean;
+          running: number;
+        },
+        Name
+      >;
     };
     workflows: {
       counts: FunctionReference<
@@ -726,6 +739,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | { id: string; key: string; kind: "list"; leftAs: string }
             >;
             inProgress?: { limit: number; per?: string };
+            keepWarm?: { kind: "idle"; seconds: number } | { kind: "always" };
             lines: Array<{
               guard?: string;
               from:
@@ -817,6 +831,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | { id: string; key: string; kind: "list"; leftAs: string }
             >;
             inProgress?: { limit: number; per?: string };
+            keepWarm?: { kind: "idle"; seconds: number } | { kind: "always" };
             lines: Array<{
               guard?: string;
               from:

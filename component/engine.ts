@@ -33,6 +33,7 @@ import {
   type TaskNote,
   type ReviewSettings,
   type SubWorkflow,
+  warmKeepingOf,
   type WorkflowGraph,
 } from "../src/graph";
 import type { Id } from "./_generated/dataModel";
@@ -1549,12 +1550,40 @@ export const machineDemand = function* (input: {
   // A partial refresh has no global queue view. The full admission pass after
   // the last page makes the surplus decision across all workers.
   const covered = new Set<FlowRow>();
+  const maybeKeeping = warmKeepingOf(workflow.graph);
+  const runnable = new Set(input.available.flatMap(({ steps }) => steps));
+  const rowOf = new Map(input.live.map((row) => [row.worker, row]));
+  const kindsOf = (row: Reservation): ReadonlyArray<keyof Budgets> =>
+    Arr.dedupe(
+      workflow.graph.steps
+        .filter((one) => Option.contains(row.maybeStep, one.id))
+        .map((one) => budgetOfStepKind(one.kind))
+        .filter((kind): kind is keyof Budgets => kind !== "none"),
+    );
+  /** Idle machines of a warm workflow that stay for its next tasks instead of being drained as surplus. */
+  let warm: Array<Reservation> = [];
+  /** Drains a machine kept warm, for room another step's task needs or a limit lowered below what is live. */
+  const drainWarm = (fits: (row: Reservation) => boolean): boolean => {
+    const maybeRow = Arr.findFirst(warm, fits);
+    if (Option.isNone(maybeRow)) return false;
+    warm = warm.filter((row) => row !== maybeRow.value);
+    drain.push(maybeRow.value.worker);
+    return true;
+  };
   for (const existing of [true, false]) {
     for (const { step, resource, flow, budget } of candidates) {
       if (covered.has(flow)) continue;
       const slot = countOf(slots, resource);
       const workers = listOf(pending, step);
       const idleSlot = countOf(idleSlots, resource);
+      if (!existing && Option.isNone(input.maybeConfirm) && (room[budget] <= 0 || slot <= 0)) {
+        // A machine kept warm never holds back another step's waiting task: it is drained, and the task's machine starts
+        // once it is gone, since a reservation counts until cleanup.
+        const frees = (row: Reservation) =>
+          !Option.contains(row.maybeStep, step) && (room[budget] > 0 || kindsOf(row).includes(budget)) && (slot > 0 || row.resource === resource);
+        if (warm.some(frees) && !(Option.isSome(maybeAdmits) && !(yield* maybeAdmits.value(flow, false))) && drainWarm(frees)) covered.add(flow);
+        continue;
+      }
       if (existing ? workers.length === 0 || idleRoom[budget] <= 0 || idleSlot <= 0 : room[budget] <= 0 || slot <= 0) continue;
       const proposed = listOf(proposals, step);
       if (!existing && Option.isSome(input.maybeConfirm) && proposed.length === 0) continue;
@@ -1575,7 +1604,46 @@ export const machineDemand = function* (input: {
         slots.set(resource, slot - 1);
       }
     }
-    if (existing) for (const workers of pending.values()) drain.push(...workers);
+    if (existing) {
+      for (const [step, workers] of pending) {
+        // A warm workflow keeps a step's idle machines while the step could run a task now; `always` keeps one of them.
+        const keeps = Option.isSome(maybeKeeping) && !isPaused(workflow) && runnable.has(step);
+        const kept = !keeps ? [] : Option.exists(maybeKeeping, ({ kind }) => kind === "always") ? workers.slice(0, 1) : workers;
+        drain.push(...workers.filter((worker) => !kept.includes(worker)));
+        warm.push(...Arr.getSomes(kept.map((worker) => Option.fromUndefinedOr(rowOf.get(worker)))));
+      }
+      // A budget or machine limit lowered below what is live drains machines kept warm until it holds again.
+      for (const budget of ["cpu", "agents"] as const) {
+        for (let over = -room[budget]; over > 0 && drainWarm((row) => kindsOf(row).includes(budget)); over--);
+      }
+      for (const resource of new Set(input.live.map((row) => row.resource))) {
+        for (let over = -countOf(slots, resource); over > 0 && drainWarm((row) => row.resource === resource); over--);
+      }
+    }
+  }
+  if (Option.exists(maybeKeeping, ({ kind }) => kind === "always") && !isPaused(workflow)) {
+    // `always` keeps one machine of each step that declares one, started with no task waiting, from the room waiting tasks left.
+    const leaving = new Set(drain);
+    for (const { resource, steps } of resources) {
+      for (const step of steps) {
+        const budget = budgetOfStepKind((yield* stepNamed({ workflow, step })).kind);
+        if (budget === "none" || !runnable.has(step)) continue;
+        const kept = input.live.filter(
+          (row) => Option.contains(row.maybeStep, step) && !row.draining && !leaving.has(row.worker) && !(Option.isSome(input.maybeConfirm) && row.proposed),
+        );
+        if (kept.length + start.filter((one) => one === step).length > 0) continue;
+        const slot = countOf(slots, resource);
+        if (room[budget] <= 0 || slot <= 0) continue;
+        if (Option.isSome(input.maybeConfirm)) {
+          if (Option.contains(Arr.head(listOf(proposals, step)), input.maybeConfirm.value)) return { start: [step], drain: [], more: false };
+          continue;
+        }
+        if (start.length === MACHINE_BATCH) return { start, drain, more: true };
+        start.push(step);
+        room[budget]--;
+        slots.set(resource, slot - 1);
+      }
+    }
   }
   return { start, drain, more: false };
 };

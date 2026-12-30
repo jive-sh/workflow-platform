@@ -59,14 +59,24 @@ export interface WorkerOptions<Workflows extends ReadonlyArray<AnyWorkflow> = Re
    * worker refreshes the repository mirror, checks out a disposable per-task worktree, and cleans it up on every exit path.
    */
   readonly maybeGitWorkspace: Option.Option<GitMirrorWorkspace>;
+  /**
+   * How long one run may take, such as a warm machine's step's `timeoutSeconds`: past it the run is stopped and left
+   * unreported, so it ends as a run whose machine passed its deadline does, when its lease expires. With none, a run takes
+   * as long as it takes.
+   */
+  readonly maybeRunTimeout: Option.Option<Duration.Duration>;
 }
 
-/** A worker that takes every step of its workflows, offers no model of its own and keeps files in the `FileStore` it is given. */
+/**
+ * A worker that takes every step of its workflows, offers no model of its own, keeps files in the `FileStore` it is given
+ * and lets each run take as long as it takes.
+ */
 export const WORKER_DEFAULTS = {
   maybeModelOffers: Option.none(),
   maybeSteps: Option.none(),
   maybeFileStoreOf: Option.none(),
   maybeGitWorkspace: Option.none(),
+  maybeRunTimeout: Option.none(),
 } as const;
 
 /** A worker refuses to start when a step it serves declares a service it was not given. */
@@ -393,6 +403,11 @@ const runOnce = function* <Services>(input: {
         };
       }),
     ),
+    (run) =>
+      Option.match(options.maybeRunTimeout, {
+        onNone: () => Effect.map(run, Option.some),
+        onSome: (limit) => Effect.timeoutOption(run, limit),
+      }),
     Effect.raceFirst(heartbeats.lost),
     Effect.ensuring(heartbeats.stop),
     Effect.exit,
@@ -402,13 +417,19 @@ const runOnce = function* <Services>(input: {
     const reported = yield* reportFailure({ taken, error: Cause.pretty(exit.cause), measurements, maybeOutside: outsideFailureOf(exit.cause) });
     return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" };
   }
-  const completed = yield* reportedWithRetries(() => client.complete({ run: taken.run, workflow: workflow.name, ...exit.value }));
+  if (Option.isNone(exit.value)) {
+    // Its heartbeats have stopped, so its lease expires and the run fails as one whose machine passed its deadline does.
+    yield* Effect.logWarning(`run ${taken.run} of ${taken.workflow} step ${taken.step} took longer than its limit, so it was stopped and is left to its lease`);
+    return { _tag: "Ran", taken, outcome: "unreported" };
+  }
+  const ended = exit.value.value;
+  const completed = yield* reportedWithRetries(() => client.complete({ run: taken.run, workflow: workflow.name, ...ended }));
   if (Result.isSuccess(completed)) return { _tag: "Ran", taken, outcome: "completed" };
   // Convex refused the end state, or never answered: the run fails with why, so its task is tried again.
   const reported = yield* reportFailure({
     taken,
-    error: `its end state ${exit.value.endState} could not be reported: ${completed.failure.message}`,
-    measurements: exit.value.measurements,
+    error: `its end state ${ended.endState} could not be reported: ${completed.failure.message}`,
+    measurements: ended.measurements,
     maybeOutside: Option.none(),
   });
   return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" };

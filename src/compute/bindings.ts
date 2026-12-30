@@ -2,11 +2,11 @@ import type { GenericDataModel, FunctionReference, GenericMutationCtx } from "co
 import { compareValues, convexToJson, type Infer } from "convex/values";
 import { Array as Arr, Option, Schema, Struct } from "effect";
 import type { AnyWorkflow } from "../definition/workflow";
-import { computeResourcesOf, generativeResourceNames, isModelAlternative, type BoundResource, type WorkflowGraph } from "../graph";
+import { computeResourcesOf, generativeResourceNames, isModelAlternative, warmKeepingOf, type BoundResource, type WorkflowGraph } from "../graph";
 import { declaredResource, modelGroupOf, permits, resourcesOf } from "../graph-reads";
 import { optionalField } from "../optional-field";
 import type * as Wire from "./component-validators";
-import type { providerMachineValidator } from "./machine";
+import type { createdMachineValidator, providerMachineValidator } from "./machine";
 
 type BoundRequest = {
   connection: string;
@@ -15,7 +15,7 @@ type BoundRequest = {
   id: string;
 };
 export type CreateWorker = BoundRequest & {
-  spec: Infer<typeof providerMachineValidator> & { pool: string; name: string; environment: Record<string, string> };
+  spec: Infer<typeof createdMachineValidator> & { pool: string; name: string; environment: Record<string, string> };
 };
 export type ExistingWorker = BoundRequest & { worker: string };
 
@@ -71,7 +71,11 @@ export interface ComputeLauncherInput {
   };
   readSpendingLimit(ctx: GenericMutationCtx<GenericDataModel>): Promise<{ holds: boolean }>;
   readonly findOrganizationSiteUrl: () => Option.Option<string>;
-  /** Resolve a synced session restricted to this launch. Never pass a person's session to a machine. */
+  /**
+   * Resolve a synced session restricted to this launch. Never pass a person's session to a machine. It must give the same
+   * token for the same launch and deadline, with no call outside the deployment: the launcher also calls it in the
+   * mutation that renews a warm machine's session and in the query that checks the session a warm machine presents.
+   */
   readonly getWorkerSessionToken: (launch: { organization: string; worker: string; workflow: string; expiresAt: number }) => Promise<string>;
 }
 
@@ -84,6 +88,7 @@ export interface LauncherComponent {
   workflows: { get: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.maybeRegistration>> };
   worker: {
     machineDemand: FunctionReference<"mutation", "internal", Infer<typeof Wire.demand>, { start: string[]; drain: string[]; more: boolean }>;
+    waiting: FunctionReference<"query", "internal", Infer<typeof Wire.waitingFor>, Infer<typeof Wire.waitingAnswer>>;
   };
 }
 
@@ -210,6 +215,8 @@ export async function boundMachines(input: {
           ...NO_PACKAGE,
           ...optionalField("package", maybePackage),
           ...optionalField("group", maybeGroup),
+          // Absent for a workflow that keeps no machine warm, so its machines keep the identity they had.
+          ...optionalField("keepWarm", warmKeepingOf(graph)),
         }),
       );
       const bytes = new TextEncoder().encode(JSON.stringify(Option.getOrThrow(maybeCanonical)));

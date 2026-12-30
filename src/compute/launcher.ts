@@ -4,14 +4,16 @@ import {
   internalMutationGeneric,
   internalQueryGeneric,
   makeFunctionReference,
+  mutationGeneric,
+  queryGeneric,
   type FunctionHandle,
   type GenericMutationCtx,
   type GenericQueryCtx,
 } from "convex/server";
 import { compareValues, type ObjectType, v } from "convex/values";
 import { Array as Arr, Option, Predicate, Schema, Struct } from "effect";
-import { isOrganizationSessionToken } from "../session";
-import { computeWorker } from "../graph";
+import { isOrganizationSessionToken, isSameSessionToken } from "../session";
+import { computeWorker, warmKeepingOf } from "../graph";
 import { allows, declaredResource, resourcesOf } from "../graph-reads";
 import { isTrue, optionalField } from "../optional-field";
 import { isAssigned } from "./assignment";
@@ -26,7 +28,7 @@ import {
   type WorkerCapability,
 } from "./bindings";
 import { workerNameOf } from "./command";
-import { MACHINE_BATCH } from "./machine";
+import { MACHINE_BATCH, warmSessionDeadline } from "./machine";
 import { RESULT_GRACE_MS, type Launch, type LauncherModel } from "./tables";
 
 export type { ComputeLauncherInput, WorkerCapability, WorkerRequest } from "./bindings";
@@ -40,6 +42,8 @@ const continuation = {
 };
 // The live reservation array crosses a Convex component boundary.
 const MAX_RESERVATIONS = 8192;
+/** What a warm machine sends with each call about its own launch: its worker id and its current session. */
+const machineCall = { worker: v.string(), sessionToken: v.string() };
 
 type Mutation = GenericMutationCtx<LauncherModel>;
 type Query = GenericQueryCtx<LauncherModel>;
@@ -150,6 +154,21 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
       onSome: (pool) => id.startsWith(pool + "/") && /^[^/*]+\/[^/*]+$/.test(id),
     });
   const installed = new Map(input.workflows.map((definition) => [definition.name, definition]));
+  /** The way an installed workflow keeps its machines warm; none for one that removes them once nothing waits, or isn't installed. */
+  const warmKeepingOfWorkflow = (workflow: string) => Option.flatMap(Option.fromUndefinedOr(installed.get(workflow)), ({ graph }) => warmKeepingOf(graph));
+  const isWarm = (workflow: string): boolean => Option.isSome(warmKeepingOfWorkflow(workflow));
+  /** Whether a machine is still the one its step would be given now: same organization, holder, receipt and fingerprint. */
+  const isCurrentAssignment = (
+    row: Launch,
+    current: { readonly byStep: ReadonlyMap<string, FingerprintedMachine>; readonly capabilities: ReadonlyMap<string, WorkerCapability> },
+  ): boolean =>
+    Option.exists(
+      named(Option.fromUndefinedOr(row.step)),
+      (step) =>
+        isOf(row, organization) &&
+        Option.exists(Option.fromUndefinedOr(current.capabilities.get(step)), ({ caller }) => caller.holder === row.holder) &&
+        isAssigned(row, mount, Option.fromUndefinedOr(current.byStep.get(step))),
+    );
   // The components are references made as they are asked for, so none can be found by its name among an object's own.
   const componentOf = (workflow: string) => Option.filter(Option.fromUndefinedOr(input.components[workflow]), isLauncherComponent);
   const declared = input.workflows.filter((definition) => definition.graph.steps.some((step) => Option.isSome(Option.fromUndefinedOr(step.machine))));
@@ -233,6 +252,23 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     }
     const available = machines.available.map((one) => ({ ...one, steps: one.steps.filter((step) => capabilities.has(step)) }));
     return Option.some({ component, available, byStep: machines.byStep, capabilities });
+  };
+
+  /**
+   * The launch a machine calls about, with its workflow, when the session it presents is that launch's current one: the
+   * organization's token for the launch's worker, workflow and deadline. None for a launch that has ended or is still
+   * being dispatched, is of another installation or pool, or whose deadline has moved since the session was made.
+   */
+  const findOwnLaunch = async (ctx: Query, args: { readonly worker: string; readonly sessionToken: string }) => {
+    if (!inScope(args.worker)) return Option.none<{ row: Launch; workflow: string }>();
+    const maybeOwned = Option.flatMap(
+      Option.filter(await find(ctx, args.worker), (row) => row.state !== "ended" && !isAwaiting(row) && isOf(row, organization) && isMountedAt(row, mount)),
+      (row) => Option.map(named(Option.fromNullOr(row.workflow)), (workflow) => ({ row, workflow })),
+    );
+    if (Option.isNone(maybeOwned)) return maybeOwned;
+    const { row, workflow } = maybeOwned.value;
+    const expected = await input.getWorkerSessionToken({ organization, worker: row.worker, workflow, expiresAt: row.deadline });
+    return (await isSameSessionToken(args.sessionToken, expected)) ? maybeOwned : Option.none<{ row: Launch; workflow: string }>();
   };
 
   return {
@@ -382,14 +418,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         const maybeCurrent = !refreshOnly && (!fenced || live.length > 0) ? await resolve(ctx, workflow) : Option.none();
         if (Option.isSome(maybeCurrent)) {
           const { component, available, byStep, capabilities } = maybeCurrent.value;
-          const currentAssignment = (row: Launch) =>
-            Option.exists(
-              named(Option.fromUndefinedOr(row.step)),
-              (step) =>
-                isOf(row, organization) &&
-                Option.exists(Option.fromUndefinedOr(capabilities.get(step)), ({ caller }) => caller.holder === row.holder) &&
-                isAssigned(row, mount, Option.fromUndefinedOr(byStep.get(step))),
-            );
+          const currentAssignment = (row: Launch) => isCurrentAssignment(row, maybeCurrent.value);
           if (Option.isSome(maybeReservation)) {
             if (!currentAssignment(maybeReservation.value)) return false;
             live.sort((a, b) => a._creationTime - b._creationTime || compareValues(a.worker, b.worker));
@@ -493,7 +522,8 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             awaitingCreate: true,
             state: "starting",
             startedAt: now,
-            deadline: now + machine.timeoutSeconds * 1000,
+            // A warm machine has no fixed lifetime: its session reaches past one task's limit, and it renews it between tasks.
+            deadline: isWarm(workflow) ? warmSessionDeadline({ now, timeoutSeconds: machine.timeoutSeconds }) : now + machine.timeoutSeconds * 1000,
           });
           started.push(worker);
         }
@@ -554,6 +584,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           const { siteUrl, url } = maybeAddresses.value;
           const token = await input.getWorkerSessionToken({ organization, worker, workflow, expiresAt: deadline });
           if (!isOrganizationSessionToken(token)) throw new Error("Invalid compute session.");
+          const warm = isWarm(workflow);
           const environment = {
             JIVE_ORGANIZATION_URL: url,
             JIVE_ORGANIZATION_SITE_URL: siteUrl,
@@ -564,8 +595,12 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             JIVE_WORKFLOW_MODULE: assignment.module,
             JIVE_COMPUTE_RESOURCE: resource,
             JIVE_COMPUTE_STEP: step,
+            // A warm machine renews its session and watches for tasks through this module's `renew` and `waiting`.
+            ...(warm ? { JIVE_LAUNCHER_MODULE: input.module, JIVE_SESSION_EXPIRES_AT: String(deadline) } : {}),
           };
-          const spec = { ...assignment.machine, pool: id, name, environment };
+          // A warm machine runs until it is removed, so the connector is given no timeout for it.
+          const machine = warm ? Struct.omit(assignment.machine, ["timeoutSeconds"]) : assignment.machine;
+          const spec = { ...machine, pool: id, name, environment };
           // This is the last database transaction before the external action. Never retry an ambiguous create.
           const maybeAnswered = Option.fromNullishOr(await ctx.runMutation(claim, { workflow, beforeCreate: worker }).catch(() => false));
           // A concurrent dispatch consumed the reservation. It alone owns settlement.
@@ -633,6 +668,71 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         }
         if (Option.exists(maybeFound, ({ state }) => state === "running")) await ctx.runMutation(settle, { worker, ended: false });
         return { status };
+      },
+    }),
+
+    /**
+     * A warm machine's new session, for its launch only: called by the machine itself between tasks, with the session it
+     * has. Refused once its launch is draining, ended or past its deadline, once its workflow no longer keeps machines warm
+     * or isn't installed, and once its assignment, binding or permission is no longer the one its step would be given
+     * now. A renewal moves the launch's deadline, which ends the old session at once.
+     */
+    renew: mutationGeneric({
+      args: machineCall,
+      returns: v.union(
+        v.object({ status: v.literal("renewed"), sessionToken: v.string(), expiresAt: v.number() }),
+        v.object({ status: v.literal("refused"), reason: v.string() }),
+      ),
+      handler: async (ctx: Mutation, args) => {
+        const refused = (reason: string) => ({ status: "refused" as const, reason });
+        const maybeOwn = await findOwnLaunch(ctx, args);
+        if (Option.isNone(maybeOwn)) return refused("no live launch has this session");
+        const { row, workflow } = maybeOwn.value;
+        const now = Date.now();
+        if (isDraining(row) || isUnconfirmed(row) || Option.isSome(resultOf(row)) || now >= row.deadline) return refused("the launch is ending");
+        if (!isWarm(workflow)) return refused("the workflow keeps no machine warm");
+        const maybeCurrent = await resolve(ctx, workflow);
+        if (Option.isNone(maybeCurrent) || !isCurrentAssignment(row, maybeCurrent.value)) return refused("the launch's assignment changed");
+        const { machine } = present(Option.fromUndefinedOr(row.assignment), "an assigned launch's machine");
+        const expiresAt = warmSessionDeadline({ now, timeoutSeconds: machine.timeoutSeconds });
+        await ctx.db.patch(row._id, { deadline: expiresAt });
+        const sessionToken = await input.getWorkerSessionToken({ organization, worker: row.worker, workflow, expiresAt });
+        if (!isOrganizationSessionToken(sessionToken)) throw new Error("Invalid compute session.");
+        return { status: "renewed" as const, sessionToken, expiresAt };
+      },
+    }),
+
+    /**
+     * What a warm machine watches between tasks, as a live query: `stop` once its launch should end (draining, ended, past
+     * its deadline, its workflow no longer warm or installed), and otherwise what decides whether its step could take a
+     * task (`worker.waiting` of its workflow's component). A session that isn't this launch's current one is answered
+     * `stop` too, and learns nothing else.
+     */
+    waiting: queryGeneric({
+      args: machineCall,
+      returns: v.union(
+        v.object({ status: v.literal("stop") }),
+        v.object({
+          status: v.literal("waiting"),
+          paused: v.boolean(),
+          heads: v.array(v.string()),
+          running: v.number(),
+          limit: v.number(),
+          inProgress: v.optional(v.number()),
+        }),
+      ),
+      handler: async (ctx: Query, args) => {
+        const stop = { status: "stop" as const };
+        const maybeOwn = await findOwnLaunch(ctx, args);
+        if (Option.isNone(maybeOwn)) return stop;
+        const { row, workflow } = maybeOwn.value;
+        if (isDraining(row) || isUnconfirmed(row) || Option.isSome(resultOf(row)) || Date.now() >= row.deadline || !isWarm(workflow)) return stop;
+        const maybeAsked = Option.all({ component: componentOf(workflow), step: named(Option.fromUndefinedOr(row.step)) });
+        if (Option.isNone(maybeAsked)) return stop;
+        const { component, step } = maybeAsked.value;
+        const maybeAnswer = Option.fromNullOr(await ctx.runQuery(component.worker.waiting, { workflow, step }));
+        if (Option.isNone(maybeAnswer)) return stop;
+        return { status: "waiting" as const, ...maybeAnswer.value };
       },
     }),
 

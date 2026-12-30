@@ -897,7 +897,7 @@ test("scope excludes foreign rows from provider actions without dropping their h
   expect(f.created).toEqual([]);
   expect(f.lookups).toEqual([]);
   expect(nth(await f.rows(), 0)).toMatchObject(foreign);
-  expect(Object.keys(f.launcher).sort()).toEqual(["claim", "launch", "launched", "settle", "wake", "worker"]);
+  expect(Object.keys(f.launcher).sort()).toEqual(["claim", "launch", "launched", "renew", "settle", "waiting", "wake", "worker"]);
   const read = makeFunctionReference<"action">("launcher:worker");
   expect(await f.t.action(read, { worker: foreign.worker })).toMatchObject({ status: "refused" });
   await f.t.run((ctx) => ctx.db.patch(id, { state: "ended", endedAt: Date.now() }));

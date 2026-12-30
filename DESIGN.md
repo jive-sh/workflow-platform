@@ -152,6 +152,27 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
   - Workflows and tasks declare an optional `affinityBranch?: { repo: string; branch: string }` (on steps via `maybeAffinityBranch` or per task via `tasks.create`), mapped deterministically by `formatAffinityKey` to `<repo>#<branch>` as a generic workpool `affinityKey` matched against O(1) indexed `warmKeys` (`<= 32` per worker) with instant fallback to any free eligible worker.
   - On the worker side, `GitMirrorWorkspace` maintains one shared bare git mirror per repository (`<mirrorsRoot>/<repo>.git`) on a persistent volume, serializes `git clone --bare` / `git fetch` per mirror (in-process Effect semaphore + cross-process lockfile), checks out a clean detached per-task `git worktree` (`git worktree add --detach`) at the fetched commit SHA, and tears down and prunes the worktree unconditionally on success, failure, defect, lease loss, or shutdown without mutating the shared bare mirror.
 
+- **Decided (2026-12-30): a workflow says in its settings how its machines stay warm (`keepWarm`)**
+  ([issue 54](https://github.com/jive-sh/workflow-platform/issues/54)). ("Probably needs to go into settings when declaring
+  a workflow, setting about keeping workers warm." "Should probably be an enum so someone can permanently keep a worker
+  available.")
+  - `never`, the default, removes a machine once nothing waits for it, as before; the graph leaves it out, so the
+    workflow keeps its version. `idle` with `seconds` keeps a machine waiting that long after each task. `always` keeps
+    one machine of each step that declares one, started with no task waiting.
+  - A warm machine is a VM with an image and no fixed lifetime (decided 2026-12-28: launching a warm machine is just
+    launching a VM with an image, with no timeout expiry). The launcher creates it without `timeoutSeconds`; its step's
+    `timeoutSeconds` limits each task instead.
+  - Its session still ends: 30 minutes past one task's limit, renewed by the machine between tasks through the
+    launcher's `renew`, which refuses a launch that is draining, ended or no longer its step's current assignment. A
+    thread of the worker's own ends the process when the session passes its deadline without a renewal, so a hung
+    machine ends itself even where the launcher may no longer remove it.
+  - A waiting machine watches the launcher's live `waiting` query and never asks `take` on a short timer (2026-12-28:
+    "workers should not be updating their availability every 5 seconds"). While an answer shows a task `take` gave it
+    nothing for, it asks again every 60 seconds, the launcher's own turn.
+  - The worker loop decides when a machine stops asking for work, the launcher decides which machines exist, and the
+    connector only creates and removes what it is told to.
+  - An idle warm machine never holds back another step's waiting task: the launcher drains it for the room.
+
 ## Constraints found (2026-11-27)
 
 - **Confect 10.6.0** needs effect ~4.1 and convex ^1.48; this package and decomp-service are on effect 4.0.0, so both

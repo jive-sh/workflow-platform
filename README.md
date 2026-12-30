@@ -405,7 +405,8 @@ Never distribute it to workers. Use a synced session scoped to the worker.
 A workflow names the resources it needs and declares each resource's provider, type and permissions.
 The organization running it binds those names to instances from its connectors. A step can describe the
 machine it needs using those names. The platform starts machines for waiting tasks within the workflow's
-budgets and removes idle machines after their acquired runs finish.
+budgets and removes idle machines after their acquired runs finish, unless the workflow keeps them warm
+([Keep machines warm](#keep-machines-warm-620)).
 
 For example, this workflow runs its report step on a Bun image with a read-only source directory and a writable
 output directory. The image must contain the workflow module and the platform worker at the paths the command uses.
@@ -460,6 +461,71 @@ that provides it. For a model bound through a connector, the runner must impleme
 validator recognizes the bundled entry point and the generated install command. A custom wrapper is responsible
 for providing the services its steps declare.
 
+### Keep machines warm (6.2.0)
+
+By default a machine exits once no task waits for it, and the next task waits for a new machine: in one live check a
+2-second step started 69 seconds after its task arrived. A workflow can keep its machines warm instead, with `keepWarm`
+beside its other settings:
+
+```ts
+export const reports = Workflow.make({
+  ...Workflow.WORKFLOW_DEFAULTS,
+  name: "reports",
+  keepWarm: { kind: "idle", seconds: 300 },
+  // …the rest as above
+})
+```
+
+| `keepWarm` | What the workflow's machines do |
+| --- | --- |
+| `{ kind: "never" }`, the default | Exit once no task waits for them, as before 6.2.0. The graph leaves the setting out, so a workflow that doesn't set it keeps its version. |
+| `{ kind: "idle", seconds }` | Wait `seconds` after their last task for another one, then exit. Each task restarts the wait. |
+| `{ kind: "always" }` | One machine of each step that declares one stays available, started even when no task is waiting. |
+
+The setting covers every step of the workflow that declares a machine. A machine still runs only the step it was
+started for.
+
+What it costs: with `always`, each step that declares a machine has a machine running all day, every day, whether or
+not a task comes, so you pay for that machine around the clock (on DigitalOcean, the droplet its `cpus` and
+`memoryGib` pick). With `idle`, you pay for each machine's `seconds` of waiting after each task. While it waits, a
+machine makes no calls on a timer: it is told when a task comes.
+
+How a warm machine works:
+
+- It has no fixed lifetime. The launcher asks the connector for a machine without `timeoutSeconds`, and the machine
+  runs until it exits or is removed. Its step's `timeoutSeconds` limits each task instead: the worker stops a run that
+  passes it and leaves the run to its lease, so the run fails as one whose machine passed its deadline does.
+- Its session still ends. The launcher gives it a session that ends 30 minutes past one task's limit, and the machine
+  renews it between tasks through the launcher's `renew`, about every 25 minutes. It takes a task only while its session
+  covers the task's whole `timeoutSeconds`, and the organization's take check refuses one otherwise. The launcher
+  refuses a renewal once the launch is draining or has ended, or once its assignment, binding or `keepWarm` has changed.
+  A thread of the worker's own ends the worker process with exit code 1 once the session passes its deadline without a
+  renewal, whatever the step is doing, and the connector then removes the machine.
+- It waits without asking on a timer: it watches the launcher's `waiting`, a live query, and asks `take` once each time
+  the answer shows a task its step could take.
+- It never holds back other work. When another step's waiting task needs the room an idle warm machine holds in a
+  budget or under `most`, the launcher drains the warm machine, and the task's machine starts once it is gone.
+- Pauses, the spending hold, budgets, `most` and the checks before a machine is created apply to warm machines too,
+  including the one `always` starts with no task waiting. A paused workflow keeps no machine warm, and `always` starts
+  none for it.
+- A warm machine is removed when its workflow is uninstalled, its binding or `keepWarm` changes, or its session's
+  deadline passes.
+
+What the organization needs:
+
+- Export `renew` and `waiting` from its launcher module, beside `wake`, `launch`, `worker`, `launched`, `claim` and
+  `settle`. These two are public: a warm machine calls them with its own session, and they answer only that machine's
+  launch.
+- A connector that creates a machine without `timeoutSeconds` (`jive-connector-digitalocean` 0.7.0 and later). A
+  connector may still cap a machine's total lifetime; a warm machine it stops is replaced like any other.
+- A `getWorkerSessionToken` that gives the same token for the same launch and deadline, with no call outside the
+  deployment: the launcher also calls it in `renew` and in `waiting`.
+
+A droplet the platform can't remove: a warm machine removes itself when its launcher no longer may, as after an
+uninstall or a move of its worker binding to another pool. If its whole system is dead at that same moment, so that its
+own thread can't end it either, its launch ends as `expired with connector cleanup unconfirmed` and the droplet stays.
+Find it in the DigitalOcean control panel by its `jive-worker-…` tag and delete it by hand.
+
 ### Bind the launcher in the organization
 
 Bind `machines` to a pool and each filesystem to its `<pool>/<name>` ID on the same connection, for example
@@ -473,7 +539,8 @@ session provider to `computeLauncherFunctions` (or `computeHostLauncherFunctions
 `requireActiveCompute` gating, and bound-worker capability resolution). Spread `computeLauncherTables`
 (`computePreparation`, `computeSchedules`, `computeLaunches`) into the app schema. Export
 `wake`, `launch`, `worker`, `launched`, `claim` and `settle` (plus `prepare` when using
-`computeHostLauncherFunctions` or `prepareCompute`) as internal functions from the same module.
+`computeHostLauncherFunctions` or `prepareCompute`) as internal functions from the same module, and `renew` and
+`waiting` beside them as public ones: warm machines call those two with their own session.
 
 For organization-server compute host integration, the package also exports:
 
@@ -799,7 +866,9 @@ runs on a machine the launcher starts, writes a file through the organization an
 (the machine's worker id, CPUs, memory and Bun version) on its task, and ends `checked`.
 
 The worker loop's options take the same narrowing: `maybeSteps` limits a worker to some steps, and `maybeFileStoreOf` gives each
-run its own file store.
+run its own file store. `maybeRunTimeout` stops a run that passes it and leaves the run to its lease; a warm machine sets
+it to its step's `timeoutSeconds`. `workWhileWarm` is a warm machine's loop, which `compute-worker.ts` runs for a
+workflow whose `keepWarm` isn't `never`.
 
 ## The organization's spending limit (1.13.0)
 

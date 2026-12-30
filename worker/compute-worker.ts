@@ -2,19 +2,23 @@
  * A COMPUTE WORKER: the process a compute connector's machine runs for one workflow of an organization. The organization's
  * server runs the platform launcher with everything this needs in its
  * environment, and this takes that workflow's tasks for the steps on the machine's compute resource until none is left,
- * then exits, so the machine is removed. It calls the organization's worker functions with the worker's synced session, which
+ * then exits, so the machine is removed; for a workflow that keeps its machines warm (`keepWarm`), it waits for more as
+ * `workWhileWarm` says. It calls the organization's worker functions with the worker's synced session, which
  * names only this worker and this workflow, keeps each run's files through the organization's worker file routes, and
  * sends each run's `Resources` calls to the organization's `resourceCall`, which passes them to the connector the
  * resource is bound to. What the machine itself holds (a toolchain on its image) is the step's to use directly.
  */
-import { ConvexHttpClient } from "convex/browser";
+import { ConvexClient, ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
-import { Array as Arr, Cause, Data, Effect, Option, pipe, Predicate, Record, Schema } from "effect";
+import { Array as Arr, Cause, Clock, Data, Duration, Effect, Option, pipe, Predicate, Record, Schema } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { FileStore, FileStoreError, type IFileStore } from "../src/definition/file-store";
 import type { AnyWorkflow } from "../src/definition/workflow";
-import { computeResourcesOf } from "../src/graph";
-import { ConvexWorkflowPlatformClient, type TakenStep, WorkflowPlatformClient } from "./platform-client";
+import { WARM_RETAKE_AFTER_MS } from "../src/compute/machine";
+import { computeResourcesOf, warmKeepingOf } from "../src/graph";
+import { ConvexWorkflowPlatformClient, PlatformCallFailed, type TakenStep, WorkflowPlatformClient } from "./platform-client";
+import { SessionDeadline, startSessionWatchdog } from "./session-watchdog";
+import { type IMachineLaunch, isSameAnswer, logRun, MachineLaunch, type MachineSession, WaitingAnswer, workWhileWarm } from "./warm-machine";
 import { WORKER_DEFAULTS, workUntilIdle } from "./worker";
 
 /** What the launcher puts in the machine's environment, checked before anything else runs. */
@@ -36,6 +40,14 @@ export const ComputeWorkerEnvironment = Schema.Struct({
   JIVE_COMPUTE_RESOURCE: Schema.String,
   /** The one step this machine was started for. None on a machine of a resource whose steps name no machine. */
   JIVE_COMPUTE_STEP: Schema.OptionFromOptionalKey(Schema.String),
+});
+
+/** What the launcher adds to a warm machine's environment, both or neither. */
+export const WarmMachineEnvironment = Schema.Struct({
+  /** The app module of the launcher that started the machine, whose `renew` and `waiting` it calls. */
+  JIVE_LAUNCHER_MODULE: Schema.OptionFromOptionalKey(Schema.String),
+  /** When its first session ends, in milliseconds since the epoch, unless it renews it. */
+  JIVE_SESSION_EXPIRES_AT: Schema.OptionFromOptionalKey(Schema.NumberFromString),
 });
 export type ComputeWorkerEnvironment = typeof ComputeWorkerEnvironment.Type;
 
@@ -151,9 +163,76 @@ export const organizationWorkerPlatform = (env: ComputeWorkerEnvironment): Conve
   );
 };
 
+/** What the launcher's `renew` answers a warm machine. */
+export const RenewAnswer = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("renewed"), sessionToken: Schema.String, expiresAt: Schema.Number }),
+  Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
+]);
+const decodeRenewAnswer = Schema.decodeUnknownEffect(RenewAnswer);
+const decodeWaitingAnswer = Schema.decodeUnknownOption(WaitingAnswer);
+
 /**
- * Works the workflow's steps on its compute resource until none has a task this worker may take, and returns how many
- * runs it took. The workflow's module is imported here, so the machine needs it installed beside this package.
+ * The launcher that started a warm machine, in the organization's deployment: `renew` over HTTP, and `waiting` as a live
+ * query over Convex's WebSocket client, so a waiting machine is told of a change instead of asking on a timer.
+ */
+export const organizationMachineLaunch = (env: ComputeWorkerEnvironment & { readonly launcherModule: string; readonly expiresAt: number }): IMachineLaunch => {
+  const http = new ConvexHttpClient(env.JIVE_ORGANIZATION_URL, { logger: false });
+  const live = new ConvexClient(env.JIVE_ORGANIZATION_URL, { logger: false, unsavedChangesWarning: false });
+  const renew = makeFunctionReference<"mutation">(`${env.launcherModule}:renew`);
+  const waiting = makeFunctionReference<"query">(`${env.launcherModule}:waiting`);
+  const machineCall = (session: MachineSession) => ({ worker: env.JIVE_WORKER_ID, sessionToken: session.token });
+  return {
+    firstSession: { token: env.JIVE_ORG_SESSION_TOKEN, expiresAt: env.expiresAt },
+    *renew(session) {
+      const answer = yield* pipe(
+        Effect.tryPromise({ try: (): Promise<unknown> => http.mutation(renew, machineCall(session)), catch: (cause) => cause }),
+        Effect.flatMap(decodeRenewAnswer),
+        Effect.mapError((cause) => new PlatformCallFailed({ call: "renew", cause })),
+      );
+      if (answer.status === "refused") {
+        yield* Effect.log(`the launcher refused to renew this machine's session: ${answer.reason}`);
+        return Option.none<MachineSession>();
+      }
+      return Option.some({ token: answer.sessionToken, expiresAt: answer.expiresAt });
+    },
+    *nextAnswer({ session, maybeSkipped, until }) {
+      const next = Effect.callback<WaitingAnswer, PlatformCallFailed>((resume) => {
+        let isDone = false;
+        let unsubscribe = () => {};
+        const finish = (effect: Effect.Effect<WaitingAnswer, PlatformCallFailed>) => {
+          if (isDone) return;
+          isDone = true;
+          unsubscribe();
+          resume(effect);
+        };
+        const subscription = live.onUpdate(
+          waiting,
+          machineCall(session),
+          (value: unknown) =>
+            Option.match(decodeWaitingAnswer(value), {
+              onNone: () => finish(Effect.fail(new PlatformCallFailed({ call: "waiting", cause: "the launcher answered no waiting answer" }))),
+              onSome: (answer) => {
+                if (!Option.exists(maybeSkipped, (skipped) => isSameAnswer(skipped, answer))) finish(Effect.succeed(answer));
+              },
+            }),
+          (error: Error) => finish(Effect.fail(new PlatformCallFailed({ call: "waiting", cause: error }))),
+        );
+        unsubscribe = () => subscription();
+        if (isDone) subscription();
+        return Effect.sync(() => subscription());
+      });
+      const now = yield* Clock.currentTimeMillis;
+      return yield* Effect.timeoutOption(next, Duration.millis(Math.max(0, until - now)));
+    },
+    platformWith: (session) => organizationWorkerPlatform({ ...env, JIVE_ORG_SESSION_TOKEN: session.token }),
+  };
+};
+
+/**
+ * Works the workflow's steps on its compute resource and returns how many runs it took: until none has a task this
+ * worker may take, or, for a workflow that keeps its machines warm, as `workWhileWarm` says, with the `MachineLaunch` and
+ * `SessionDeadline` it is given. The workflow's module is imported here, so the machine needs it installed beside this
+ * package.
  */
 export const runComputeWorker = function* (input: {
   readonly environment: ComputeWorkerEnvironment;
@@ -175,36 +254,81 @@ export const runComputeWorker = function* (input: {
     );
 
   const http = yield* HttpClient.HttpClient;
-  const results = yield* pipe(
-    Effect.gen(() =>
-      workUntilIdle({
-        ...WORKER_DEFAULTS,
-        worker: env.JIVE_WORKER_ID,
-        workflows: [workflow],
-        maybeSteps: Option.some(steps),
-        leaseMs: LEASE_MS,
-        maybeFileStoreOf: Option.some(
-          (taken: TakenStep) => new WorkerRouteFileStore(http, env.JIVE_ORGANIZATION_SITE_URL, env.JIVE_ORG_SESSION_TOKEN, taken.run),
-        ),
-      }),
-    ),
+  /** What the worker loop does with a session's token: every run's files go through the organization's routes with it. */
+  const optionsWith = (token: string) => ({
+    ...WORKER_DEFAULTS,
+    worker: env.JIVE_WORKER_ID,
+    workflows: [workflow],
+    maybeSteps: Option.some(steps),
+    leaseMs: LEASE_MS,
+    maybeFileStoreOf: Option.some((taken: TakenStep) => new WorkerRouteFileStore(http, env.JIVE_ORGANIZATION_SITE_URL, token, taken.run)),
+  });
+  const maybeKeeping = warmKeepingOf(workflow.graph);
+  const runs = yield* pipe(
+    Option.isNone(maybeKeeping)
+      ? Effect.gen(function* () {
+          const results = yield* Effect.gen(() => workUntilIdle(optionsWith(env.JIVE_ORG_SESSION_TOKEN)));
+          for (const result of results) if (result._tag === "Ran") yield* logRun(result);
+          return results.length;
+        })
+      : Effect.gen(function* () {
+          const maybeWarm = Option.all({
+            launch: yield* Effect.serviceOption(MachineLaunch),
+            deadline: yield* Effect.serviceOption(SessionDeadline),
+            machine: Option.flatMap(
+              Option.flatMap(env.JIVE_COMPUTE_STEP, (step) => Record.get(workflow.runnableSteps, step)),
+              (step) => step.maybeMachine,
+            ),
+          });
+          if (Option.isNone(maybeWarm))
+            return yield* Effect.fail(
+              new ComputeWorkerMisconfigured({
+                reason: `${env.JIVE_WORKFLOW} keeps its machines warm, but this machine was started without a launcher to renew its session`,
+              }),
+            );
+          const { launch, deadline, machine } = maybeWarm.value;
+          return yield* pipe(
+            Effect.gen(() =>
+              workWhileWarm({
+                options: (session) => optionsWith(session.token),
+                keeping: maybeKeeping.value,
+                runLimitMs: machine.timeoutSeconds * 1000,
+                retakeAfterMs: WARM_RETAKE_AFTER_MS,
+                session: launch.firstSession,
+              }),
+            ),
+            Effect.provideService(MachineLaunch, launch),
+            Effect.provideService(SessionDeadline, deadline),
+          );
+        }),
     Effect.provideService(FileStore, noSharedFileStore),
   );
-  for (const result of results) {
-    if (result._tag === "Ran") yield* Effect.log(`run ${result.taken.run}: step ${result.taken.step} of task ${result.taken.task.id} ${result.outcome}`);
-  }
-  yield* Effect.log(`compute worker ${env.JIVE_WORKER_ID} found no more tasks of ${env.JIVE_WORKFLOW} after ${results.length} runs`);
-  return results.length;
+  yield* Effect.log(`compute worker ${env.JIVE_WORKER_ID} found no more tasks of ${env.JIVE_WORKFLOW} after ${runs} runs`);
+  return runs;
 };
 
 if (import.meta.main) {
   const program = pipe(
-    Schema.decodeUnknownEffect(ComputeWorkerEnvironment)(process.env),
+    Effect.all({
+      environment: Schema.decodeUnknownEffect(ComputeWorkerEnvironment)(process.env),
+      warm: Schema.decodeUnknownEffect(WarmMachineEnvironment)(process.env),
+    }),
     Effect.mapError(() => new ComputeWorkerMisconfigured({ reason: "its environment lacks a JIVE_ variable the launcher sets" })),
-    Effect.flatMap((environment) =>
+    Effect.flatMap(({ environment, warm }) =>
       pipe(
         Effect.gen(() => runComputeWorker({ environment, importWorkflowModule: (specifier) => import(specifier) })),
         Effect.provideService(WorkflowPlatformClient, organizationWorkerPlatform(environment)),
+        // A warm machine's launcher renews its session and tells it of tasks; its watchdog ends it once the session does.
+        (work) =>
+          Option.match(Option.all({ launcherModule: warm.JIVE_LAUNCHER_MODULE, expiresAt: warm.JIVE_SESSION_EXPIRES_AT }), {
+            onNone: () => work,
+            onSome: ({ launcherModule, expiresAt }) =>
+              pipe(
+                work,
+                Effect.provideService(MachineLaunch, organizationMachineLaunch({ ...environment, launcherModule, expiresAt })),
+                Effect.provideService(SessionDeadline, startSessionWatchdog(expiresAt)),
+              ),
+          }),
       ),
     ),
     Effect.tapCause((cause) => Effect.logError(Cause.pretty(cause))),

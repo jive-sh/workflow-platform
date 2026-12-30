@@ -1,9 +1,19 @@
 import { type ObjectType, v } from "convex/values";
-import { Option } from "effect";
+import { Array as Arr, Option, Schema } from "effect";
 import { affinityBranchValidator } from "../src/affinity-branch";
 import { modelChoiceValidator } from "../src/model-selection";
 import { isTrue, optionalField } from "../src/optional-field";
-import { outsideFailureValidator, skippedOtherValidator, stepMeasurementsValidator, taskFileValidator, taskNoteValidator } from "../src/graph";
+import {
+  budgetOfStepKind,
+  inputPlacesOf,
+  outsideFailureValidator,
+  skippedOtherValidator,
+  stepMeasurementsValidator,
+  taskFileValidator,
+  taskNoteValidator,
+} from "../src/graph";
+import { waitingAnswer, waitingFor } from "../src/compute/component-validators";
+import { readWorkflowPlaceTotals } from "./placeCounts";
 import { internal } from "./_generated/api";
 import { internalMutation, mutation, query } from "./_generated/server";
 import * as Engine from "./engine";
@@ -137,6 +147,71 @@ export const oldestTakeable = mutation({
     const maybeEnteredAt = await runEngine(ctx, Engine.oldestTakeable({ steps: args.steps.map(offeredStepOf) }));
     if (Option.isNone(maybeEnteredAt)) return;
     return maybeEnteredAt.value;
+  },
+});
+
+/** A flow's `notBefore` as an index range takes it: absent for a flow that waits for no retry time. */
+const encodeNotBefore = Schema.encodeSync(Schema.Tuple([Schema.Literal("notBefore"), Schema.OptionFromUndefinedOr(Schema.Number)]));
+
+/**
+ * What decides whether a machine of `step` could take a task now, for a warm machine's live watch (the launcher's
+ * `waiting`): the workflow paused, the oldest ready task at each of the step's queues and an interrupted one, the runs
+ * in the step's budget and its limit, and the tasks in progress of a workflow with an in-progress limit. Each read is
+ * indexed and bounded, and none reads the clock, so a watcher's answer changes only when one of them does: a retry that
+ * comes due shows once the launcher's turn releases it. Null for a workflow or step not registered.
+ */
+export const waiting = query({
+  args: waitingFor.fields,
+  returns: waitingAnswer,
+  handler: async (ctx, args) => {
+    const maybeWorkflow = Option.fromNullOr(
+      await ctx.db
+        .query("workflows")
+        .withIndex("by_name", (q) => q.eq("name", args.workflow))
+        .unique(),
+    );
+    const maybeStep = Option.flatMap(maybeWorkflow, ({ graph }) => Arr.findFirst(graph.steps, (one) => one.id === args.step));
+    if (Option.isNone(maybeWorkflow) || Option.isNone(maybeStep)) return;
+    const workflow = maybeWorkflow.value;
+    const budget = budgetOfStepKind(maybeStep.value.kind);
+    if (budget === "none") return;
+    const heads: Array<string> = [];
+    for (const place of inputPlacesOf(workflow.graph, args.step)) {
+      const maybeHead = Option.fromNullOr(
+        await ctx.db
+          .query("flows")
+          .withIndex("by_workflow_place_retry", (q) =>
+            q
+              .eq("workflow", workflow.name)
+              .eq("place", place)
+              .eq(...encodeNotBefore(["notBefore", Option.none()])),
+          )
+          .first(),
+      );
+      heads.push(...Option.toArray(Option.map(maybeHead, ({ _id }) => _id)));
+    }
+    const maybeInterrupted = Option.fromNullOr(
+      await ctx.db
+        .query("flows")
+        .withIndex("by_resume", (q) => q.eq("workflow", workflow.name).eq("resumeFrom.step", args.step))
+        .first(),
+    );
+    heads.push(...Option.toArray(Option.map(maybeInterrupted, ({ _id }) => _id)));
+    const limit = workflow.budgets[budget];
+    const running = await ctx.db
+      .query("stepRuns")
+      .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", workflow.name).eq("budget", budget).eq("status", "running"))
+      .take(Math.max(1, limit));
+    const maybeInProgress = Option.isSome(Option.fromUndefinedOr(workflow.graph.inProgress))
+      ? Option.some((await readWorkflowPlaceTotals(ctx.db, workflow)).inProgress)
+      : Option.none<number>();
+    return {
+      paused: isTrue(Option.fromUndefinedOr(workflow.paused)),
+      heads,
+      running: running.length,
+      limit,
+      ...optionalField("inProgress", maybeInProgress),
+    };
   },
 });
 

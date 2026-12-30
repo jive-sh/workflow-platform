@@ -267,6 +267,20 @@ export const reviewValidator = v.object({
 });
 export type ReviewSettings = Infer<typeof reviewValidator>;
 
+/**
+ * How a workflow keeps the machines of its steps warm, when it does (`keepWarm` in the graph): `idle` keeps a machine that
+ * finds no task waiting `seconds` for one, each task it runs restarting the wait; `always` keeps one machine available for
+ * each step that declares one, started even with no task waiting. A warm machine has no fixed lifetime: its step's
+ * `timeoutSeconds` limits each task it runs instead.
+ */
+export const warmKeepingValidator = v.union(v.object({ kind: v.literal("idle"), seconds: v.number() }), v.object({ kind: v.literal("always") }));
+export type WarmKeeping = Infer<typeof warmKeepingValidator>;
+/**
+ * What a workflow declares in `Workflow.make`: `never`, the default, removes a machine once nothing waits for it, as before
+ * the setting existed; the other two are `WarmKeeping`. A graph leaves `never` out.
+ */
+export type KeepWarm = { readonly kind: "never" } | WarmKeeping;
+
 export const graphValidator = v.object({
   name: v.string(),
   title: v.optional(v.string()),
@@ -285,6 +299,8 @@ export const graphValidator = v.object({
    * step) got there first. A budget counts running steps; this counts tasks, so it holds across several steps.
    */
   inProgress: v.optional(v.object({ limit: v.number(), per: v.optional(v.string()) })),
+  /** How its machines stay warm; absent removes a machine once nothing waits for it (`KeepWarm`'s `never`). */
+  keepWarm: v.optional(warmKeepingValidator),
   /** The resources it depends on, by the name its steps' access uses. Absent depends on none. */
   resources: v.optional(v.record(v.string(), resourceDeclarationValidator)),
   modelGroups: v.optional(modelGroupsValidator),
@@ -292,6 +308,9 @@ export const graphValidator = v.object({
   description: v.optional(v.string()),
 });
 export type WorkflowGraph = Infer<typeof graphValidator>;
+
+/** How a graph keeps its machines warm: none when it removes them once nothing waits. Pure. */
+export const warmKeepingOf = (graph: Pick<WorkflowGraph, "keepWarm">): Option.Option<WarmKeeping> => Option.fromUndefinedOr(graph.keepWarm);
 
 /**
  * The npm package a workflow comes from, as that package's build recorded it: its name and version from its
@@ -577,6 +596,11 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
   }
   if (Option.exists(Option.fromUndefinedOr(graph.inProgress), ({ limit }) => !(Number.isInteger(limit) && limit >= 1)))
     problems.push("the workflow lets at least one task be in progress at once");
+  const maybeKeeping = warmKeepingOf(graph);
+  if (Option.exists(maybeKeeping, (keeping) => keeping.kind === "idle" && !(Number.isSafeInteger(keeping.seconds) && keeping.seconds >= 1)))
+    problems.push("the workflow keeps an idle machine waiting a whole number of seconds, at least 1");
+  if (Option.isSome(maybeKeeping) && !graph.steps.some((step) => Option.isSome(Option.fromUndefinedOr(step.machine))))
+    problems.push("the workflow keeps its machines warm, so at least one of its steps declares a machine");
   const keepers = [{ who: "the workflow", keeps: graph }, ...graph.steps.map((step) => ({ who: `step ${step.id}`, keeps: step }))];
   for (const { who, keeps } of keepers) {
     const maybeRetention = Option.fromUndefinedOr(keeps.retention);

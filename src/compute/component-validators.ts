@@ -18,6 +18,12 @@ export const reservation = v.object({
 });
 /** The steps a resource's machines could run now, and how many machines it may have at most. */
 export const capacity = v.object({ resource: v.string(), most: v.optional(v.number()), steps: v.array(v.string()) });
+/** What a warm machine's step is watched by (`worker.waiting`), and what decides whether it could take a task; null for one not registered. */
+export const waitingFor = v.object({ workflow: v.string(), step: v.string() });
+export const waitingAnswer = v.union(
+  v.null(),
+  v.object({ paused: v.boolean(), heads: v.array(v.string()), running: v.number(), limit: v.number(), inProgress: v.optional(v.number()) }),
+);
 export const demand = v.object({
   workflow: v.string(),
   live: v.array(reservation),

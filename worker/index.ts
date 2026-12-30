@@ -2,12 +2,17 @@ export { adminClient } from "./admin-client";
 export {
   ComputeWorkerEnvironment,
   ComputeWorkerMisconfigured,
+  WarmMachineEnvironment,
   computeStepsOf,
   organizationWorkerPlatform,
   findWorkflow,
+  organizationMachineLaunch,
+  RenewAnswer,
   runComputeWorker,
   WorkerRouteFileStore,
 } from "./compute-worker";
+export { type ISessionDeadline, SessionDeadline, startSessionWatchdog } from "./session-watchdog";
+export { type IMachineLaunch, isSameAnswer, logRun, MachineLaunch, type MachineSession, showsTakeableTask, WaitingAnswer, workWhileWarm } from "./warm-machine";
 export { DirectoryFileStore, directoryFileStoreLayer } from "./directory-file-store";
 export {
   bunGitRunner,
