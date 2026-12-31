@@ -43,8 +43,8 @@ export const readTakeableSteps = async (
     const maybeInstalled = Arr.findFirst(list, ({ definition }) => definition.name === workflow);
     if (Option.isNone(maybeInstalled)) continue;
     const named = steps.filter((one) => one.workflow === workflow).map(({ step }) => step);
-    const answer = await ctx.runQuery(maybeInstalled.value.component.worker.takeableSteps, { workflow, steps: named });
-    const takeable = Option.getOrElse(Option.fromNullOr(answer), () => []);
+    const maybeTakeable = Option.fromNullOr(await ctx.runQuery(maybeInstalled.value.component.worker.takeableSteps, { workflow, steps: named }));
+    const takeable = Option.getOrElse(maybeTakeable, () => []);
     headsByWorkflow.set(workflow, new Map(takeable.map(({ step, heads }) => [step, heads])));
   }
   return steps.flatMap(({ workflow, step }) => {

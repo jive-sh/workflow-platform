@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { convexTest } from "convex-test";
-import { Option, Predicate } from "effect";
+import { Option } from "effect";
 import { lineIdOf, type WorkflowGraph } from "../../src/graph";
 import { couldHandOut } from "../../src/workflows/waiting";
 import { api, internal } from "../../component/_generated/api";
@@ -101,7 +101,10 @@ const recordRanges = <Db extends DatabaseReader>(db: Db, ranges: Array<RangeRead
           };
           range(recorder);
           const ranged: unknown = value.apply(obj, [index, range]);
-          return typeof ranged === "object" && Predicate.isNotNullish(ranged) ? wrapRange(table, bounds, ranged) : ranged;
+          return Option.match(Option.fromNullishOr(ranged), {
+            onNone: () => ranged,
+            onSome: (present) => (typeof present === "object" ? wrapRange(table, bounds, present) : present),
+          });
         };
       },
     });
@@ -151,26 +154,31 @@ const changedVersions = (before: Snapshot, after: Snapshot) => {
 };
 
 /** A field of a stored row by its dotted path (`resumeFrom.step`), or none where the row has none. */
-const fieldOf = (row: object, path: string): Option.Option<unknown> =>
-  path
-    .split(".")
-    .reduce<Option.Option<unknown>>(
-      (maybeAt, key) =>
-        Option.flatMap(maybeAt, (at) => (typeof at === "object" && Predicate.isNotNullish(at) && key in at ? Option.fromUndefinedOr(Reflect.get(at, key)) : Option.none())),
-      Option.some(row),
-    );
+const fieldOf = (row: object, path: string): Option.Option<unknown> => {
+  let maybeAt: Option.Option<unknown> = Option.some(row);
+  for (const key of path.split(".")) {
+    const maybeObject = Option.filter(Option.flatMap(maybeAt, Option.fromNullishOr), (at): at is object => typeof at === "object");
+    maybeAt = Option.flatMap(maybeObject, (at) => Option.fromUndefinedOr(Reflect.get(at, key)));
+  }
+  return maybeAt;
+};
+
+/** Whether a row's field holds the value a read bound it to, none matching only a row without that field. */
+const holds = (row: object, { field, value }: Bound): boolean => {
+  const maybeBound = Option.fromUndefinedOr(value);
+  const maybeField = fieldOf(row, field);
+  if (Option.isNone(maybeBound)) return Option.isNone(maybeField);
+  return Option.isSome(maybeField) && maybeField.value === maybeBound.value;
+};
 
 /**
  * Whether a version of a row lies in a range the run read. A range is taken as covering every row its bounds match, even
  * past the last document a `first` or `take` returned: that can only count more runs than Convex makes, never fewer.
  */
-const lies = (range: RangeRead, version: { readonly table: string; readonly row: object }): boolean =>
-  range.table === version.table &&
-  range.bounds.every(({ field, value }) => {
-    const maybeBound = Option.fromUndefinedOr(value);
-    const maybeField = fieldOf(version.row, field);
-    return Option.isNone(maybeBound) ? Option.isNone(maybeField) : Option.isSome(maybeField) && maybeField.value === maybeBound.value;
-  });
+const lies = (range: RangeRead, version: { readonly table: string; readonly row: object }): boolean => {
+  if (range.table !== version.table) return false;
+  return range.bounds.every((bound) => holds(version.row, bound));
+};
 
 /** Whether Convex runs the watched query again after `write`: whether it changes a row in a range the last run read. */
 const runsAgainAfter = async (backend: Backend, write: () => Promise<unknown>): Promise<boolean> => {
@@ -183,10 +191,10 @@ const runsAgainAfter = async (backend: Backend, write: () => Promise<unknown>): 
 
 /** What the warm machines' per-step query says of the same steps, put through `couldHandOut` one by one. */
 const askedOneByOne = async (backend: Backend) => {
-  const takeable: Array<{ readonly step: string; readonly heads: ReadonlyArray<string> }> = [];
+  const takeable: Array<{ readonly step: string; readonly heads: Array<string> }> = [];
   for (const step of STEPS) {
     const maybeState = Option.fromNullOr(await backend.query(api.worker.waiting, { workflow: WORKFLOW, step }));
-    if (Option.isSome(maybeState) && couldHandOut(maybeState.value)) takeable.push({ step, heads: maybeState.value.heads });
+    if (Option.isSome(maybeState) && couldHandOut(maybeState.value)) takeable.push({ step, heads: [...maybeState.value.heads] });
   }
   return takeable;
 };
@@ -280,27 +288,16 @@ describe("what a signed-in person's machine watches between takes", () => {
       answers.push({ together: await askedTogether(backend), oneByOne: await askedOneByOne(backend) });
     }
     for (const { together, oneByOne } of answers) expect(together).toEqual(oneByOne);
-    expect(answers.map(({ together }) => stepsOf(together))).toEqual([
-      [],
-      ["classify"],
-      ["classify", "requeueDue"],
-      [],
-      [],
-      [],
-      [],
-      [],
-      ["classify", "requeueDue"],
-      [],
-    ]);
+    const shown = answers.map(({ together }) => stepsOf(together).join(" "));
+    expect(shown).toEqual(["", "classify", "classify requeueDue", "", "", "", "", "", "classify requeueDue", ""]);
   });
 
   test("is none for a workflow not registered, and leaves out a step the workflow doesn't have", async () => {
     const { backend } = await registered();
     await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } });
-    expect(Option.fromNullishOr(await backend.query(api.worker.takeableSteps, { workflow: "elsewhere", steps: STEPS }))).toEqual(Option.none());
-    expect(await backend.query(api.worker.takeableSteps, { workflow: WORKFLOW, steps: ["publish", "classify", "classify"] })).toEqual([
-      { step: "classify", heads: [expect.any(String)] },
-    ]);
+    expect(Option.fromNullOr(await backend.query(api.worker.takeableSteps, { workflow: "elsewhere", steps: STEPS }))).toEqual(Option.none());
+    const maybeAnswer = Option.fromNullOr(await backend.query(api.worker.takeableSteps, { workflow: WORKFLOW, steps: ["publish", "classify", "classify"] }));
+    expect(Option.map(maybeAnswer, stepsOf)).toEqual(Option.some(["classify"]));
   });
 
   test("reads the workflow's row once per run, and no queue while it is paused or its budget is 0", async () => {

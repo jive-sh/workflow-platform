@@ -243,6 +243,13 @@ const CallArguments = Schema.Record(Schema.String, Schema.Unknown);
 const nothing = () => Promise.resolve({});
 const answering = (answer: (args: Arguments) => unknown) => (_ctx: unknown, args: Arguments) => answer(args);
 
+/** Of the steps asked of a workflow, those whose `stepStates` say could hand out a task, as a component's `takeableSteps` answers. */
+const takeableOf = (server: Server, { workflow, steps }: Arguments) =>
+  Schema.decodeUnknownSync(Schema.Array(Schema.String))(steps).flatMap((step) => {
+    const maybeState = Option.flatMap(Record.get(server.stepStates, `${String(workflow)}/${step}`), Schema.decodeUnknownOption(StepState));
+    return Option.isSome(maybeState) && couldHandOut(maybeState.value) ? [{ step, heads: [...maybeState.value.heads] }] : [];
+  });
+
 export const graphOf = (server: Server): WorkflowGraph => {
   const access = {
     services: Option.isSome(server.maybeGroup) || server.isAgent ? [AgentRunner.AgentRunner.key] : [],
@@ -409,16 +416,7 @@ export const start = async (server: Server) => {
           waiting: queryGeneric(
             answering(({ workflow, step }) => Option.getOrElse(Record.get(server.stepStates, `${String(workflow)}/${String(step)}`), () => NULL)),
           ),
-          takeableSteps: queryGeneric(
-            recording("takeableSteps", ({ workflow, steps }) =>
-              Schema.decodeUnknownSync(Schema.Array(Schema.String))(steps).flatMap((step) =>
-                Option.match(
-                  Option.filter(Option.flatMap(Record.get(server.stepStates, `${String(workflow)}/${step}`), Schema.decodeUnknownOption(StepState)), couldHandOut),
-                  { onNone: () => [], onSome: ({ heads }) => [{ step, heads: [...heads] }] },
-                ),
-              ),
-            ),
-          ),
+          takeableSteps: queryGeneric(recording("takeableSteps", (args) => takeableOf(server, args))),
         }),
       [`./${name}/workflows.ts`]: () =>
         Promise.resolve({
