@@ -1019,6 +1019,35 @@ run: function* () {
 4. The connector checks the grant, opens its sealed credential, does the work, and answers. The answer, a
    `{ status: "refused", reason }` included, is the step's to read, typically through its provider's typed client.
 
+A call fails in one of two ways (6.11.0), so a step can tell a refusal that will repeat from an organization it can't
+reach:
+
+- **`ResourceCallRefused`**: the call was refused for what it asks, before any connector was reached, and will be
+  refused again. `refusal` holds the refuser's `tag` and `message`. The worker refuses a resource outside the step's
+  access, one bound to the worker's own connection, and an operation the selected model doesn't do
+  (`OutsideStepAccess`). The organization's server refuses arguments over `MAX_FIELDS_BYTES` (`WorkerRequestTooLarge`),
+  and a run or session that isn't the worker's (`RunNotYours`, `WorkerRefused`).
+- **`ResourceCallFailed`**: the call got no answer. The organization couldn't be reached, or its server or the
+  connector failed (a 5xx, a rate limit, an unexpected error, a connector's own error). The same call may be answered
+  when it is made again.
+
+A step that reports an outage as `OutsideServiceUnavailable`, which is no try, does so for `ResourceCallFailed` only. A
+`ResourceCallRefused` it doesn't handle fails the run as a try, which counts toward `retries.limit`:
+
+```ts
+const answer = yield* pipe(
+  Effect.gen(() => resources.call({ resource: "source", module: "repositories", function: "get", args: { id } })),
+  Effect.catchTag("ResourceCallFailed", (failed) =>
+    Effect.fail(new OutsideServiceUnavailable({ service: "organization", reason: failed.message, retryAt: Option.none() })),
+  ),
+)
+```
+
+Before 6.11.0 both were `ResourceCallFailed`, so a step that took every `ResourceCallFailed` as an outage retried a
+refused call without end. A step that handles only `ResourceCallFailed` still compiles, since a step's code may fail
+with anything. A refused call now fails its run as a try. The server's refusal of a call outside the binding is no
+failure: it is the answer `{ status: "refused", reason }` of step 4.
+
 A binding can carry the resource's immutable id (`immutableId` on `bindResource`). The grants of the permissions its
 provider's resource type names in `pinnedPermissions` are then pinned to that id, and the grants of the others stay on the
 resource's name (5.9.0). For example, the skill refinement workflow declares

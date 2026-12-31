@@ -3,10 +3,12 @@ import { type FunctionReference, getFunctionName } from "convex/server";
 import type { Infer } from "convex/values";
 import { Context, Data, Effect, Option, Schema } from "effect";
 import { AffinityBranchSchema } from "../src/affinity-branch";
+import { ResourceCallRefused } from "../src/definition/resources";
 import type { FoundTask } from "../src/definition/tasks";
 import type { StepMeasurements } from "../src/graph";
 import type { Immutable } from "../src/immutable";
 import { optionalField } from "../src/optional-field";
+import { findResourceCallRefusal } from "../src/worker-access/refusals";
 import type * as Wire from "./wire-validators";
 
 export class PlatformCallFailed extends Data.TaggedError("PlatformCallFailed")<{ readonly call: string; readonly cause: unknown }> {
@@ -150,7 +152,11 @@ export interface IWorkflowPlatformClient<Completion extends Option.Option<TaskWi
   resourceCalls(): Option.Option<IResourceCalls>;
 }
 
-/** The organization's resource call, as a run makes it: one resource function of the connector its resource is bound to. */
+/**
+ * The organization's resource call, as a run makes it: one resource function of the connector its resource is bound to.
+ * It fails with `ResourceCallRefused` when the organization's server refuses the call, and with `PlatformCallFailed` when
+ * the call got no answer.
+ */
 export interface IResourceCalls {
   call(input: {
     readonly run: string;
@@ -158,7 +164,7 @@ export interface IResourceCalls {
     readonly module: string;
     readonly function: string;
     readonly args: Readonly<Record<string, unknown>>;
-  }): Effect.fn.Return<unknown, PlatformCallFailed>;
+  }): Effect.fn.Return<unknown, PlatformCallFailed | ResourceCallRefused>;
 }
 
 /** The organization's comment functions, as a run calls them; answers are decoded by the run's `WorkflowComments`. */
@@ -339,9 +345,14 @@ class ConvexClient implements IWorkflowPlatformClient {
     const session = this.session;
     return Option.map(this.functions.maybeResourceCall, (resourceCall): IResourceCalls => ({
       *call(input) {
+        const call = `${input.module}.${input.function}`;
         return yield* Effect.tryPromise({
           try: (): Promise<unknown> => client.action(resourceCall, { ...input, ...session, args: { ...input.args } }),
-          catch: (cause) => new PlatformCallFailed({ call: `resource call ${input.module}.${input.function}`, cause }),
+          catch: (cause) =>
+            Option.match(findResourceCallRefusal(cause), {
+              onNone: () => new PlatformCallFailed({ call: `resource call ${call}`, cause }),
+              onSome: (refusal) => new ResourceCallRefused({ resource: input.resource, call, refusal }),
+            }),
         });
       },
     }));

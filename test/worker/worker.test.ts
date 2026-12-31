@@ -1013,7 +1013,7 @@ describe("a step's resource calls", () => {
     expect(platform.resourceCallsMade).toEqual([{ run: "run-1", resource: "source", module: "repositories", function: "get", args: { id: "jive-sh/docs" } }]);
     expect(answers).toEqual([
       { status: "found", resource: { id: "jive-sh/docs" } },
-      "the call repositories.get on resource other failed: step count does not list the resource other in its access",
+      "the call repositories.get on resource other was refused (OutsideStepAccess): step count does not list the resource other in its access",
     ]);
   });
 
