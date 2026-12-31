@@ -21,6 +21,7 @@ import type {
   ResourceRequirementWithUse,
   ResourceWrites,
   UnboundResource,
+  WorkflowBindings,
 } from "./resources";
 
 /** Convex limits a single array, including a complete connector grant replacement, to 8,192 entries. */
@@ -389,6 +390,11 @@ export class OrganizationResources {
     await this.regrant(ctx, { workflow, connection }, Option.some(account));
     const maybeLeft = Option.filter(maybeExisting, (existing) => existing.connection !== connection);
     if (Option.isSome(maybeLeft)) await this.regrant(ctx, { workflow, connection: maybeLeft.value.connection }, Option.none());
+  }
+
+  /** Binds each of a workflow's bindings in turn, one `bind` at a time, as a deploy does today. */
+  async bindAll(ctx: ResourceWrites, { workflow, bindings }: WorkflowBindings): Promise<void> {
+    for (const binding of bindings) await this.bind(ctx, { workflow, ...binding });
   }
 
   /**

@@ -22,6 +22,11 @@ export const resourceBindingArgs = {
 };
 export const resourceBindingValidator = v.object({ ...resourceBindingArgs, immutableId: v.optional(v.string()) });
 export type ResourceBinding = Infer<typeof resourceBindingValidator>;
+/** Every binding a deploy makes of one workflow, which `OrganizationResources.bindAll` writes together. */
+export interface WorkflowBindings {
+  readonly workflow: string;
+  readonly bindings: ReadonlyArray<Omit<ResourceBinding, "workflow">>;
+}
 
 /**
  * The tables that hold what each declared resource is bound to and how models are reserved, which the organization's

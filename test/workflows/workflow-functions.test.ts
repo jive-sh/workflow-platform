@@ -72,11 +72,46 @@ describe("the functions people call", () => {
 
   test("bind and unbind a resource for an owner, as the server's own code does", async () => {
     const { owner: asOwner, rows, grantsOn } = await start(UNBOUND);
-    expect(await asOwner.change("bind", { ...CODE, connection: "github:g1", instance: "acme/app" })).toEqual(NULL);
-    expect(await rows()).toEqual([BOUND.code]);
-    expect(await asOwner.change("unbind", CODE)).toEqual(NULL);
+    const model = { workflow: "review", resource: "opus" };
+    expect(await asOwner.change("bind", { ...model, connection: "models:a1", instance: "one" })).toEqual(NULL);
+    expect(await rows()).toEqual([BOUND.opus]);
+    expect(await asOwner.change("unbind", model)).toEqual(NULL);
     expect(await rows()).toEqual([]);
-    expect(grantsOn("github:g1")).toEqual(Option.some(expect.objectContaining({ grants: [] })));
+    expect(grantsOn("models:a1")).toEqual(Option.some(expect.objectContaining({ grants: [] })));
+  });
+
+  test("keep a repository's source writes pinned when an owner binds it again to what it is bound to", async () => {
+    const { owner: asOwner, rows, grantsOn } = await start({ ...SERVER, bindings: [{ ...BOUND.code, immutableId: "11" }] });
+    expect(await asOwner.change("bind", { ...CODE, connection: "github:g1", instance: "Acme/App" })).toEqual(NULL);
+    expect(await rows()).toEqual([{ ...BOUND.code, immutableId: "11" }]);
+    expect(grantsOn("github:g1")).toEqual(
+      Option.some(
+        expect.objectContaining({
+          grants: [
+            { resourceType: "repository", instance: "acme/app", permission: "read", maybeImmutableId: Option.none() },
+            { resourceType: "repository", instance: "acme/app", permission: "write-source", maybeImmutableId: Option.some("11") },
+          ],
+        }),
+      ),
+    );
+  });
+
+  const PINNED = { ...BOUND.code, immutableId: "11" };
+  test.each([
+    { name: "to another repository", stored: [PINNED], to: { connection: "github:g1", instance: "acme/other" } },
+    { name: "on another connection", stored: [PINNED], to: { connection: "github:g2", instance: "acme/app" } },
+    { name: "stored without its id", stored: [BOUND.code], to: { connection: "github:g1", instance: "acme/app" } },
+    { name: "bound to nothing yet", stored: [], to: { connection: "github:g1", instance: "acme/app" } },
+  ])("refuse an owner's binding of a repository's source writes $name, naming the deploy", async ({ stored, to }) => {
+    const { owner: asOwner, rows, asked } = await start({ ...SERVER, bindings: stored });
+    await expect(asOwner.change("bind", { ...CODE, ...to })).rejects.toMatchObject(
+      refused(
+        "ResourcePinRequired",
+        "resource code of review grants write-source only pinned to its immutable id, which the deploy reads from its connector: bind it in the organization's manifest and deploy",
+      ),
+    );
+    expect(await rows()).toEqual(stored);
+    expect(asked("allow")).toEqual([]);
   });
 
   test("say of a workflow that isn't installed which of its needs the organization's connectors meet", async () => {
@@ -606,6 +641,27 @@ describe("the organization's own code", () => {
     expect(await rows()).toEqual([]);
     await change("bindResource", { ...args, provider: "git-host", type: "repository" });
     expect(await rows()).toEqual([BOUND.code]);
+  });
+
+  test("binds a workflow's resources together, each by its declaration where it says which one it means", async () => {
+    const { change, rows, asked } = await start(UNBOUND);
+    const code = { resource: "code", connection: "github:g1", instance: "acme/app", immutableId: "11" };
+    const model = { resource: "opus", connection: "models:a1", instance: "one" };
+    for (const wrong of [
+      { provider: "compute", type: "repository" },
+      { provider: "git-host", type: "file" },
+      { provider: "git-host" },
+      { type: "repository" },
+      { provider: "git-host", type: "repository", resource: "gone" },
+    ]) {
+      await expect(change("bindResources", { workflow: "review", bindings: [model, { ...code, ...wrong }] })).rejects.toThrow(
+        "Named resource does not match the workflow declaration",
+      );
+    }
+    expect(await rows()).toEqual([]);
+    expect(asked("allow")).toEqual([]);
+    expect(await change("bindResources", { workflow: "review", bindings: [model, { ...code, provider: "git-host", type: "repository" }] })).toEqual(NULL);
+    expect(await rows()).toEqual([BOUND.opus, { ...BOUND.code, immutableId: "11" }]);
   });
 
   test("reads every workflow's budgets, and none for one that isn't registered", async () => {
