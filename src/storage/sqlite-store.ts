@@ -717,7 +717,7 @@ export const sqliteStore = (options: {
       tryWrite((db) => (db.query('SELECT files FROM step_runs WHERE run = ? AND step = ? AND files IS NOT NULL ORDER BY id DESC LIMIT 1').get(run, step) as { files: string } | null)?.files ?? null),
     lastStepOf: (run) =>
       tryWrite((db) => {
-        const r = db.query(`SELECT step, outcome, owner_pid, owner_started_at FROM step_runs WHERE run = ? AND COALESCE(outcome, '') != 'interrupted' ORDER BY id DESC LIMIT 1`)
+        const r = db.query(`SELECT step, outcome, owner_pid, owner_started_at FROM step_runs WHERE run = ? AND ended IS NOT NULL AND COALESCE(outcome, '') != 'interrupted' ORDER BY id DESC LIMIT 1`)
           .get(run) as { step: string; outcome: string | null; owner_pid: number | null; owner_started_at: number | null } | null;
         return r === null ? null : { step: r.step, failed: r.outcome === 'failure', owner: r.owner_pid === null || r.owner_started_at === null ? null : { pid: r.owner_pid, startedAt: r.owner_started_at } };
       }),

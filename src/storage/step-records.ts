@@ -277,7 +277,10 @@ export interface StepRecords {
   // ------------------------------------------------------------------ read
   /** The file record of a run's newest try at a step. */
   readonly stepFilesOf: (r: { readonly run: string; readonly step: string }) => Effect.Effect<string | null, StorageError>;
-  /** The step a run did last, and whether it failed; none before its first. A step a restart interrupted is not one. */
+  /**
+   * The step a run did last, and whether it failed; none before its first. Only a step that ended is one: a step a restart
+   * interrupted is not, nor is one whose process stopped before it closed the record, which the run takes up again.
+   */
   readonly lastStepOf: (run: string) => Effect.Effect<{ readonly step: string; readonly failed: boolean; readonly owner: ProcessIdentity | null } | null, StorageError>;
   /** The step a run is on now, and what it works on. */
   readonly stepOfRun: (run: string) => Effect.Effect<{ readonly step: string; readonly subject: string | null; readonly started: number } | null, StorageError>;
