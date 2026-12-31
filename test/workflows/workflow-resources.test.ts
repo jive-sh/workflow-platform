@@ -427,13 +427,13 @@ const REFUSED_BINDINGS = [
   },
   {
     name: "a mount pin that is no plain text",
-    args: { resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: "1/2" },
+    args: { resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: "1/../2" },
     tag: "ResourcePinInvalid",
     message: "resource data of review is pinned to an immutable id that is no plain text",
   },
   {
     name: "a repository pin that is no plain text",
-    args: { resource: "code", connection: "github:g1", instance: "acme/app", immutableId: "1/2" },
+    args: { resource: "code", connection: "github:g1", instance: "acme/app", immutableId: "1/../2" },
     tag: "ResourcePinInvalid",
     message: "resource code of review is pinned to an immutable id that is no plain text",
   },
@@ -469,6 +469,14 @@ describe("binding a resource", () => {
     expect(await rows()).toEqual([{ ...BOUND.code, immutableId: "1515672628" }]);
     await runWrite((ctx) => orgResources.moveBindings(ctx, { from: "github:g1", to: "github:g2" }));
     expect(await rows()).toEqual([{ ...BOUND.code, connection: "github:g2", immutableId: "1515672628" }]);
+  });
+
+  test("stores an immutable id whose parts `/` divides", async () => {
+    const { orgResources, runWrite, rows } = await start({ ...SERVER, resources: { ...RESOURCES, code: READER }, bindings: [] });
+    await runWrite((ctx) =>
+      orgResources.bind(ctx, { workflow: "review", resource: "code", connection: "github:g1", instance: "Acme/App", immutableId: "1/2" }),
+    );
+    expect(await rows()).toEqual([{ ...BOUND.code, immutableId: "1/2" }]);
   });
 
   test("keeps a mount pinned that was bound before pins came from the provider, without a migration", async () => {

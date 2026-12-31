@@ -39,8 +39,8 @@ const isSameType = (one: Pick<ResourceDeclaration, "provider" | "type">, other: 
   one.provider === other.provider && one.type === other.type;
 const isComputeWorker = (declared: Pick<ResourceDeclaration, "provider" | "type">): boolean => isSameType(declared, computeWorker);
 const refusal = (tag: string, message: string) => new ConvexError({ tag, message });
-/** An immutable id a binding stores is text a connector call can name, as an instance's id is (`isSafeBoundId`). */
-const isPlainImmutableId = (id: string): boolean => isSafeBoundId({ id, reach: id, parts: {} }) && !id.includes("/");
+/** An immutable id a binding stores is text a connector call can name, as an instance's id is (`isSafeBoundId`). `/` divides the parts of some types' ids. */
+const isPlainImmutableId = (id: string): boolean => isSafeBoundId({ id, reach: id, parts: {} });
 /** The one compute connector's system that knows a share by its immutable id, a UUID. */
 const DIGITALOCEAN = "digitalocean";
 
