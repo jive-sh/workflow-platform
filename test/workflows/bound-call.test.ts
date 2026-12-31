@@ -3,13 +3,16 @@ import { Array as Arr, Option } from "effect";
 import { boundCallResolver, isSafeBoundId, type BoundCall } from "../../src";
 import { PROVIDERS } from "./providers";
 
-const { canonicalBindingId, findBoundArguments, pinnedPermissionsOf } = boundCallResolver(PROVIDERS);
+const { canonicalBindingId, findBoundArguments, pinnedPermissionsOf, requiresImmutableId } = boundCallResolver(PROVIDERS);
 
-/** What a run's call reaches: only the instance its workflow is bound to, by the operations the workflow declared a permission for. */
+/**
+ * What a run's call reaches: only the instance its workflow is bound to, by the operations the workflow declared a
+ * permission for, and by the immutable id the binding stores, where it stores one (`more`).
+ */
 const call =
-  (provider: string, type: string, instance: string, permissions: ReadonlyArray<string>, module: string) =>
+  (provider: string, type: string, instance: string, permissions: ReadonlyArray<string>, module: string, binding: object = {}) =>
   (operation: string, args: Readonly<Record<string, unknown>> = {}, more: Taken = NONE): Option.Option<unknown> =>
-    findBoundArguments({ binding: { provider, type, connection: "c:1", instance }, permissions, module, operation, args, ...more });
+    findBoundArguments({ binding: { provider, type, connection: "c:1", instance, ...binding }, permissions, module, operation, args, ...more });
 type Taken = Pick<BoundCall, "maybeModel" | "maybeModelInstance">;
 const NONE: Taken = { maybeModel: Option.none(), maybeModelInstance: Option.none() };
 const maybeRefused = Option.none();
@@ -21,7 +24,7 @@ describe("a call on a bound repository", () => {
     expect(repository("get")).toEqual(Option.some({ id: "acme/app" }));
     expect(repository("get", { id: "Acme/App" })).toEqual(Option.some({ id: "acme/app" }));
     expect(repository("update", { changes: { description: "New." } })).toEqual(Option.some({ id: "acme/app", changes: { description: "New." } }));
-    expect(repository("compare", { other: "Acme/App" })).toEqual(Option.some({ other: "Acme/App", id: "acme/app" }));
+    expect(repository("compare", { other: "Acme/App" })).toEqual(Option.some({ other: "acme/app", id: "acme/app" }));
   });
 
   test.each([
@@ -61,6 +64,27 @@ describe("a call on a bound repository", () => {
   });
 });
 
+describe("a call on a repository bound with its immutable id", () => {
+  const repository = call("git-host", "repository", "acme/app", ["read", "write-source", "administer"], "repositories", { immutableId: "101" });
+
+  test("reaches it by that id alone, so a repository that took its name since is never reached", () => {
+    expect(repository("get")).toEqual(Option.some({ id: "101" }));
+    expect(repository("get", { id: "Acme/App" })).toEqual(Option.some({ id: "101" }));
+    expect(repository("remove", { id: "acme/app" })).toEqual(Option.some({ id: "101" }));
+    expect(repository("update", { changes: { description: "New." } })).toEqual(Option.some({ id: "101", changes: { description: "New." } }));
+  });
+
+  test("swaps every other id the call names that is the bound repository, and refuses one that names anything else", () => {
+    expect(repository("compare", { other: "Acme/App" })).toEqual(Option.some({ other: "101", id: "101" }));
+    expect(repository("compare", { other: "acme/app", id: "acme/app" })).toEqual(Option.some({ other: "101", id: "101" }));
+    for (const other of ["acme/other", "101", 101]) expect(repository("compare", { other })).toEqual(maybeRefused);
+  });
+
+  test("is refused where the step names the id instead of the repository, or another repository", () => {
+    for (const id of ["101", "acme/other", "other/app"]) expect(repository("get", { id })).toEqual(maybeRefused);
+  });
+});
+
 test("a call creates the very filesystem it is bound to", () => {
   const filesystem = call("compute", "filesystem", "pool/data", ["administer"], "filesystems");
   const spec = { pool: "pool", name: "data", sizeGib: 1, region: "nyc3" };
@@ -74,6 +98,8 @@ describe("a call to generate", () => {
 
   test("is with the model the run took, on the account it took it on", () => {
     expect(generation("generate", { model: "opus", prompt: "x" }, taken)).toEqual(Option.some({ model: "opus", prompt: "x", id: "one" }));
+    const pinned = call("agentic", "generative-inference", "one", ["generate"], "inference", { immutableId: "acct-1" });
+    expect(pinned("generate", { model: "opus", prompt: "x" }, taken)).toEqual(Option.some({ model: "opus", prompt: "x", id: "acct-1" }));
     expect(generation("generate", { prompt: "x" }, { ...taken, maybeModel: Option.none() })).toEqual(Option.some({ prompt: "x", id: "one" }));
   });
 
@@ -127,7 +153,20 @@ test("a repository is kept by the one spelling its host answers to, and anything
   expect(canonicalBindingId({ provider: "compute", type: "filesystem" }, "Pool/Data")).toBe("Pool/Data");
 });
 
-test("a binding pins the grants of the permissions its provider names, of those the workflow declares, and of no other", () => {
+test("a type whose connector answers an immutable id requires one, and no other type does", () => {
+  expect(requiresImmutableId({ provider: "git-host", type: "repository" })).toBe(true);
+  for (const declared of [
+    { provider: "compute", type: "filesystem" },
+    { provider: "object-store", type: "bucket" },
+    { provider: "classifier", type: "classifier" },
+    { provider: "git-host", type: "wiki" },
+    { provider: "agentic", type: "generative-inference" },
+  ]) {
+    expect(requiresImmutableId(declared)).toBe(false);
+  }
+});
+
+test("a binding pins the permissions its provider names, of those the workflow declares, and no other", () => {
   const repository = { provider: "git-host", type: "repository" };
   expect(pinnedPermissionsOf({ ...repository, permissions: ["read", "write-source"] })).toEqual(["write-source"]);
   expect(pinnedPermissionsOf({ ...repository, permissions: ["read"] })).toEqual([]);

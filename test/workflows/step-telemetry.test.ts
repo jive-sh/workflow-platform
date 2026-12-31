@@ -848,7 +848,6 @@ describe("workflowFunctions emitStepTelemetry action", () => {
       connections: async () => [],
       providing: async () => [],
       findComputeConnection: async () => Option.none(),
-      allow: async () => {},
       inferenceAvailable: async () => false,
       findModelCapacity: async () => Option.none(),
     };

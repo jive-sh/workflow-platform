@@ -34,7 +34,6 @@ export * from "./compute/instance";
 export * from "./compute/tables";
 export * from "./compute/launcher";
 export * from "./compute/prepare";
-export * from "./compute/provision";
 export * from "./compute/functions";
 export * from "./compute/host-launcher";
 export * from "./workflows/access";

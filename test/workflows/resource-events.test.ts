@@ -125,7 +125,6 @@ const startOrgServer = async (options: { readonly bindRepo: boolean; readonly re
     connections: async () => [githubConnection],
     providing: async () => [],
     findComputeConnection: async () => Option.none(),
-    allow: async () => {},
     inferenceAvailable: async () => false,
     findModelCapacity: async () => Option.none(),
   };
@@ -159,6 +158,7 @@ const startOrgServer = async (options: { readonly bindRepo: boolean; readonly re
         type: "repository",
         connection: "github:g1",
         instance: "jive-sh/workflow-platform",
+        immutableId: "1515672628",
       }),
     );
   }
@@ -378,7 +378,6 @@ describe("workflowFunctions.deliverResourceEvent", () => {
       connections: async () => [],
       providing: async () => [],
       findComputeConnection: async () => Option.none(),
-      allow: async () => {},
       inferenceAvailable: async () => false,
       findModelCapacity: async () => Option.none(),
     };

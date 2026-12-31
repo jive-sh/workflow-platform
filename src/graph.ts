@@ -248,9 +248,9 @@ export type Budgets = Infer<typeof budgetsValidator>;
  * A resource a workflow works on: the kind of connector that provides it and its resource type (`git-host`,
  * `repository`). The workflow never names an instance: the organization running it binds each one to a resource of one
  * of its connections, and a workforce starts no task of a workflow with one unbound. `permissions` are what its steps
- * do with it through the connector's API (`Resources`), in the provider's own words (`read`, `write`): binding the
- * resource grants the workflow exactly those on the bound instance, and the connector refuses every call they don't
- * cover. A machine uses the worker permission `run` and each mounted filesystem uses `mount`.
+ * do with it through the connector's API (`Resources`), in the provider's own words (`read`, `write`): a run reaches
+ * the bound instance by exactly those, and the platform refuses every call they don't cover before any connector sees
+ * it. A machine uses the worker permission `run` and each mounted filesystem uses `mount`.
  */
 export const resourceDeclarationValidator = v.object({ provider: v.string(), type: v.string(), permissions: v.optional(v.array(v.string())) });
 export type ResourceDeclaration = Infer<typeof resourceDeclarationValidator>;
@@ -261,7 +261,10 @@ export const boundResourceValidator = v.object({
   provider: v.string(),
   type: v.string(),
   instance: v.string(),
-  /** The resource's immutable id, which the grants of the permissions its provider pins are pinned to (`pinnedPermissionsOf`). */
+  /**
+   * The resource's immutable id, which the deploy reads from its connector: every call reaches the resource by it, so a
+   * resource that took the bound one's name is never reached. Required of a type that has one (`requiresImmutableId`).
+   */
   immutableId: v.optional(v.string()),
 });
 export type BoundResource = Infer<typeof boundResourceValidator>;

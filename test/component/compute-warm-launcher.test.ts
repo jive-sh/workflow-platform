@@ -3,7 +3,7 @@ import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference }
 import { type Infer, v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Option, Schema } from "effect";
-import { connectorOf, workflowOf } from "../components";
+import { workflowOf } from "../components";
 import {
   computeLauncherFunctions,
   computeLauncherTables,
@@ -120,10 +120,7 @@ const fixture = async (keepWarm: KeepWarm) => {
         ],
         findAvailableModel: async () => Option.none(),
         modelChoiceAvailable: async () => false,
-        findWorkerCapability: async (_, request) =>
-          control.permitted && request.binding.instance === pool
-            ? Option.some({ caller: { organization: "org", holder: "installed-reports" }, workers: connectorOf(components, "computeDigitalOcean").workers })
-            : Option.none(),
+        mayRunMachine: async (_, request) => control.permitted && request.binding.instance === pool,
       },
       readSpendingLimit: async () => ({ holds: false }),
       findOrganizationSiteUrl: () => Option.some("https://fixture.convex.site"),
@@ -139,12 +136,13 @@ const fixture = async (keepWarm: KeepWarm) => {
     "./launcher.ts": async () => launcher,
   });
   t.registerComponent(workflow, schema, modules);
-  const lookup = { caller: v.object({ organization: v.string(), holder: v.string() }), connection: v.string(), id: v.string(), worker: v.string() };
+  const bound = { connection: v.string(), organization: v.string(), id: v.string(), owner: v.string() };
+  const lookup = { ...bound, worker: v.string() };
   t.registerComponent("computeDigitalOcean", defineSchema({}), {
     "./_generated/api.ts": async () => ({}),
     "./workers.ts": async () => ({
       createBound: actionGeneric({
-        args: { caller: lookup.caller, connection: v.string(), id: v.string(), spec: createdSpec },
+        args: { ...bound, spec: createdSpec },
         handler: (_, args) => {
           created.push(args.spec);
           return { status: "ready", resource: { state: "starting", id: `${args.id}/${args.spec.name}`, pool: args.id } };

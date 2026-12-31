@@ -3,7 +3,6 @@ import { v, type GenericId } from "convex/values";
 import { Equal, Option, Schema } from "effect";
 import { isTrue, optionalField } from "../optional-field";
 import { componentFunction } from "./component-function";
-import { validComputeInstance } from "./instance";
 import { activateComputeScheduler } from "./launcher";
 import type { ComputePreparation, LauncherModel, PreparationReader } from "./tables";
 
@@ -116,23 +115,10 @@ export const prepareCompute = (input: PrepareComputeInput) => {
     args: {
       organization: v.string(),
       activate: v.optional(v.boolean()),
-      provision: v.optional(v.array(v.object({ connection: v.string(), instance: v.string() }))),
     },
     returns: v.object({ grants: v.number(), resources: v.number() }),
     handler: async (ctx, args) => {
       if (args.organization !== organization) throw new Error("Compute deployment belongs to another organization");
-      // Reject a mismatched provisioning request before deployment can make any paid call.
-      const provision = Option.getOrElse(Option.fromUndefinedOr(args.provision), () => []);
-      if (
-        !provision.every(
-          ({ connection, instance }) =>
-            connection.startsWith(`${mount}:`) &&
-            validComputeInstance("filesystem", instance) &&
-            Option.match(maybeWorkerScopedPool, { onNone: () => true, onSome: (pool) => instance.startsWith(`${pool}/`) }),
-        )
-      ) {
-        throw new Error("Filesystem provisioning is outside the compute installation");
-      }
       const maybeState = Option.fromNullOr(await ctx.db.query("computePreparation").withIndex("by_creation_time").unique());
       if (Option.exists(maybeState, (state) => state.organization !== organization || state.mount !== mount)) throw new Error("Compute installation changed");
       if (isTrue(Option.fromUndefinedOr(args.activate))) {

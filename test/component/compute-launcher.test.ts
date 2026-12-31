@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { componentsGeneric, defineSchema, makeFunctionReference, actionGeneric, mutationGeneric, type FunctionReference } from "convex/server";
-import { type Infer, v } from "convex/values";
+import {
+  componentsGeneric,
+  createFunctionHandle,
+  defineSchema,
+  makeFunctionReference,
+  actionGeneric,
+  mutationGeneric,
+  type FunctionReference,
+} from "convex/server";
+import { type Infer, type PropertyValidators, v } from "convex/values";
 import { convexTest } from "convex-test";
-import { Array as Arr, Option, Predicate, Schema } from "effect";
+import { Array as Arr, Option, Predicate, Schema, Struct } from "effect";
 import { connectorOf, workflowOf } from "../components";
 import { jsonNull, nulls } from "../nulls";
 import { isTrue, optionalField } from "../../src/optional-field";
@@ -111,8 +119,22 @@ type MachineSpecOf = NonNullable<GraphStep["machine"]>;
 const stepsWithMachines = (steps: readonly GraphStep[], change: (step: GraphStep, spec: MachineSpecOf) => GraphStep) =>
   steps.map((step) => Option.match(Option.fromUndefinedOr(step.machine), { onNone: () => step, onSome: (spec) => change(step, spec) }));
 
-/** The machine a connector is asked for: nothing of the workflow's own goes to it, so any other field fails the call. */
-const createdSpec = v.object({ ...providerMachineValidator.fields, name: v.string(), pool: v.string(), environment: v.record(v.string(), v.string()) });
+/**
+ * The machine a connector is asked for: nothing of the workflow's own goes to it, so any other field fails the call. Each
+ * filesystem carries the immutable ID its binding stores.
+ */
+const createdSpec = v.object({
+  ...providerMachineValidator.fields,
+  filesystems: v.array(v.object({ filesystem: v.string(), path: v.string(), readOnly: v.optional(v.boolean()), immutableId: v.string() })),
+  name: v.string(),
+  pool: v.string(),
+  environment: v.record(v.string(), v.string()),
+});
+/** What every call about a machine names, as 7.0.0 sends it: never a caller, always the organization and the owner. */
+const boundArgs = { connection: v.string(), organization: v.string(), id: v.string(), owner: v.string() };
+const OWNER = workflowHolder(workflow);
+/** The share ID the fixture's filesystem binding stores. */
+const SHARE = "share-a";
 const stepsStarted = (created: ReadonlyArray<{ readonly spec: Infer<typeof createdSpec> }>) =>
   created.map(({ spec }) => Option.fromUndefinedOr(spec.environment["JIVE_COMPUTE_STEP"]));
 
@@ -124,7 +146,8 @@ const FIXTURE = {
   brokenFirst: false,
   models: false,
   sibling: false,
-  maybeImmutableId: Option.none(),
+  maybeImmutableId: Option.some(SHARE),
+  connector: "7.0.0" as const,
 };
 /** What a turn of the launcher says of one workflow. */
 interface Turn {
@@ -151,6 +174,8 @@ async function fixture(
     models: boolean;
     sibling: boolean;
     maybeImmutableId: Option.Option<string>;
+    /** The version of the compute connector's arguments the stand-in declares: 6.13.1's named a caller, 7.0.0's an owner. */
+    connector: "7.0.0" | "6.13.1";
   } = FIXTURE,
 ) {
   const components: Record<string, object> = componentsGeneric();
@@ -171,8 +196,6 @@ async function fixture(
     active: true,
     permitted: true,
     connection: "computeDigitalOcean:fixture",
-    holder: "installed-reports",
-    organization: "org",
     beforeCreate: () => {},
     afterRead: () => {},
   };
@@ -203,8 +226,8 @@ async function fixture(
   const broken = { ...installed, name: "broken", graph: { ...installed.graph, name: "broken" } };
   const requests: WorkerRequest[] = [];
   let attempts = 0;
-  const created: Array<{ id: string; connection: string; caller: { holder: string; organization: string }; spec: Infer<typeof createdSpec> }> = [];
-  const lookups: Array<{ connection: string; caller: { holder: string; organization: string }; id: string; worker: string }> = [];
+  const created: Array<{ id: string; connection: string; organization: string; owner: string; spec: Infer<typeof createdSpec> }> = [];
+  const lookups: Array<{ connection: string; organization: string; owner: string; id: string; worker: string }> = [];
   const inspected: string[] = [];
   const removed: string[] = [];
   const sessions: Array<{ worker: string; workflow: string; expiresAt: number }> = [];
@@ -218,7 +241,8 @@ async function fixture(
     refuseCreation: false,
     output: "fixture output",
   };
-  const bound = { instance: `${options.filesystemPool}/data`, maybeImmutableId: options.maybeImmutableId };
+  /** What the organization bound now: the machines' pool, whether they are bound at all, and the filesystem. */
+  const bound = { pool: options.workerPool, machines: true, instance: `${options.filesystemPool}/data`, maybeImmutableId: options.maybeImmutableId };
   const requirementsFor = async (): Promise<Requirement[]> => {
     if (!control.active) throw new Error("inactive installation");
     const { connection } = control;
@@ -239,7 +263,9 @@ async function fixture(
             },
           ]
         : []),
-      { name: "machines", status: "bound", binding: { provider: "compute", type: "worker", connection, instance: options.workerPool } },
+      bound.machines
+        ? { name: "machines", status: "bound", binding: { provider: "compute", type: "worker", connection, instance: bound.pool } }
+        : { name: "machines", status: "unbound", reason: "the organization took the binding back" },
       {
         name: "data",
         status: "bound",
@@ -263,22 +289,19 @@ async function fixture(
     maybeWorkerScopedPool: Option.some(workerScopedPool),
     resources: {
       requirementsFor,
-      findAvailableModel: async (_, _workflow, names, bindings) =>
+      findAvailableModel: async (_, names, bindings) =>
         Option.map(Option.fromUndefinedOr(names.find((entry) => !unavailable.has(entry))), (name) => ({ binding: itemOf(bindings, name) })),
       modelChoiceAvailable: async () => false,
-      findWorkerCapability: async (_, request) => {
+      mayRunMachine: async (_, request) => {
         requests.push(request);
         const sibling = options.sibling && request.resource === "spare" && request.step === "publish";
-        if (
-          (!sibling && (!control.permitted || request.resource !== "machines")) ||
-          request.workflow !== workflow ||
-          request.permission !== "run" ||
-          request.binding.connection !== (sibling ? "computeDigitalOcean:fixture" : control.connection) ||
-          request.binding.instance !== workerScopedPool
-        )
-          return Option.none();
-        const connector = connectorOf(components, "computeDigitalOcean");
-        return Option.some({ caller: { organization: control.organization, holder: control.holder }, workers: connector.workers });
+        return (
+          (sibling || (control.permitted && request.resource === "machines")) &&
+          request.workflow === workflow &&
+          request.permission === "run" &&
+          request.binding.connection === (sibling ? "computeDigitalOcean:fixture" : control.connection) &&
+          request.binding.instance === workerScopedPool
+        );
       },
     },
     readSpendingLimit: async () => ({ holds: false }),
@@ -308,6 +331,18 @@ async function fixture(
               },
             }),
           },
+    // A launcher of 6.13.1 calling the connector as it did: with a caller, and filesystems by name only.
+    "./sixThirteen.ts": async () => ({
+      call: actionGeneric({
+        args: { operation: v.union(v.literal("createBound"), v.literal("getBound"), v.literal("removeBound")), worker: v.string() },
+        handler: (ctx, { operation, worker }) => {
+          const asked = { connection: "fixture", caller: { organization: "org", holder: OWNER }, id: workerScopedPool };
+          const spec = { ...machine, filesystems: [], pool: workerScopedPool, name: worker.slice(workerScopedPool.length + 1), environment: {} };
+          const { workers } = connectorOf(components, "computeDigitalOcean");
+          return ctx.runAction(workers[operation], operation === "createBound" ? { ...asked, spec } : { ...asked, worker });
+        },
+      }),
+    }),
   });
   if (!isSeeded(component)) throw new Error("the workflow has no fixture");
   t.registerComponent(workflow, schema, {
@@ -323,50 +358,70 @@ async function fixture(
       }),
     }),
   });
-  const caller = v.object({ organization: v.string(), holder: v.string() });
-  const createArgs = { caller, connection: v.string(), id: v.string() };
-  const lookup = { ...createArgs, worker: v.string() };
-  // Only the three bound actions exist. A grant write, inventory lookup or operator action fails the fixture.
+  const lookup = { ...boundArgs, worker: v.string() };
+  /** What a 6.13.1 connector declared, which never ran here: each call was refused by its arguments before its handler. */
+  const sixThirteenArgs = { connection: v.string(), caller: v.object({ organization: v.string(), holder: v.string() }), id: v.string() };
+  const sixThirteenCalls: string[] = [];
+  const sixThirteen = (operation: string, args: PropertyValidators) =>
+    actionGeneric({
+      args,
+      handler: () => {
+        sixThirteenCalls.push(operation);
+        return { status: "refused", reason: "a 6.13.1 connector ran" };
+      },
+    });
+  // Only the three bound actions exist, and they refuse nothing a call names: what keeps one workflow's launcher off
+  // another's machine is the launcher's own. A grant write, inventory lookup or operator action fails the fixture.
   t.registerComponent("computeDigitalOcean", defineSchema({}), {
     "./_generated/api.ts": async () => ({}),
-    "./workers.ts": async () => ({
-      createBound: actionGeneric({
-        args: { ...createArgs, spec: createdSpec },
-        handler: (_, args) => {
-          created.push(args);
-          if (args.spec.pool !== args.id || result.refuseCreation) return { status: "refused", reason: "unavailable" };
-          return { status: "ready", resource: { state: "starting", id: `${args.id}/${args.spec.name}`, pool: args.id } };
-        },
-      }),
-      getBound: actionGeneric({
-        args: lookup,
-        handler: (_, args) => {
-          lookups.push(args);
-          inspected.push(args.worker);
-          control.afterRead();
-          if (result.refuseRead) return { status: "refused", reason: "binding removed" };
-          return {
-            status: "found",
-            resource: {
-              id: result.wrongWorker ? `${args.id}/sibling` : args.worker,
-              pool: args.id,
-              state: result.state,
-              exitCode: result.exitCode,
-              output: result.output,
-            },
-          };
-        },
-      }),
-      removeBound: actionGeneric({
-        args: lookup,
-        handler: (_, args) => {
-          lookups.push(args);
-          removed.push(args.worker);
-          if (result.failRemoval) throw new Error("temporary transport failure");
-          return result.refuseRemoval ? { status: "refused", reason: "revoked" } : { status: "removed" };
-        },
-      }),
-    }),
+    "./workers.ts": async () =>
+      options.connector === "6.13.1"
+        ? {
+            createBound: sixThirteen("createBound", {
+              ...sixThirteenArgs,
+              spec: v.object({ ...providerMachineValidator.fields, name: v.string(), pool: v.string(), environment: v.record(v.string(), v.string()) }),
+            }),
+            getBound: sixThirteen("getBound", { ...sixThirteenArgs, worker: v.string() }),
+            removeBound: sixThirteen("removeBound", { ...sixThirteenArgs, worker: v.string() }),
+          }
+        : {
+            createBound: actionGeneric({
+              args: { ...boundArgs, spec: createdSpec },
+              handler: (_, args) => {
+                created.push(args);
+                if (args.spec.pool !== args.id || result.refuseCreation) return { status: "refused", reason: "unavailable" };
+                return { status: "ready", resource: { state: "starting", id: `${args.id}/${args.spec.name}`, pool: args.id } };
+              },
+            }),
+            getBound: actionGeneric({
+              args: lookup,
+              handler: (_, args) => {
+                lookups.push(args);
+                inspected.push(args.worker);
+                control.afterRead();
+                if (result.refuseRead) return { status: "refused", reason: "binding removed" };
+                return {
+                  status: "found",
+                  resource: {
+                    id: result.wrongWorker ? `${args.id}/sibling` : args.worker,
+                    pool: args.id,
+                    state: result.state,
+                    exitCode: result.exitCode,
+                    output: result.output,
+                  },
+                };
+              },
+            }),
+            removeBound: actionGeneric({
+              args: lookup,
+              handler: (_, args) => {
+                lookups.push(args);
+                removed.push(args.worker);
+                if (result.failRemoval) throw new Error("temporary transport failure");
+                return result.refuseRemoval ? { status: "refused", reason: "revoked" } : { status: "removed" };
+              },
+            }),
+          },
   });
   await t.mutation(component.workflows.register, { graph: installed.graph, package: { name: "reports", version: "1.0.0" } });
   const launch = () => t.action(makeFunctionReference<"action", Record<string, never>, ReadonlyArray<Turn>>("launcher:launch"), {});
@@ -385,6 +440,8 @@ async function fixture(
     installed,
     bound,
     lookups,
+    sixThirteenCalls,
+    connector: connectorOf(components, "computeDigitalOcean"),
     launcher,
     control,
     unavailable,
@@ -531,15 +588,17 @@ test("overlapping turns reserve once, resolve mounts, sign for the exact claim a
   const row = nth(await f.rows(), 0);
   expect(f.sessions).toEqual([{ worker: row.worker, workflow, expiresAt: row.deadline }]);
   expect(row.deadline - row.startedAt).toBe(600000);
+  expect(Object.keys(nth(f.created, 0)).sort()).toEqual(["connection", "id", "organization", "owner", "spec"]);
   expect(nth(f.created, 0)).toMatchObject({
     connection: "fixture",
     id: workerScopedPool,
-    caller: { holder: "installed-reports", organization: "org" },
+    organization: "org",
+    owner: OWNER,
     spec: {
       ...machine,
       pool: workerScopedPool,
       name: row.worker.slice(workerScopedPool.length + 1),
-      filesystems: machine.filesystems.map((one) => ({ ...one, filesystem: `${workerScopedPool}/data` })),
+      filesystems: machine.filesystems.map((one) => ({ ...one, filesystem: `${workerScopedPool}/data`, immutableId: SHARE })),
       environment: { JIVE_WORKER_ID: row.worker, JIVE_ORG_SESSION_TOKEN: "jive_org_machine", JIVE_COMPUTE_STEP: "render", JIVE_WORKFLOW: workflow },
     },
   });
@@ -708,17 +767,15 @@ test("only a declared run permission can authorize a machine, while legacy graph
   );
 });
 
-test.each(["denied", "foreign caller"])("the installed worker capability fails closed when %s", async (change) => {
+test("a step whose machine the organization doesn't let run starts none", async () => {
   const f = await fixture();
   await f.enqueue();
-  if (change === "denied") f.control.permitted = false;
-  else f.control.organization = "other";
+  f.control.permitted = false;
   await f.turn();
   expect(await f.rows()).toEqual([]);
   expect(f.created).toEqual([]);
   expect(f.sessions).toEqual([]);
   f.control.permitted = true;
-  f.control.organization = "org";
   await f.turn();
   expect(f.created).toHaveLength(1);
 });
@@ -914,11 +971,10 @@ test("scope excludes foreign rows from provider actions without dropping their h
 });
 
 test.each([
-  { name: "filesystem name", maybeImmutableId: Option.none(), replacement: { instance: `${workerScopedPool}/replacement` } },
-  { name: "share pin", maybeImmutableId: Option.some("share-a"), replacement: { maybeImmutableId: Option.some("share-b") } },
-  { name: "first share pin on a legacy binding", maybeImmutableId: Option.none(), replacement: { maybeImmutableId: Option.some("share-b") } },
-])("changing the $name blocks another take but preserves an acquired run until completion", async ({ maybeImmutableId, replacement }) => {
-  const f = await fixture({ ...FIXTURE, maybeImmutableId });
+  { name: "filesystem name", replacement: { instance: `${workerScopedPool}/replacement` } },
+  { name: "share's immutable ID", replacement: { maybeImmutableId: Option.some("share-b") } },
+])("changing the $name blocks another take but preserves an acquired run until completion", async ({ replacement }) => {
+  const f = await fixture();
   await f.enqueue();
   await f.turn();
   const row = nth(await f.rows(), 0);
@@ -942,12 +998,34 @@ test.each([
   expect(f.removed).toEqual([row.worker]);
   expect(f.created).toHaveLength(1);
   await f.turn();
-  expect(nth(f.created, 1).spec.filesystems).toEqual(machine.filesystems.map((entry) => ({ ...entry, filesystem: f.bound.instance })));
+  expect(nth(f.created, 1).spec.filesystems).toEqual(
+    machine.filesystems.map((entry) => ({ ...entry, filesystem: f.bound.instance, immutableId: Option.getOrThrow(f.bound.maybeImmutableId) })),
+  );
   const next = nth(await f.rows(), 1);
   expect(await f.take(`compute:${next.worker}`, "render")).not.toEqual(Option.none());
 });
 
-test("a rebind cannot redirect an acquired run's result or deletion to the new connection or caller", async () => {
+test("a filesystem whose binding stores no immutable ID gives its step no machine, and no machine takes for it", async () => {
+  // Room for a machine of each step: both run on `machines`.
+  const f = await fixture({ ...FIXTURE, maybeImmutableId: Option.none(), maybeMost: Option.some(2) });
+  await f.enqueue();
+  await f.turn();
+  expect(f.created).toEqual([]);
+  expect(f.sessions).toEqual([]);
+  expect(await f.rows()).toEqual([]);
+  // The step without a filesystem still starts.
+  await f.enqueue("send");
+  await f.turn();
+  expect(stepsStarted(f.created)).toEqual([Option.some("publish")]);
+  f.bound.maybeImmutableId = Option.some(SHARE);
+  await f.turn();
+  expect(stepsStarted(f.created)).toEqual([Option.some("publish"), Option.some("render")]);
+  const row = Option.getOrThrow(Arr.findFirst(await f.rows(), (one) => Option.contains(Option.fromUndefinedOr(one.step), "render")));
+  f.bound.maybeImmutableId = Option.none();
+  expect(await f.take(`compute:${row.worker}`, "render")).toEqual(Option.none());
+});
+
+test("a rebind still reads and removes an acquired run's machine through the connection, pool and owner it started with", async () => {
   const f = await fixture();
   await f.enqueue();
   await f.turn();
@@ -957,28 +1035,20 @@ test("a rebind cannot redirect an acquired run's result or deletion to the new c
   const run = Option.getOrThrow(await f.take(device, "render"));
   await f.enqueue();
   f.control.connection = "computeDigitalOcean:second";
-  f.control.holder = "replacement";
   expect(await f.take(device, "render")).toEqual(Option.none());
   await f.turn();
   expect(f.removed).toEqual([]);
   await f.t.mutation(f.component.worker.heartbeat, { run: run.run, leaseMs: 60_000 });
   await f.t.mutation(f.component.worker.complete, { workflow, run: run.run, endState: "done" });
   await f.turn();
-  expect(nth(await f.rows(), 0)).toMatchObject({
-    draining: true,
-    cleanupUnconfirmed: true,
-    ...optionalField("receipt", Option.fromUndefinedOr(row.receipt)),
-    connection: "fixture",
-  });
-  expect(f.lookups).toEqual([]);
-  expect(f.created).toHaveLength(1);
-  await f.t.run((ctx) => ctx.db.patch(row._id, { deadline: Date.now() - 1 }));
+  expect(f.removed).toEqual([worker]);
+  expect(nth(await f.rows(), 0)).toMatchObject({ state: "ended", result: "removed", connection: "fixture" });
+  expect(Option.fromUndefinedOr(nth(await f.rows(), 0).cleanupUnconfirmed)).toEqual(Option.none());
+  expect(f.lookups.length).toBeGreaterThan(0);
+  for (const asked of f.lookups.filter((one) => one.worker === worker))
+    expect(asked).toEqual({ connection: "fixture", organization: "org", id: workerScopedPool, owner: OWNER, worker });
   await f.turn();
-  expect(nth(await f.rows(), 0)).toMatchObject({ state: "ended", result: "expired with connector cleanup unconfirmed" });
-  expect(await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker })).toMatchObject({ status: "refused" });
-  expect(f.lookups).toEqual([]);
-  await f.turn();
-  expect(nth(f.created, 1)).toMatchObject({ id: workerScopedPool, connection: "second", caller: { holder: "replacement", organization: "org" } });
+  expect(nth(f.created, 1)).toMatchObject({ id: workerScopedPool, connection: "second", organization: "org", owner: OWNER });
 });
 
 test("re-registering the same step with a different mount invalidates a machine even after installation catches up", async () => {
@@ -1044,7 +1114,7 @@ test("a failed claim and failed refresh leave the next workflow eligible in the 
   expect(f.created).toHaveLength(1);
 });
 
-test.each(["rebind", "deactivate", "model occupied", "permission revoked", "caller changed"])(
+test.each(["rebind", "deactivate", "model occupied", "permission revoked", "binding lost", "pool changed", "filesystem ID missing"])(
   "a scheduled create rechecks %s after signing and before provider dispatch",
   async (change) => {
     const f = await fixture({ ...FIXTURE, models: change === "model occupied" });
@@ -1054,7 +1124,9 @@ test.each(["rebind", "deactivate", "model occupied", "permission revoked", "call
       if (change === "deactivate") f.control.active = false;
       if (change === "model occupied") f.unavailable.add("renderModel");
       if (change === "permission revoked") f.control.permitted = false;
-      if (change === "caller changed") f.control.holder = "other-installation";
+      if (change === "binding lost") f.bound.machines = false;
+      if (change === "pool changed") f.bound.pool = `${workerScopedPool}-other`;
+      if (change === "filesystem ID missing") f.bound.maybeImmutableId = Option.none();
     };
     await f.turn();
     expect(f.sessions).toHaveLength(1);
@@ -1063,6 +1135,7 @@ test.each(["rebind", "deactivate", "model occupied", "permission revoked", "call
     f.control.active = true;
     f.control.permitted = true;
     f.unavailable.clear();
+    Object.assign(f.bound, { machines: true, pool: workerScopedPool, maybeImmutableId: Option.some(SHARE) });
     f.control.beforeCreate = () => {};
     await f.turn();
     expect(f.created).toHaveLength(1);
@@ -1213,13 +1286,13 @@ test("a transport failure during removal preserves the worker result for retry",
 });
 
 test.each([{ operation: "read" }, { operation: "remove" }])(
-  "a refused bound $operation never switches caller and leaves expiry cleanup to the connector",
+  "a refused bound $operation never switches owner and leaves expiry cleanup to the connector",
   async ({ operation }) => {
     const f = await fixture();
     await f.enqueue();
     await f.turn();
     const row = nth(await f.rows(), 0);
-    // The named binding is still current locally. The connector has revoked the grant.
+    // The named binding is still current locally. The connector refuses anyway, such as for a connection that was ended.
     await f.t.run((ctx) => ctx.db.patch(row._id, { draining: true }));
     f.result.refuseRead = operation === "read";
     f.result.refuseRemoval = true;
@@ -1235,18 +1308,13 @@ test.each([{ operation: "read" }, { operation: "remove" }])(
     expect(f.inspected).toEqual([row.worker]);
     expect(f.removed).toEqual(operation === "read" ? [] : [row.worker]);
     for (const lookup of f.lookups)
-      expect(lookup).toEqual({
-        id: workerScopedPool,
-        worker: row.worker,
-        connection: "fixture",
-        caller: { organization: "org", holder: "installed-reports" },
-      });
+      expect(lookup).toEqual({ id: workerScopedPool, worker: row.worker, connection: "fixture", organization: "org", owner: OWNER });
     expect(f.created).toHaveLength(1);
   },
 );
 
-test.each([{ change: "connection" }, { change: "holder" }, { change: "capability" }, { change: "permission" }])(
-  "a sibling's grant on the original pool cannot replace the launch's own $change",
+test.each([{ change: "connection" }, { change: "capability" }, { change: "permission" }, { change: "binding" }])(
+  "a machine is still read and removed by its own row after its $change changes, and a sibling's binding is never used for it",
   async ({ change }) => {
     const f = await fixture({ ...FIXTURE, sibling: true });
     await f.enqueue();
@@ -1261,25 +1329,25 @@ test.each([{ change: "connection" }, { change: "holder" }, { change: "capability
       binding: { provider: "compute", type: "worker", connection: "computeDigitalOcean:fixture", instance: workerScopedPool },
     });
     if (change === "connection") f.control.connection = "computeDigitalOcean:second";
-    if (change === "holder") f.control.holder = "replacement";
     if (change === "capability") f.control.permitted = false;
+    if (change === "binding") f.bound.machines = false;
     if (change === "permission")
       f.installed.graph.resources = {
         ...declared,
         machines: { provider: "compute", type: "worker", permissions: [] },
       };
-    expect(await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker: row.worker })).toMatchObject({ status: "refused" });
+    expect(await f.t.action(makeFunctionReference<"action">("launcher:worker"), { worker: row.worker })).toMatchObject({ status: "found" });
     await f.turn();
-    expect(f.lookups).toEqual([]);
-    expect(nth(await f.rows(), 0)).toMatchObject({ cleanupUnconfirmed: true, draining: true });
-    await f.t.run((ctx) => ctx.db.patch(row._id, { deadline: Date.now() - 1 }));
     await f.turn();
-    expect(nth(await f.rows(), 0)).toMatchObject({ state: "ended", result: "expired with connector cleanup unconfirmed" });
-    expect(f.lookups).toEqual([]);
+    expect(f.removed).toEqual([row.worker]);
+    expect(nth(await f.rows(), 0)).toMatchObject({ state: "ended", result: "removed" });
+    expect(Option.fromUndefinedOr(nth(await f.rows(), 0).cleanupUnconfirmed)).toEqual(Option.none());
+    for (const lookup of f.lookups.filter((one) => one.worker === row.worker))
+      expect(lookup).toEqual({ id: workerScopedPool, worker: row.worker, connection: "fixture", organization: "org", owner: OWNER });
   },
 );
 
-test("a rebind between get and remove preserves the reported outcome and records unconfirmed cleanup", async () => {
+test("a rebind between get and remove keeps the reported outcome and still removes the machine", async () => {
   const f = await fixture({ ...FIXTURE, sibling: true });
   await f.enqueue();
   await f.turn();
@@ -1290,12 +1358,10 @@ test("a rebind between get and remove preserves the reported outcome and records
   Object.assign(f.result, { state: "failed", exitCode: 7 });
   await f.turn();
   expect(f.inspected).toEqual([row.worker]);
-  expect(f.removed).toEqual([]);
-  expect(nth(await f.rows(), 0)).toMatchObject({ result: "failed", exitCode: 7, cleanupUnconfirmed: true });
-  await f.t.run((ctx) => ctx.db.patch(row._id, { deadline: Date.now() - 1 }));
-  await f.turn();
-  expect(nth(await f.rows(), 0)).toMatchObject({ state: "ended", result: "failed", exitCode: 7, cleanupUnconfirmed: true });
-  expect(f.lookups).toHaveLength(1);
+  expect(f.removed).toEqual([row.worker]);
+  expect(nth(await f.rows(), 0)).toMatchObject({ state: "ended", result: "failed", exitCode: 7 });
+  expect(Option.fromUndefinedOr(nth(await f.rows(), 0).cleanupUnconfirmed)).toEqual(Option.none());
+  expect(f.lookups.map(({ connection }) => connection)).toEqual(["fixture", "fixture"]);
 });
 
 test("delayed queue prefixes cannot hide ready work and due retries return in bounded pages", async () => {
@@ -1360,8 +1426,6 @@ test("every machine is told the platform version its organization's server runs"
 
 test("machines that end before taking a task say why, and stop being started once three in a row have", async () => {
   const f = await fixture();
-  // The holder an organization's grants name, which the workflow page's record of failed launches reads by.
-  f.control.holder = workflowHolder(workflow);
   await f.enqueue();
   Object.assign(f.result, { state: "failed", exitCode: 1 });
   // Each turn reads the last machine's end and may start the next: far more turns than a held step needs.
@@ -1416,7 +1480,6 @@ test("a step's hold ends at once when the fingerprint its machines would have ch
 
 test("a machine's kept output has no session token in it, and only its end is kept", async () => {
   const f = await fixture();
-  f.control.holder = workflowHolder(workflow);
   await f.enqueue();
   const token = "jive_org_machine";
   Object.assign(f.result, {
@@ -1452,7 +1515,6 @@ test("a machine started by another platform version takes nothing more and is dr
 
 test("a machine that took a task and then failed neither holds its step nor keeps its output", async () => {
   const f = await fixture();
-  f.control.holder = workflowHolder(workflow);
   for (let task = 0; task < 4; task++) await f.enqueue();
   for (let machine = 0; machine < 4; machine++) {
     await f.turn();
@@ -1517,3 +1579,139 @@ for (const future of [0, MACHINE_BATCH + 2])
     }
     expect((await found(take())).task.id).toBe(oldest);
   }, 30_000);
+
+/** A claim's check before a machine is read or removed, as the launcher's `worker` asks it. */
+const beforeWorkerAction = makeFunctionReference<"mutation">("launcher:claim");
+const workerOf = makeFunctionReference<"action">("launcher:worker");
+/** Each launch row, by its worker. */
+const rowOf = async (f: Awaited<ReturnType<typeof fixture>>, worker: string) =>
+  Option.getOrThrow(Arr.findFirst(await f.rows(), (row) => row.worker === worker));
+/** What the launcher must send about a row's machine: the connection, pool and owner it was started with, never another's. */
+const askedOf = (row: Launch) => ({
+  connection: row.connection,
+  organization: "org",
+  id: Option.getOrThrow(Option.fromUndefinedOr(row.receipt)).pool,
+  owner: workflowHolder(Option.getOrThrow(Option.fromNullOr(row.workflow))),
+  worker: row.worker,
+});
+
+test("with a connector that refuses nothing, the launcher reads and removes only what its own rows name, each as its own workflow's", async () => {
+  const f = await fixture();
+  await f.enqueue();
+  await f.turn();
+  const own = nth(await f.rows(), 0);
+  const receipt = Option.getOrThrow(Option.fromUndefinedOr(own.receipt));
+  const assignment = Option.getOrThrow(Option.fromUndefinedOr(own.assignment));
+  // Each would be removed at once if it were this workflow's: it drains, and its deadline has passed.
+  const left = { ...Struct.omit(own, ["_id", "_creationTime", "job"]), draining: true, deadline: Date.now() - 1 };
+  const foreign = [
+    { ...left, worker: `${workerScopedPool}/person`, holder: "account:alice" },
+    { ...left, worker: `${workerScopedPool}/owner`, holder: workflowHolder("other") },
+    { ...left, worker: `${workerScopedPool}/organization`, receipt: { ...receipt, organization: "other" } },
+    { ...left, worker: "jive-compute-test-other/pool", receipt: { ...receipt, pool: "jive-compute-test-other" } },
+    { ...left, worker: `${workerScopedPool}/connector`, assignment: { ...assignment, mount: "computeElsewhere" } },
+  ];
+  // Another workflow's own machine: this workflow's claim never reaches it, and its own workflow's removes it as its own.
+  const another = { ...left, worker: `${workerScopedPool}/another`, workflow: "other", holder: workflowHolder("other") };
+  const ids = await f.t.run(async (ctx) => {
+    const inserted: Array<typeof own._id> = [];
+    for (const row of [...foreign, another]) inserted.push(await ctx.db.insert("computeLaunches", row));
+    return inserted;
+  });
+  for (const launch of ids)
+    for (const operation of ["getBound", "removeBound"] as const)
+      expect(Option.fromNullishOr(await f.t.mutation(beforeWorkerAction, { workflow, beforeWorkerAction: { launch, operation } }))).toEqual(Option.none());
+  for (const row of foreign)
+    for (const operation of [{}, { operation: "refresh" }])
+      expect(await f.t.action(workerOf, { worker: row.worker, ...operation })).toMatchObject({ status: "refused" });
+  await f.turn();
+  await f.turn();
+  const asked = new Set(f.lookups.map(({ worker }) => worker));
+  for (const row of foreign) {
+    expect(asked.has(row.worker)).toBe(false);
+    expect((await rowOf(f, row.worker)).state).not.toBe("ended");
+  }
+  expect(f.removed).toContain(another.worker);
+  expect((await rowOf(f, another.worker)).state).toBe("ended");
+  expect(f.lookups.length).toBeGreaterThan(0);
+  for (const lookup of f.lookups) expect(lookup).toEqual(askedOf(await rowOf(f, lookup.worker)));
+});
+
+test("a machine whose workflow the organization removed is drained and removed, as that workflow's", async () => {
+  const f = await fixture();
+  await f.enqueue();
+  await f.turn();
+  // As 6.13.1 left it for a workflow since removed: its name, its holder, and the receipt of the same connector functions.
+  const gone = { ...Struct.omit(nth(await f.rows(), 0), ["_id", "_creationTime", "job"]), worker: `${workerScopedPool}/gone`, workflow: "gone" };
+  await f.t.run((ctx) => ctx.db.insert("computeLaunches", { ...gone, holder: workflowHolder("gone") }));
+  await f.turn();
+  expect(f.removed).toContain(gone.worker);
+  expect(await rowOf(f, gone.worker)).toMatchObject({ state: "ended", result: "removed" });
+  for (const lookup of f.lookups.filter((one) => one.worker === gone.worker))
+    expect(lookup).toEqual({ connection: "fixture", organization: "org", id: workerScopedPool, owner: workflowHolder("gone"), worker: gone.worker });
+});
+
+test("a machine alive at the switch, whose row 6.13.1 wrote, is read, drained and removed with 7.0.0's arguments", async () => {
+  const f = await fixture();
+  await f.enqueue();
+  await f.turn();
+  const started = nth(await f.rows(), 0);
+  // The fields 6.13.1 wrote are the ones 7.0.0 writes. Only its version and its fingerprint are its own.
+  const assignment = Option.getOrThrow(Option.fromUndefinedOr(started.assignment));
+  await f.t.run((ctx) => ctx.db.patch(started._id, { assignment: { ...assignment, identity: "6.13.1", platformVersion: "6.13.1" } }));
+  expect(await f.take(`compute:${started.worker}`, "render")).toEqual(Option.none());
+  expect(await f.t.action(workerOf, { worker: started.worker })).toMatchObject({ status: "found" });
+  await f.turn();
+  expect(f.removed).toEqual([started.worker]);
+  expect(await rowOf(f, started.worker)).toMatchObject({ state: "ended", result: "removed" });
+  const asked = f.lookups.filter((one) => one.worker === started.worker);
+  expect(asked.length).toBeGreaterThanOrEqual(2);
+  for (const lookup of asked) expect(lookup).toEqual(askedOf(started));
+});
+
+test("7.0.0 writes the launch rows 6.13.1 reads and removes: the same fields, its workflow's holder, the same functions", async () => {
+  // Room for a machine of each step: both run on `machines`.
+  const f = await fixture({ ...FIXTURE, maybeMost: Option.some(2) });
+  await f.enqueue();
+  await f.enqueue("send");
+  await f.turn();
+  // The fields of computeLaunches in 6.13.1, whose schema a rollback deploys again.
+  const fields = new Set([
+    ...["_id", "_creationTime", "worker", "connection", "holder", "receipt", "workflow", "resource", "step", "assignment", "awaitingCreate"],
+    ...["draining", "cleanupUnconfirmed", "job", "state", "startedAt", "deadline", "endedAt", "result", "exitCode", "endedBeforeTask", "output"],
+  ]);
+  const handles = await f.t.run(async () => ({
+    getBound: await createFunctionHandle(f.connector.workers.getBound),
+    removeBound: await createFunctionHandle(f.connector.workers.removeBound),
+  }));
+  const rows = await f.rows();
+  expect(rows).toHaveLength(2);
+  for (const row of rows) {
+    expect(Object.keys(row).filter((field) => !fields.has(field))).toEqual([]);
+    // 6.13.1 reads and removes a machine only when its holder is `workflowHolder` of its workflow.
+    expect(row.holder).toBe(OWNER);
+    expect(Option.fromUndefinedOr(row.receipt)).toEqual(Option.some({ organization: "org", pool: workerScopedPool, ...handles }));
+    const { machine } = Option.getOrThrow(Option.fromUndefinedOr(row.assignment));
+    expect(Object.keys(machine).sort()).toEqual(Object.keys(providerMachineValidator.fields).sort());
+    for (const mounted of machine.filesystems) expect(Object.keys(mounted).filter((field) => !["filesystem", "path", "readOnly"].includes(field))).toEqual([]);
+  }
+});
+
+test("a 6.13.1 connector refuses each call of 7.0.0's launcher by its arguments, before running anything", async () => {
+  const f = await fixture({ ...FIXTURE, connector: "6.13.1" });
+  await f.enqueue();
+  await f.turn();
+  const row = nth(await f.rows(), 0);
+  await expect(f.t.action(workerOf, { worker: row.worker })).rejects.toThrow("Validator error");
+  await f.t.run((ctx) => ctx.db.patch(row._id, { draining: true, deadline: Date.now() - 1 }));
+  await expect(f.t.action(workerOf, { worker: row.worker, operation: "refresh" })).rejects.toThrow("Validator error");
+  expect(f.sixThirteenCalls).toEqual([]);
+});
+
+test.each(["createBound", "getBound", "removeBound"])("a 7.0.0 connector refuses 6.13.1's %s by its arguments, before running anything", async (operation) => {
+  const f = await fixture();
+  const call = makeFunctionReference<"action">("sixThirteen:call");
+  await expect(f.t.action(call, { operation, worker: `${workerScopedPool}/old` })).rejects.toThrow("Validator error");
+  expect(f.created).toEqual([]);
+  expect(f.lookups).toEqual([]);
+});

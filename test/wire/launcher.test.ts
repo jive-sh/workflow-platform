@@ -10,7 +10,9 @@ import { Transcript } from "./scenarios";
  * What an organization stores of the machines it starts, and what it asks its connector, pinned value by value in
  * launcher-transcript.json. Version 6.0.0 wrote that file, and organizations hold its rows: a machine started by one version
  * is read and deleted by the next, by its receipt and its fingerprint. Since 6.3.0 each launch also records the platform
- * version that started it, written there as `<platform version>`, and a machine of another version is drained.
+ * version that started it, written there as `<platform version>`, and a machine of another version is drained. Since
+ * 7.0.0 the connector is asked with the organization and the machine's owner instead of a caller, each filesystem with
+ * the immutable ID its binding stores; the rows it stores are what 6.13.1 stored, so a rollback reads and removes them.
  *
  * `WRITE_TRANSCRIPT=true bun test test/wire` writes the file again.
  */
@@ -60,7 +62,7 @@ if (Option.contains(Option.fromUndefinedOr(process.env["WRITE_TRANSCRIPT"]), "tr
 } else {
   const transcript = Schema.decodeUnknownSync(Schema.fromJsonString(Transcript))(await Bun.file(TRANSCRIPT).text());
   test.each(names)(
-    "%s: the launcher stores and asks what version 6.0.0 did",
+    "%s: the launcher stores what version 6.0.0 did, and asks what 7.0.0 does",
     async (name) => {
       const entries = await play(name);
       const pinned = Option.getOrElse(Record.get(transcript, name), () => []);

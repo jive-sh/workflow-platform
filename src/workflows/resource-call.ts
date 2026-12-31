@@ -34,6 +34,8 @@ export interface BoundOperationDefinition {
 interface BoundResourceTypeFields {
   readonly module: string;
   readonly id: BoundIdFormat;
+  /** The validator of what the type's connector answers for one resource; one with an `immutableId` field names a type that has one. */
+  readonly resource: { readonly fields: Readonly<Record<string, unknown>> };
   readonly createdIn: {
     readonly id: BoundIdFormat;
     readId(spec: Arguments): Option.Option<BoundParsedId>;
@@ -51,8 +53,8 @@ interface BoundResourceTypeFields {
 
 /**
  * Structural resource type descriptor compatible with `jive-abstract-resource-provider`'s `ResourceTypeDefinition`. One
- * defined with 0.11.0 or later also names the permissions whose grants a binding pins to the resource's immutable id; one
- * defined earlier names none, and pins none.
+ * defined with 0.11.0 or later also names the permissions a binding pins to the resource's immutable id; one defined
+ * earlier names none, and pins none.
  */
 export type BoundResourceTypeDefinition = BoundResourceTypeFields | (BoundResourceTypeFields & { readonly pinnedPermissions: ReadonlyArray<string> });
 
@@ -69,7 +71,10 @@ export interface BoundCallProviders {
   readonly dataOnlyProviders: ReadonlyArray<string>;
 }
 
-/** What a run asks of a resource it is bound to. */
+/**
+ * What a run asks of a resource it is bound to. `binding.immutableId` is the id the call reaches the resource by at its
+ * connector: the binding names the resource by its instance, and the connector is given its immutable id instead.
+ */
 export interface BoundCall {
   readonly binding: BoundResource;
   readonly permissions: ReadonlyArray<string>;
@@ -114,8 +119,9 @@ export const canonicalBindingId = (
 };
 
 /**
- * The permissions a declaration names whose grants its provider pins to the resource's immutable id, when the binding
- * gives one: none for a type its provider pins none of, or of a provider the registry doesn't have.
+ * The permissions a declaration names that its provider pins to the resource's immutable id: a binding of one may store an
+ * immutable id even where its type answers none, as a filesystem's share. None for a type its provider pins none of, or
+ * of a provider the registry doesn't have.
  */
 export const pinnedPermissionsOf = (declared: ResourceDeclaration, providers: ReadonlyArray<BoundProviderDefinition>): ReadonlyArray<string> =>
   Option.match(Record.get(typesOf(providers, declared.provider), declared.type), {
@@ -123,12 +129,27 @@ export const pinnedPermissionsOf = (declared: ResourceDeclaration, providers: Re
     onSome: (type) => ("pinnedPermissions" in type ? type.pinnedPermissions : []).filter((permission) => permissionsOf(declared).includes(permission)),
   });
 
+/**
+ * Whether a declared resource's type has an immutable id, which its connector answers beside its name and every call
+ * reaches it by: a binding of one that stores none is unbound until a deploy reads it. None of a type, or a provider,
+ * the registry doesn't have.
+ */
+export const requiresImmutableId = (declared: Pick<ResourceDeclaration, "provider" | "type">, providers: ReadonlyArray<BoundProviderDefinition>): boolean =>
+  Option.exists(Record.get(typesOf(providers, declared.provider), declared.type), ({ resource }) => Object.hasOwn(resource.fields, "immutableId"));
+
+/**
+ * The id a connector is called with for what a binding names: the immutable id the binding stores, or, where it stores
+ * none, `named`, the instance as the binding's provider spells it.
+ */
+export const connectorIdOf = (binding: BoundResource, named: string): string => Option.getOrElse(Option.fromUndefinedOr(binding.immutableId), () => named);
+
 /** The arguments of a call on a resource type's own instance, by the provider's mapping from operations to permissions. */
 const findOwnArguments = ({ binding, permissions, operation, args }: BoundCall, type: BoundResourceTypeDefinition): Option.Option<Arguments> => {
   const maybeParsed = Option.filter(type.id.parseId(binding.instance), isSafeBoundId);
   if (Option.isNone(maybeParsed)) return Option.none();
   const parsed = maybeParsed.value;
   const { id } = parsed;
+  const target = connectorIdOf(binding, id);
   const isBound = (named: { readonly id: string }): boolean => named.id === id;
   const isSameInstance = (value: unknown): boolean => Predicate.isString(value) && Option.exists(type.id.parseId(value), isBound);
   const permits = (permission: string): boolean => type.permissions.includes(permission) && permissions.includes(permission);
@@ -146,9 +167,9 @@ const findOwnArguments = ({ binding, permissions, operation, args }: BoundCall, 
       const { changes } = args;
       if (!Predicate.isObject(changes)) return Option.none();
       const after = type.idAfterChanges(parsed, changes);
-      return after === "unchanged" || Option.exists(after, isBound) ? Option.some({ id, changes }) : Option.none();
+      return after === "unchanged" || Option.exists(after, isBound) ? Option.some({ id: target, changes }) : Option.none();
     }
-    return Object.keys(args).every((key) => key === "id") ? Option.some({ id }) : Option.none();
+    return Object.keys(args).every((key) => key === "id") ? Option.some({ id: target }) : Option.none();
   }
 
   return Option.map(
@@ -164,14 +185,19 @@ const findOwnArguments = ({ binding, permissions, operation, args }: BoundCall, 
           ),
         ),
     ),
-    () => ({ ...args, id }),
+    // Every other id the call names is the bound instance, so the connector is given its immutable id for it too.
+    (custom) => ({
+      ...args,
+      ...Object.fromEntries(custom.idArguments.filter((other) => Object.hasOwn(args, other.argument)).map((other) => [other.argument, target])),
+      id: target,
+    }),
   );
 };
 
 /**
- * The arguments a run's call goes to the connector with: its own, on the bound instance and nothing else. None for a call
- * that reaches outside the binding. The provider owns the mapping from operations to grants, and the worker supplies only
- * operation data.
+ * The arguments a run's call goes to the connector with: its own, on the bound instance, by its immutable id where the
+ * binding stores one, and nothing else. None for a call that reaches outside the binding. The provider owns the mapping
+ * from operations to permissions, and the worker supplies only operation data.
  */
 export const findBoundArguments = (call: BoundCall, registry: BoundCallProviders): Option.Option<Arguments> => {
   const { binding, permissions, module, operation, args, maybeModelInstance, maybeModel } = call;
@@ -185,14 +211,14 @@ export const findBoundArguments = (call: BoundCall, registry: BoundCallProviders
       module === "inference" &&
       operation === "generate" &&
       permissions.includes("generate")
-      ? Option.some({ ...args, id: instance })
+      ? Option.some({ ...args, id: connectorIdOf(binding, instance) })
       : Option.none();
   }
   const isItsClassification = (model: string): boolean =>
     provider === "classifier" && type === "classifier" && instance === model && module === "classifiers" && operation === "classify";
   if (Option.exists(maybeModel, (model) => !isItsClassification(model))) return Option.none();
   if (registry.dataOnlyProviders.includes(provider) && Object.hasOwn(args, "id")) return Option.none();
-  if (operation === "list") return Option.none(); // A list needs an all-instances grant.
+  if (operation === "list") return Option.none(); // A list reaches every instance, and a binding names one.
   const types = typesOf(registry.providers, provider);
   const isOnlyTypeOfModule = Object.values(types).filter((one) => one.module === module).length === 1;
   return Option.flatMap(
@@ -201,10 +227,11 @@ export const findBoundArguments = (call: BoundCall, registry: BoundCallProviders
   );
 };
 
-/** Binds a fixed provider registry into `{ canonicalBindingId, pinnedPermissionsOf, findBoundArguments }` for an organization host. */
+/** Binds a fixed provider registry into `{ canonicalBindingId, pinnedPermissionsOf, requiresImmutableId, findBoundArguments }` for an organization host. */
 export const boundCallResolver = (registry: BoundCallProviders) => ({
   canonicalBindingId: (declared: { readonly provider: string; readonly type: string }, instance: string): string =>
     canonicalBindingId(declared, instance, registry.providers),
   pinnedPermissionsOf: (declared: ResourceDeclaration): ReadonlyArray<string> => pinnedPermissionsOf(declared, registry.providers),
+  requiresImmutableId: (declared: Pick<ResourceDeclaration, "provider" | "type">): boolean => requiresImmutableId(declared, registry.providers),
   findBoundArguments: (call: BoundCall): Option.Option<Arguments> => findBoundArguments(call, registry),
 });

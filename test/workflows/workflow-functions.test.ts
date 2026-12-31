@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { componentsGeneric } from "convex/server";
-import { Option, Predicate, Record, Schema } from "effect";
+import { Option, Predicate, Record, Schema, Struct } from "effect";
 import { installWorkflows, WORKFLOW_FUNCTIONS_DEFAULTS, workflowFunctions, workflowInstallation, type WorkflowConnectorInventory } from "../../src";
 import { PROVIDERS } from "./providers";
 import {
   BOUND,
   type Call,
   CHANGE_REFUSED,
+  CODE_ID,
   functionsOf,
   graphOf,
   member,
@@ -72,47 +73,35 @@ describe("the functions people call", () => {
   });
 
   test("bind and unbind a resource for an owner, as the server's own code does", async () => {
-    const { owner: asOwner, rows, grantsOn } = await start(UNBOUND);
+    const { owner: asOwner, rows } = await start(UNBOUND);
     const model = { workflow: "review", resource: "opus" };
     expect(await asOwner.change("bind", { ...model, connection: "models:a1", instance: "one" })).toEqual(NULL);
     expect(await rows()).toEqual([BOUND.opus]);
     expect(await asOwner.change("unbind", model)).toEqual(NULL);
     expect(await rows()).toEqual([]);
-    expect(grantsOn("models:a1")).toEqual(Option.some(expect.objectContaining({ grants: [] })));
   });
 
-  test("keep a repository's source writes pinned when an owner binds it again to what it is bound to", async () => {
-    const { owner: asOwner, rows, grantsOn } = await start({ ...SERVER, bindings: [{ ...BOUND.code, immutableId: "11" }] });
+  test("keep a repository's immutable id when an owner binds it again to what it is bound to", async () => {
+    const { owner: asOwner, rows } = await start({ ...SERVER, bindings: [{ ...BOUND.code, immutableId: "11" }] });
     expect(await asOwner.change("bind", { ...CODE, connection: "github:g1", instance: "Acme/App" })).toEqual(NULL);
     expect(await rows()).toEqual([{ ...BOUND.code, immutableId: "11" }]);
-    expect(grantsOn("github:g1")).toEqual(
-      Option.some(
-        expect.objectContaining({
-          grants: [
-            { resourceType: "repository", instance: "acme/app", permission: "read", maybeImmutableId: Option.none() },
-            { resourceType: "repository", instance: "acme/app", permission: "write-source", maybeImmutableId: Option.some("11") },
-          ],
-        }),
-      ),
-    );
   });
 
   const PINNED = { ...BOUND.code, immutableId: "11" };
   test.each([
     { name: "to another repository", stored: [PINNED], to: { connection: "github:g1", instance: "acme/other" } },
     { name: "on another connection", stored: [PINNED], to: { connection: "github:g2", instance: "acme/app" } },
-    { name: "stored without its id", stored: [BOUND.code], to: { connection: "github:g1", instance: "acme/app" } },
+    { name: "stored without its id", stored: [Struct.omit(BOUND.code, ["immutableId"])], to: { connection: "github:g1", instance: "acme/app" } },
     { name: "bound to nothing yet", stored: [], to: { connection: "github:g1", instance: "acme/app" } },
-  ])("refuse an owner's binding of a repository's source writes $name, naming the deploy", async ({ stored, to }) => {
-    const { owner: asOwner, rows, asked } = await start({ ...SERVER, bindings: stored });
+  ])("refuse an owner's binding of a repository $name, naming the deploy", async ({ stored, to }) => {
+    const { owner: asOwner, rows } = await start({ ...SERVER, bindings: stored });
     await expect(asOwner.change("bind", { ...CODE, ...to })).rejects.toMatchObject(
       refused(
         "ResourcePinRequired",
-        "resource code of review grants write-source only pinned to its immutable id, which the deploy reads from its connector: bind it in the organization's manifest and deploy",
+        "resource code of review is reached by its immutable id, which the deploy reads from its connector: bind it in the organization's manifest and deploy",
       ),
     );
     expect(await rows()).toEqual([...stored]);
-    expect(asked("allow")).toEqual([]);
   });
 
   test("say of a workflow that isn't installed which of its needs the organization's connectors meet", async () => {
@@ -151,7 +140,6 @@ describe("an organization's list of workflows", () => {
     connections: async () => [],
     providing: async () => [],
     findComputeConnection: async () => Option.none(),
-    allow: async () => {},
     inferenceAvailable: async () => false,
     findModelCapacity: async () => Option.none(),
   };
@@ -379,7 +367,7 @@ describe("a task", () => {
     await expect(change("createTask", { workflow: "review", fields: {} })).rejects.toMatchObject(
       without("resource code of review is unbound (its connection github:g9 is no longer one of the organization's)"),
     );
-    await change("bindResource", { ...CODE, connection: "github:g2", instance: "acme/app" });
+    await change("bindResource", { ...CODE, connection: "github:g2", instance: "acme/app", immutableId: CODE_ID });
     expect(await change("createTask", { workflow: "review", fields: {} })).toBe("made");
   });
 
@@ -658,7 +646,7 @@ describe("a timer's turn", () => {
 describe("the organization's own code", () => {
   test("binds a resource by its declaration, where it says which one it means", async () => {
     const { change, rows } = await start(UNBOUND);
-    const args = { ...CODE, connection: "github:g1", instance: "acme/app" };
+    const args = { ...CODE, connection: "github:g1", instance: "acme/app", immutableId: CODE_ID };
     for (const wrong of [
       { provider: "compute", type: "repository" },
       { provider: "git-host", type: "file" },
@@ -674,7 +662,7 @@ describe("the organization's own code", () => {
   });
 
   test("binds a workflow's resources together, each by its declaration where it says which one it means", async () => {
-    const { change, rows, asked } = await start(UNBOUND);
+    const { change, rows } = await start(UNBOUND);
     const code = { resource: "code", connection: "github:g1", instance: "acme/app", immutableId: "11" };
     const model = { resource: "opus", connection: "models:a1", instance: "one" };
     for (const wrong of [
@@ -689,7 +677,6 @@ describe("the organization's own code", () => {
       );
     }
     expect(await rows()).toEqual([]);
-    expect(asked("allow")).toEqual([]);
     expect(await change("bindResources", { workflow: "review", bindings: [model, { ...code, provider: "git-host", type: "repository" }] })).toEqual(NULL);
     expect(await rows()).toEqual([BOUND.opus, { ...BOUND.code, immutableId: "11" }]);
   });
@@ -736,23 +723,6 @@ describe("the organization's own code", () => {
     await record({ kind: "read", reading: { used: 99, readAt: 20 } });
     await record({ kind: "failed", failure: { error: "late", at: 25 } });
     expect(await read("spendingLimit")).toMatchObject({ reading: { used: 3, readAt: 30, resetsAt: 40 }, failedSince: NULL, holds: false });
-  });
-
-  test("provisions a filesystem only for the organization and the repository its deploy recorded", async () => {
-    const asked = { organization: ORGANIZATION, repository: "42", connection: "compute:c1", instance: "pool/data", sizeGib: 10, region: "nyc3" };
-    for (const wrong of [{ organization: "other" }, { repository: "43" }, { connection: "nowhere:c1" }]) {
-      const { act, calls } = await start(SERVER);
-      await expect(act("provisionResource", { ...asked, ...wrong })).rejects.toThrow("Invalid organization filesystem binding");
-      expect(calls).toEqual([]);
-    }
-    for (const connection of ["compute:gone", "github:g1"]) {
-      const { act, calls } = await start(SERVER);
-      await expect(act("provisionResource", { ...asked, connection })).rejects.toThrow("Filesystem unavailable on this connection");
-      expect(calls).toEqual([]);
-    }
-    const { act, asked: askedOf } = await start(SERVER);
-    await expect(act("provisionResource", asked)).rejects.toThrow("The connector did not confirm the declared filesystem and its size and region");
-    expect(askedOf("filesystems.get")).toEqual([{ id: "pool/data", connection: "c1", caller: { organization: ORGANIZATION, holder: "repository:42" } }]);
   });
 });
 

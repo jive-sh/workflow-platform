@@ -315,7 +315,7 @@ export const taskTaker = (installation: Installation) => {
     }
     const names = generativeResourceNames(graph, step);
     if (!(await isWaiting())) return Option.none();
-    return Option.map(await models.findAvailableModel(ctx, name, names, boundOfStep), using);
+    return Option.map(await models.findAvailableModel(ctx, names, boundOfStep), using);
   };
 
   /** Each workflow's component says when its oldest task entered its queue. A workflow with an unbound resource is passed over. */

@@ -207,6 +207,28 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
   - A held step starts nothing, `always` included, and tries one machine an hour after its last failure, so a temporary
     cause such as a registry outage doesn't stop it until a person changes something. A machine that takes a task, or a
     change of fingerprint or platform version, ends the hold.
+- **Decided (2026-12-31): connectors do no authorization, so the platform decides in code which machines its launcher
+  starts, reads and removes** ([issue 69](https://github.com/jive-sh/workflow-platform/issues/69); the interface is
+  agreed on [jive-abstract-organization#64](https://github.com/jive-sh/jive-abstract-organization/issues/64#issuecomment-8267517115)).
+  ("The connector should really get the immutable id to make things simple.")
+  - The launcher proves a machine is its own from its own launch row. `workers.createBound`, `getBound` and `removeBound`
+    take `{ connection, organization, id: <pool>, owner, … }` and no caller. `owner` is `workflowHolder(workflow)`, the
+    holder string the connector's grants named before, kept on the row as `holder`; the connector stores it with the
+    machine and compares it on each get and remove. Only the launcher calls these three.
+  - Each filesystem a machine mounts carries the immutable ID its binding stores, so it mounts the share that was bound,
+    never another given the same name since. A step whose filesystem binding stores none gets no machine.
+  - Reading and removing a machine read the launch's row only: neither the workflow's declaration nor its binding now.
+    A machine whose workflow was removed or rebound is still read and removed, since a missed removal is a machine that
+    keeps costing money; one whose workflow is no longer installed is drained at once. A row of a person's machine, of
+    another organization, pool or connector, or holding another workflow's owner, is never read or removed.
+  - Rows keep 6.13.1's shape: the immutable IDs are read from the bindings again just before creation, never stored. A
+    rollback to 6.13.1 therefore reads and removes the machines 7.0.0 started.
+  - Deleted, as nothing exposes them any more: the compute functions for people and jobs (`run`, `get`, `remove`, the
+    filesystem and volume ones), their `/ci/compute/*` routes, the owner's `allow`, and `provisionComputeFilesystem` with
+    `workflows:provisionResource` and `prepareCompute`'s `provision`. People and jobs reach the connector through the
+    organization's own connector API.
+  - One switch, not a chain: an organization's connectors, the platform and the organization package go live in one
+    deploy. A connector of another version refuses a call by its arguments, before running anything.
 
 ## Constraints found (2026-11-27)
 

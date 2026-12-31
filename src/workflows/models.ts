@@ -1,13 +1,13 @@
 import type { GenericId } from "convex/values";
 import { Array as Arr, Option, Record } from "effect";
 import { activityModelGroups, MODEL_BINDING_DEFAULTS, selectModel as selectActivityModel, type ActivityModelBinding } from "../activity-models";
-import { workflowHolder } from "../compute/tables";
 import type { BoundResource } from "../graph";
 import type { ModelChoice } from "../model-groups";
 import type { SelectedModel } from "../model-selection";
 import { findGroup, permissionsOf, resourcesOfStep, type WorkflowDeclarations } from "./declarations";
 import { groupsOf, workerConnectionOf, type ModelGroupDeclaration, type ModelReport } from "./model-offers";
-import type { ModelConnectorInventory, ResourceBindings, ResourceReads } from "./resources";
+import { connectorIdOf } from "./resource-call";
+import type { ModelConnectorInventory, ModelTarget, ResourceBindings, ResourceReads } from "./resources";
 
 /** One account of one connector, as a run reserves it. A worker's own models count as accounts of that worker. */
 interface Account {
@@ -36,6 +36,13 @@ export const isGeneration = ({ provider, type }: Pick<BoundResource, "provider" 
 export const isClassifier = ({ provider, type }: Pick<BoundResource, "provider" | "type">): boolean => provider === "classifier" && type === "classifier";
 const keyOf = ({ resource, model }: ModelChoice): string => JSON.stringify([resource, model]);
 const accountKey = ({ connection, instance }: Account): string => JSON.stringify({ connection, instance });
+/** What a model's connector is asked about one bound model: the id it knows it by. */
+const targetOf = (binding: BoundResource): ModelTarget => ({
+  connection: binding.connection,
+  provider: binding.provider,
+  type: binding.type,
+  id: connectorIdOf(binding, binding.instance),
+});
 /** Maximum per-account device snapshots read for one workflow's dashboard model view. */
 const MAX_ACCOUNT_MODEL_REPORTS = 256;
 
@@ -77,14 +84,17 @@ export class OrganizationModels {
     return Option.some({ connection, instance, maybePrevious: Option.map(maybeClaim, ({ _id }) => _id) });
   }
 
-  /** Legacy generation steps select an installed instance without an exact model declaration. */
-  async findAvailableModel(ctx: ResourceReads, workflow: string, names: ReadonlyArray<string>, bound: ResourceBindings): Promise<Option.Option<FreeModel>> {
+  /**
+   * Legacy generation steps select an installed instance without an exact model declaration, asking each connector by the
+   * bound model's id alone.
+   */
+  async findAvailableModel(ctx: ResourceReads, names: ReadonlyArray<string>, bound: ResourceBindings): Promise<Option.Option<FreeModel>> {
     for (const resource of names) {
       const maybeBinding = Record.get(bound, resource);
       if (Option.isNone(maybeBinding)) continue;
       const binding = maybeBinding.value;
       const maybeSlot = await this.findSlot(ctx, binding);
-      if (Option.isSome(maybeSlot) && (await this.inventory.inferenceAvailable(ctx, binding, workflowHolder(workflow)))) {
+      if (Option.isSome(maybeSlot) && (await this.inventory.inferenceAvailable(ctx, targetOf(binding)))) {
         return Option.some({ resource, binding, ...maybeSlot.value, maybeChoice: Option.none() });
       }
     }
@@ -109,7 +119,7 @@ export class OrganizationModels {
       return false;
     }
     return Option.exists(
-      await this.inventory.findModelCapacity(ctx, binding, workflowHolder(workflow), choice.model),
+      await this.inventory.findModelCapacity(ctx, targetOf(binding), choice.model),
       ({ available, connector }) => available && connector === choice.connector,
     );
   }
@@ -169,7 +179,7 @@ export class OrganizationModels {
       const id = JSON.stringify([binding.connection, binding.instance, binding.provider, binding.type, choice.model]);
       const maybeKnown = Option.fromUndefinedOr(readings.get(id));
       if (Option.isSome(maybeKnown)) return maybeKnown.value;
-      const maybeReading = await this.inventory.findModelCapacity(ctx, binding, workflowHolder(workflow), choice.model);
+      const maybeReading = await this.inventory.findModelCapacity(ctx, targetOf(binding), choice.model);
       readings.set(id, maybeReading);
       return maybeReading;
     };

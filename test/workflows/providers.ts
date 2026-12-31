@@ -36,6 +36,9 @@ const filesystemId = segmented(
 );
 const singleId = segmented([{ name: "id", allowed: /^[A-Za-z0-9._-]+$/ }], false);
 
+/** What a connector answers of one resource, by its fields: a type whose resources answer an `immutableId` has one. */
+const answering = (...fields: ReadonlyArray<string>) => ({ fields: Object.fromEntries(fields.map((field) => [field, "string"])) });
+
 const readString = (record: Readonly<Record<string, unknown>>, key: string): Option.Option<string> =>
   Option.filter(Option.fromUndefinedOr(record[key]), Predicate.isString);
 
@@ -45,6 +48,7 @@ export const gitHost: BoundProviderDefinition = {
     repository: {
       module: "repositories",
       id: repoId,
+      resource: answering("id", "immutableId", "name", "owner"),
       createdIn: {
         id: repoId,
         readId: (spec) =>
@@ -78,6 +82,7 @@ export const compute: BoundProviderDefinition = {
     filesystem: {
       module: "filesystems",
       id: filesystemId,
+      resource: answering("id", "pool", "name", "sizeGib", "region", "state"),
       createdIn: {
         id: filesystemId,
         readId: (spec) =>
@@ -100,6 +105,7 @@ export const classifier: BoundProviderDefinition = {
     classifier: {
       module: "classifiers",
       id: singleId,
+      resource: answering("id"),
       createdIn: { id: singleId, readId: () => Option.none() },
       idAfterChanges: () => "unchanged",
       permissions: ["classify"],
@@ -117,6 +123,7 @@ export const objectStore: BoundProviderDefinition = {
     bucket: {
       module: "buckets",
       id: singleId,
+      resource: answering("id"),
       createdIn: { id: singleId, readId: () => Option.none() },
       idAfterChanges: () => "unchanged",
       permissions: ["read", "write"],
@@ -132,6 +139,7 @@ export const skillFiles: BoundProviderDefinition = {
     library: {
       module: "libraries",
       id: singleId,
+      resource: answering("id"),
       createdIn: { id: singleId, readId: () => Option.none() },
       idAfterChanges: () => "unchanged",
       permissions: ["read", "write"],

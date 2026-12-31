@@ -31,7 +31,10 @@ export const computeLauncherTables = {
   computeLaunches: defineTable({
     /** The compute connector's worker id, `<pool>/<name>`. */
     worker: v.string(),
-    /** Original connector-local connection and caller, supplied by the organization. */
+    /**
+     * The connector-local connection the machine was started on, and its owner there: its workflow's `workflowHolder`,
+     * which the connector keeps with the machine and compares on every get and remove.
+     */
     connection: v.string(),
     holder: v.string(),
     /** Stable Convex function handles. Never store a create handle or session token. */
@@ -98,7 +101,10 @@ export interface PreparationReader {
   };
 }
 
-/** The holder a workflow's grants name at its connectors: what its runs and its launcher's machines act as. */
+/**
+ * What a workflow acts as at its connectors: the owner of its launcher's machines (`workers.createBound`, `getBound`,
+ * `removeBound`), and the holder its grants name for its runs' other calls.
+ */
 export const workflowHolder = (workflow: string): string => `workflow:${workflow}`;
 
 export const RESULT_GRACE_MS = 10 * 60_000;

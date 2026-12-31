@@ -92,7 +92,11 @@ describe("gitMirrors on a step's machine", () => {
     const definition = mirrorsCheck({ machine: { ...plainMachine, gitMirrors: "mirrors" }, listed: ALL });
     const requirements: ReadonlyArray<Requirement> = [
       { name: "machines", status: "bound", binding: { connection: "compute:c1", provider: "compute", type: "worker", instance: "pool" } },
-      { name: "mirrors", status: "bound", binding: { connection: "compute:c1", provider: "compute", type: "filesystem", instance: "pool/mirrors" } },
+      {
+        name: "mirrors",
+        status: "bound",
+        binding: { connection: "compute:c1", provider: "compute", type: "filesystem", instance: "pool/mirrors", immutableId: "share-mirrors" },
+      },
       { name: "source", status: "bound", binding: bound("acme/app") },
     ];
     const { byStep } = await boundMachines({
@@ -105,9 +109,10 @@ describe("gitMirrors on a step's machine", () => {
       maybeModelAvailable: Option.none(),
       maybeModelChoiceAvailable: Option.none(),
     });
-    const { machine } = Option.getOrThrow(Option.fromUndefinedOr(byStep.get("build")));
+    const { machine, mounts } = Option.getOrThrow(Option.fromUndefinedOr(byStep.get("build")));
     expect(Object.keys(machine)).not.toContain("gitMirrors");
     expect(machine.filesystems).toEqual([{ filesystem: "pool/mirrors", path: "/mnt/mirrors" }]);
+    expect(mounts).toEqual([{ filesystem: "pool/mirrors", path: "/mnt/mirrors", immutableId: "share-mirrors" }]);
   });
 });
 

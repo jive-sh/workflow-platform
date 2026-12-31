@@ -3,7 +3,7 @@ import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference, 
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Option, Schema } from "effect";
-import { connectorOf, workflowOf } from "../components";
+import { workflowOf } from "../components";
 import { activateComputeScheduler, computeLauncherFunctions, computeLauncherTables, type KeepWarm, TaskSchema, Workflow } from "../../src";
 import type { Requirement } from "../../src/compute/bindings";
 import { graphHashOf } from "../../src/registration-summary";
@@ -91,7 +91,7 @@ const binding = { provider: "compute", type: "worker", connection: "computeDigit
 
 const fixture = async () => {
   const components: Record<string, object> = componentsGeneric();
-  const control = { bound: true, active: true, permitted: true, failingClaims: 0, connector: "running" };
+  const control = { bound: true, active: true, permitted: true, failingClaims: 0, connector: "running", refusing: false };
   /** What the launcher did: each claim by workflow, each read of the bindings and of a step's permission, each machine. */
   const counts = { claims: new Array<string>(), requirements: 0, capabilities: 0 };
   const created: Array<string> = [];
@@ -113,11 +113,9 @@ const fixture = async () => {
       },
       findAvailableModel: async () => Option.none(),
       modelChoiceAvailable: async () => false,
-      findWorkerCapability: async () => {
+      mayRunMachine: async () => {
         counts.capabilities++;
-        return control.permitted
-          ? Option.some({ caller: { organization: "org", holder: "installed" }, workers: connectorOf(components, "computeDigitalOcean").workers })
-          : Option.none();
+        return control.permitted;
       },
     },
     readSpendingLimit: async () => ({ holds: false }),
@@ -148,12 +146,13 @@ const fixture = async () => {
     t.registerComponent(name, schema, modules);
     await t.mutation(workflowOf(components, name).workflows.register, { graph, package: { name, version: "1.0.0" } });
   }
-  const lookup = { caller: v.object({ organization: v.string(), holder: v.string() }), connection: v.string(), id: v.string(), worker: v.string() };
+  const bound = { connection: v.string(), organization: v.string(), id: v.string(), owner: v.string() };
+  const lookup = { ...bound, worker: v.string() };
   t.registerComponent("computeDigitalOcean", defineSchema({}), {
     "./_generated/api.ts": async () => ({}),
     "./workers.ts": async () => ({
       createBound: actionGeneric({
-        args: { caller: lookup.caller, connection: v.string(), id: v.string(), spec: createdSpec },
+        args: { ...bound, spec: createdSpec },
         handler: (_, args) => {
           created.push(`${args.id}/${args.spec.name}`);
           return { status: "ready", resource: { state: "starting", id: `${args.id}/${args.spec.name}`, pool: args.id } };
@@ -161,7 +160,10 @@ const fixture = async () => {
       }),
       getBound: actionGeneric({
         args: lookup,
-        handler: (_, args) => ({ status: "found", resource: { id: args.worker, pool: args.id, state: control.connector, output: "" } }),
+        handler: (_, args) =>
+          control.refusing
+            ? { status: "refused", reason: "the connection was ended" }
+            : { status: "found", resource: { id: args.worker, pool: args.id, state: control.connector, output: "" } },
       }),
       removeBound: actionGeneric({
         args: lookup,
@@ -342,12 +344,27 @@ describe("a machine whose launch went wrong", () => {
     expect(await f.row()).toMatchObject({ state: "ended", result: "failed" });
   });
 
+  test("is removed on the next wake once the organization no longer lets its step run, as nothing but its own row decides", async () => {
+    const f = await fixture();
+    await f.enqueue("reports");
+    await f.minute();
+    await f.minute();
+    const row = await f.row();
+    f.control.permitted = false;
+    await f.minute();
+    expect(f.removed).toEqual([row.worker]);
+    expect(await f.row()).toMatchObject({ state: "ended", result: "removed" });
+    expect(f.created).toHaveLength(1);
+  });
+
   test("whose removal can't be confirmed is still ended at its deadline, and no other machine starts in its place", async () => {
     const f = await fixture();
     await f.enqueue("reports");
     await f.minute();
     await f.minute();
     const row = await f.row();
+    // The connector refuses it, as for a connection that was ended, and the organization lets no machine of the step run.
+    f.control.refusing = true;
     f.control.permitted = false;
     await f.minute();
     expect(await f.row()).toMatchObject({ draining: true, cleanupUnconfirmed: true });

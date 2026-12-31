@@ -1,8 +1,8 @@
 import { sessionOf, testCredential } from "../sessions";
 import { actionGeneric, componentsGeneric, defineSchema, internalMutationGeneric, makeFunctionReference, mutationGeneric, queryGeneric } from "convex/server";
-import { ConvexError, v } from "convex/values";
+import { ConvexError, v, type PropertyValidators } from "convex/values";
 import { convexTest } from "convex-test";
-import { Array as Arr, Option, Record, Schema } from "effect";
+import { Array as Arr, Option, Record, Schema, Struct } from "effect";
 import {
   AgentRunner,
   MODEL_BINDING_DEFAULTS,
@@ -31,7 +31,9 @@ import { PROVIDERS } from "./providers";
 
 /**
  * An organization's server over two workflows, with components and connectors made here: they answer what a test says,
- * and every call that would change something at one of them is recorded. `review` depends on resources; `tally` on none.
+ * and every call that would change something at one of them is recorded. A connector here checks nothing of who calls
+ * and refuses nothing, as one of `jive-abstract-connector` 0.35 and later does: whatever a run may not reach, the
+ * platform alone refuses. `review` depends on resources; `tally` on none.
  * The organization's own code stands where `jive-abstract-organization` would: who a person is (`authorizePerson`), its
  * connectors (`inventory`), its rule for which connector function a call may reach (`findResourceFunction`), and a guard
  * on `registerOne` that may refuse to register a workflow, as an organization's own registration guard does.
@@ -128,10 +130,12 @@ const bound = (resource: keyof typeof RESOURCES, connection: string, instance: s
   const { provider, type } = Option.getOrThrow(Record.get(RESOURCES, resource));
   return { workflow: "review", resource, provider, type, connection, instance };
 };
+/** The immutable id GitHub knows the bound repository by, which the deploy read: every call reaches it by this id. */
+export const CODE_ID = "101";
 export const BOUND = {
   machines: bound("machines", "compute:c1", "pool"),
   data: bound("data", "compute:c1", "pool/data"),
-  code: bound("code", "github:g1", "acme/app"),
+  code: { ...bound("code", "github:g1", "acme/app"), immutableId: CODE_ID },
   opus: bound("opus", "models:a1", "one"),
   spare: bound("spare", "models:a1", "two"),
   judge: bound("judge", "models:a1", "jev"),
@@ -192,6 +196,11 @@ export interface Server {
   readonly invalid: Readonly<Record<string, string>>;
   /** Why the organization's rule lets no caller reach the connector function a call names, where it does that. */
   readonly maybeFunctionRefusal: Option.Option<string>;
+  /**
+   * The arguments the connectors' resource functions declare, which Convex holds every call to: none declared takes any.
+   * A connector of another release declares other ones.
+   */
+  readonly maybeConnectorArgs: Option.Option<PropertyValidators>;
 }
 export const SERVER: Server = {
   resources: RESOURCES,
@@ -228,6 +237,7 @@ export const SERVER: Server = {
   guarded: {},
   invalid: {},
   maybeFunctionRefusal: Option.none(),
+  maybeConnectorArgs: Option.none(),
 };
 
 export interface Call {
@@ -340,12 +350,9 @@ export const functionsOf = (server: Server, calls: Array<Call> = []) => {
             ? Option.some({ mount, providerAccountId: "team", permissions: type === "worker" ? ["run"] : ["mount", "administer"] })
             : Option.none(),
       ),
-    allow: async (_ctx, input) => {
-      calls.push({ name: "allow", args: input });
-    },
-    inferenceAvailable: async (_ctx, { instance }) => server.capacity(instance).available,
-    findModelCapacity: async (_ctx, binding) =>
-      Option.some({ ...MODEL_BINDING_DEFAULTS, icon: "claude", connector: "The claude", available: server.capacity(binding.instance).available }),
+    inferenceAvailable: async (_ctx, { id }) => server.capacity(id).available,
+    findModelCapacity: async (_ctx, { id }) =>
+      Option.some({ ...MODEL_BINDING_DEFAULTS, icon: "claude", connector: "The claude", available: server.capacity(id).available }),
   };
   const components = componentsGeneric();
   const findResourceFunction: FindConnectorResourceFunction = async (asked) => {
@@ -373,7 +380,6 @@ export const functionsOf = (server: Server, calls: Array<Call> = []) => {
     boundCalls: PROVIDERS,
     authorizePerson,
     findResourceFunction,
-    findSourceRepositoryId: () => Option.some("42"),
   });
 };
 
@@ -493,8 +499,12 @@ export const start = async (server: Server) => {
   );
   register("tally", () => ({ graph: tally.graph, version: "v", budgets: { agents: 0, cpu: 1 } }));
 
-  /** A resource function of a connector, which answers that it did what it was asked. */
-  const operation = (name: string) => actionGeneric(recording(name, () => ({ status: "found" })));
+  /** A resource function of a connector, which answers that it did what it was asked, whatever it was asked. */
+  const operation = (name: string) =>
+    Option.match(server.maybeConnectorArgs, {
+      onNone: () => actionGeneric(recording(name, () => ({ status: "found" }))),
+      onSome: (args) => actionGeneric({ args, handler: recording(name, () => ({ status: "found" })) }),
+    });
   app.registerComponent("compute", defineSchema({}), {
     "./compute/_generated/api.ts": nothing,
     "./compute/filesystems.ts": () => Promise.resolve({ get: operation("filesystems.get"), remove: operation("filesystems.remove") }),
@@ -512,7 +522,8 @@ export const start = async (server: Server) => {
   });
 
   await app.run(async ({ db }) => {
-    for (const row of server.bindings) await db.insert("resourceBindings", { ...BOUND.code, ...row });
+    // A row is the code binding but for what it says, and stores an immutable id only where it says it does.
+    for (const row of server.bindings) await db.insert("resourceBindings", { ...Struct.omit(BOUND.code, ["immutableId"]), ...row });
     for (const row of server.preparation) await db.insert("computePreparation", { organization: ORGANIZATION, mount: "compute", active: true, ...row });
     for (const row of server.claims)
       await db.insert("modelRunClaims", { workflow: "review", run: "r1", resource: "opus", connection: "models:a1", instance: "one", binding: OPUS, ...row });
@@ -545,17 +556,10 @@ export const start = async (server: Server) => {
   };
   const rows = async () =>
     (await app.run(({ db }) => db.query("resourceBindings").withIndex("by_creation_time").take(256))).map(({ _id, _creationTime, ...row }) => row);
-  /** Everything called of that name, in order, and what a connector was last told to allow on one of its connections. */
+  /** Everything called of that name, in order. */
   const asked = (name: string): ReadonlyArray<unknown> => calls.filter((one) => one.name === name).map(({ args }) => args);
-  const grantsOn = (connection: string) =>
-    Option.map(
-      Arr.findLast(calls, (one) => one.name === "allow" && isOn(connection, one.args)),
-      ({ args }) => args,
-    );
-  return { app, calls, oldestTakeableCalls, asked, rows, grantsOn, as, ...as(Option.none()), owner: as(Option.some(owner)) };
+  return { app, calls, oldestTakeableCalls, asked, rows, as, ...as(Option.none()), owner: as(Option.some(owner)) };
 };
-const isOn = (connection: string, args: unknown): boolean =>
-  Option.exists(Schema.decodeUnknownOption(Schema.Struct({ connection: Schema.String }))(args), (one) => one.connection === connection);
 
 /** What a refused call answers with. */
 export const refused = (tag: string, message: string) => ({ data: { tag, message } });

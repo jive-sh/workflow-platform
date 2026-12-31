@@ -1,6 +1,9 @@
 import { v, type Infer } from "convex/values";
 import type { Immutable } from "../immutable";
 
+/** A filesystem a machine mounts: the bound share's ID (`<pool>/<name>`) and where. */
+const mountedFilesystem = { filesystem: v.string(), path: v.string(), readOnly: v.optional(v.boolean()) };
+
 export const providerMachineValidator = v.object({
   image: v.string(),
   command: v.array(v.string()),
@@ -12,11 +15,19 @@ export const providerMachineValidator = v.object({
     v.object({ kind: v.literal("internet") }),
     v.object({ kind: v.literal("addresses"), addresses: v.array(v.string()), ports: v.optional(v.array(v.number())) }),
   ),
-  filesystems: v.array(v.object({ filesystem: v.string(), path: v.string(), readOnly: v.optional(v.boolean()) })),
+  filesystems: v.array(v.object(mountedFilesystem)),
 });
 
-/** What a connector is asked to create: a warm workflow's machine has no `timeoutSeconds`, and runs until it is removed. */
-export const createdMachineValidator = v.object({ ...providerMachineValidator.fields, timeoutSeconds: v.optional(v.number()) });
+/**
+ * What a connector is asked to create: each filesystem with the immutable ID its binding stores, so the machine mounts the
+ * share that was bound and never another of the same name; and for a warm workflow's machine no `timeoutSeconds`, as it
+ * runs until it is removed.
+ */
+export const createdMachineValidator = v.object({
+  ...providerMachineValidator.fields,
+  timeoutSeconds: v.optional(v.number()),
+  filesystems: v.array(v.object({ ...mountedFilesystem, immutableId: v.string() })),
+});
 
 export const machineValidator = v.object({
   ...providerMachineValidator.fields,

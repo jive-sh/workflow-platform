@@ -10,7 +10,7 @@ import * as Workflow from "../../src/definition/workflow";
 import { type ComputeLauncherInput, type Requirement } from "../../src/compute/bindings";
 import { activateComputeScheduler, computeLauncherFunctions } from "../../src/compute/launcher";
 import { computeLauncherTables, computeTakeAllowed, type Launch, type LauncherModel } from "../../src/compute/tables";
-import { connectorOf, workflowOf } from "../components";
+import { workflowOf } from "../components";
 import { modulePaths } from "../component/modules";
 import { journal, START, thisVersion } from "./backend";
 import { jsonNull } from "../nulls";
@@ -120,7 +120,11 @@ const bound = (name: string, provider: string, type: string, connection: string,
 const BINDINGS: Readonly<Record<string, Requirement>> = {
   machines: bound("machines", "compute", "worker", `${MOUNT}:main`, POOL),
   spare: bound("spare", "compute", "worker", `${MOUNT}:main`, POOL),
-  data: bound("data", "compute", "filesystem", `${MOUNT}:main`, `${POOL}/data`),
+  data: {
+    name: "data",
+    status: "bound",
+    binding: { connection: `${MOUNT}:main`, provider: "compute", type: "filesystem", instance: `${POOL}/data`, immutableId: "share-data" },
+  },
   writer: bound("writer", "agentic", "generative-inference", "models:one", "w"),
   second: bound("second", "agentic", "generative-inference", "models:two", "s"),
 };
@@ -129,8 +133,6 @@ const BINDINGS: Readonly<Record<string, Requirement>> = {
 export interface Control {
   bindings: Readonly<Record<string, Requirement>>;
   permitted: boolean;
-  organization: string;
-  holder: string;
   holdsAgents: boolean;
   models: ReadonlyArray<string>;
   siteUrl: Option.Option<string>;
@@ -170,8 +172,6 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
   const control: Control = {
     bindings: BINDINGS,
     permitted: true,
-    organization: "org",
-    holder: "installed-reports",
     holdsAgents: false,
     models: ["writer", "second"],
     siteUrl: Option.some(URL_OF_ORGANIZATION),
@@ -194,7 +194,7 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
     resources: {
       requirementsFor,
       // What was asked is written down by the names it had in 4.3.0, whose transcript this is held to.
-      findAvailableModel: async (_ctx, _workflow, resources, bindings) => {
+      findAvailableModel: async (_ctx, resources, bindings) => {
         asked.push({ firstAvailableModel: resources, bound: Object.keys(bindings) });
         const maybeName = Arr.findFirst(resources, (name) => control.models.includes(name));
         return Option.map(
@@ -207,11 +207,9 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
         asked.push({ modelChoiceAvailable: group, bound: Object.keys(bindings) });
         return group.choices.some(({ resource }) => control.models.includes(resource));
       },
-      findWorkerCapability: async (_ctx, request) => {
-        asked.push({ workerCapability: request });
-        if (!control.permitted) return Option.none();
-        const connector = connectorOf(components, MOUNT);
-        return Option.some({ caller: { organization: control.organization, holder: control.holder }, workers: connector.workers });
+      mayRunMachine: async (_ctx, request) => {
+        asked.push({ mayRunMachine: request });
+        return control.permitted;
       },
     },
     readSpendingLimit: async () => ({ holds: control.holdsAgents }),
@@ -364,7 +362,7 @@ const Taken = Schema.Struct({ run: Schema.String, workflow: Schema.String });
 const LAUNCH = {
   worker: `${POOL}/left`,
   connection: "main",
-  holder: "installed-reports",
+  holder: "workflow:reports",
   workflow: WORKFLOW,
   resource: "machines",
   state: "running",

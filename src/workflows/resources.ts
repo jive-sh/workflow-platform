@@ -102,14 +102,6 @@ export interface ConnectorConnection {
   readonly types: ReadonlyArray<{ readonly provider: string; readonly type: string }>;
 }
 
-/** One grant on a connector, as its `connection.allow` takes it. */
-export interface ConnectorGrant {
-  readonly resourceType: string;
-  readonly instance: string;
-  readonly permission: string;
-  readonly maybeImmutableId: Option.Option<string>;
-}
-
 /** A connection id resolved to its connector mount, system identity, and component-local connection id. */
 export interface ConnectorAddress {
   readonly connector: {
@@ -131,29 +123,32 @@ export interface InventoryReader {
   runQuery(reference: ComponentFunction<"query">, args: Record<string, unknown>): Promise<unknown>;
 }
 
-/** A mutation's `runMutation`, which the connector inventory writes grants through. */
-export interface InventoryWriter {
-  runMutation(reference: ComponentFunction<"mutation">, args: Record<string, unknown>): Promise<unknown>;
-}
-
 /** Structural connector inventory contract required by `OrganizationResources`. */
 export interface ResourceConnectorInventory {
   findAddress(connection: string): Option.Option<ConnectorAddress>;
   findConnection(ctx: InventoryReader, connection: string): Promise<Option.Option<ConnectorConnection>>;
   findComputeConnection(ctx: InventoryReader, connection: string, type: string): Promise<Option.Option<ComputeConnectionInfo>>;
-  allow(ctx: InventoryWriter, input: { readonly connection: string; readonly holder: string; readonly grants: ReadonlyArray<ConnectorGrant> }): Promise<void>;
+}
+
+/**
+ * A bound model as its connector is asked about it: the organization's connection and the id the connector knows it by,
+ * its immutable id where the binding stores one and its instance otherwise (`connectorIdOf`). The organization adds
+ * itself to the call.
+ */
+export interface ModelTarget extends Pick<BoundResource, "connection" | "provider" | "type"> {
+  readonly id: string;
 }
 
 /** Structural connector inventory contract required by `OrganizationModels`. */
 export interface ModelConnectorInventory {
-  inferenceAvailable(ctx: InventoryReader, bound: { readonly connection: string; readonly instance: string }, holder: string): Promise<boolean>;
-  findModelCapacity(ctx: InventoryReader, binding: BoundResource, holder: string, model: string): Promise<Option.Option<ActivityModelBinding>>;
+  inferenceAvailable(ctx: InventoryReader, target: ModelTarget): Promise<boolean>;
+  findModelCapacity(ctx: InventoryReader, target: ModelTarget, model: string): Promise<Option.Option<ActivityModelBinding>>;
 }
 
 export type ResourceDataModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof resourceTables & typeof computeLauncherTables, true>>;
 /** Only `query` of the database, so a server whose schema has more tables than these gives its own. */
 export type ResourceReads = Pick<GenericQueryCtx<ResourceDataModel>, "runQuery"> &
   InventoryReader & { readonly db: Pick<GenericDatabaseReader<ResourceDataModel>, "query"> };
-export type ResourceWrites = Pick<GenericMutationCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader & InventoryWriter;
+export type ResourceWrites = Pick<GenericMutationCtx<ResourceDataModel>, "db" | "runQuery"> & InventoryReader;
 /** What a step's resources are bound to, by the names it declares them under. */
 export type ResourceBindings = Readonly<Record<string, BoundResource>>;

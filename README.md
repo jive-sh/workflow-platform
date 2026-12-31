@@ -32,6 +32,25 @@ Write `.js` in the import: TypeScript and Convex's bundler both resolve it to th
 writes `@jive-sh/workflow-platform/component/_generated/component.js` into an app installing the component, for the
 component's API types.
 
+## Upgrading to 7.0
+
+7.0 moves the check of which machines the compute launcher may start, read and remove out of the connector and into the
+platform ([issue 69](https://github.com/jive-sh/workflow-platform/issues/69)): connectors keep no grants and take no
+caller. **An organization moves to 7.0 in the same deploy as connectors and an organization package that take 7.0's
+arguments.** A connector of another version refuses each call by its arguments, before running anything, and so does a
+7.0 connector called by 6.x. The launch rows 7.0 writes are the ones 6.13.1 writes, so deploying the previous commit again
+still reads and removes the machines 7.0 started.
+
+| 6.x | 7.0 |
+| --- | --- |
+| `workers.createBound`, `getBound`, `removeBound` take `{ connection, caller: { organization, holder }, id, … }` | They take `{ connection, organization, id, owner, … }`. `owner` is `workflowHolder(workflow)`, the holder string 6.x sent, taken from the launch's row for `getBound` and `removeBound` |
+| A machine's `spec.filesystems` name each share by its ID | Each also carries `immutableId`, the ID its binding stores. A step whose filesystem binding stores none gets no machine |
+| The launcher's `resources.findWorkerCapability` answers a caller and the connector's three functions | `resources.mayRunMachine` answers whether the step's machine may run on its binding. The launcher finds the three functions at `mount` itself |
+| `resources.findAvailableModel(ctx, workflow, names, bound)`, and `OrganizationModels.findAvailableModel` | `findAvailableModel(ctx, names, bound)`: a model's connector is asked by the bound model's id alone |
+| Reading and removing a machine asks for its step's current binding and capability | They read the launch's own row only, so a machine whose workflow was removed or rebound is still removed |
+| `computeFunctions` serves `run`, `get`, `remove`, the filesystem and volume functions, the owner's `allow` and the `/ci/compute/*` routes | It serves only the route a worker reports on (`workerReportPath`, `workerReport`), and takes `{ mount, system, components }`. People and jobs reach the connector through the organization's own connector API |
+| `provisionComputeFilesystem`, `findSourceRepositoryIdOfEnv`, `workflows:provisionResource`, `prepareCompute`'s `provision` | Gone: no deploy has called them since `jive-abstract-organization` 0.98.0 |
+
 ## Upgrading to 5.0
 
 5.0 changes names and types only. What is stored, what is sent, and the graph and version of a workflow stay as they are, but for
@@ -406,8 +425,6 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
     stays is told from every one.
   - The comment functions' `list` gives every comment on the version and `commentGet` every reply in the conversation,
     up to 4,000, each with its reactions; past that they fail with `TooManyRows`.
-  - Registration revokes the stale compute grants on every connection the workflow's compute bindings name, and fails
-    with `TooManyRows` for a workflow with more than 12,000 of them.
 - **Step figures that say which runs they cover (6.7.0):** `stepStats` reads a step's runs newest first and stops at
   10,000 runs or 8 MiB of them, half of what Convex lets one transaction read, so it no longer fails for a step whose
   runs come to more, such as one on a one-minute timer with large runs.
@@ -669,16 +686,15 @@ session provider to `computeLauncherFunctions` (or `computeHostLauncherFunctions
 For organization-server compute host integration, the package also exports:
 
 - `computeHostLauncherFunctions`: wraps `computeLauncherFunctions` with single-connector mount validation,
-  `requireActiveCompute` gating, bound-worker capability resolution from workflow declarations and bindings, and
-  `prepareCompute`.
+  `requireActiveCompute` gating, the check that a step's machine may run on its current binding (from workflow
+  declarations and bindings), and `prepareCompute`.
 - `prepareCompute`, `requireActiveCompute`, and `migrateLegacyVolumeBindings`: prepare and activate a compute
   installation in `computePreparation`, optionally migrating legacy `volume` rows in `resourceBindings` to
   `filesystem`, and scheduling the recurring wake atomically on activation.
-- `provisionComputeFilesystem` and `findSourceRepositoryIdOfEnv`: internal deploy action that ensures declared
-  compute filesystems exist using only the source repository's existing connector grants.
-- `computeFunctions`, `workerReportPath`, and `COMPUTE_PROVIDER`: public/CI compute worker and filesystem
-  dispatch actions, owner-only `allow`, and the single-use `workerReport` HTTP action, decoupled from
-  organization auth via `authorizeCaller`. Public actions pass `{ sessionToken }` for a person. Only the CI routes pass `{ ci: true }` for a verified job.
+- `computeFunctions`, `workerReportPath`, and `COMPUTE_PROVIDER`: the single-use `workerReport` HTTP action a worker's
+  machine posts its result to, and the path to route it at. Nothing else of the compute connector is exposed here: the
+  launcher alone starts, reads and removes workflows' machines, and people and jobs reach the connector through the
+  organization's own connector API (7.0.0).
 - `findLiveLaunch`, `isLiveComputeLaunch`, `machineLaunchUses`, `findLatestMachineLaunchUse`, `workflowHolder`,
   `validComputeInstance`, and `parseComputeFilesystemId`: live launch verification, failed-launch inspection, and compute resource ID validation.
 
@@ -711,44 +727,41 @@ arguments does. A stale generation cannot schedule another turn. Empty queues an
 place, and the next wake, a minute later, claims again. Remove the app's previous cron for `computeLauncher:launch` when
 switching to this scheduler.
 
-The launcher resolves `resources.requirementsFor(ctx, workflow)` and asks the organization for
-`resources.findWorkerCapability(ctx, { workflow, step, resource, permission: "run", binding })`. The binding
-comes from the named requirement. The organization checks the active installation, step access, declared
-permission and current binding. It answers `Option.none()` to deny the operation, or the connector caller and
-three action references from that installation.
+The launcher resolves `resources.requirementsFor(ctx, workflow)` and asks the organization
+`resources.mayRunMachine(ctx, { workflow, step, resource, permission: "run", binding })` for each step with a machine.
+The binding comes from the named requirement. The organization checks the active installation, step access, declared
+permission and current binding, and answers false to start no machine for that step.
 
-```ts
-return Option.some({
-  caller: { organization, holder },
-  workers: { createBound: workers.createBound, getBound: workers.getBound, removeBound: workers.removeBound },
-})
-```
-
-The organization supplies the caller and the connection. Only the binding grants `run` on the exact pool.
-Install a connector that exposes all three bound actions before enabling the launcher. The platform calls
-them using Convex function handles.
+The launcher calls the compute connector mounted at `mount` itself, through its three bound actions, which only it may
+call: the organization's connector API refuses them to people and jobs. Install a connector that exposes all three
+before enabling the launcher. The connector decides nothing about who calls: it keeps the `owner` a machine was created
+with and answers a get or remove only for the same one, and it checks what its connection's account reaches.
 
 | Operation | Arguments |
 | --- | --- |
-| `workers.createBound` | `{ connection, caller, id, spec }` where `id` and `spec.pool` equal the bound pool |
-| `workers.getBound` | `{ connection, caller, id, worker }` where `worker` is the full `<pool>/<name>` ID |
+| `workers.createBound` | `{ connection, organization, id, owner, spec }` where `id` and `spec.pool` equal the bound pool, `owner` is `workflowHolder(workflow)`, and each of `spec.filesystems` carries the `immutableId` its binding stores |
+| `workers.getBound` | `{ connection, organization, id, owner, worker }` from the launch's own row, where `worker` is the full `<pool>/<name>` ID |
 | `workers.removeBound` | The same arguments as `getBound` for the same worker |
 
-A claim writes the reservation and schedules dispatch in one transaction. Its receipt records the original
-organization, caller, connection, pool, worker ID and bound read and removal handles. The assignment records
-the workflow module and resolved machine, including filesystem IDs. At dispatch, `getWorkerSessionToken({ organization, worker, workflow, expiresAt })`
-returns a synced session restricted to that launch. The launcher passes it in `JIVE_ORG_SESSION_TOKEN` and never stores it on the receipt. The connector checks creator ownership on each lifecycle operation.
+A step's machine starts only when every filesystem it mounts is bound with an immutable ID: the machine mounts the share
+that was bound, never another given the same name since.
+
+A claim writes the reservation and schedules dispatch in one transaction. Its row records the original organization,
+connection, pool, worker ID, the machine's owner (`holder`) and the handles of the connector's read and removal actions.
+The assignment records the workflow module and resolved machine, including filesystem IDs; the immutable IDs are read
+from the bindings again just before creation, so the row keeps the shape 6.13.1 wrote. At dispatch,
+`getWorkerSessionToken({ organization, worker, workflow, expiresAt })` returns a synced session restricted to that
+launch. The launcher passes it in `JIVE_ORG_SESSION_TOKEN` and never stores it on the receipt.
 
 For grouped steps, supply `resources.modelChoiceAvailable(ctx, workflow, group, bound)`. Return true
 when an authorized choice has capacity for its exact model.
-Older definitions use `resources.findAvailableModel(ctx, workflow, names, bound)`, an `Option` of the binding.
+Older definitions use `resources.findAvailableModel(ctx, names, bound)`, an `Option` of the binding.
 Immediately before provider creation the launcher rechecks the installation, assignment, spending hold and
 model availability. The engine checks the current queue, pause state, budgets and run limits in that same
 transaction. It counts dispatched machines first, then matches reservations to waiting work in queue order.
 If a managed worker has taken the last task, the launcher ends the unused reservation without calling the provider.
 Model selection at launch reserves no account. The authenticated take must still select and claim the account
-transactionally. A provider action runs outside the database transaction, so the connector must also enforce
-the caller's current grants.
+transactionally.
 
 Each transaction schedules up to 32 starts and 32 refreshes. When there are more active workers, the launcher
 refreshes them in worker ID order before admitting new starts. Each continuation runs from a durable scheduled
@@ -795,16 +808,19 @@ and `JIVE_COMPUTE_RESOURCE` from its environment.
 A later turn checks the scheduled action before looking up the worker. If dispatch was interrupted,
 the launcher checks the original worker ID before any further action. It never retries an ambiguous create.
 The terminal result and exit code survive removal retries. `worker({ worker })` can read the connector's
-output until ten minutes after the original deadline, subject to connector authorization.
+output until ten minutes after the original deadline.
 
-Before each read and again before removal, the launcher resolves the original step's named worker resource
-and asks the organization for its current `run` capability. The connection, pool, organization, holder and
-operation handle must match the receipt. A sibling resource bound to the same pool cannot authorize access.
-Changing a filesystem blocks new takes on the old machine but leaves reads and removal available while the
-worker binding is unchanged.
+Before each read and again before removal, the launcher reads the launch's own row, and nothing else decides: the row
+must be of this installation (`mount`), organization and pool scope, have a receipt naming the connector's own read and
+removal actions, and hold its workflow's owner, `workflowHolder(workflow)`. It sends that row's connection, pool,
+worker ID and owner, never another binding's, so a sibling resource bound to the same pool is never used for it. A row of
+a person's machine, of another organization, pool or connector, or holding another workflow's owner, is never read or
+removed. A machine whose binding, capability or declaration changed, and one whose workflow the organization removed, is
+still read and removed: a removal the launcher misses is a machine that keeps costing money. A workflow no longer
+installed has each of its machines drained at once.
 
-If that binding no longer matches or the connector refuses access, the launcher stops provider calls for
-that worker and records `cleanupUnconfirmed: true`. The connector owns cleanup on worker report or deadline.
+If the connector refuses access, the launcher stops provider calls for that worker and records
+`cleanupUnconfirmed: true`. The connector owns cleanup on worker report or deadline.
 The reservation still counts until token expiry so an acquired run can finish. At expiry the launcher ends
 the reservation and retains any terminal result and exit code. Without a terminal result it records
 `expired with connector cleanup unconfirmed`. Expiry alone never confirms deletion. A transport failure
@@ -1052,14 +1068,18 @@ run: function* () {
 },
 ```
 
-1. The organization grants the declared permissions on the exact instance it binds at the connector.
+1. The organization binds the resource to one instance of one of its connections, and its deploy stores the immutable id
+   that resource's connector knows it by.
 2. `call` sends the resource's name, the provider's resource function (`module` and `function`) and its own
    arguments to the organization's `resourceCall` as the run's (`IWorkflowPlatformClient.resourceCalls`). A resource
    the step's access doesn't list is refused before anything is sent.
-3. The organization's server checks that the run is the worker's, that the step lists the resource and that it is
-   bound, then calls the connector with the caller and connection from the installation.
-4. The connector checks the grant, opens its sealed credential, does the work, and answers. The answer, a
-   `{ status: "refused", reason }` included, is the step's to read, typically through its provider's typed client.
+3. The organization's server checks that the run is the worker's and is live, that the step lists the resource, that it
+   is bound, that the operation needs a permission the workflow declares, and that every id the call names is the bound
+   instance. Then it calls the connector with `{ connection, organization, id, ...args }`, where `id` (and every other
+   argument that names the bound instance) is the resource's immutable id, or its instance for a type that has none.
+4. The connector opens its sealed credential, does the work, and answers. It checks nothing of who calls (7.0.0): every
+   check is step 3's. The answer, a `{ status: "refused", reason }` included, is the step's to read, typically through
+   its provider's typed client.
 
 A call fails in one of two ways (6.11.0), so a step can tell a refusal that will repeat from an organization it can't
 reach:
@@ -1090,36 +1110,35 @@ refused call without end. A step that handles only `ResourceCallFailed` still co
 with anything. A refused call now fails its run as a try. The server's refusal of a call outside the binding is no
 failure: it is the answer `{ status: "refused", reason }` of step 4.
 
-A binding can carry the resource's immutable id (`immutableId` on `bindResource`). The grants of the permissions its
-provider's resource type names in `pinnedPermissions` are then pinned to that id, and the grants of the others stay on the
-resource's name (5.9.0). For example, the skill refinement workflow declares
-`{ provider: "git-host", type: "repository", permissions: ["read", "write-source"] }`. git-host pins `write-source`, so its
-commits reach only that repository, while its reads still work without a pin. The platform reads `pinnedPermissions` from
-the providers in `boundCalls` (`pinnedPermissionsOf`) and names no provider itself. A provider defined before
-`jive-abstract-resource-provider` 0.11.0 has no `pinnedPermissions`, so it pins nothing, and a binding of one of its resources
-that gives an id is refused. A binding stored with an id whose provider no longer names a pin is refused too, whenever its
-connection's grants are written again (`ResourcePinInvalid`), rather than granted by name. That happens to a compute mount
-pinned under 5.8.0 when the organization's provider registry still has `jive-resource-provider-compute` 0.3.0 or earlier.
-Move the organization to `jive-abstract-organization` 0.79.0 together with 5.9.0. A compute pin follows the same rule as any
-other: `bindResource` takes any plain id for a permission the provider pins (a filesystem's `mount`), and the connector
-compares it with the share it acts on, as jive-connector-digitalocean does when a machine mounts one. Before 6.12.1 it
-took only a DigitalOcean share UUID. A compute pin is still granted only on a DigitalOcean connection, the one compute connector
-that compares share pins: on another, writing the grants refuses it.
+A binding carries the resource's immutable id (`immutableId` on `bindResource`), and every call reaches the resource
+by it (7.0.0): a repository renamed since the deploy is still the one reached, and one that took its old name never is.
+A resource type has an immutable id where its provider's resource has an `immutableId` field (`requiresImmutableId`, read
+from the providers in `boundCalls`; the platform names no provider itself), as a git-host repository does. A binding of
+such a type that stores none counts as unbound, with a reason that says to deploy, so the workflow starts nothing and a
+run's call on it is refused until the organization's deploy reads the id from the connector and binds it again. A type
+whose provider pins a permission the workflow declares to an immutable id (`pinnedPermissions`, `pinnedPermissionsOf`) may
+store one too, as a filesystem's `mount` stores its DigitalOcean share; such a compute id is taken only on a DigitalOcean
+connection. A binding of any other type that gives an id is refused (`ResourcePinInvalid`).
+
+Before 7.0.0 the platform granted each workflow its declared permissions at the connector on every bind, and the
+connector checked the grant on every call. It now writes no grant and sends no `caller`: a connector of
+`jive-abstract-connector` 0.34 or earlier refuses its calls for their arguments, as a 7.0.0 connector refuses a 6.x
+platform's, since Convex refuses arguments a function doesn't declare. An organization takes 7.0.0 together with its
+connectors and `jive-abstract-organization` in one deploy. The bindings it stored keep their shape, so going back to 6.13.1
+is deploying the previous commit, whose deploy binds every resource again and writes the grants again.
 
 A deploy binds all of one workflow's resources in one `bindResources` call (`{ workflow, bindings }`, 6.12.0), one
-transaction (`OrganizationResources.bindAll`). Each binding is checked as `bindResource` checks it. Then each connection's
-grants are worked out once, from the workflow's bindings as they will be once every one of these is written, so a binding
-stored before, which this deploy replaces, never refuses it: two resources of one repository both stored without an id
-take the id the deploy read, and a resource whose release no longer declares a pinned permission loses its id, in any
-order. The finished bindings are still refused where two pin one resource to different ids (`ResourcePinConflict`), or
-where one the deploy leaves alone is pinned and its provider pins nothing it declares (`ResourcePinInvalid`), and a
-resource named twice is refused (`ResourceBoundTwice`). Any refusal leaves every row and every grant as it was.
-`bindResource` binds one resource at a time, as before, for deployers older than `bindResources`.
+transaction (`OrganizationResources.bindAll`). Each binding is checked as `bindResource` checks it. Then the immutable ids
+on each connection a binding names are checked once, from the workflow's bindings as they will be once every one of these
+is written, so a binding stored before, which this deploy replaces, never refuses it. The finished bindings are refused
+where two of one resource store different ids, or one stores an id and the other none (`ResourcePinConflict`), or where
+one the deploy leaves alone stores an id its type can't carry (`ResourcePinInvalid`), and a resource named twice is
+refused (`ResourceBoundTwice`). Any refusal leaves every row as it was. `bindResource` binds one resource at a time, as
+before, for deployers older than `bindResources`.
 
-An owner's `bind`, which the app calls, reads no immutable id. For a resource whose provider pins a permission the
-workflow declares, binding it again to the same instance on the same connection keeps the id it is stored with. Binding
-it anywhere else, or where it is stored without an id, is refused (`ResourcePinRequired`), naming the deploy as the way
-to bind it, so the app never writes a grant of a pinned permission without its id (6.12.0).
+An owner's `bind`, which the app calls, reads no immutable id. For a resource that carries one, binding it again to the
+same instance on the same connection keeps the id it is stored with. Binding it anywhere else, or where it is stored
+without an id, is refused (`ResourcePinRequired`), naming the deploy as the way to bind it (6.12.0).
 
 ### Agent models and Decision models
 
@@ -1161,7 +1180,8 @@ An empty group, a missing selection, an unknown group or a group of the wrong ki
 constructing the workflow to report errors against individual steps and groups. Graphs saved before groups
 were introduced retain their existing resource order.
 
-The organization checks bindings and grants before selecting the first available resource and model in order.
+The organization checks bindings before selecting the first available resource and model in order, and asks each
+model's connector for its room by the model's id, without naming the workflow (7.0.0).
 If no choice is available, the task stays in its queue. A successful claim records `modelChoice` on the step run.
 The worker receives that choice through `StepInput.maybeModelChoice`. Changing priorities affects new claims and leaves
 previous run records intact. The organization's spending limit still applies to new agent runs.
@@ -1217,8 +1237,8 @@ circular dependency on `jive-abstract-organization`:
   `heartbeat`, `findTasks`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
   workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`, `sweepSubWorkflowTasks`), step timing telemetry
   (`emitStepTelemetry`), resources (`bindResources`, `bindResource`,
-  `unbindResource`, `moveBindings`, `unboundResources`, `resourceRequirements`, `resourceOfRun`, `callResource`,
-  `provisionResource`), and readings (`counts`, `modelGroups`, `installedWorkflows`, `tasksAt`, `stepStats`, `stepRuns`,
+  `unbindResource`, `moveBindings`, `unboundResources`, `resourceRequirements`, `resourceOfRun`, `callResource`), and
+  readings (`counts`, `modelGroups`, `installedWorkflows`, `tasksAt`, `stepStats`, `stepRuns`,
   `workflow`, `task`, `budgets`, `spendingLimit`, `recordSpendingReading`, `prune`). The organization supplies who a person
   is (`authorizePerson: AuthorizeWorkflowPerson`), its connectors (`inventory: WorkflowConnectorInventory`), the resource
   providers a run's call is checked against (`boundCalls: BoundCallProviders`), its own rule for which connector
@@ -1318,7 +1338,8 @@ circular dependency on `jive-abstract-organization`:
 - **Resource declarations, bindings, models & bound calls:** `resourceTables` (sharing `computePreparation` with
   `computeLauncherTables`, plus `modelRunClaims`, `workerModelReports`, `resourceBindings`), `WorkflowDeclarations`,
   `OrganizationResources`, `OrganizationModels`, `isGeneration`, `isClassifier`, `StepRunUses`, `findNewest`, `permittedOffers`, `deviceResources`,
-  `groupsOf`, `boundCallResolver`, `findBoundArguments`, `canonicalBindingId`, `pinnedPermissionsOf`, `isSafeBoundId`, and
+  `groupsOf`, `boundCallResolver`, `findBoundArguments`, `canonicalBindingId`, `pinnedPermissionsOf`, `requiresImmutableId`,
+  `connectorIdOf`, `isSafeBoundId`, `ModelTarget`, and
   `validDigitalOceanShareId` (which `bindResource` no longer applies since 6.12.1: kept for callers outside the platform).
 
 ## Developing it

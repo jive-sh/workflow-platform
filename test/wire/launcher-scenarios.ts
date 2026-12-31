@@ -84,6 +84,8 @@ const whatMayStart = async (org: Launching) => {
   const without = (name: string, reason = "nobody bound it") => ({ ...bindings, [name]: { name, status: "unbound" as const, reason } });
   const changed = (name: string, more: object) =>
     Record.map(bindings, (one, key) => (key === name && one.status === "bound" ? { ...one, binding: { ...one.binding, ...more } } : one));
+  const withoutImmutableId = () =>
+    Record.map(bindings, (one, key) => (key === "data" && one.status === "bound" ? { ...one, binding: Struct.omit(one.binding, ["immutableId"]) } : one));
   const cases: Readonly<Record<string, () => void>> = {
     "the workflow isn't installed any more": () => (control.bindings = {}),
     "the machines aren't bound": () => (control.bindings = without("machines")),
@@ -97,9 +99,9 @@ const whatMayStart = async (org: Launching) => {
     "the files are another pool's": () => (control.bindings = changed("data", { instance: "another/data" })),
     "the files are a whole pool's": () => (control.bindings = changed("data", { instance: `${POOL}/` })),
     "the files are of another type": () => (control.bindings = changed("data", { type: "worker" })),
+    "the files have no immutable ID": () => (control.bindings = withoutImmutableId()),
+    "the files have an empty immutable ID": () => (control.bindings = changed("data", { immutableId: "" })),
     "the organization permits none": () => (control.permitted = false),
-    "the permission is another organization's": () => (control.organization = "other"),
-    "the permission names no holder": () => (control.holder = " "),
     "no model is free, and the limit is reached": () => {
       control.models = [];
       control.holdsAgents = true;
@@ -108,7 +110,7 @@ const whatMayStart = async (org: Launching) => {
     "the second model is free": () => (control.models = ["second"]),
   };
   for (const [what, change] of Object.entries(cases)) {
-    Object.assign(control, { bindings, permitted: true, organization: "org", holder: "installed-reports", holdsAgents: false, models: ["writer", "second"] });
+    Object.assign(control, { bindings, permitted: true, holdsAgents: false, models: ["writer", "second"] });
     change();
     await org.note(what, async () => what);
     await org.launch();
@@ -124,9 +126,13 @@ const beforeCreation = async (org: Launching) => {
   await org.claim({ beforeCreate: nameless, workflow: "other" });
   control.siteUrl = Option.some("https://organization-site.example");
   await org.claim({ beforeCreate: `${POOL}/none` });
-  control.holder = "somebody else";
+  const bindings = control.bindings;
+  // Another share now behind the files' name: the reservation's machine would mount another, so it isn't created.
+  const rebound = () =>
+    Record.map(bindings, (one, key) => (key === "data" && one.status === "bound" ? { ...one, binding: { ...one.binding, immutableId: "share-other" } } : one));
+  control.bindings = rebound();
   await org.claim({ beforeCreate: nameless });
-  control.holder = "installed-reports";
+  control.bindings = bindings;
   control.whileResolvingSession = () => (control.permitted = false);
   await org.worker({ worker: nameless, operation: "start" });
   Object.assign(control, { permitted: true, whileResolvingSession: () => {} });
@@ -186,13 +192,11 @@ const whileRunning = async (org: Launching) => {
   await refresh(org, late);
 };
 
-/** A binding taken back while a machine runs: its receipt still names who may read and delete it. */
+/** A binding taken back while a machine runs: its own row still names where it runs, and it is still read and removed there. */
 const takenBack = async (org: Launching) => {
   const { control } = org;
   const bindings = control.bindings;
   const changes: Readonly<Record<string, () => void>> = {
-    "another holder": () => (control.holder = "somebody else"),
-    "another organization's permission": () => (control.organization = "other"),
     "no permission": () => (control.permitted = false),
     "another connection": () =>
       (control.bindings = Record.map(bindings, (one) =>
@@ -201,7 +205,7 @@ const takenBack = async (org: Launching) => {
     "nothing bound": () => (control.bindings = { machines: { name: "machines", status: "unbound", reason: "taken back" } }),
   };
   for (const [what, change] of Object.entries(changes)) {
-    Object.assign(control, { bindings, permitted: true, organization: "org", holder: "installed-reports" });
+    Object.assign(control, { bindings, permitted: true });
     const worker = await startOne(org);
     await org.launch();
     change();
@@ -222,6 +226,8 @@ const assignment = {
   machine: { image: "i", command: ["c"], cpus: 1, memoryGib: 1, timeoutSeconds: 60, network: { kind: "none" }, filesystems: [] },
 };
 const receipt = { organization: "org", pool: POOL, getBound: "function://;compute:other", removeBound: "function://;compute:other" };
+/** The receipt 6.13.1 wrote: the connector functions 7.0.0 still reads and removes a machine through. */
+const sixThirteen = { organization: "org", pool: POOL, getBound: "function://compute;workers:getBound", removeBound: "function://compute;workers:removeBound" };
 const receiptOf = (row: Launch, more: object) => ({
   receipt: Option.match(Option.fromUndefinedOr(row.receipt), { onNone: () => ({}), onSome: (one) => ({ ...one, ...more }) }),
 });
@@ -299,6 +305,17 @@ const leftRows: Readonly<Record<string, object>> = {
   "a row being cleaned up": { worker: `${POOL}/l`, receipt, assignment, step: "render", draining: true, cleanupUnconfirmed: true },
   "a row without a receipt, of a workflow that went": { worker: `${POOL}/n`, workflow: "long gone" },
   "a row of a workflow that went": { worker: `${POOL}/m`, workflow: "gone", receipt, assignment, step: "render" },
+  "a row of a person's machine": { worker: `${POOL}/o`, holder: "account:alice", receipt: sixThirteen, assignment, step: "render" },
+  "a row of another workflow's owner": { worker: `${POOL}/p`, holder: "workflow:other", receipt: sixThirteen, assignment, step: "render" },
+  "a machine 6.13.1 started": { worker: `${POOL}/q`, receipt: sixThirteen, assignment: { ...assignment, platformVersion: "6.13.1" }, step: "render" },
+  "a machine 6.13.1 started for a workflow that went": {
+    worker: `${POOL}/r`,
+    workflow: "went",
+    holder: "workflow:went",
+    receipt: sixThirteen,
+    assignment,
+    step: "render",
+  },
 };
 const oldRows = async (org: Launching) => {
   for (const [what, row] of Object.entries(leftRows)) {

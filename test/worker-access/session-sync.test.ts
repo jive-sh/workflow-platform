@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  actionGeneric,
   componentsGeneric,
   defineSchema,
   httpRouter,
@@ -28,7 +27,6 @@ import {
   WorkflowComments,
   allowsWorkflow,
   commentTables,
-  computeFunctions,
   computeLauncherTables,
   findSessionWorker,
   proposalFunctions,
@@ -767,7 +765,7 @@ describe("Synced session workflowCommentFunctions", () => {
   });
 });
 
-describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunctions, and computeFunctions", () => {
+describe("Synced session workflowViewFunctions, proposalFunctions and workflowFunctions", () => {
   const simpleWorkflow = Workflow.make({
     ...Workflow.WORKFLOW_DEFAULTS,
     name: "writing",
@@ -790,7 +788,7 @@ describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunct
     ],
   });
 
-  test("forwards sessionToken across workflowViewFunctions, proposalFunctions, and computeFunctions without JWT fallback", async () => {
+  test("forwards sessionToken across workflowViewFunctions and proposalFunctions without JWT fallback", async () => {
     const ownerToken = `${ORG_SESSION_TOKEN_PREFIX}owner_1`;
     const memberToken = `${ORG_SESSION_TOKEN_PREFIX}member_1`;
     const badToken = `${ORG_SESSION_TOKEN_PREFIX}revoked`;
@@ -803,19 +801,6 @@ describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunct
     };
 
     const components: Record<string, object> = componentsGeneric();
-    const seenComputeTokens: Array<string> = [];
-    const computeMod = computeFunctions({
-      organization: ORGANIZATION,
-      mount: "computeDo",
-      system: "digitalocean",
-      components,
-      authorizeCaller: async (_ctx, credential) => {
-        if ("ci" in credential) return { status: "refused", reason: "no job" };
-        seenComputeTokens.push(credential.sessionToken);
-        if (credential.sessionToken === ownerToken) return { status: "allowed", caller: { kind: "person", holder: "account:session-owner", role: "owner" } };
-        return { status: "refused", reason: "invalid compute session" };
-      },
-    });
 
     const app = convexTest(defineSchema({ ...workflowAdmissionTables, ...spendingLimitTables, ...proposalTables }), {
       "./convex/_generated/api.ts": () => Promise.resolve({}),
@@ -829,7 +814,6 @@ describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunct
           }),
         ),
       "./convex/proposals.ts": () => Promise.resolve(proposalFunctions({ authorizePerson })),
-      "./convex/compute.ts": () => Promise.resolve(computeMod),
       "./convex/workflows.ts": () =>
         Promise.resolve({
           counts: internalQueryGeneric({ args: { workflow: v.string() }, handler: async () => ({ lines: [], steps: [], ends: [] }) }),
@@ -850,30 +834,12 @@ describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunct
           setPaused: mutationGeneric({ args: { workflow: v.string(), paused: v.boolean() }, handler: async () => NULL }),
         }),
     });
-    app.registerComponent("computeDo", defineSchema({}), {
-      "./_generated/api.ts": () => Promise.resolve({}),
-      "./connection.ts": () =>
-        Promise.resolve({
-          forOrganization: queryGeneric({ args: { organization: v.string() }, handler: async () => [{ connection: "c1" }] }),
-        }),
-      "./workers.ts": () =>
-        Promise.resolve({
-          get: actionGeneric({
-            args: { connection: v.string(), caller: v.any(), id: v.string() },
-            handler: async (_ctx, args) => ({ ok: true, caller: args.caller }),
-          }),
-        }),
-    });
 
-    // Synced-session succeeds on workflowView, proposals, compute
+    // Synced-session succeeds on workflowView and proposals
     expect(await app.query(makeFunctionReference<"query">("workflowView:workflowPause"), { sessionToken: memberToken })).toBe(false);
     await app.mutation(makeFunctionReference<"mutation">("workflowView:setWorkflowPause"), { paused: true, sessionToken: ownerToken });
     expect(await app.query(makeFunctionReference<"query">("workflowView:workflowPause"), { sessionToken: memberToken })).toBe(true);
     expect(await app.query(makeFunctionReference<"query">("proposals:list"), { workflow: "writing", sessionToken: memberToken })).toEqual([]);
-    expect(await app.action(makeFunctionReference<"action">("compute:get"), { id: "w1", sessionToken: ownerToken })).toEqual({
-      ok: true,
-      caller: { holder: "account:session-owner", organization: ORGANIZATION },
-    });
 
     // Revoked sessionToken refuses even when valid JWT is present on ctx.auth
     await expect(
@@ -882,25 +848,15 @@ describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunct
     await expect(
       app.withIdentity(jwtOwner).query(makeFunctionReference<"query">("proposals:list"), { workflow: "writing", sessionToken: badToken }),
     ).rejects.toMatchObject({ data: { tag: "WorkflowAccessRefused" } });
-    expect(await app.withIdentity(jwtOwner).action(makeFunctionReference<"action">("compute:get"), { id: "w1", sessionToken: badToken })).toEqual({
-      status: "refused",
-      reason: "invalid compute session",
-    });
 
     const caller = app.withIdentity(jwtOwner);
     for (const sessionToken of ["", ORG_SESSION_TOKEN_PREFIX, "some.jwt.token", "jive_org_ bad"]) {
       await expect(caller.query(makeFunctionReference<"query">("workflowView:workflowPause"), { sessionToken })).rejects.toThrow(
         "Invalid organization session",
       );
-      expect(await caller.action(makeFunctionReference<"action">("compute:get"), { id: "w1", sessionToken })).toEqual({
-        status: "refused",
-        reason: "Invalid organization session.",
-      });
     }
     await expect(caller.query(makeFunctionReference<"query">("workflowView:workflowPause"), {})).rejects.toThrow("sessionToken");
     await expect(caller.query(makeFunctionReference<"query">("proposals:list"), { workflow: "writing" })).rejects.toThrow("sessionToken");
-    await expect(caller.action(makeFunctionReference<"action">("compute:get"), { id: "w1" })).rejects.toThrow("sessionToken");
-    expect(seenComputeTokens).toEqual([ownerToken, badToken]);
   });
 
   test("workflowFunctions supports sessionToken, refuses revoked sessionToken without JWT fallback, and rejects omission", async () => {
@@ -922,7 +878,6 @@ describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunct
       findAddress: () => Option.none(),
       findConnection: async () => Option.none(),
       findComputeConnection: async () => Option.none(),
-      allow: async () => {},
       inferenceAvailable: async () => false,
       findModelCapacity: async () => Option.none(),
     };

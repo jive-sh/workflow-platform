@@ -22,19 +22,20 @@ import { isAssigned } from "./assignment";
 import {
   boundMachines,
   type ComputeLauncherInput,
+  type CreatedMount,
   type CreateWorker,
   type ExistingWorker,
   type FingerprintedMachine,
   type LauncherComponent,
   type Requirement,
-  type WorkerCapability,
 } from "./bindings";
 import { workerNameOf } from "./command";
+import { componentFunction } from "./component-function";
 import { MACHINE_BATCH, warmSessionDeadline } from "./machine";
 import { findStartHold, isFailedMachine, keptOutputOf, type StartHold } from "./start-failures";
-import { RESULT_GRACE_MS, type Launch, type LauncherModel } from "./tables";
+import { RESULT_GRACE_MS, workflowHolder, type Launch, type LauncherModel } from "./tables";
 
-export type { ComputeLauncherInput, WorkerCapability, WorkerRequest } from "./bindings";
+export type { ComputeLauncherInput, WorkerRequest } from "./bindings";
 
 const continuation = {
   workflow: v.string(),
@@ -80,6 +81,12 @@ const isPastGrace = (row: Launch): boolean => Date.now() >= row.deadline + RESUL
 const isOf = (row: Launch, organization: string): boolean =>
   Option.exists(Option.fromUndefinedOr(row.receipt), (receipt) => receipt.organization === organization);
 const isOfWorkflow = (row: Launch, workflow: string): boolean => Option.contains(Option.fromNullOr(row.workflow), workflow);
+/**
+ * The owner the connector keeps with a launch's machine, from the launch's own row, and only when it is its workflow's:
+ * none for a row of no workflow, or one holding any other owner, such as a person's.
+ */
+const ownerOf = (row: Launch): Option.Option<string> =>
+  Option.filter(Option.map(named(Option.fromNullOr(row.workflow)), workflowHolder), (owner) => owner === row.holder);
 const isMountedAt = (row: Launch, mount: string): boolean => Option.exists(Option.fromUndefinedOr(row.assignment), (assignment) => assignment.mount === mount);
 /** The value a caller has made sure is there. */
 const present = <Value>(maybeValue: Option.Option<Value>, what: string): Value =>
@@ -183,7 +190,9 @@ const summaryShowsNoMachineRoom = async (
 /** An installed workflow's component. A reference answers every name it is asked for, so there is nothing in it to check. */
 const isLauncherComponent = (value: unknown): value is LauncherComponent => Predicate.isNotNullish(value);
 const isBound = (requirement: Requirement): requirement is Extract<Requirement, { status: "bound" }> => requirement.status === "bound";
-const isCreation = (value: unknown): value is { readonly createBound: FunctionHandle<"action", CreateWorker> } => Predicate.hasProperty(value, "createBound");
+/** A claim's yes to one create: the connector's function and the filesystems as it is asked to mount them, IDs included. */
+const isCreation = (value: unknown): value is { readonly createBound: FunctionHandle<"action", CreateWorker>; readonly mounts: ReadonlyArray<CreatedMount> } =>
+  Predicate.hasProperty(value, "createBound") && Predicate.hasProperty(value, "mounts");
 const isHandle = (value: unknown): value is FunctionHandle<"action", ExistingWorker> => typeof value === "string";
 
 /**
@@ -203,16 +212,26 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
   /** The way an installed workflow keeps its machines warm; none for one that removes them once nothing waits, or isn't installed. */
   const warmKeepingOfWorkflow = (workflow: string) => Option.flatMap(Option.fromUndefinedOr(installed.get(workflow)), ({ graph }) => warmKeepingOf(graph));
   const isWarm = (workflow: string): boolean => Option.isSome(warmKeepingOfWorkflow(workflow));
-  /** Whether a machine is still the one its step would be given now: same organization, holder, receipt and fingerprint. */
+  /**
+   * The compute connector's three functions for workflow machines, which only this launcher calls: `createBound` with the
+   * machine a step is assigned, `getBound` and `removeBound` with what the launch's own row names.
+   */
+  const workerFunctions = {
+    createBound: componentFunction<"action">(input.components, { mount, module: "workers", name: "createBound" }),
+    getBound: componentFunction<"action">(input.components, { mount, module: "workers", name: "getBound" }),
+    removeBound: componentFunction<"action">(input.components, { mount, module: "workers", name: "removeBound" }),
+  };
+  /** Whether a machine is still the one its step would be given now: same organization, owner, receipt and fingerprint. */
   const isCurrentAssignment = (
     row: Launch,
-    current: { readonly byStep: ReadonlyMap<string, FingerprintedMachine>; readonly capabilities: ReadonlyMap<string, WorkerCapability> },
+    current: { readonly byStep: ReadonlyMap<string, FingerprintedMachine>; readonly runnable: ReadonlySet<string> },
   ): boolean =>
     Option.exists(
       named(Option.fromUndefinedOr(row.step)),
       (step) =>
         isOf(row, organization) &&
-        Option.exists(Option.fromUndefinedOr(current.capabilities.get(step)), ({ caller }) => caller.holder === row.holder) &&
+        Option.isSome(ownerOf(row)) &&
+        current.runnable.has(step) &&
         isAssigned(row, mount, Option.fromUndefinedOr(current.byStep.get(step))),
     );
   // The components are references made as they are asked for, so none can be found by its name among an object's own.
@@ -242,46 +261,27 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
   const launchedRow = makeFunctionReference<"query", { worker: string }, Parameters<typeof Option.fromNullOr<Launch>>[0]>(`${input.module}:launched`);
   const workerAction = makeFunctionReference<"action">(`${input.module}:worker`);
 
-  // A sibling declaration may still grant this pool. Only the original name and
-  // step can authorize a receipt. Filesystem and queue admission apply to new work.
-  const workerOperation = async (ctx: Mutation, row: Launch, operation: "getBound" | "removeBound"): Promise<Option.Option<string>> => {
-    const maybeOwned = Option.all({
-      workflow: named(Option.fromNullOr(row.workflow)),
-      step: named(Option.fromUndefinedOr(row.step)),
-      resource: named(Option.fromNullOr(row.resource)),
-      receipt: Option.fromUndefinedOr(row.receipt),
-    });
-    if (Option.isNone(maybeOwned) || !isMountedAt(row, mount) || isAwaiting(row) || isUnconfirmed(row) || !inScope(row.worker) || !isOf(row, organization))
+  /**
+   * The connector function a launch's machine is read or removed through, decided from the launch's own row alone: a row of
+   * this installation, organization and pool, with a receipt naming the function it was started with, and its workflow's
+   * owner. Neither the workflow's declaration nor its binding now is asked, so a machine whose workflow was removed or
+   * rebound is still read and removed: a missed removal is a machine that keeps costing money.
+   */
+  const workerOperation = async (row: Launch, operation: "getBound" | "removeBound"): Promise<Option.Option<string>> => {
+    const maybeReceipt = Option.fromUndefinedOr(row.receipt);
+    if (
+      Option.isNone(maybeReceipt) ||
+      Option.isNone(ownerOf(row)) ||
+      !isMountedAt(row, mount) ||
+      isAwaiting(row) ||
+      isUnconfirmed(row) ||
+      !inScope(row.worker) ||
+      !isOf(row, organization)
+    )
       return Option.none();
     if (row.state === "ended" && (operation === "removeBound" || neverStarted(row) || isPastGrace(row))) return Option.none();
-    const { workflow, step, resource, receipt } = maybeOwned.value;
-    const maybeDeclared = Option.flatMap(Option.fromUndefinedOr(installed.get(workflow)), ({ graph }) =>
-      Option.filter(
-        declaredResource(graph, resource),
-        (declaration) =>
-          allows(declaration, { ...computeWorker, permission: "run" }) &&
-          graph.steps.some((entry) => entry.id === step && Option.isSome(Option.fromUndefinedOr(entry.machine)) && resourcesOf(entry).includes(resource)),
-      ),
-    );
-    if (Option.isNone(maybeDeclared)) return Option.none();
-    const declaration = maybeDeclared.value;
-    const maybeRequirement = Arr.findFirst(await input.resources.requirementsFor(ctx, workflow), (entry) => entry.name === resource);
-    const maybeBinding = Option.filter(
-      Option.map(Option.filter(maybeRequirement, isBound), ({ binding }) => binding),
-      (binding) =>
-        binding.provider === declaration.provider &&
-        binding.type === declaration.type &&
-        binding.connection === `${mount}:${row.connection}` &&
-        binding.instance === receipt.pool,
-    );
-    if (Option.isNone(maybeBinding)) return Option.none();
-    const maybeCapability = Option.filter(
-      await input.resources.findWorkerCapability(ctx, { workflow, step, resource, binding: maybeBinding.value, permission: "run" }),
-      ({ caller }) => caller.organization === organization && caller.holder === row.holder,
-    );
-    if (Option.isNone(maybeCapability)) return Option.none();
-    const handle: string = await createFunctionHandle(maybeCapability.value.workers[operation]);
-    return Option.liftPredicate(handle, (one) => one === receipt[operation]);
+    const handle: string = await createFunctionHandle(workerFunctions[operation]);
+    return Option.liftPredicate(handle, (one) => one === maybeReceipt.value[operation]);
   };
 
   /** Whether a launch's worker has taken any run of its workflow. */
@@ -290,15 +290,14 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
 
   /**
    * What a launch's first result adds to its row: for a machine that failed before taking any task, that it did and the end
-   * of its output, with session tokens removed; nothing for any other end.
+   * of its output, with session tokens removed; nothing for any other end, nor for a machine of a workflow no longer
+   * installed, whose component may be gone and whose steps are never started again.
    */
   const startFailureOf = async (ctx: Mutation, input: { readonly row: Launch; readonly result: string; readonly maybeOutput: Option.Option<string> }) => {
     const { row } = input;
     if (!isFailedMachine(input.result)) return {};
-    const maybeOwned = Option.all({
-      workflow: named(Option.fromNullOr(row.workflow)),
-      component: Option.flatMap(named(Option.fromNullOr(row.workflow)), componentOf),
-    });
+    const maybeWorkflow = Option.filter(named(Option.fromNullOr(row.workflow)), (workflow) => installed.has(workflow));
+    const maybeOwned = Option.all({ workflow: maybeWorkflow, component: Option.flatMap(maybeWorkflow, componentOf) });
     if (Option.isNone(maybeOwned) || (await hasTaken(ctx, { ...maybeOwned.value, row }))) return {};
     return { endedBeforeTask: true, ...optionalField("output", Option.flatMap(input.maybeOutput, keptOutputOf)) };
   };
@@ -353,22 +352,19 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
       // The app verifies that this installation and pool are active on each read.
       requirements: await resources.requirementsFor(ctx, workflow),
       holdAgents: definition.graph.steps.some((step) => step.kind === "agent") && (await input.readSpendingLimit(ctx)).holds,
-      maybeModelAvailable: Option.some(async (names, bound) => Option.isSome(await resources.findAvailableModel(ctx, workflow, names, bound))),
+      maybeModelAvailable: Option.some(async (names, bound) => Option.isSome(await resources.findAvailableModel(ctx, names, bound))),
       maybeModelChoiceAvailable: Option.some((group, bound) => resources.modelChoiceAvailable(ctx, workflow, group, bound)),
     });
-    const capabilities = new Map<string, WorkerCapability>();
+    /** The steps whose machine the organization lets run on its binding now. */
+    const runnable = new Set<string>();
     for (const [step, machine] of machines.byStep) {
-      const maybeCapability = Option.filter(
-        await resources.findWorkerCapability(ctx, { workflow, step, resource: machine.resource, permission: "run", binding: machine.binding }),
-        ({ caller }) => caller.organization === organization && caller.holder.trim().length > 0,
-      );
-      if (Option.isSome(maybeCapability)) capabilities.set(step, maybeCapability.value);
+      if (await resources.mayRunMachine(ctx, { workflow, step, resource: machine.resource, permission: "run", binding: machine.binding })) runnable.add(step);
     }
     // A held step starts nothing until its next try, `always` included; then one machine of it at a time.
     const holds = await startHoldsOf(ctx, { workflow, component, byStep: machines.byStep });
     const isWaiting = (step: string) => Option.exists(Option.fromUndefinedOr(holds.get(step)), ({ nextTryAt }) => Date.now() < nextTryAt);
-    const available = machines.available.map((one) => ({ ...one, steps: one.steps.filter((step) => capabilities.has(step) && !isWaiting(step)) }));
-    return Option.some({ component, available, byStep: machines.byStep, capabilities, retrying: new Set(holds.keys()) });
+    const available = machines.available.map((one) => ({ ...one, steps: one.steps.filter((step) => runnable.has(step) && !isWaiting(step)) }));
+    return Option.some({ component, available, byStep: machines.byStep, runnable, retrying: new Set(holds.keys()) });
   };
 
   /**
@@ -523,7 +519,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (Option.isSome(maybeWorkerAction)) {
           const { launch: id, operation } = maybeWorkerAction.value;
           const maybeRow = Option.filter(Option.fromNullOr(await ctx.db.get(id)), (row) => isOfWorkflow(row, workflow));
-          const maybeHandle = Option.isNone(maybeRow) ? Option.none() : await workerOperation(ctx, maybeRow.value, operation);
+          const maybeHandle = Option.isNone(maybeRow) ? Option.none() : await workerOperation(maybeRow.value, operation);
           if (Option.isNone(maybeHandle)) return;
           return maybeHandle.value;
         }
@@ -573,13 +569,13 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         // cutover completes. It never enters demand, dispatch or refresh.
         const live = active.filter((row) => Option.isSome(Option.fromUndefinedOr(row.receipt)) && inScope(row.worker));
         const fenced = live.length !== active.length;
-        const starts: Array<FingerprintedMachine & { step: string; capability: WorkerCapability }> = [];
+        const starts: Array<FingerprintedMachine & { step: string }> = [];
         let moreStarts = false;
         let drain: string[] = [];
         const startsOnly = active.length === 0 && !starting;
         const maybeCurrent = !refreshOnly && (!fenced || live.length > 0) ? await resolve(ctx, workflow, { startsOnly }) : Option.none();
         if (Option.isSome(maybeCurrent)) {
-          const { component, available, byStep, capabilities, retrying } = maybeCurrent.value;
+          const { component, available, byStep, retrying } = maybeCurrent.value;
           const currentAssignment = (row: Launch) => isCurrentAssignment(row, maybeCurrent.value);
           if (Option.isSome(maybeReservation)) {
             if (!currentAssignment(maybeReservation.value)) return false;
@@ -606,16 +602,17 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             const maybeConfirmed = Option.filter(named(Option.fromUndefinedOr(reservation.step)), (step) => Option.contains(Arr.head(demand.start), step));
             const maybeReceipt = Option.fromUndefinedOr(reservation.receipt);
             if (Option.isNone(maybeConfirmed) || Option.isNone(maybeReceipt)) return false;
-            const { workers } = present(Option.fromUndefinedOr(capabilities.get(maybeConfirmed.value)), "a confirmed step's permission");
+            // The confirmed step's machine now, the one `currentAssignment` compared the reservation with above.
+            const { mounts } = present(Option.fromUndefinedOr(byStep.get(maybeConfirmed.value)), "a confirmed step's machine");
             const receipt = maybeReceipt.value;
             if (
-              receipt.getBound !== (await createFunctionHandle(workers.getBound)) ||
-              receipt.removeBound !== (await createFunctionHandle(workers.removeBound))
+              receipt.getBound !== (await createFunctionHandle(workerFunctions.getBound)) ||
+              receipt.removeBound !== (await createFunctionHandle(workerFunctions.removeBound))
             )
               return false;
-            const createBound = await createFunctionHandle(workers.createBound);
+            const createBound = await createFunctionHandle(workerFunctions.createBound);
             await ctx.db.replace(reservation._id, Struct.omit(reservation, ["awaitingCreate"]));
-            return { createBound };
+            return { createBound, mounts };
           }
           // A retry page has no starts or drain decisions. Resume with a bounded
           // refresh, even when this page was reached from a start continuation.
@@ -630,7 +627,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           for (const step of demand.start) {
             if (isTrying(step)) continue;
             const machine = present(Option.fromUndefinedOr(byStep.get(step)), `the machine of step ${step}`);
-            starts.push({ ...machine, step, capability: present(Option.fromUndefinedOr(capabilities.get(step)), `the permission of step ${step}`) });
+            starts.push({ ...machine, step });
           }
           moreStarts = demand.more;
           drain = demand.drain;
@@ -638,6 +635,8 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (Option.isSome(maybeReservation)) return false;
         let refreshed = 0;
         const drainingWorkers = new Set(drain);
+        // A workflow the organization no longer installs takes no task again, so each of its machines is removed now.
+        const isRemovedWorkflow = !installed.has(workflow);
         // After the paged refresh, only the full admission pass knows which
         // idle workers are surplus. Mark one batch and recompute any remainder.
         const targets = starting ? live.filter((row) => !isDraining(row) && drainingWorkers.has(row.worker)) : live;
@@ -646,7 +645,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           if (isUnconfirmed(row) && now < row.deadline) continue;
           const maybeJob = Option.fromUndefinedOr(row.job);
           const isBusy = Option.isSome(maybeJob) && isLive(Option.fromNullOr(await ctx.db.system.get(maybeJob.value)));
-          const draining = isDraining(row) || drainingWorkers.has(row.worker) || now >= row.deadline;
+          const draining = isDraining(row) || drainingWorkers.has(row.worker) || now >= row.deadline || isRemovedWorkflow;
           if (isBusy) {
             if (draining && !isDraining(row)) await ctx.db.patch(row._id, { draining: true });
             continue;
@@ -663,17 +662,16 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         }
         if (Option.exists(maybeStartsAfter, (startsAfter) => live.length < startsAfter)) return { workflow, status: "capacity changed" };
         const started: string[] = [];
-        for (const { resource, step, pool, connection, machine, module, identity, capability } of starts) {
+        for (const { resource, step, pool, connection, machine, module, identity } of starts) {
           if (live.length + started.length >= MAX_RESERVATIONS) break;
           const name = workerNameOf({ workflow, unique: crypto.randomUUID() });
           const worker = `${pool}/${name}`;
           if (Option.isSome(await find(ctx, worker))) throw new Error("machine identifier already claimed");
-          const { caller, workers } = capability;
           const receipt = {
-            organization: caller.organization,
+            organization,
             pool,
-            getBound: await createFunctionHandle(workers.getBound),
-            removeBound: await createFunctionHandle(workers.removeBound),
+            getBound: await createFunctionHandle(workerFunctions.getBound),
+            removeBound: await createFunctionHandle(workerFunctions.removeBound),
           };
           const job = await ctx.scheduler.runAfter(0, workerAction, { worker, operation: "start" });
           await ctx.db.insert("computeLaunches", {
@@ -684,7 +682,8 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             assignment: { mount, module, machine, identity, platformVersion: PLATFORM_VERSION },
             worker,
             connection,
-            holder: caller.holder,
+            // The machine's owner at the connector, read back for every get and remove (`ownerOf`).
+            holder: workflowHolder(workflow),
             job,
             awaitingCreate: true,
             state: "starting",
@@ -712,23 +711,23 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         const maybeRow = Option.fromNullOr(await ctx.runQuery(launchedRow, { worker }));
         if (Option.isNone(maybeRow)) return { status: "missing" };
         const row = maybeRow.value;
-        const { connection, holder, deadline } = row;
+        const { connection, deadline } = row;
         const maybeOwned = Option.all({
           receipt: Option.fromUndefinedOr(row.receipt),
           workflow: named(Option.fromNullOr(row.workflow)),
           resource: named(Option.fromNullOr(row.resource)),
+          owner: ownerOf(row),
         });
         if (Option.isNone(maybeOwned)) return { status: "refused", reason: "missing workflow worker receipt" };
-        const { receipt, workflow, resource } = maybeOwned.value;
+        const { receipt, workflow, resource, owner } = maybeOwned.value;
         const maybeAssignment = Option.fromUndefinedOr(row.assignment);
         if (receipt.organization !== organization || Option.exists(maybeAssignment, (assignment) => assignment.mount !== mount)) {
           return { status: "refused", reason: "receipt belongs to another installation" };
         }
-        const caller = { holder, organization: receipt.organization };
         const id = receipt.pool;
         const name = worker.slice(id.length + 1);
         if (!id || !name || worker !== `${id}/${name}` || /[/*]/.test(id) || /[/*]/.test(name)) return { status: "refused", reason: "invalid worker receipt" };
-        const lookup = { connection, caller, id, worker };
+        const lookup: ExistingWorker = { connection, organization, id, owner, worker };
         /** Whether an answer names another worker than the one asked for. */
         const isAnother = (answer: unknown) => {
           const answered = resourceOf(answer);
@@ -770,7 +769,6 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           };
           // A warm machine runs until it is removed, so the connector is given no timeout for it.
           const machine = warm ? Struct.omit(assignment.machine, ["timeoutSeconds"]) : assignment.machine;
-          const spec = { ...machine, pool: id, name, environment };
           // This is the last database transaction before the external action. Never retry an ambiguous create.
           const maybeAnswered = Option.fromNullishOr(await ctx.runMutation(claim, { workflow, beforeCreate: worker }).catch(() => false));
           // A concurrent dispatch consumed the reservation. It alone owns settlement.
@@ -780,7 +778,10 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             await ctx.runMutation(settle, { worker, result: "not started: assignment unavailable", ended: true, pendingOnly: Option.isNone(maybeAllowed) });
             return { status: "refused" };
           }
-          const answer: unknown = await ctx.runAction(maybeAllowed.value.createBound, { connection, caller, id, spec });
+          const { createBound, mounts } = maybeAllowed.value;
+          // The filesystems the claim confirmed, each with its binding's immutable ID: the assignment's, which keeps none.
+          const create: CreateWorker = { connection, organization, id, owner, spec: { ...machine, filesystems: [...mounts], pool: id, name, environment } };
+          const answer: unknown = await ctx.runAction(createBound, create);
           const { status, reason: maybeReason } = answerOf(answer);
           if (status === "ready" && isAnother(answer)) {
             await ctx.runMutation(settle, { worker, result: "worker receipt mismatch", ended: false });

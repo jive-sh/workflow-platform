@@ -2,7 +2,6 @@ import { makeFunctionReference, type GenericActionCtx } from "convex/server";
 import { v, type Infer, type ObjectType } from "convex/values";
 import { Equal, Option, Predicate, Record } from "effect";
 import type { ComponentFunction } from "../compute/component-function";
-import { workflowHolder } from "../compute/tables";
 import { generativeResourceNames, type BoundResource } from "../graph";
 import { isTrue } from "../optional-field";
 import { findGroup, permissionsOf } from "./declarations";
@@ -130,7 +129,9 @@ const mayReachCompute = ({ type, instance }: BoundResource, call: Calling): bool
 
 /**
  * Calls one resource function of the connector a run's resource is bound to (`workflowFunctions`' `callResource`). It
- * reads the run's binding through `resourceOfRun`, which the app exports from `workflowModule`.
+ * reads the run's binding through `resourceOfRun`, which the app exports from `workflowModule`. Every check is the
+ * platform's own: the connector is told only the connection, the organization and the resource's id, the immutable one
+ * where the binding stores it, and checks nothing of who calls.
  */
 export const runResourceCaller = (
   { organization, declarations, boundCalls }: Installation,
@@ -168,10 +169,6 @@ export const runResourceCaller = (
       maybeModel: "model" in run ? Option.some(run.model) : Option.none(),
     });
     if (Option.isNone(maybeOwn)) return refused("The requested operation is outside this resource binding.");
-    return await ctx.runAction(target.reference, {
-      ...maybeOwn.value,
-      connection: target.address.componentConnection,
-      caller: { holder: workflowHolder(workflow), organization },
-    });
+    return await ctx.runAction(target.reference, { ...maybeOwn.value, connection: target.address.componentConnection, organization });
   };
 };

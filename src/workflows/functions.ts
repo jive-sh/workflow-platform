@@ -14,7 +14,6 @@ import {
 import { compareValues, ConvexError, v, type ObjectType } from "convex/values";
 import { Array as Arr, Option, Record, Result, Schema, Struct } from "effect";
 import { affinityBranchValidator } from "../affinity-branch";
-import { findSourceRepositoryIdOfEnv, provisionComputeFilesystem } from "../compute/provision";
 import { eventMapperOf } from "../definition/workflow";
 import {
   budgetsValidator,
@@ -105,12 +104,11 @@ const hasTimer = (graph: WorkflowGraph): boolean => graph.events.some(({ kind })
 const runsSubWorkflows = (graph: WorkflowGraph): boolean => graph.steps.some((step) => Option.isSome(Option.fromUndefinedOr(step.workflow)));
 
 /**
- * What an organization that says nothing else gives its workflow functions: the `workflows` module, and the source
- * repository its deploy recorded (`findSourceRepositoryIdOfEnv`). Spread it first: `{ ...WORKFLOW_FUNCTIONS_DEFAULTS, … }`.
+ * What an organization that says nothing else gives its workflow functions: the `workflows` module, and no step
+ * telemetry. Spread it first: `{ ...WORKFLOW_FUNCTIONS_DEFAULTS, … }`.
  */
-export const WORKFLOW_FUNCTIONS_DEFAULTS: Pick<WorkflowFunctionsInput, "workflowModule" | "findSourceRepositoryId" | "maybeEmitStepTelemetry"> = {
+export const WORKFLOW_FUNCTIONS_DEFAULTS: Pick<WorkflowFunctionsInput, "workflowModule" | "maybeEmitStepTelemetry"> = {
   workflowModule: WORKFLOW_FUNCTIONS_MODULE,
-  findSourceRepositoryId: () => findSourceRepositoryIdOfEnv(process.env),
   maybeEmitStepTelemetry: Option.none(),
 };
 
@@ -119,8 +117,6 @@ export interface WorkflowFunctionsInput extends WorkflowInstallation {
   readonly authorizePerson: AuthorizeWorkflowPerson;
   /** The organization's one rule for which connector function a caller may call (`ConnectorResourceFunction`), applied to a run's resource call. */
   readonly findResourceFunction: FindConnectorResourceFunction;
-  /** The immutable id of the repository the organization's deploy recorded, the only one `provisionResource` provisions for. */
-  readonly findSourceRepositoryId: () => Option.Option<string>;
   /** The app module that exports these functions, where `register` finds the hooks it hands each component. */
   readonly workflowModule: string;
   /** Optional fail-open observability sink for step wait-time and execution-time metrics. */
@@ -147,7 +143,7 @@ export interface WorkflowFunctionsInput extends WorkflowInstallation {
  */
 export const workflowFunctions = (input: WorkflowFunctionsInput) => {
   const installation = workflowInstallation(input);
-  const { organization, components, list, installed, inventory, declarations, resources, models, checkedFields } = installation;
+  const { organization, list, installed, inventory, declarations, resources, models, checkedFields } = installation;
   const { refuseReading, write } = otherTasks(installation);
   const take = taskTaker(installation);
   const reportModels = modelReporter(installation);
@@ -281,7 +277,6 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       returns: v.null(),
       handler: async (ctx, { workflow, hooks }) => {
         const { component, definition } = installed(workflow);
-        await resources.reconcileComputeBindings(ctx, workflow);
         await ctx.runMutation(component.workflows.register, {
           graph: definition.graph,
           hooks,
@@ -306,14 +301,6 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       returns: v.null(),
       handler: (ctx, args) => ctx.runMutation(installed(args.workflow).component.workflows.setBudgets, args),
     }),
-    /** Creates or confirms a declared compute filesystem at deploy, for the source repository the deploy recorded (`provisionComputeFilesystem`). */
-    provisionResource: provisionComputeFilesystem({
-      organization,
-      components,
-      findSourceRepositoryId: input.findSourceRepositoryId,
-      findConnectionAddress: (connection) => inventory.findAddress(connection),
-      findComputeConnection: (ctx, connection, type) => inventory.findComputeConnection(ctx, connection, type),
-    }),
     /**
      * Binds a resource a workflow declares to one resource (`instance`) of one of the organization's connections. A
      * deployer from before `bindResources` binds with this, one resource at a time.
@@ -328,8 +315,8 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       },
     }),
     /**
-     * Binds every resource a deploy binds of one workflow in one transaction, its grants worked out from all of them
-     * together (`OrganizationResources.bindAll`): one binding refused leaves every row and grant as it was.
+     * Binds every resource a deploy binds of one workflow in one transaction, their immutable ids checked against all of
+     * them together (`OrganizationResources.bindAll`): one binding refused leaves every row as it was.
      */
     bindResources: internalMutation({
       args: { workflow: v.string(), bindings: v.array(v.object({ ...Struct.omit(resourceBindingValidator.fields, ["workflow"]), ...namedDeclaration })) },
@@ -357,10 +344,10 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
     /** The connection and instance a run of `step` reaches `resource` on, or why it may not (`OrganizationResources.ofRun`). */
     resourceOfRun: internalQuery({ args: resourceOfRunArguments, handler: readResourceOfRun }),
     /**
-     * One resource function of the connector a run's resource is bound to, as the run's workflow (`workflow:<name>`):
-     * the worker functions' `resourceCall` calls it once it has checked that the run is the worker's. It refuses a
-     * resource the step doesn't list or the organization didn't bind, and a function no caller may call
-     * (`findResourceFunction`); the connector refuses whatever the binding's grant doesn't cover. Answers the connector's
+     * One resource function of the connector a run's resource is bound to, on the bound resource's immutable id: the
+     * worker functions' `resourceCall` calls it once it has checked that the run is the worker's. It refuses a resource
+     * the step doesn't list or the organization didn't bind, a function no caller may call (`findResourceFunction`), and
+     * whatever the binding's declared permissions don't cover; the connector checks none of it. Answers the connector's
      * own answer, or `{ status: "refused", reason }`.
      */
     callResource: internalAction({ args: callResourceArguments, handler: callResource }),
@@ -597,7 +584,7 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
             const names = namesOf(row.step);
             const instances = Arr.getSomes(names.map((name) => Option.map(Record.get(bound, name), ({ instance }) => instance)));
             if (names.length === 0 || instances.length < names.length) return row;
-            const isBlocked = isQueued && isAllBound && !isHeld && Option.isNone(await models.findAvailableModel(ctx, workflow, names, bound));
+            const isBlocked = isQueued && isAllBound && !isHeld && Option.isNone(await models.findAvailableModel(ctx, names, bound));
             return { ...row, modelPriority: instances, ...(isBlocked ? { blockedReason } : {}) };
           }),
         );

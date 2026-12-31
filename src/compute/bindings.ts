@@ -9,26 +9,26 @@ import type * as Wire from "./component-validators";
 import type { maybeRegistrationSummary } from "../workflows/component-validators";
 import { PLATFORM_MACHINE_FIELDS, type createdMachineValidator, type providerMachineValidator } from "./machine";
 
+/**
+ * What the launcher sends with each of the compute connector's `workers.createBound`, `getBound` and `removeBound`, the
+ * three only it calls: the connection, the organization, the pool, and whose machine it is. The connector decides
+ * nothing else about the caller.
+ */
 type BoundRequest = {
   connection: string;
-  caller: { organization: string; holder: string };
+  organization: string;
   /** The installed pool ID. */
   id: string;
+  /**
+   * Whose machine it is: its workflow's `workflowHolder`, the holder string the connector's grants named before 7.0.0. The
+   * connector keeps it with the machine it creates, and answers a get or remove only for the same owner.
+   */
+  owner: string;
 };
 export type CreateWorker = BoundRequest & {
   spec: Infer<typeof createdMachineValidator> & { pool: string; name: string; environment: Record<string, string> };
 };
 export type ExistingWorker = BoundRequest & { worker: string };
-
-/** The organization supplies the connector caller and the operations for this exact binding. */
-export interface WorkerCapability {
-  readonly caller: BoundRequest["caller"];
-  readonly workers: {
-    readonly createBound: FunctionReference<"action", "internal", CreateWorker>;
-    readonly getBound: FunctionReference<"action", "internal", ExistingWorker>;
-    readonly removeBound: FunctionReference<"action", "internal", ExistingWorker>;
-  };
-}
 
 export interface WorkerRequest {
   readonly workflow: string;
@@ -50,13 +50,13 @@ export interface ComputeLauncherInput {
   /** The connector mount's trusted pool setting, for a deployment that is scoped to one pool. */
   readonly maybeWorkerScopedPool: Option.Option<string>;
   readonly workflows: ReadonlyArray<AnyWorkflow>;
+  /** The app's components: each installed workflow's by its name, and the compute connector's at `mount`. */
   readonly components: Readonly<Record<string, object>>;
   readonly resources: {
     requirementsFor(ctx: GenericMutationCtx<GenericDataModel>, workflow: string): Promise<ReadonlyArray<Requirement>>;
     /** The model a step without a group would be given now; none when no model it may use is free. */
     findAvailableModel(
       ctx: GenericMutationCtx<GenericDataModel>,
-      workflow: string,
       names: ReadonlyArray<string>,
       bound: Readonly<Record<string, BoundResource>>,
     ): Promise<Option.Option<{ binding: BoundResource }>>;
@@ -67,8 +67,8 @@ export interface ComputeLauncherInput {
       group: RegisteredGroup,
       bound: Readonly<Record<string, BoundResource>>,
     ): Promise<boolean>;
-    /** What the organization grants a step's machine; none refuses it one. */
-    findWorkerCapability(ctx: GenericMutationCtx<GenericDataModel>, request: WorkerRequest): Promise<Option.Option<WorkerCapability>>;
+    /** Whether the organization lets a step's machine run on this binding now; false refuses it one. */
+    mayRunMachine(ctx: GenericMutationCtx<GenericDataModel>, request: WorkerRequest): Promise<boolean>;
   };
   readSpendingLimit(ctx: GenericMutationCtx<GenericDataModel>): Promise<{ holds: boolean }>;
   readonly findOrganizationSiteUrl: () => Option.Option<string>;
@@ -113,8 +113,13 @@ const NEITHER = Schema.encodeSync(Schema.Struct({ declaration: Missing, binding:
 const NO_PACKAGE = Schema.encodeSync(Schema.Struct({ package: Missing }))({ package: Option.none() });
 
 type Bound = Readonly<Record<string, BoundResource>>;
-/** A step's machine now, and a fingerprint of everything that decides what it runs. */
-export type FingerprintedMachine = BoundMachine & { identity: string };
+/** A filesystem as the connector is asked to mount it: with the immutable ID its binding stores. */
+export type CreatedMount = Infer<typeof createdMachineValidator>["filesystems"][number];
+/**
+ * A step's machine now, and a fingerprint of everything that decides what it runs, its filesystems' bindings and their
+ * immutable IDs included; `mounts` is its filesystems as the connector is asked to mount them.
+ */
+export type FingerprintedMachine = BoundMachine & { identity: string; mounts: ReadonlyArray<CreatedMount> };
 
 /**
  * The machines a workflow's steps may have now, by its registered graph and its bindings: `byStep` for every step with a
@@ -188,7 +193,8 @@ export async function boundMachines(input: {
         (one) => one.length > 0,
       );
       if (Option.isNone(maybeModule)) continue;
-      const filesystems = spec.filesystems.flatMap((mounted) => {
+      // A filesystem whose binding stores no immutable ID gives the step no machine: the connector mounts by that ID.
+      const mounts = spec.filesystems.flatMap((mounted) => {
         const maybeBound = Option.filter(
           boundAs(mounted.filesystem),
           (binding) =>
@@ -199,9 +205,14 @@ export async function boundMachines(input: {
             resourcesOf(step).includes(mounted.filesystem) &&
             Option.exists(declaredResource(graph, mounted.filesystem), (declaration) => permits(declaration, "mount")),
         );
-        return Option.toArray(Option.map(maybeBound, ({ instance }) => ({ ...mounted, filesystem: instance })));
+        const maybeMount = Option.flatMap(maybeBound, (binding) => {
+          const maybeImmutableId = Option.filter(Option.fromUndefinedOr(binding.immutableId), (id) => id.length > 0);
+          return Option.map(maybeImmutableId, (id): CreatedMount => ({ ...mounted, filesystem: binding.instance, immutableId: id }));
+        });
+        return Option.toArray(maybeMount);
       });
-      if (filesystems.length !== spec.filesystems.length) continue;
+      if (mounts.length !== spec.filesystems.length) continue;
+      const filesystems = mounts.map((mount) => Struct.omit(mount, ["immutableId"]));
       const resolved = { resource, binding: worker, connection, pool: worker.instance, module: maybeModule.value, machine: { ...spec, filesystems } };
       const maybeGroup = modelGroupOf(graph, step);
       if (Option.isSome(Option.fromUndefinedOr(step.modelGroup)) && Option.isNone(maybeGroup)) continue;
@@ -228,7 +239,7 @@ export async function boundMachines(input: {
       const bytes = new TextEncoder().encode(JSON.stringify(Option.getOrThrow(maybeCanonical)));
       const digest = await crypto.subtle.digest("SHA-256", bytes);
       const identity = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-      byStep.set(id, { ...resolved, identity });
+      byStep.set(id, { ...resolved, identity, mounts });
       if (input.holdAgents && step.kind === "agent") continue;
       const bound = Object.fromEntries(bindings);
       if (Option.isSome(maybeGroup)) {

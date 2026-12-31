@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { Option, Record } from "effect";
-import { BOUND, ORGANIZATION, SERVER, start, type Server } from "./workflow-server";
+import { actionGeneric, componentsGeneric, defineSchema, makeFunctionReference } from "convex/server";
+import { v } from "convex/values";
+import { convexTest } from "convex-test";
+import { Option, Record, Struct } from "effect";
+import { componentFunction } from "../../src/compute/component-function";
+import { BOUND, CODE_ID, ORGANIZATION, SERVER, start, type Server } from "./workflow-server";
 
 /** What a run may do with the resources its step lists: which it reaches, and the connector's function it calls on one. */
 const running = { run: "r1", status: "running", workflow: "review", step: "write" };
@@ -25,7 +29,8 @@ const TAKEN: Server = {
   claims: [{ model: "big" }],
 };
 const LEGACY: Server = { ...RUNNING, isAgent: true, claims: [{}] };
-const caller = { holder: "workflow:review", organization: ORGANIZATION };
+/** What a connector is told beside a call's own arguments: the organization, and nothing of who calls. */
+const organization = ORGANIZATION;
 
 /** What a run's call answers, and the connectors' functions it reached, in order. */
 const call = async (server: Server, args: object) => {
@@ -39,16 +44,18 @@ const generate = { resource: "opus", module: "inference", function: "generate", 
 const classify = { resource: "judge", module: "classifiers", function: "classify", args: { state: { text: "turn" } } };
 
 describe("a run's call", () => {
-  test("runs the connector's function on what is bound, as the workflow, with the run's own arguments", async () => {
+  test("runs the connector's function on the bound resource's immutable id, with the run's own arguments", async () => {
     for (const args of [{}, { args: { id: "acme/app" } }, { args: { id: "Acme/App" } }]) {
       expect(await call(RUNNING, { ...get, ...args })).toEqual({
         answer: { status: "found" },
-        calls: [{ name: "repositories.get", args: { id: "acme/app", connection: "g1", caller } }],
+        calls: [{ name: "repositories.get", args: { id: CODE_ID, connection: "g1", organization } }],
       });
     }
     const mixed = { ...RUNNING, bindings: [{ ...BOUND.code, instance: "Acme/App" }] };
-    expect((await call(mixed, { ...get, args: { id: "acme/APP" } })).calls).toMatchObject([{ args: { id: "acme/app" } }]);
-    expect((await call(RUNNING, classify)).calls).toEqual([{ name: "classifiers.classify", args: { ...classify.args, id: "jev", connection: "a1", caller } }]);
+    expect((await call(mixed, { ...get, args: { id: "acme/APP" } })).calls).toMatchObject([{ args: { id: CODE_ID } }]);
+    expect((await call(RUNNING, classify)).calls).toEqual([
+      { name: "classifiers.classify", args: { ...classify.args, id: "jev", connection: "a1", organization } },
+    ]);
   });
 
   test("asks the organization's rule for the function on the connection its resource is bound to", async () => {
@@ -65,10 +72,10 @@ describe("a run's call", () => {
   test("asks the model the run took, by its own instance", async () => {
     expect(await call(TAKEN, generate)).toEqual({
       answer: { status: "found" },
-      calls: [{ name: "inference.generate", args: { ...generate.args, id: "one", connection: "a1", caller } }],
+      calls: [{ name: "inference.generate", args: { ...generate.args, id: "one", connection: "a1", organization } }],
     });
     const { calls } = await call(LEGACY, { ...generate, args: { prompt: "hello", id: "two" } });
-    expect(calls).toEqual([{ name: "inference.generate", args: { prompt: "hello", id: "one", connection: "a1", caller } }]);
+    expect(calls).toEqual([{ name: "inference.generate", args: { prompt: "hello", id: "one", connection: "a1", organization } }]);
   });
 
   test("asks the classifier the run took only as that model", async () => {
@@ -81,14 +88,18 @@ describe("a run's call", () => {
         { resource: "judge", instance: "jev", model: "jev", binding: { connection: "models:a1", provider: "classifier", type: "classifier", instance: "jev" } },
       ],
     };
-    expect((await call(judged, classify)).calls).toEqual([{ name: "classifiers.classify", args: { ...classify.args, id: "jev", connection: "a1", caller } }]);
+    expect((await call(judged, classify)).calls).toEqual([
+      { name: "classifiers.classify", args: { ...classify.args, id: "jev", connection: "a1", organization } },
+    ]);
     expect(await call({ ...judged, claims: [] }, classify)).toEqual({ answer: no("the run did not take this inference resource"), calls: [] });
   });
 
   test("reads the filesystem its step is bound to, and does nothing else on a compute connector", async () => {
     const files = { resource: "data", module: "filesystems", function: "get" };
     for (const args of [{}, { args: { id: "pool/data" } }])
-      expect((await call(RUNNING, { ...files, ...args })).calls).toEqual([{ name: "filesystems.get", args: { id: "pool/data", connection: "c1", caller } }]);
+      expect((await call(RUNNING, { ...files, ...args })).calls).toEqual([
+        { name: "filesystems.get", args: { id: "pool/data", connection: "c1", organization } },
+      ]);
     for (const other of [{ args: { id: "pool/other" } }, { function: "remove", args: { id: "pool/data" } }, { module: "repositories" }]) {
       expect(await call(RUNNING, { ...files, ...other })).toEqual({
         answer: { status: "refused", reason: "A step can read only its bound filesystem." },
@@ -229,5 +240,82 @@ describe("what a run reaches", () => {
     expect(await ofRun({ ...TAKEN, runs: { r1: { ...running, step: "check", modelChoice: CHOICE } } }, { resource: "opus" })).toEqual(
       no("the inference resource requires a live run of this step"),
     );
+  });
+});
+
+describe("what only the platform refuses, where its connectors refuse nothing", () => {
+  const reached = (calls: ReadonlyArray<{ readonly name: string; readonly args: unknown }>) => calls.filter(({ name }) => name.includes("."));
+  const ask = (args: object = {}) => ({ workflow: "review", step: "write", run: "r1", ...get, ...args });
+  const outside = "The requested operation is outside this resource binding.";
+
+  test("is a repository renamed since the deploy, which it reaches by its bound id, never one that took its old name", async () => {
+    // GitHub renamed the repository bound as acme/app, whose id the deploy read, to acme/new, and another took acme/app.
+    const { act, calls } = await start(RUNNING);
+    for (const args of [{}, { args: { id: "acme/app" } }]) expect(await act("callResource", ask(args))).toEqual({ status: "found" });
+    expect(await act("callResource", ask({ args: { id: "acme/new" } }))).toEqual(no(outside));
+    expect(reached(calls)).toEqual([
+      { name: "repositories.get", args: { id: CODE_ID, connection: "g1", organization } },
+      { name: "repositories.get", args: { id: CODE_ID, connection: "g1", organization } },
+    ]);
+  });
+
+  test("is a repository bound without the immutable id its type has, until a deploy reads it", async () => {
+    const server = { ...RUNNING, bindings: [Struct.omit(BOUND.code, ["immutableId"])] };
+    expect(await call(server, get)).toEqual({ answer: no("and none is stored: deploy the organization, which reads it"), calls: [] });
+  });
+
+  test("follows a binding changed while its step runs, and refuses one taken away", async () => {
+    const { act, change, owner, calls } = await start(RUNNING);
+    expect(await act("callResource", ask())).toEqual({ status: "found" });
+    const docs = { resource: "code", connection: "github:g2", instance: "acme/docs", immutableId: "202" };
+    await change("bindResources", { workflow: "review", bindings: [docs] });
+    expect(await act("callResource", ask())).toEqual({ status: "found" });
+    await owner.change("unbind", { workflow: "review", resource: "code" });
+    expect(await act("callResource", ask())).toEqual(no("is unbound: the organization bound it to nothing"));
+    expect(reached(calls)).toEqual([
+      { name: "repositories.get", args: { id: CODE_ID, connection: "g1", organization } },
+      { name: "repositories.get", args: { id: "202", connection: "g2", organization } },
+    ]);
+  });
+
+  test.each([
+    { name: "a connection that is no longer the organization's", binding: { connection: "github:gone" }, reason: "is no longer one of the organization's" },
+    {
+      name: "a binding of another type than the workflow now declares",
+      binding: { provider: "agentic", type: "generative-inference" },
+      reason: "the workflow now declares a git-host repository",
+    },
+  ])("is $name", async ({ binding, reason }) => {
+    expect(await call({ ...RUNNING, bindings: [{ ...BOUND.code, ...binding }] }, get)).toEqual({ answer: no(reason), calls: [] });
+  });
+});
+
+describe("a connector of another release", () => {
+  /** What a connector's functions take before `jive-abstract-connector` 0.35: the caller whose grant it checks. */
+  const BEFORE = { connection: v.string(), caller: v.object({ holder: v.string(), organization: v.string() }), id: v.string() };
+  /** What they take from then on: the organization, and nothing of who calls. */
+  const SINCE = { connection: v.string(), organization: v.string(), id: v.string() };
+
+  test("that checks grants refuses this platform's call for its arguments, and does nothing", async () => {
+    const { act, calls } = await start({ ...RUNNING, maybeConnectorArgs: Option.some(BEFORE) });
+    await expect(act("callResource", { workflow: "review", step: "write", run: "r1", ...get })).rejects.toThrow(/caller|organization/);
+    expect(calls.filter(({ name }) => name.includes("."))).toEqual([]);
+  });
+
+  test("that checks none takes this platform's call, and refuses 6.x's, which names the workflow as its caller", async () => {
+    const { act } = await start({ ...RUNNING, maybeConnectorArgs: Option.some(SINCE) });
+    expect(await act("callResource", { workflow: "review", step: "write", run: "r1", ...get })).toEqual({ status: "found" });
+    // 6.13.1's `runResourceCaller` called the connector with these arguments.
+    const before = { id: "acme/app", connection: "g1", caller: { holder: "workflow:review", organization: ORGANIZATION } };
+    const reference = componentFunction<"action">(componentsGeneric(), { mount: "github", module: "repositories", name: "get" });
+    const app = convexTest(defineSchema({}), {
+      "./convex/_generated/api.ts": () => Promise.resolve({}),
+      "./convex/platform.ts": () => Promise.resolve({ call: actionGeneric(async (ctx) => ctx.runAction(reference, before)) }),
+    });
+    app.registerComponent("github", defineSchema({}), {
+      "./github/_generated/api.ts": () => Promise.resolve({}),
+      "./github/repositories.ts": () => Promise.resolve({ get: actionGeneric({ args: SINCE, handler: async () => ({ status: "found" }) }) }),
+    });
+    await expect(app.action(makeFunctionReference<"action">("platform:call"))).rejects.toThrow(/caller|organization/);
   });
 });

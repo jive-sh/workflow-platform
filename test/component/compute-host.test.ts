@@ -12,7 +12,7 @@ import {
 } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
-import { Array as Arr, Option, Record, Schema } from "effect";
+import { Option, Record, Schema } from "effect";
 import {
   COMPUTE_PROVIDER,
   TaskSchema,
@@ -22,18 +22,15 @@ import {
   computeLauncherTables,
   findLatestMachineLaunchUse,
   findLiveLaunch,
-  findSourceRepositoryIdOfEnv,
   isLiveComputeLaunch,
   machineLaunchUses,
   migrateLegacyVolumeBindings,
   parseComputeFilesystemId,
   prepareCompute,
-  provisionComputeFilesystem,
   requireActiveCompute,
   validComputeInstance,
   workerReportPath,
   workflowHolder,
-  type ComputeCallerAnswer,
   type LaunchReader,
 } from "../../src";
 import schema from "../../component/schema";
@@ -46,11 +43,6 @@ const ORGANIZATION = "org";
 const MOUNT = "computeDigitalOcean";
 const POOL = "jive-compute-test";
 const INSTANCE = `${POOL}/data`;
-const SOURCE: Readonly<Record<string, string>> = {
-  ORGANIZATION_SOURCE_REPOSITORY: "org/repo",
-  ORGANIZATION_SOURCE_REPOSITORY_ID: "42",
-  ORGANIZATION_GITHUB_OWNER_ID: "9",
-};
 
 const resourceBindingsTable = defineTable({
   workflow: v.string(),
@@ -214,22 +206,10 @@ describe("live compute launches and failed machine uses", () => {
   });
 });
 
-describe("preparing compute and provisioning filesystems", () => {
-  beforeEach(() => {
-    Object.assign(process.env, SOURCE);
-  });
-  afterEach(() => {
-    for (const key of Object.keys(SOURCE)) delete process.env[key];
-  });
-
-  const ready = { id: INSTANCE, region: "nyc3", sizeGib: 100, state: "ready" };
+describe("preparing compute", () => {
   interface ComputeFixture {
     readonly mount: string;
     readonly accounts: Readonly<Record<string, unknown>>;
-    readonly permissions: ReadonlyArray<string>;
-    readonly enabled: ReadonlyArray<string>;
-    readonly get: object;
-    readonly create: object;
     readonly maybePool: Option.Option<string>;
     readonly prepared: ReadonlyArray<object>;
     readonly bindings: ReadonlyArray<object>;
@@ -238,10 +218,6 @@ describe("preparing compute and provisioning filesystems", () => {
   const COMPUTE: ComputeFixture = {
     mount: MOUNT,
     accounts: { owned: own },
-    permissions: ["mount", "administer"],
-    enabled: ["worker", "filesystem"],
-    get: { status: "missing" },
-    create: { status: "ready", resource: ready },
     maybePool: Option.some(POOL),
     prepared: [],
     bindings: [],
@@ -263,21 +239,9 @@ describe("preparing compute and provisioning filesystems", () => {
       module: "computeLauncher",
       maybeMigrateLegacyBindings: Option.some(migrateLegacyVolumeBindings),
     });
-    const provision = provisionComputeFilesystem({
-      organization: ORGANIZATION,
-      components,
-      findSourceRepositoryId: () => findSourceRepositoryIdOfEnv(process.env),
-      findConnectionAddress: (connection) =>
-        connection.startsWith(`${mount}:`) && connection.length > mount.length + 1
-          ? Option.some({ componentConnection: connection.slice(mount.length + 1) })
-          : Option.none(),
-      findComputeConnection: async (_ctx, connection, type) =>
-        connection === `${mount}:owned` && compute.enabled.includes(type) ? Option.some({ mount, permissions: compute.permissions }) : Option.none(),
-    });
     const app = convexTest(defineSchema({ ...computeLauncherTables, resourceBindings: resourceBindingsTable }), {
       "./convex/_generated/api.ts": () => Promise.resolve({}),
       "./convex/computeLauncher.ts": () => Promise.resolve({ prepare }),
-      "./convex/workflows.ts": () => Promise.resolve({ provisionResource: provision }),
     });
     app.registerComponent(mount, defineSchema({}), {
       [`./${mount}/_generated/api.ts`]: () => Promise.resolve({}),
@@ -290,11 +254,6 @@ describe("preparing compute and provisioning filesystems", () => {
             Option.match(Record.get(compute.accounts, connection), { onNone: () => jsonNull, onSome: (value) => value }),
           ),
           migrateFilesystems: mutationGeneric(recording("migrateFilesystems", { grants: 2, resources: 1 })),
-        }),
-      [`./${mount}/filesystems.ts`]: () =>
-        Promise.resolve({
-          get: actionGeneric(recording("get", compute.get)),
-          create: actionGeneric(recording("create", compute.create)),
         }),
     });
     await app.run(async ({ db }) => {
@@ -319,20 +278,9 @@ describe("preparing compute and provisioning filesystems", () => {
       app,
       calls,
       prepareFn: prepare,
-      provisionFn: provision,
       rows,
       prepare: (args: object = {}): Promise<unknown> =>
         app.mutation(makeFunctionReference<"mutation">("computeLauncher:prepare"), { organization: ORGANIZATION, ...args }),
-      provision: (args: object = {}): Promise<unknown> =>
-        app.action(makeFunctionReference<"action">("workflows:provisionResource"), {
-          organization: ORGANIZATION,
-          repository: "42",
-          connection: `${mount}:owned`,
-          instance: INSTANCE,
-          sizeGib: 100,
-          region: "nyc3",
-          ...args,
-        }),
     };
   };
 
@@ -380,34 +328,18 @@ describe("preparing compute and provisioning filesystems", () => {
     expect(await server.rows("resourceBindings")).toMatchObject([{ type: "volume" }]);
   });
 
-  const outside = "Filesystem provisioning is outside the compute installation";
-  test.each([
-    { name: "another organization", args: { organization: "other-org" }, reason: "Compute deployment belongs to another organization" },
-    { name: "another connector's filesystem", args: { provision: [{ connection: "otherCompute:owned", instance: INSTANCE }] }, reason: outside },
-    { name: "a filesystem in another pool", args: { provision: [{ connection: `${MOUNT}:owned`, instance: "other/data" }] }, reason: outside },
-    { name: "a pool whose name only starts the same", args: { provision: [{ connection: `${MOUNT}:owned`, instance: `${POOL}-2/data` }] }, reason: outside },
-    { name: "a filesystem inside another", args: { provision: [{ connection: `${MOUNT}:owned`, instance: `${INSTANCE}/inner` }] }, reason: outside },
-    { name: "every filesystem at once", args: { provision: [{ connection: `${MOUNT}:owned`, instance: "*" }] }, reason: outside },
-    {
-      name: "one right filesystem and one wrong",
-      args: {
-        provision: [
-          { connection: `${MOUNT}:owned`, instance: INSTANCE },
-          { connection: `${MOUNT}:owned`, instance: POOL },
-        ],
-      },
-      reason: outside,
-    },
-  ])("refuses a deploy for $name before touching anything", async ({ args, reason }) => {
+  test("refuses a deploy for another organization before touching anything, and a filesystem to provision", async () => {
     const server = await start(COMPUTE);
-    await expect(server.prepare(args)).rejects.toThrow(reason);
+    await expect(server.prepare({ organization: "other-org" })).rejects.toThrow("Compute deployment belongs to another organization");
+    // 7.0.0 provisions no filesystem: the deploy binds existing shares, and a person or job makes one through the connector API.
+    await expect(server.prepare({ provision: [{ connection: `${MOUNT}:owned`, instance: INSTANCE }] })).rejects.toThrow("Validator error");
     expect(server.calls).toEqual([]);
     expect(await server.rows("computePreparation")).toEqual([]);
   });
 
   test("clears workerScopedPool when prepared without a pool scope", async () => {
     const server = await start({ ...COMPUTE, maybePool: Option.none(), prepared: [{ workerScopedPool: POOL, active: true }] });
-    await server.prepare({ provision: [{ connection: `${MOUNT}:owned`, instance: "other/data" }] });
+    await server.prepare();
     const state = nth(await server.rows("computePreparation"), 0);
     expect(state).toMatchObject({ active: false });
     expect(state).not.toHaveProperty("workerScopedPool");
@@ -439,293 +371,21 @@ describe("preparing compute and provisioning filesystems", () => {
     expect(server.calls).toEqual([]);
   });
 
-  test("provisions missing filesystem once as source repository and preserves an existing ready one", async () => {
-    const access = { connection: "owned", caller: { organization: ORGANIZATION, holder: "repository:42" } };
-    const looked = { name: "get", args: { ...access, id: INSTANCE } };
-
-    const creating = await start(COMPUTE);
-    expect(await creating.provision()).toEqual(jsonNull);
-    expect(creating.calls).toEqual([looked, { name: "create", args: { ...access, spec: { pool: POOL, name: "data", sizeGib: 100, region: "nyc3" } } }]);
-
-    const existing = await start({ ...COMPUTE, get: { status: "found", resource: ready }, permissions: ["mount"] });
-    expect(await existing.provision()).toEqual(jsonNull);
-    expect(existing.calls).toEqual([looked]);
-  });
-
-  test.each([
-    { name: "of another size", get: { status: "found", resource: { ...ready, sizeGib: 50 } }, reason: "did not confirm" },
-    { name: "in another region", get: { status: "found", resource: { ...ready, region: "ams3" } }, reason: "did not confirm" },
-    { name: "of another name", get: { status: "found", resource: { ...ready, id: `${POOL}/other` } }, reason: "did not confirm" },
-    { name: "refused by connector", get: { status: "refused", reason: "No grant." }, reason: "did not confirm" },
-    { name: "still being created", get: { status: "found", resource: { ...ready, state: "creating" } }, reason: "still being created" },
-  ])("fails provisioning for existing filesystem $name without creating", async ({ get, reason }) => {
-    const server = await start({ ...COMPUTE, get });
-    await expect(server.provision()).rejects.toThrow(reason);
-    expect(server.calls).toEqual([
-      { name: "get", args: { connection: "owned", caller: { organization: ORGANIZATION, holder: "repository:42" }, id: INSTANCE } },
-    ]);
-  });
-
-  test.each([
-    { name: "refused", create: { status: "refused", reason: "No grant." }, reason: "did not confirm" },
-    { name: "mismatched size", create: { status: "ready", resource: { ...ready, sizeGib: 1 } }, reason: "did not confirm" },
-    { name: "still creating", create: { status: "ready", resource: { ...ready, state: "creating" } }, reason: "still being created" },
-  ])("fails provisioning when create answers $name", async ({ create, reason }) => {
-    await expect((await start({ ...COMPUTE, create })).provision()).rejects.toThrow(reason);
-  });
-
-  test.each([
-    { args: { organization: "other-org" } },
-    { args: { repository: "43" } },
-    { args: { connection: "gone:owned" } },
-    { args: { connection: "owned" } },
-    { args: { instance: "*" } },
-    { args: { instance: POOL } },
-    { args: { sizeGib: 0 } },
-    { args: { sizeGib: -1 } },
-    { args: { sizeGib: 1.5 } },
-    { args: { region: " " } },
-  ])("rejects invalid provisioning arguments $args before calling connector", async ({ args }) => {
-    const server = await start(COMPUTE);
-    await expect(server.provision(args)).rejects.toThrow("Invalid organization filesystem binding");
-    expect(server.calls).toEqual([]);
-  });
-
-  test("rejects provisioning when source repository environment variables are missing or malformed", async () => {
-    expect(findSourceRepositoryIdOfEnv(SOURCE)).toEqual(Option.some("42"));
-    expect(findSourceRepositoryIdOfEnv({ ...SOURCE, ORGANIZATION_SOURCE_REPOSITORY: "bad" })).toEqual(Option.none());
-    expect(findSourceRepositoryIdOfEnv({ ...SOURCE, ORGANIZATION_GITHUB_OWNER_ID: "0" })).toEqual(Option.none());
-    delete process.env["ORGANIZATION_SOURCE_REPOSITORY_ID"];
-    const server = await start(COMPUTE);
-    await expect(server.provision()).rejects.toThrow("Invalid organization filesystem binding");
-    expect(server.calls).toEqual([]);
-  });
-
-  test("rejects provisioning when connection lacks filesystem support or required permissions", async () => {
-    const disabled = await start({ ...COMPUTE, enabled: ["worker"] });
-    await expect(disabled.provision()).rejects.toThrow("Filesystem unavailable on this connection");
-    expect(disabled.calls).toEqual([]);
-
-    const noMount = await start({ ...COMPUTE, permissions: ["administer"] });
-    await expect(noMount.provision()).rejects.toThrow("The connector cannot look up this filesystem");
-    expect(noMount.calls).toEqual([]);
-
-    const noAdmin = await start({ ...COMPUTE, permissions: ["mount"] });
-    await expect(noAdmin.provision()).rejects.toThrow("The connector does not support creating this filesystem");
-    expect(noAdmin.calls).toHaveLength(1);
-  });
-
-  test("both prepareCompute and provisionComputeFilesystem are internal admin-only functions", async () => {
-    const { prepareFn, provisionFn } = await start(COMPUTE);
-    expect(Arr.map([prepareFn, provisionFn], isInternal)).toEqual([true, true]);
+  test("prepareCompute is an internal admin-only function", async () => {
+    const { prepareFn } = await start(COMPUTE);
+    expect(isInternal(prepareFn)).toBe(true);
   });
 });
 
 describe("computeFunctions", () => {
-  const setup = (options: { readonly connections: ReadonlyArray<string>; readonly caller: ComputeCallerAnswer; readonly reportAnswer: object }) => {
-    const calls: Array<{ readonly target: string; readonly args: unknown }> = [];
-    const record = (target: string, answer: unknown) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
-      calls.push({ target, args });
-      return answer;
-    };
-    const components: Record<string, object> = componentsGeneric();
-    const compute = computeFunctions({
-      organization: ORGANIZATION,
-      mount: MOUNT,
-      system: "digitalocean",
-      components,
-      authorizeCaller: async () => options.caller,
-    });
-    const app = convexTest(defineSchema({}), {
-      "./convex/_generated/api.ts": () => Promise.resolve({}),
-      "./convex/compute.ts": () =>
-        Promise.resolve({
-          ...compute,
-          invokeCi: actionGeneric({
-            args: { path: v.string(), payload: v.any() },
-            handler: async (ctx, { path, payload }) => {
-              const routes: Readonly<Record<string, (actionCtx: typeof ctx, args: Readonly<Record<string, unknown>>) => Promise<unknown>>> = compute.ci;
-              const maybeOp = Record.get(routes, path);
-              if (Option.isNone(maybeOp)) throw new Error(`unknown route ${path}`);
-              const answer = await maybeOp.value(ctx, Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown))(payload));
-              return Option.match(Option.fromUndefinedOr(answer), { onNone: () => ({ status: "badArgs" }), onSome: (value) => value });
-            },
-          }),
-        }),
-    });
-    app.registerComponent(MOUNT, defineSchema({}), {
-      [`./${MOUNT}/_generated/api.ts`]: () => Promise.resolve({}),
-      [`./${MOUNT}/connection.ts`]: () =>
-        Promise.resolve({
-          forOrganization: queryGeneric((_ctx, { organization }: { readonly organization: string }) =>
-            organization === ORGANIZATION ? options.connections.map((connection) => ({ connection })) : [],
-          ),
-          allow: mutationGeneric(record("connection:allow", jsonNull)),
-        }),
-      [`./${MOUNT}/workers.ts`]: () =>
-        Promise.resolve({
-          create: actionGeneric(record("workers:create", { status: "ready" })),
-          get: actionGeneric(record("workers:get", { status: "found" })),
-          remove: actionGeneric(record("workers:remove", { status: "removed" })),
-        }),
-      [`./${MOUNT}/filesystems.ts`]: () =>
-        Promise.resolve({
-          create: actionGeneric(record("filesystems:create", { status: "ready" })),
-          remove: actionGeneric(record("filesystems:remove", { status: "removed" })),
-        }),
-      [`./${MOUNT}/reports.ts`]: () =>
-        Promise.resolve({
-          report: actionGeneric(record("reports:report", options.reportAnswer)),
-        }),
-    });
-    return { app, calls, compute };
-  };
-
   test("fails construction when the compute connector component is not installed", () => {
-    expect(() =>
-      computeFunctions({
-        organization: ORGANIZATION,
-        mount: MOUNT,
-        system: "digitalocean",
-        components: {},
-        authorizeCaller: async () => ({ status: "refused", reason: "nope" }),
-      }),
-    ).toThrow("has no component");
+    expect(() => computeFunctions({ mount: MOUNT, system: "digitalocean", components: {} })).toThrow("has no component");
   });
 
-  test("enforces caller authorization, connection disambiguation, and owner-only allow rules", async () => {
-    const refusedCaller = setup({ connections: ["owned"], caller: { status: "refused", reason: "denied" }, reportAnswer: { status: "accepted" } });
-    expect(await refusedCaller.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", id: `${POOL}/w1` })).toEqual({
-      status: "refused",
-      reason: "denied",
-    });
-
-    const empty = setup({
-      connections: [],
-      caller: { status: "allowed", caller: { kind: "person", holder: "account:a", role: "owner" } },
-      reportAnswer: { status: "accepted" },
-    });
-    expect(await empty.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", id: `${POOL}/w1` })).toEqual({
-      status: "refused",
-      reason: "The organization has no digitalocean connection.",
-    });
-
-    const multi = setup({
-      connections: ["one", "two"],
-      caller: { status: "allowed", caller: { kind: "person", holder: "account:a", role: "owner" } },
-      reportAnswer: { status: "accepted" },
-    });
-    expect(await multi.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", id: `${POOL}/w1` })).toEqual({
-      status: "refused",
-      reason: "The organization has several digitalocean connections; name one.",
-    });
-    expect(
-      await multi.app.action(makeFunctionReference<"action">("compute:get"), {
-        sessionToken: "jive_org_person",
-        connection: `${MOUNT}:missing`,
-        id: `${POOL}/w1`,
-      }),
-    ).toEqual({
-      status: "refused",
-      reason: "That isn't one of the organization's digitalocean connections.",
-    });
-    expect(
-      await multi.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", connection: `${MOUNT}:two`, id: `${POOL}/w1` }),
-    ).toEqual({
-      status: "found",
-    });
-    expect(multi.calls).toEqual([
-      { target: "workers:get", args: { connection: "two", caller: { holder: "account:a", organization: ORGANIZATION }, id: `${POOL}/w1` } },
-    ]);
-
-    const grants = [{ resourceType: "worker", instance: POOL, permission: "run" }];
-    for (const nonOwner of [{ kind: "person" as const, holder: "account:m", role: "member" as const }]) {
-      const f = setup({ connections: ["owned"], caller: { status: "allowed", caller: nonOwner }, reportAnswer: { status: "accepted" } });
-      expect(
-        await f.app.action(makeFunctionReference<"action">("compute:allow"), { sessionToken: "jive_org_person", holder: { repository: "42" }, grants }),
-      ).toEqual({
-        status: "refused",
-        reason: "Only an owner of this organization may grant compute.",
-      });
-      expect(f.calls).toEqual([]);
-    }
-
-    const owner = setup({
-      connections: ["owned"],
-      caller: { status: "allowed", caller: { kind: "person", holder: "account:owner", role: "owner" } },
-      reportAnswer: { status: "accepted" },
-    });
-    expect(
-      await owner.app.action(makeFunctionReference<"action">("compute:allow"), {
-        sessionToken: "jive_org_person",
-        holder: { repository: "42" },
-        grants: [{ resourceType: "filesystem", instance: INSTANCE, permission: "mount", immutableId: "pin" }],
-      }),
-    ).toEqual({ status: "refused", reason: "digitalocean compute grants accept resource names only." });
-    expect(
-      await owner.app.action(makeFunctionReference<"action">("compute:allow"), { sessionToken: "jive_org_person", holder: { repository: "org/repo" }, grants }),
-    ).toEqual({
-      status: "refused",
-      reason: "A repository is named by its GitHub repository id.",
-    });
-    expect(
-      await owner.app.action(makeFunctionReference<"action">("compute:allow"), { sessionToken: "jive_org_person", holder: { repository: "42" }, grants }),
-    ).toEqual({
-      status: "allowed",
-      holder: "repository:42",
-    });
-    expect(
-      await owner.app.action(makeFunctionReference<"action">("compute:allow"), { sessionToken: "jive_org_person", holder: { account: "self" }, grants }),
-    ).toEqual({
-      status: "allowed",
-      holder: "account:owner",
-    });
-    expect(owner.calls).toEqual([
-      { target: "connection:allow", args: { connection: "owned", organization: ORGANIZATION, holder: "repository:42", grants } },
-      { target: "connection:allow", args: { connection: "owned", organization: ORGANIZATION, holder: "account:owner", grants } },
-    ]);
-  });
-
-  test("preserves worker, filesystem and volume routes and rejects spoofed excess CI arguments", async () => {
-    const f = setup({
-      connections: ["owned"],
-      caller: { status: "allowed", caller: { kind: "job", holder: "repository:42" } },
-      reportAnswer: { status: "accepted" },
-    });
-    const invokeCi = (path: string, payload: Record<string, unknown>) => f.app.action(makeFunctionReference<"action">("compute:invokeCi"), { path, payload });
-    expect(await f.app.action(makeFunctionReference<"action">("compute:get"), { sessionToken: "jive_org_person", id: "w1" })).toEqual({
-      status: "refused",
-      reason: "Wrong caller type.",
-    });
-    // Excess properties such as a spoofed caller must be rejected (undefined -> HTTP 400 in installCiHttp).
-    expect(await invokeCi("/ci/compute/get", { id: `${POOL}/w1`, caller: { holder: "account:owner" } })).toEqual({ status: "badArgs" });
-    expect(await invokeCi("/ci/compute/get", { id: "" })).toEqual({ status: "badArgs" });
-    expect(await invokeCi("/ci/compute/run", { connection: "owned" })).toEqual({ status: "badArgs" });
-    expect(await invokeCi("/ci/compute/run", { spec: { pool: POOL }, extra: 1 })).toEqual({ status: "badArgs" });
-    expect(f.calls).toEqual([]);
-
-    expect(await invokeCi("/ci/compute/run", { spec: { pool: POOL } })).toEqual({ status: "ready" });
-    expect(await invokeCi("/ci/compute/create-volume", { connection: `${MOUNT}:owned`, spec: { name: "data" } })).toEqual({ status: "ready" });
-    expect(await invokeCi("/ci/compute/remove-volume", { id: INSTANCE })).toEqual({ status: "removed" });
-    const person = setup({
-      connections: ["owned"],
-      caller: { status: "allowed", caller: { kind: "person", holder: "account:a", role: "member" } },
-      reportAnswer: { status: "accepted" },
-    });
-    expect(
-      await person.app.action(makeFunctionReference<"action">("compute:createVolume"), { sessionToken: "jive_org_person", spec: { name: "data" } }),
-    ).toEqual({ status: "ready" });
-    expect(await person.app.action(makeFunctionReference<"action">("compute:removeVolume"), { sessionToken: "jive_org_person", id: INSTANCE })).toEqual({
-      status: "removed",
-    });
-    expect(f.calls).toEqual([
-      { target: "workers:create", args: { connection: "owned", caller: { holder: "repository:42", organization: ORGANIZATION }, spec: { pool: POOL } } },
-      { target: "filesystems:create", args: { connection: "owned", caller: { holder: "repository:42", organization: ORGANIZATION }, spec: { name: "data" } } },
-      { target: "filesystems:remove", args: { connection: "owned", caller: { holder: "repository:42", organization: ORGANIZATION }, id: INSTANCE } },
-    ]);
-    expect(person.calls).toEqual([
-      { target: "filesystems:create", args: { connection: "owned", caller: { holder: "account:a", organization: ORGANIZATION }, spec: { name: "data" } } },
-      { target: "filesystems:remove", args: { connection: "owned", caller: { holder: "account:a", organization: ORGANIZATION }, id: INSTANCE } },
+  test("exposes only the route a worker reports on: no worker, filesystem, volume or grant function, and no CI route", () => {
+    expect(Object.keys(computeFunctions({ mount: MOUNT, system: "digitalocean", components: componentsGeneric() })).sort()).toEqual([
+      "workerReport",
+      "workerReportPath",
     ]);
   });
 
@@ -733,13 +393,7 @@ describe("computeFunctions", () => {
     const components: Record<string, object> = componentsGeneric();
     const accepted: Array<unknown> = [];
     const makeHttp = (answer: object) => {
-      const compute = computeFunctions({
-        organization: ORGANIZATION,
-        mount: MOUNT,
-        system: "digitalocean",
-        components,
-        authorizeCaller: async () => ({ status: "refused", reason: "unused" }),
-      });
+      const compute = computeFunctions({ mount: MOUNT, system: "digitalocean", components });
       const app = convexTest(defineSchema({}), {
         "./convex/_generated/api.ts": () => Promise.resolve({}),
         "./convex/http.ts": async () => {
@@ -834,13 +488,15 @@ describe("computeHostLauncherFunctions", () => {
     }
   });
 
-  test("gates starts on computePreparation activation and resolves bound worker capability from workflow and connector", async () => {
+  test("gates starts on computePreparation activation and starts a machine only on its step's current binding, as its workflow's", async () => {
     const components: Record<string, object> = componentsGeneric();
     const created: Array<unknown> = [];
     let requirementReads = 0;
     const bound = {
       workerConnection: `${MOUNT}:owned`,
     };
+    /** The filesystem as the deploy binds it, with its share's immutable ID. */
+    const data = { provider: "compute", type: "filesystem", instance: INSTANCE, immutableId: "share-1" };
     const launcher = computeHostLauncherFunctions({
       organization: ORGANIZATION,
       module: "computeLauncher",
@@ -855,14 +511,14 @@ describe("computeHostLauncherFunctions", () => {
           requirementReads++;
           return [
             { name: "machines", status: "bound", binding: { provider: "compute", type: "worker", connection: bound.workerConnection, instance: POOL } },
-            { name: "data", status: "bound", binding: { provider: "compute", type: "filesystem", connection: `${MOUNT}:owned`, instance: INSTANCE } },
+            { name: "data", status: "bound", binding: { ...data, connection: `${MOUNT}:owned` } },
           ];
         },
         findBoundFor: async (_ctx: GenericMutationCtx<GenericDataModel>, { step }) =>
           step === "compile"
             ? Option.some({
                 machines: { provider: "compute", type: "worker", connection: bound.workerConnection, instance: POOL },
-                data: { provider: "compute", type: "filesystem", connection: `${MOUNT}:owned`, instance: INSTANCE },
+                data: { ...data, connection: `${MOUNT}:owned` },
               })
             : Option.none(),
         findAvailableModel: async () => Option.none(),
@@ -904,7 +560,7 @@ describe("computeHostLauncherFunctions", () => {
     expect(requirementReads).toBe(0);
 
     await app.mutation(prepare, { organization: ORGANIZATION, activate: true });
-    // Foreign mount connection prefix refuses worker capability without starting any machine.
+    // A binding to another mount's connection starts no machine.
     bound.workerConnection = "otherMount:owned";
     await app.mutation(claim, { workflow: "build" });
     await app.finishAllScheduledFunctions(() => {});
@@ -917,9 +573,12 @@ describe("computeHostLauncherFunctions", () => {
     expect(created).toHaveLength(1);
     expect(nth(created, 0)).toMatchObject({
       connection: "owned",
+      organization: ORGANIZATION,
       id: POOL,
-      caller: { organization: ORGANIZATION, holder: "workflow:build" },
+      owner: "workflow:build",
+      spec: { filesystems: [{ filesystem: INSTANCE, path: "/data", readOnly: true, immutableId: "share-1" }] },
     });
+    expect(nth(created, 0)).not.toHaveProperty("caller");
     // Cancel recurring wake so convexTest ends cleanly.
     const maybeSchedule = await app.run(async (ctx) => Option.fromNullOr(await ctx.db.query("computeSchedules").withIndex("by_creation_time").unique()));
     if (Option.isSome(maybeSchedule)) {
