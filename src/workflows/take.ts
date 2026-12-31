@@ -151,6 +151,9 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
         const maybeModel = Option.fromUndefinedOr(claim.model);
         if (!Option.exists(maybeChoice, (choice) => choice.resource === claim.resource && Option.contains(maybeModel, choice.model))) continue;
         if (claim.binding.connection !== "worker" || !grants.includes(claim.resource)) continue;
+        // Withdrawal stops reports immediately, while the run still holds its model until it ends or its lease expires.
+        const maybeTask = Option.fromNullOr(await ctx.runQuery(component.tasks.get, { task: maybeRun.value.task }));
+        if (Option.isNone(maybeTask) || maybeTask.value.workflow !== workflow || Option.isSome(Option.fromUndefinedOr(maybeTask.value.withdrawn))) continue;
         await ctx.db.replace(maybeExisting.value._id, row);
       } else if (Option.isNone(maybeExisting)) {
         await ctx.db.insert("workerModelReports", row);

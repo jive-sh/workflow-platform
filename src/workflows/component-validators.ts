@@ -15,6 +15,7 @@ import {
   stepUsedValidator,
   taskFileValidator,
   taskNoteValidator,
+  withdrawalValidator,
   workflowPackageValidator,
   workforceHooksValidator,
 } from "../graph";
@@ -142,6 +143,7 @@ export const taskGetResult = v.union(
     fields: v.any(),
     files: v.array(taskFileValidator),
     endedAs: v.optional(v.string()),
+    withdrawn: v.optional(withdrawalValidator),
     parent: v.optional(parentRefValidator),
     affinityBranch: v.optional(affinityBranchValidator),
     places: v.array(v.object({ startedBy: v.string(), place: v.string() })),

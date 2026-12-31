@@ -643,6 +643,8 @@ export const taskNoteValidator = v.object({
 });
 export type TaskNote = Infer<typeof taskNoteValidator>;
 
+export const withdrawalValidator = v.object({ endState: v.string(), at: v.number(), note: v.string() });
+
 /**
  * Where a sub-workflow task came from: the parent workflow, the sub-workflow step and the parent task that started it,
  * the parent's flow waiting in that step, and the list entry it is for.

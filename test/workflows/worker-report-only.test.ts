@@ -26,6 +26,7 @@ const source = Option.getOrThrow(review.package);
 const choice = { resource: "opus", model: "big" };
 const server: Server = {
   ...SERVER,
+  tasks: { t1: { id: "t1", workflow } },
   resources: { opus: Option.getOrThrow(Record.get(RESOURCES, choice.resource)) },
   lists: [choice.resource],
   workerModels: [choice.resource],
@@ -117,6 +118,42 @@ test("a fresh worker reading outlives the initial snapshot without taking work o
     expect(await state()).toEqual(before);
     setSystemTime(new Date(1_340_000));
     expect(await groups(member)).toMatchObject({ writer: { active: NULL, choices: [{ windows: NULL }] } });
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("withdrawal blocks an in-flight reading before the next heartbeat while the run still holds its model", async () => {
+  setSystemTime(new Date(1_000_000));
+  try {
+    const { app, component, take, reports, state, startRun, groups } = await reportingWorker();
+    const { run, update, complete } = await startRun();
+    const heartbeat = () =>
+      app.mutation(makeFunctionReference<"mutation">("workers:heartbeat"), { sessionToken: sessionFor(writer), workflow, run, leaseMs: poll.leaseMs });
+    expect(await heartbeat()).toEqual(NULL);
+    setSystemTime(new Date(1_010_000));
+    expect(await take(update(1_005_000))).toEqual(NULL);
+    const accepted = await reports();
+    expect(accepted).toMatchObject([{ offers: [offer(37)], expiresAt: 1_185_000 }]);
+    const active = await state();
+    expect(active.claims).toMatchObject([{ run }]);
+    const { task } = await found(app.query(component.worker.runOf, { run }));
+    const delayed = { ...update(Date.now()), modelOffers: [offer(92)] };
+    setSystemTime(new Date(1_020_000));
+    const result = await app.mutation(component.tasks.withdraw, { task, endState: "done", note: "sent by mistake" });
+    expect(result).toEqual({ outcome: "whenStepEnds", step: "write" });
+    expect(await found(app.query(component.worker.runOf, { run }))).toMatchObject({ task, status: "running", modelChoice: choice });
+    expect(await take(delayed)).toEqual(NULL);
+    expect(await reports()).toEqual(accepted);
+    expect(await take(update(Date.now()))).toEqual(NULL);
+    expect(await reports()).toEqual(accepted);
+    expect(await state()).toEqual(active);
+    expect(await groups(member)).toMatchObject({ writer: { active: NULL, choices: [{ windows: offer(37).windows }] } });
+    const withdrawn = { withdrawn: { endState: "done" } };
+    expect(await heartbeat()).toEqual(withdrawn);
+    expect(await take(update(Date.now()))).toEqual(NULL);
+    expect(await reports()).toEqual(accepted);
+    expect(await complete()).toEqual(withdrawn);
   } finally {
     setSystemTime();
   }
@@ -234,6 +271,8 @@ test("report-only validation uses the installed graph and package, never a queue
     { ...server, registered: (usual: object) => ({ ...usual, graph: { ...graphOf(server), description: "changed" } }) },
     { ...server, registered: (usual: object) => ({ ...usual, package: { ...source, repository: "elsewhere" } }) },
     { ...server, workerModels: [] },
+    { ...server, tasks: {} },
+    { ...server, tasks: { t1: { id: "t1", workflow: "tally" } } },
     server,
   ]) {
     const { app, change, calls, oldestTakeableCalls } = await start({

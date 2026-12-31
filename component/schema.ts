@@ -15,11 +15,12 @@ import {
   outsideFailureValidator,
   taskFileValidator,
   travelledValidator,
+  withdrawalValidator,
   workforceHooksValidator,
   workflowPackageValidator,
 } from "../src/graph";
 
-export const withdrawalValidator = v.object({ endState: v.string(), at: v.number(), note: v.string() });
+export { withdrawalValidator };
 export const stepRunStatusValidator = v.union(v.literal("running"), v.literal("ended"), v.literal("failed"));
 export const budgetNameValidator = v.union(v.literal("agents"), v.literal("cpu"), v.literal("none"));
 
