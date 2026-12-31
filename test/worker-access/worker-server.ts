@@ -59,6 +59,8 @@ export interface Server {
   readonly callsResources: boolean;
   /** What the internal `take` answers. */
   readonly taken: unknown;
+  /** What the internal `complete` and `heartbeat` answer: null, or the end state the run's task was withdrawn to. */
+  readonly runAnswer: unknown;
   /** What each workflow registered. */
   readonly registered: unknown;
   readonly workerRuns: ReadonlyArray<object>;
@@ -89,6 +91,7 @@ export const SERVER: Server = {
   },
   callsResources: true,
   taken: TAKEN,
+  runAnswer: NULL,
   registered: {
     package: { name: "review-workflow", version: "1.0.0" },
     graph: { steps: [reading("write"), reading("check", "tally", "secret"), { id: "plain" }] },
@@ -128,9 +131,9 @@ export const start = async (server: Server) => {
     "./convex/workflows.ts": () =>
       Promise.resolve({
         take: internalMutationGeneric(answering("take", server.taken)),
-        complete: internalMutationGeneric(answering("complete", NULL)),
+        complete: internalMutationGeneric(answering("complete", server.runAnswer)),
         fail: internalMutationGeneric(answering("fail", NULL)),
-        heartbeat: internalMutationGeneric(answering("heartbeat", NULL)),
+        heartbeat: internalMutationGeneric(answering("heartbeat", server.runAnswer)),
         createTask: internalMutationGeneric(answering("createTask", "made")),
         findTasks: internalQueryGeneric(answering("findTasks", [{ id: "found" }])),
         budgets: internalQueryGeneric(

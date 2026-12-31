@@ -76,6 +76,7 @@ class OneTaskPlatform extends QuietOrganization {
   }
   override *complete(input: CompleteInput) {
     this.completed.push(input);
+    return Option.none();
   }
   override commentCalls() {
     return this.calls;

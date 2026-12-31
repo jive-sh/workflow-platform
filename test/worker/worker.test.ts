@@ -63,6 +63,10 @@ class FakePlatform extends QuietOrganization {
   /** How many heartbeats time out first, as a loaded backend's did (2026-11-29). */
   heartbeatsFailing = 0;
   heartbeats = 0;
+  /** From which heartbeat on the platform answers that the task was withdrawn to `retracted`; with none, never. */
+  maybeWithdrawnFromHeartbeat = Option.none<number>();
+  /** Whether `complete` answers that the task was withdrawn to `retracted` while the step ran. */
+  completeFindsWithdrawn = false;
   constructor(
     private readonly answers: { readonly complete: boolean; readonly fail: boolean },
     private readonly budgetsRead: Option.Option<WorkflowBudgets> | "fails" = Option.none(),
@@ -82,6 +86,7 @@ class FakePlatform extends QuietOrganization {
   override *complete() {
     this.calls.push("complete");
     if (!this.answers.complete) return yield* Effect.fail(timedOut("complete"));
+    return this.completeFindsWithdrawn ? Option.some({ endState: "retracted" }) : Option.none();
   }
   override *fail(input: FailInput) {
     this.calls.push("fail");
@@ -92,6 +97,8 @@ class FakePlatform extends QuietOrganization {
   override *heartbeat() {
     this.heartbeats += 1;
     if (this.heartbeats <= this.heartbeatsFailing) return yield* Effect.fail(timedOut("heartbeat"));
+    const heartbeats = this.heartbeats;
+    return Option.exists(this.maybeWithdrawnFromHeartbeat, (from) => heartbeats >= from) ? Option.some({ endState: "retracted" }) : Option.none();
   }
 }
 
@@ -727,6 +734,85 @@ describe("heartbeats in their own thread", () => {
     expect(beats.length).toBeGreaterThanOrEqual(8);
     const gaps = beats.slice(1).map((at, i) => at - nth(beats, i));
     expect(Math.max(...gaps)).toBeLessThan(300);
+  });
+});
+
+describe("a task withdrawn while its step runs", () => {
+  const finished: Array<string> = [];
+  /** Counted, with a step that takes 1.2 s and says when it got to its end. */
+  const sleeping = Workflow.make({
+    ...Workflow.WORKFLOW_DEFAULTS,
+    name: "counted",
+    task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
+    endStates: ["done"],
+    budgets: { agents: 0, cpu: 1 },
+    events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
+    steps: (step) => ({
+      count: step.code({
+        ...Workflow.STEP_DEFAULTS,
+        endStates: ["done"],
+        run: function* () {
+          yield* Effect.sleep("1200 millis");
+          finished.push("count");
+          return Workflow.outcome("done");
+        },
+      }),
+    }),
+    lines: [
+      { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "count" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "count", endState: "done" }, to: { end: "done" } },
+    ],
+  });
+  const stopped = "its task was withdrawn to retracted while the step ran, so the worker stopped the step";
+  const workOn = (platform: FakePlatform) =>
+    Effect.runPromise(
+      pipe(
+        Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [sleeping], leaseMs: 300 })),
+        Effect.provideService(WorkflowPlatformClient, platform),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+      ),
+    );
+
+  test("a heartbeat that says so stops the step, and the run is reported as withdrawn, never completed", async () => {
+    finished.length = 0;
+    const platform = new FakePlatform({ complete: true, fail: true });
+    platform.maybeWithdrawnFromHeartbeat = Option.some(2);
+    const result = await workOn(platform);
+    expect(result).toEqual({ _tag: "Ran", taken, outcome: "withdrawn" });
+    // Its run is failed with why, so the organization ends the task at the withdrawal: no try of an outside service.
+    expect(platform.calls).toEqual(["fail"]);
+    expect(platform.failures).toEqual([stopped]);
+    expect(platform.outsides).toEqual([Option.none()]);
+    // The step was stopped at the second heartbeat, a third of the 300 ms lease apart, long before its 1.2 s were up.
+    expect(platform.heartbeats).toBe(2);
+    expect(finished).toEqual([]);
+  });
+
+  test("a complete that says so is logged as withdrawn, not completed", async () => {
+    const platform = new FakePlatform({ complete: true, fail: true });
+    platform.completeFindsWithdrawn = true;
+    expect(await workWith(platform)).toEqual({ _tag: "Ran", taken, outcome: "withdrawn" });
+    expect(platform.calls).toEqual(["complete"]);
+  });
+
+  test("a heartbeat from the heartbeat thread that says so stops the step too", async () => {
+    finished.length = 0;
+    const deployment = new Worker(new URL("./fake-deployment-thread.ts", import.meta.url).href);
+    const message = () => new Promise<unknown>((resolve) => (deployment.onmessage = (event: MessageEvent<unknown>) => resolve(event.data)));
+    const { url } = Schema.decodeUnknownSync(Schema.Struct({ url: Schema.String }))(await message());
+    deployment.postMessage("withdraw");
+    class Deployed extends FakePlatform {
+      override heartbeatTarget() {
+        return Option.some({ url, heartbeat: "workforce:heartbeat" });
+      }
+    }
+    const platform = new Deployed({ complete: true, fail: true });
+    const result = await workOn(platform);
+    deployment.terminate();
+    expect(result).toEqual({ _tag: "Ran", taken, outcome: "withdrawn" });
+    expect(platform.calls).toEqual(["fail"]);
+    expect(platform.failures).toEqual([stopped]);
+    expect(finished).toEqual([]);
   });
 });
 

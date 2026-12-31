@@ -24,6 +24,7 @@ import {
   parentRefValidator,
   placeRefValidator,
   resumableEndsOf,
+  runAnswerValidator,
   stepMeasurementsValidator,
   taskFileValidator,
   workforceHooksValidator,
@@ -665,7 +666,8 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
         /** Writes to other tasks (`StepOutcome.others`), applied with the run's own result in this one transaction. */
         others: v.optional(v.array(otherWriteValidator)),
       },
-      returns: v.null(),
+      /** Null, or the end state the run's task was withdrawn to while the step ran, so the worker logs the run as withdrawn. */
+      returns: runAnswerValidator,
       handler: async (ctx, result) => {
         const own = Struct.omit(result, ["others", "fields", "listed"]);
         const { workflow } = own;
@@ -730,7 +732,8 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
     }),
     heartbeat: internalMutation({
       args: { workflow: v.string(), run: v.string(), leaseMs: v.number() },
-      returns: v.null(),
+      /** Null, or the end state the run's task was withdrawn to while the step runs, so the worker stops it. */
+      returns: runAnswerValidator,
       handler: (ctx, { workflow, run, leaseMs }) => ctx.runMutation(installed(workflow).component.worker.heartbeat, { run, leaseMs }),
     }),
     /**

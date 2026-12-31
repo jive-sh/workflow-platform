@@ -187,8 +187,8 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         for (const { ref } of [...files, ...others.flatMap(filesOf)]) {
           if (!Option.exists(await findFile(ctx, ref), (file) => isOfTask(file, run))) throw refusal("WorkerRefused", FOREIGN_FILE);
         }
-        await ctx.runMutation(workflows.complete, Struct.omit(args, ["sessionToken"]));
-        return answerNull();
+        // Null, or the end state the run's task was withdrawn to while the step ran (`runAnswerValidator`).
+        return await ctx.runMutation(workflows.complete, Struct.omit(args, ["sessionToken"]));
       },
     }),
     fail: mutation({
@@ -214,8 +214,8 @@ export const workerFunctions = (input: WorkerAccessInput) => {
       handler: async (ctx, args) => {
         await workerOfRun(ctx, { workflow: args.workflow, run: args.run, sessionToken: args.sessionToken });
         refuseLease(args.leaseMs);
-        await ctx.runMutation(workflows.heartbeat, Struct.omit(args, ["sessionToken"]));
-        return answerNull();
+        // Null, or the end state the run's task was withdrawn to while the step runs (`runAnswerValidator`).
+        return await ctx.runMutation(workflows.heartbeat, Struct.omit(args, ["sessionToken"]));
       },
     }),
     findTasks: query({

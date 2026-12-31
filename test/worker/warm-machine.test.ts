@@ -132,6 +132,7 @@ class FakeOrganization extends QuietOrganization {
   }
   override *complete(input: CompleteInput) {
     this.launch.reported.push(`completed ${input.run}`);
+    return Option.none();
   }
   override *fail(input: FailInput) {
     this.launch.reported.push(`failed ${input.run}`);

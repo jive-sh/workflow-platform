@@ -6,7 +6,8 @@
  * worker's thread is doing.
  *
  * Messages in: `start` (a run to keep alive) and `stop`. Messages out: `beat` (each heartbeat that got through, with how
- * long it took) and `lost` (heartbeats that failed every try for longer than the lease still covered).
+ * long it took), `withdrawn` (a heartbeat answered that the run's task was withdrawn, so its heartbeats end and the step is
+ * stopped) and `lost` (heartbeats that failed every try for longer than the lease still covered).
  */
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
@@ -15,6 +16,7 @@ import { Option } from "effect";
 import type { Immutable } from "../src/immutable";
 import { optionalField } from "../src/optional-field";
 import { adminClient } from "./admin-client";
+import { decodeRunAnswerSync } from "./platform-client";
 import type { heartbeatsOfRun } from "./wire-validators";
 
 export type HeartbeatsOfRun = Immutable<Infer<typeof heartbeatsOfRun>>;
@@ -27,6 +29,7 @@ export type ToHeartbeatThread = StartHeartbeats | StopHeartbeats;
 export type FromHeartbeatThread =
   | { readonly kind: "ready" }
   | { readonly kind: "beat"; readonly run: string; readonly at: number; readonly ms: number }
+  | { readonly kind: "withdrawn"; readonly run: string; readonly endState: string }
   | { readonly kind: "lost"; readonly run: string; readonly error: string };
 
 declare const self: { onmessage: (event: { readonly data: ToHeartbeatThread }) => void; postMessage: (message: FromHeartbeatThread) => void };
@@ -40,7 +43,10 @@ const clientFor = (start: StartHeartbeats): ConvexHttpClient =>
     onSome: (adminKey) => adminClient({ url: start.url, adminKey }),
   });
 
-/** One run's heartbeats: one every third of the lease, each tried again until the lease it extended would run out. */
+/**
+ * One run's heartbeats: one every third of the lease, each tried again until the lease it extended would run out, until
+ * one answers that the run's task was withdrawn.
+ */
 const keepAlive = async (start: StartHeartbeats, state: { stopped: boolean }) => {
   const client = clientFor(start);
   const reference = makeFunctionReference<"mutation">(start.heartbeat);
@@ -51,14 +57,19 @@ const keepAlive = async (start: StartHeartbeats, state: { stopped: boolean }) =>
     for (let wait = 250; !state.stopped; wait = Math.min(wait * 2, every)) {
       const sent = Date.now();
       try {
-        await client.mutation(reference, {
+        const answer: unknown = await client.mutation(reference, {
           workflow: start.workflow,
           run: start.run,
           leaseMs: start.leaseMs,
           ...optionalField("sessionToken", Option.fromUndefinedOr(start.sessionToken)),
         });
+        const maybeWithdrawal = decodeRunAnswerSync(answer);
         covered = Date.now() + start.leaseMs;
         self.postMessage({ kind: "beat", run: start.run, at: sent, ms: Date.now() - sent });
+        if (Option.isSome(maybeWithdrawal)) {
+          self.postMessage({ kind: "withdrawn", run: start.run, endState: maybeWithdrawal.value.endState });
+          return;
+        }
         break;
       } catch (cause) {
         if (Date.now() + wait >= covered) {

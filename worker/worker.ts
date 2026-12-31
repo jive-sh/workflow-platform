@@ -15,6 +15,7 @@ import {
   type PlatformCallFailed,
   type ReportedOtherWrite,
   type TakenStep,
+  type TaskWithdrawal,
   type WorkerModelOffer,
   type WorkflowBudgets,
   WorkflowPlatformClient,
@@ -109,9 +110,12 @@ const isReady = (step: AnyRunnableStep): step is ReadyStep => isOfThisVersion(st
 const objectOf = (fields: unknown) =>
   Predicate.isObject(fields) ? Effect.succeed(fields) : Effect.die(new Error("a task's schema makes an object of its fields"));
 
-/** What one attempt to take a task did. */
+/**
+ * What one attempt to take a task did. A run is `withdrawn` (6.4.0) when its task was withdrawn while its step ran, which
+ * a heartbeat or `complete` answered: its step was stopped, or what it reported moves the task no further.
+ */
 export type WorkResult =
-  { readonly _tag: "Idle" } | { readonly _tag: "Ran"; readonly taken: TakenStep; readonly outcome: "completed" | "failed" | "unreported" };
+  { readonly _tag: "Idle" } | { readonly _tag: "Ran"; readonly taken: TakenStep; readonly outcome: "completed" | "failed" | "unreported" | "withdrawn" };
 
 /**
  * Fails with the first step this worker takes (`steps`, or every runnable step of `workflows`) whose declared services
@@ -327,7 +331,13 @@ const runOnce = function* <Services>(input: {
   const heartbeats: RunHeartbeats = yield* Option.match(client.heartbeatTarget(), {
     onNone: () =>
       Effect.succeed({
-        lost: Effect.andThen(pipe(Effect.sleep(heartbeatEvery), Effect.andThen(heartbeat), Effect.repeat(Schedule.spaced(heartbeatEvery))), Effect.never),
+        withdrawnOrLost: Effect.gen(function* () {
+          while (true) {
+            yield* Effect.sleep(heartbeatEvery);
+            const maybeWithdrawal = yield* heartbeat;
+            if (Option.isSome(maybeWithdrawal)) return maybeWithdrawal.value;
+          }
+        }),
         stop: Effect.void,
       }),
     onSome: (target) => startThreadedHeartbeats({ ...target, workflow: taken.workflow, run: taken.run, leaseMs: options.leaseMs }),
@@ -408,7 +418,9 @@ const runOnce = function* <Services>(input: {
         onNone: () => Effect.map(run, Option.some),
         onSome: (limit) => Effect.timeoutOption(run, limit),
       }),
-    Effect.raceFirst(heartbeats.lost),
+    Effect.map((maybeEnded) => ({ _tag: "Finished" as const, maybeEnded })),
+    // A heartbeat that answers the task was withdrawn stops the step: what it would report could move the task no further.
+    Effect.raceFirst(Effect.map(heartbeats.withdrawnOrLost, (withdrawal) => ({ _tag: "Withdrawn" as const, withdrawal }))),
     Effect.ensuring(heartbeats.stop),
     Effect.exit,
   );
@@ -417,14 +429,21 @@ const runOnce = function* <Services>(input: {
     const reported = yield* reportFailure({ taken, error: Cause.pretty(exit.cause), measurements, maybeOutside: outsideFailureOf(exit.cause) });
     return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" };
   }
-  if (Option.isNone(exit.value)) {
+  if (exit.value._tag === "Withdrawn") {
+    // The run still holds the task until it is reported; failing it ends the task at the withdrawal, and spends no try.
+    const measurements = yield* meter.measurements({ files: [], reported: NOTHING_USED, maybeFingerprint: Option.none() });
+    yield* reportFailure({ taken, error: stoppedAsWithdrawn(exit.value.withdrawal), measurements, maybeOutside: Option.none() });
+    return { _tag: "Ran", taken, outcome: "withdrawn" };
+  }
+  const { maybeEnded } = exit.value;
+  if (Option.isNone(maybeEnded)) {
     // Its heartbeats have stopped, so its lease expires and the run fails as one whose machine passed its deadline does.
     yield* Effect.logWarning(`run ${taken.run} of ${taken.workflow} step ${taken.step} took longer than its limit, so it was stopped and is left to its lease`);
     return { _tag: "Ran", taken, outcome: "unreported" };
   }
-  const ended = exit.value.value;
+  const ended = maybeEnded.value;
   const completed = yield* reportedWithRetries(() => client.complete({ run: taken.run, workflow: workflow.name, ...ended }));
-  if (Result.isSuccess(completed)) return { _tag: "Ran", taken, outcome: "completed" };
+  if (Result.isSuccess(completed)) return { _tag: "Ran", taken, outcome: Option.isSome(completed.success) ? "withdrawn" : "completed" };
   // Convex refused the end state, or never answered: the run fails with why, so its task is tried again.
   const reported = yield* reportFailure({
     taken,
@@ -434,6 +453,10 @@ const runOnce = function* <Services>(input: {
   });
   return { _tag: "Ran", taken, outcome: reported ? "failed" : "unreported" };
 };
+
+/** Why a run whose task was withdrawn while its step ran was stopped, as its failure says. Pure. */
+const stoppedAsWithdrawn = (withdrawal: TaskWithdrawal): string =>
+  `its task was withdrawn to ${withdrawal.endState} while the step ran, so the worker stopped the step`;
 
 /**
  * A report to Convex, tried again a few times: a mutation that timed out was rolled back, so trying it again is safe,

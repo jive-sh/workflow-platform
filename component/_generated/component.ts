@@ -556,7 +556,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           }>;
           workflow: string;
         },
-        null,
+        null | { withdrawn: { endState: string } },
         Name
       >;
       fail: FunctionReference<
@@ -604,7 +604,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         { leaseMs: number; run: string },
-        null,
+        null | { withdrawn: { endState: string } },
         Name
       >;
       machineDemand: FunctionReference<

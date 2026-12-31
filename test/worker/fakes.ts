@@ -8,6 +8,7 @@ import {
   type IWorkflowPlatformClient,
   type PlatformCallFailed,
   TakenStep,
+  type TaskWithdrawal,
   type TakeInput,
   type WorkflowBudgets,
 } from "../../worker/platform-client";
@@ -25,9 +26,13 @@ export class QuietOrganization implements IWorkflowPlatformClient {
   *takeNext(_input: TakeInput): Effect.fn.Return<Option.Option<TakenStep>, PlatformCallFailed> {
     return Option.none();
   }
-  *complete(_input: unknown): Effect.fn.Return<void, PlatformCallFailed> {}
+  *complete(_input: unknown): Effect.fn.Return<Option.Option<TaskWithdrawal>, PlatformCallFailed> {
+    return Option.none();
+  }
   *fail(_input: unknown): Effect.fn.Return<void, PlatformCallFailed> {}
-  *heartbeat(): Effect.fn.Return<void, PlatformCallFailed> {}
+  *heartbeat(): Effect.fn.Return<Option.Option<TaskWithdrawal>, PlatformCallFailed> {
+    return Option.none();
+  }
   *findTasks(_input: FindTasksInput): Effect.fn.Return<ReadonlyArray<FoundTask>, PlatformCallFailed> {
     return [];
   }

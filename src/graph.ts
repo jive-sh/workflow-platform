@@ -70,6 +70,13 @@ export const outsideFailureValidator = v.object({
 export type OutsideFailure = Infer<typeof outsideFailureValidator>;
 
 /**
+ * What `complete` and `heartbeat` answer a worker about its run (6.4.0): null while the run's result counts, as every
+ * version before answered, or the end state its task was withdrawn to while the step ran (`withdraw`), so the worker
+ * stops the step and logs the run as withdrawn.
+ */
+export const runAnswerValidator = v.union(v.null(), v.object({ withdrawn: v.object({ endState: v.string() }) }));
+
+/**
  * What a code or agent step's code may use, as its definition declares it: the services the worker gives its runs (by
  * key), and the workflows whose tasks it may read through `Tasks` and write through `others`.
  */

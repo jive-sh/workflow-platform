@@ -314,6 +314,24 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   - A task waiting in a queue, or parked at another end state, goes to `endState` at once: `{ outcome: "withdrawn" }`.
   - A task in a step whose run changes nothing outside the platform goes there when that run ends, whether it
     completes, fails or loses its lease, and the step after it never starts: `{ outcome: "whenStepEnds", step }`.
+    It goes there even when a newer version of the workflow no longer has that step (6.4.0). That run emits no step
+    telemetry, since the step is gone and has no kind to report.
+  - The worker running that step is told (6.4.0). The component's `worker.heartbeat` and `worker.complete`, and the
+    workforce's and worker access's `heartbeat` and `complete` that call them, answer
+    `{ withdrawn: { endState } }` instead of null (`runAnswerValidator`). `withdraw` writes the end state on the run's
+    lease, so the heartbeat answers from the row it already reads and reads no task.
+    - Told by a heartbeat, the worker stops the step and fails the run with why. The task goes to `endState`, and the
+      failure spends no try and starts no failure streak. Told by `complete`, it has already kept what the step
+      reported on the task.
+    - Either way `workOnce` gives the run the outcome `withdrawn`, which a warm machine logs, never `completed` or
+      `failed`.
+    - The failed run's record still has status `failed`, with the worker's reason as its error, so `stepStats` counts
+      it among `failed`. Its step telemetry says `withdrawn`.
+    - In the worker's API, `IWorkflowPlatformClient.complete` and `heartbeat` return an `Option<TaskWithdrawal>`, and
+      `WorkResult`'s outcome can be `withdrawn`.
+    - A worker before 6.4.0 ignores the answer, so it runs the step to its end and calls the run completed, as before.
+      A 6.4.0 worker against an organization before 6.4.0 is answered null and does the same.
+    - A task withdrawn by a component before 6.4.0 has no end state on its run's lease, so only `complete` tells.
   - A task in a step that declares an `action` effect (it changes something outside, such as installing a file), or
     in a sub-workflow step, is refused with `TaskInProgress` until that step ends, since its run can't be cut short.
   - Withdrawing again answers `{ outcome: "alreadyWithdrawn", at, step? }` and changes nothing.

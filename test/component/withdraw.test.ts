@@ -127,6 +127,67 @@ test("a withdrawn task whose running step fails, or whose worker stops reporting
   expect(await endOf(backend, silent)).toEqual(retracted);
 });
 
+/** Every failure streak the component keeps: a run that counts as a failure of its step writes one. */
+const streaksOf = (backend: Awaited<ReturnType<typeof started>>) =>
+  backend.run(async (ctx) => await ctx.db.query("flowFailureStreaks").withIndex("by_creation_time").take(256));
+
+test("a heartbeat answers nothing until its task is withdrawn, then the end it was withdrawn to, and the worker that stops spends no try", async () => {
+  const backend = await started();
+  const task = await backend.mutation(api.tasks.create, { workflow, fields: {} });
+  await backend.mutation(api.tasks.create, { workflow, fields: {} });
+  const run = await found(backend.mutation(api.worker.take, draftTake));
+  const keptRun = await found(backend.mutation(api.worker.take, draftTake));
+  const beat = async (one: typeof run.run) => Option.fromNullOr(await backend.mutation(api.worker.heartbeat, { run: one, leaseMs: 60_000 }));
+  expect(await beat(run.run)).toEqual(Option.none());
+  await backend.mutation(api.tasks.withdraw, { task, endState: "retracted", note: "mistake" });
+  expect(await beat(run.run)).toEqual(Option.some({ withdrawn: { endState: "retracted" } }));
+  // Another task's run is told nothing.
+  expect(await beat(keptRun.run)).toEqual(Option.none());
+  // The worker stops the step and fails the run, as a 6.4.0 worker does: the task ends withdrawn, with no failure counted.
+  await backend.mutation(api.worker.fail, { run: run.run, error: "its task was withdrawn to retracted while the step ran, so the worker stopped the step" });
+  expect(await endOf(backend, task)).toEqual(retracted);
+  expect(await streaksOf(backend)).toEqual([]);
+  expect(Option.fromNullOr(await backend.mutation(api.worker.complete, { workflow, run: keptRun.run, endState: "drafted" }))).toEqual(Option.none());
+});
+
+test("complete answers the end a task was withdrawn to while its step ran, and keeps what the step reported", async () => {
+  const backend = await started();
+  const task = await backend.mutation(api.tasks.create, { workflow, fields: { item: "before" } });
+  const run = await found(backend.mutation(api.worker.take, draftTake));
+  await backend.mutation(api.tasks.withdraw, { task, endState: "retracted", note: "mistake" });
+  const maybeAnswer = Option.fromNullOr(
+    await backend.mutation(api.worker.complete, { workflow, run: run.run, endState: "drafted", fields: { item: "after" } }),
+  );
+  expect(maybeAnswer).toEqual(Option.some({ withdrawn: { endState: "retracted" } }));
+  expect(await endOf(backend, task)).toEqual(retracted);
+  expect((await found(backend.query(api.tasks.get, { task }))).fields).toEqual({ item: "after" });
+});
+
+test("a withdrawn task whose step a newer version no longer has ends withdrawn when its run fails or its lease expires", async () => {
+  const backend = await started();
+  const failing = await backend.mutation(api.tasks.create, { workflow, fields: {} });
+  const silent = await backend.mutation(api.tasks.create, { workflow, fields: {} });
+  const failed = await found(backend.mutation(api.worker.take, draftTake));
+  const lost = await found(backend.mutation(api.worker.take, { ...draftTake, leaseMs: 1000 }));
+  await backend.mutation(api.tasks.withdraw, { task: failing, endState: "retracted", note: "mistake" });
+  await backend.mutation(api.tasks.withdraw, { task: silent, endState: "retracted", note: "mistake" });
+  // The registered graph loses Draft while its runs still hold both tasks.
+  await backend.run(async (ctx) => {
+    const row = await found(ctx.db.query("workflows").withIndex("by_creation_time").first());
+    const uses = (line: (typeof row.graph.lines)[number]) => JSON.stringify([line.from, line.to]).includes('"step":"draft"');
+    await ctx.db.patch(row._id, {
+      graph: { ...row.graph, steps: row.graph.steps.filter((step) => step.id !== "draft"), lines: row.graph.lines.filter((line) => !uses(line)) },
+    });
+    for (const lease of await ctx.db.query("leases").withIndex("by_creation_time").take(256))
+      if (lease.run === lost.run) await ctx.db.patch(lease._id, { expiresAt: 0 });
+  });
+  await backend.mutation(api.worker.fail, { run: failed.run, error: "the writer stopped" });
+  expect(await endOf(backend, failing)).toEqual(retracted);
+  await backend.mutation(internal.worker.expireLease, { run: lost.run });
+  expect(await endOf(backend, silent)).toEqual(retracted);
+  expect(await streaksOf(backend)).toEqual([]);
+});
+
 test("a task in a step that acts on something outside the platform is refused until that step ends", async () => {
   const backend = await started();
   const task = await backend.mutation(api.tasks.create, { workflow, fields: {} });

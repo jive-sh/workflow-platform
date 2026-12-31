@@ -126,6 +126,8 @@ export interface IWorkflowStore {
   markTaskEnded(input: { readonly task: Id<"tasks">; readonly endState: string }): Effect.fn.Return<void>;
   /** Records that the task was withdrawn (`Engine.withdraw`), to which end state, now, and why. */
   markTaskWithdrawn(input: { readonly task: Id<"tasks">; readonly endState: string; readonly note: string }): Effect.fn.Return<void>;
+  /** Marks a running run's lease with the end state its task was withdrawn to, so its heartbeat tells the worker (`extendLeaseAndFindWithdrawal`). */
+  markLeaseWithdrawn(input: { readonly run: Id<"stepRuns">; readonly endState: string }): Effect.fn.Return<void>;
   /** The task left the end state it had ended in: a change event resumed it. */
   markTaskResumed(task: Id<"tasks">): Effect.fn.Return<void>;
   insertSubWorkflowTask(input: { readonly flow: Id<"flows">; readonly entryIndex: number; readonly workflow: string }): Effect.fn.Return<void>;
@@ -195,7 +197,8 @@ export interface IWorkflowStore {
   /** Writes to other tasks the run made that were not applied, each with why. */
   recordSkippedOthers(input: { readonly run: Id<"stepRuns">; readonly skipped: ReadonlyArray<SkippedOther> }): Effect.fn.Return<void>;
   finishStepRun(input: FinishedStepRun): Effect.fn.Return<void>;
-  extendLease(input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }): Effect.fn.Return<void>;
+  /** Extends a run's lease, and finds the end state its task was withdrawn to when `markLeaseWithdrawn` marked the lease. */
+  extendLeaseAndFindWithdrawal(input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }): Effect.fn.Return<Option.Option<string>>;
   leaseExpiryOf(run: Id<"stepRuns">): Effect.fn.Return<Option.Option<number>>;
   scheduleLeaseCheck(input: { readonly run: Id<"stepRuns">; readonly at: number }): Effect.fn.Return<void>;
   stepRunsOfTask(task: Id<"tasks">): Effect.fn.Return<ReadonlyArray<StepRunRow>>;
@@ -1029,10 +1032,17 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     return Option.map(yield* this.leaseOf(run), (lease) => lease.expiresAt);
   }
 
-  *extendLease(input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }) {
+  *extendLeaseAndFindWithdrawal(input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }) {
     const maybeLease = yield* this.leaseOf(input.run);
-    if (Option.isSome(maybeLease))
-      yield* Effect.promise(() => this.ctx.db.patch(maybeLease.value._id, { expiresAt: this.now + input.leaseMs, heartbeatAt: this.now }));
+    if (Option.isNone(maybeLease)) return Option.none<string>();
+    const lease = maybeLease.value;
+    yield* Effect.promise(() => this.ctx.db.patch(lease._id, { expiresAt: this.now + input.leaseMs, heartbeatAt: this.now }));
+    return Option.fromUndefinedOr(lease.withdrawnTo);
+  }
+
+  *markLeaseWithdrawn(input: { readonly run: Id<"stepRuns">; readonly endState: string }) {
+    const maybeLease = yield* this.leaseOf(input.run);
+    if (Option.isSome(maybeLease)) yield* Effect.promise(() => this.ctx.db.patch(maybeLease.value._id, { withdrawnTo: input.endState }));
   }
 
   *scheduleLeaseCheck(input: { readonly run: Id<"stepRuns">; readonly at: number }) {

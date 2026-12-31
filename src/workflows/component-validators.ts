@@ -8,6 +8,7 @@ import {
   parentRefValidator,
   placeRefValidator,
   reviewValidator,
+  runAnswerValidator,
   skippedOtherValidator,
   stepMeasurementsValidator,
   stepSpendValidator,
@@ -282,6 +283,8 @@ export const workerFailArgs = v.object({
   outside: v.optional(outsideFailureValidator),
 });
 export const workerHeartbeatArgs = v.object({ run: v.string(), leaseMs: v.number() });
+/** What the component's `complete` and `heartbeat` answer: null, or the end state the run's task was withdrawn to. */
+export const workerRunAnswer = runAnswerValidator;
 export const oldestTakeableArgs = v.object({ steps: v.array(v.object({ workflow: v.string(), step: v.string(), drainOnly: v.optional(v.boolean()) })) });
 /** When the oldest task the steps may take entered its queue, or null for none. */
 export const oldestTakeableResult = v.union(v.null(), v.number());

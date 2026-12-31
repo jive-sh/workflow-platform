@@ -176,7 +176,17 @@ export default defineSchema({
    * How long a worker holds a taken task without heartbeating. Kept apart from `stepRuns` so a heartbeat never writes a
    * row that `take` reads to check budgets, which would make every concurrent take retry.
    */
-  leases: defineTable({ run: v.id("stepRuns"), expiresAt: v.number(), heartbeatAt: v.number() }).index("by_run", ["run"]),
+  leases: defineTable({
+    run: v.id("stepRuns"),
+    expiresAt: v.number(),
+    heartbeatAt: v.number(),
+    /**
+     * The end state the run's task was withdrawn to while the run held it (`Engine.withdraw`, 6.4.0), written with the
+     * task's `withdrawn` in that transaction and never changed after. The heartbeat answers it from the row it already
+     * reads, so telling a worker costs no read of the task.
+     */
+    withdrawnTo: v.optional(v.string()),
+  }).index("by_run", ["run"]),
 
   /** What was said about a task outside its step runs: the reason a call sent it back. Notes from steps are on `stepRuns`. */
   taskNotes: defineTable({

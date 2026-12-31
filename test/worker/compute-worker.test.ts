@@ -57,6 +57,7 @@ class FakePlatform extends QuietOrganization {
   }
   override *complete(input: CompleteInput) {
     this.notes.push(Option.fromUndefinedOr(input.note));
+    return Option.none();
   }
 }
 

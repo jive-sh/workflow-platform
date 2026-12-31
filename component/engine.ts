@@ -53,7 +53,7 @@ import {
   UnknownEvent,
   WorkflowNotRegistered,
 } from "./errors";
-import { AT_ONCE, type FlowRow, type TaskRow, type WorkflowRow, WorkflowStore } from "./store";
+import { AT_ONCE, type FlowRow, type StepRunRow, type TaskRow, type WorkflowRow, WorkflowStore } from "./store";
 import type { ParentRef, WorkforceHooks, WorkflowPackage } from "../src/graph";
 import type { StepTelemetryEvent } from "../src/workflows/telemetry";
 import { admissionPlaces, inProgressTasks, runLimitsOf } from "./admission";
@@ -1231,16 +1231,16 @@ export const withdraw = function* (input: { readonly task: Id<"tasks">; readonly
   const task = yield* taskWithId(input.task);
   const workflow = yield* workflowNamed(task.workflow);
   const flows = yield* store.flowsOfTask(task._id);
-  // Each flow in a step, with whether a run has it now: an interrupted flow waits in its step with no run yet.
-  const inSteps: Array<{ readonly flow: FlowRow; readonly step: GraphStep; readonly isRunning: boolean }> = [];
+  // Each flow in a step, with the run that has it now: an interrupted flow waits in its step with no run yet.
+  const inSteps: Array<{ readonly flow: FlowRow; readonly step: GraphStep; readonly maybeRun: Option.Option<StepRunRow> }> = [];
   for (const flow of flows) {
     const maybeStep = stepOfPlace(flow.place);
     if (Option.isNone(maybeStep)) continue;
     const step = yield* stepNamed({ workflow, step: maybeStep.value });
-    inSteps.push({ flow, step, isRunning: Option.isSome(yield* store.runningStepRunOf(flow._id)) });
+    inSteps.push({ flow, step, maybeRun: yield* store.runningStepRunOf(flow._id) });
   }
   // What waits for its step to end: a running run, and a sub-workflow step, which waits on its children.
-  const running = inSteps.filter(({ step, isRunning }) => isRunning || step.kind === "workflow");
+  const running = inSteps.filter(({ step, maybeRun }) => Option.isSome(maybeRun) || step.kind === "workflow");
   const maybeRunning = Arr.head(running);
   // A task withdrawn before says so whatever end it is asked for, even one a later version of its workflow lacks.
   const maybeWithdrawn = Option.fromUndefinedOr(task.withdrawn);
@@ -1253,6 +1253,8 @@ export const withdraw = function* (input: { readonly task: Id<"tasks">; readonly
   if (Option.isSome(maybeRefused)) return yield* Effect.fail(new TaskInProgress({ task: task._id, step: maybeRefused.value.step.id }));
   yield* store.markTaskWithdrawn({ task: task._id, endState: input.endState, note: input.note });
   yield* store.insertTaskNote({ task: task._id, note: `withdrawn: ${input.note}` });
+  // Each running run's heartbeat tells its worker, which stops the step: its result would change nothing that follows.
+  for (const run of Arr.getSomes(inSteps.map(({ maybeRun }) => maybeRun))) yield* store.markLeaseWithdrawn({ run: run._id, endState: input.endState });
   for (const flow of flows) {
     if (running.some((one) => one.flow._id === flow._id)) continue;
     const waitMs = Math.max(0, store.now - flow.enteredAt);
@@ -1656,7 +1658,11 @@ const runningRun = function* (run: Id<"stepRuns">) {
   return maybeRun.value;
 };
 
-/** `workflow` is the one the worker checked the fields against; a run of another workflow is refused. */
+/**
+ * `workflow` is the one the worker checked the fields against; a run of another workflow is refused. Answers the end state
+ * the run's task was withdrawn to while it ran, so the worker logs the run as withdrawn: what it reported is kept on the
+ * task, but its flow goes to that end, not on.
+ */
 export const complete = function* (input: {
   readonly run: Id<"stepRuns">;
   readonly workflow: string;
@@ -1669,7 +1675,7 @@ export const complete = function* (input: {
   readonly maybeListed: Option.Option<ReadonlyArray<unknown>>;
   /** Writes to other tasks the workforce could not apply, each with why; kept on the run. */
   readonly skippedOthers: ReadonlyArray<SkippedOther>;
-}): Run<void> {
+}): Run<Option.Option<string>> {
   const store = yield* WorkflowStore;
   const run = yield* runningRun(input.run);
   if (run.workflow !== input.workflow) {
@@ -1704,6 +1710,7 @@ export const complete = function* (input: {
     maybeNote: Option.orElse(input.maybeNote, () => maybeSynced),
   });
   yield* advance(workflow.name);
+  return Option.map(Option.fromUndefinedOr(task.withdrawn), ({ endState }) => endState);
 };
 
 /** Writes the fields and files a run reported, each only when it reported any (`changeTask`). */
@@ -1969,28 +1976,28 @@ const failRun = function* (input: {
     maybeOutside: input.maybeOutside,
   });
   const workflow = yield* workflowNamed(run.workflow);
+  const emitFailure = (step: GraphStep, outcome: "withdrawn" | "lease_expired" | "outside_failed" | "failed") =>
+    emitTelemetry(workflow, {
+      kind: "execution",
+      workflow: workflow.name,
+      stepId: step.id,
+      stepKind: step.kind,
+      outcome,
+      timestamp: store.now,
+      durationMs: Math.max(0, store.now - run.startedAt),
+      call: run.call,
+      ...optionalField("worker", Option.fromUndefinedOr(run.worker)),
+      ...optionalField("model", stepModelOf(Option.fromUndefinedOr(run.modelChoice), input.maybeMeasurements)),
+    });
+  // A withdrawn task ends at its withdrawal before its step is looked up: a newer version of the workflow may no longer
+  // have that step, and the run must still end. With no such step, there is no step kind to say how it ended.
+  if (yield* endedIfWithdrawn({ workflow, flow: run.flow, task: run.task })) {
+    const maybeStep = Arr.findFirst(workflow.graph.steps, (candidate) => candidate.id === run.step);
+    if (Option.isSome(maybeStep)) yield* emitFailure(maybeStep.value, "withdrawn");
+    return yield* advance(run.workflow);
+  }
   const step = yield* stepNamed({ workflow, step: run.step });
-  const withdrawn = yield* endedIfWithdrawn({ workflow, flow: run.flow, task: run.task });
-  const outcome = withdrawn
-    ? ("withdrawn" as const)
-    : input.leaseExpired
-      ? ("lease_expired" as const)
-      : Option.isSome(input.maybeOutside)
-        ? ("outside_failed" as const)
-        : ("failed" as const);
-  yield* emitTelemetry(workflow, {
-    kind: "execution",
-    workflow: workflow.name,
-    stepId: step.id,
-    stepKind: step.kind,
-    outcome,
-    timestamp: store.now,
-    durationMs: Math.max(0, store.now - run.startedAt),
-    call: run.call,
-    ...optionalField("worker", Option.fromUndefinedOr(run.worker)),
-    ...optionalField("model", stepModelOf(Option.fromUndefinedOr(run.modelChoice), input.maybeMeasurements)),
-  });
-  if (withdrawn) return yield* advance(run.workflow);
+  yield* emitFailure(step, input.leaseExpired ? "lease_expired" : Option.isSome(input.maybeOutside) ? "outside_failed" : "failed");
   const maybeRetries = Option.fromUndefinedOr(step.retries);
   const maybePriorStreak = Option.filter(yield* store.getFailureStreak(run.flow), (streak) => streak.step === run.step);
   let own: number;
@@ -2048,7 +2055,11 @@ const failRun = function* (input: {
   yield* advance(run.workflow);
 };
 
-export const heartbeat = function* (input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }): Run<void> {
+/**
+ * Extends a running run's lease. Answers the end state its task was withdrawn to while it ran, which `withdraw` wrote on
+ * the lease this reads anyway, so the worker stops the step: telling it reads no task.
+ */
+export const heartbeat = function* (input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }): Run<Option.Option<string>> {
   const store = yield* WorkflowStore;
   const run = yield* runningRun(input.run);
   if (Option.isSome(Option.fromUndefinedOr(run.modelChoice))) {
@@ -2057,7 +2068,7 @@ export const heartbeat = function* (input: { readonly run: Id<"stepRuns">; reado
       return yield* Effect.fail(new StepRunNotRunning({ run: run._id, status: "expired" }));
     }
   }
-  yield* store.extendLease({ run: run._id, leaseMs: input.leaseMs });
+  return yield* store.extendLeaseAndFindWithdrawal({ run: run._id, leaseMs: input.leaseMs });
 };
 
 /** A worker that stops heartbeating loses its task: the run fails and the task goes back to the front of its queue. */

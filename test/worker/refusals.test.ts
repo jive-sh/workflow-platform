@@ -28,6 +28,7 @@ class HandingOrganization extends QuietOrganization {
   }
   override *complete() {
     yield* Effect.sync(() => this.failures.push("completed"));
+    return Option.none();
   }
   override *fail({ error }: { readonly error: string }) {
     yield* Effect.sync(() => this.failures.push(error));

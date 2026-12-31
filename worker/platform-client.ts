@@ -61,6 +61,28 @@ const Found = Schema.Array(
 );
 const decodeFound = Schema.decodeUnknownEffect(Found);
 
+/** That the task of a run was withdrawn while its step ran (`tasks.withdraw`), and the end state it went to instead. */
+export interface TaskWithdrawal {
+  readonly endState: string;
+}
+
+/**
+ * What `complete` and `heartbeat` answer (`runAnswerValidator`): null while the run's result counts, as every version
+ * before 6.4.0 answers, or the end state its task was withdrawn to.
+ */
+const RunAnswer = Schema.OptionFromNullOr(Schema.Struct({ withdrawn: Schema.Struct({ endState: Schema.String }) }));
+/** The withdrawal an answer of `complete` or `heartbeat` names, if it names one. A heartbeat thread decodes it too. */
+export const decodeRunAnswerSync = (answer: unknown): Option.Option<TaskWithdrawal> =>
+  Option.map(Schema.decodeUnknownSync(RunAnswer)(answer), ({ withdrawn }) => withdrawn);
+const withdrawalOf = (call: "complete" | "heartbeat", answer: unknown) =>
+  Effect.mapError(
+    Effect.map(
+      Schema.decodeUnknownEffect(RunAnswer)(answer),
+      Option.map(({ withdrawn }): TaskWithdrawal => withdrawn),
+    ),
+    (cause) => new PlatformCallFailed({ call, cause }),
+  );
+
 /** A write to another task as a worker reports it: its files already kept in the organization's file store. */
 export type ReportedOtherWrite = Immutable<Infer<typeof Wire.reportedOtherWrite>>;
 
@@ -95,10 +117,19 @@ export interface IWorkflowPlatformClient {
   budgets(): Effect.fn.Return<Option.Option<WorkflowBudgets>, PlatformCallFailed>;
   /** The next task for one of the steps a worker offers; none when nothing waits that it may take. */
   takeNext(input: TakeInput): Effect.fn.Return<Option.Option<TakenStep>, PlatformCallFailed>;
-  complete(input: CompleteInput): Effect.fn.Return<void, PlatformCallFailed>;
+  /**
+   * Reports a step's end state. Answers the withdrawal of its task when the task was withdrawn while the step ran: what
+   * it reported is kept on the task, but the task goes to the withdrawal's end state, not on.
+   */
+  complete(input: CompleteInput): Effect.fn.Return<Option.Option<TaskWithdrawal>, PlatformCallFailed>;
   /** Reports a failed run; `outside`, sent only when an outside service failed it, makes it no try. */
   fail(input: FailInput): Effect.fn.Return<void, PlatformCallFailed>;
-  heartbeat(input: { readonly workflow: string; readonly run: string; readonly leaseMs: number }): Effect.fn.Return<void, PlatformCallFailed>;
+  /** Extends a run's lease. Answers the withdrawal of its task when the task was withdrawn while the step runs, so the step is stopped. */
+  heartbeat(input: {
+    readonly workflow: string;
+    readonly run: string;
+    readonly leaseMs: number;
+  }): Effect.fn.Return<Option.Option<TaskWithdrawal>, PlatformCallFailed>;
   /**
    * Where a thread of its own can send this client's heartbeats (`heartbeat-thread.ts`): the deployment's URL and the
    * heartbeat function's name. A step can hold the worker's thread for minutes, and a heartbeat behind it lost a working
@@ -219,9 +250,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
   }
 
   *complete(input: CompleteInput) {
-    yield* this.call("complete", {
-      ...input,
-    });
+    return yield* withdrawalOf("complete", yield* this.call("complete", { ...input }));
   }
 
   *fail(input: FailInput) {
@@ -239,7 +268,7 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
   }
 
   *heartbeat(input: { readonly workflow: string; readonly run: string; readonly leaseMs: number }) {
-    yield* this.call("heartbeat", input);
+    return yield* withdrawalOf("heartbeat", yield* this.call("heartbeat", input));
   }
 
   *findTasks(input: FindTasksInput) {

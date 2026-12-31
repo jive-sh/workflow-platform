@@ -7,6 +7,7 @@ import {
   budgetOfStepKind,
   inputPlacesOf,
   outsideFailureValidator,
+  runAnswerValidator,
   skippedOtherValidator,
   stepMeasurementsValidator,
   taskFileValidator,
@@ -59,7 +60,16 @@ export const take = mutation({
   },
 });
 
-/** Reports a step's end state, with the task's new fields and files when the step changed them. */
+/** Convex sends null for a function that returns nothing. */
+const answerNull = (): void => {};
+/** What `complete` and `heartbeat` answer: null, or the end state the run's task was withdrawn to (`runAnswerValidator`). */
+const runAnswerOf = (maybeWithdrawnTo: Option.Option<string>) =>
+  Option.match(maybeWithdrawnTo, { onNone: answerNull, onSome: (endState) => ({ withdrawn: { endState } }) });
+
+/**
+ * Reports a step's end state, with the task's new fields and files when the step changed them. Answers the withdrawal of
+ * a task withdrawn while the step ran (`Engine.complete`).
+ */
 export const complete = mutation({
   args: {
     run: v.id("stepRuns"),
@@ -74,9 +84,9 @@ export const complete = mutation({
     /** Writes to other tasks the workforce could not apply, each with why. */
     skippedOthers: v.optional(v.array(skippedOtherValidator)),
   },
-  returns: v.null(),
+  returns: runAnswerValidator,
   handler: async (ctx, args) => {
-    await runEngine(
+    const maybeWithdrawnTo = await runEngine(
       ctx,
       Engine.complete({
         run: args.run,
@@ -90,6 +100,7 @@ export const complete = mutation({
         skippedOthers: Option.getOrElse(Option.fromUndefinedOr(args.skippedOthers), () => []),
       }),
     );
+    return runAnswerOf(maybeWithdrawnTo);
   },
 });
 
@@ -110,12 +121,11 @@ export const fail = mutation({
   },
 });
 
+/** Extends a run's lease; answers the withdrawal of a task withdrawn while the step runs (`Engine.heartbeat`). */
 export const heartbeat = mutation({
   args: { run: v.id("stepRuns"), leaseMs: v.number() },
-  returns: v.null(),
-  handler: async (ctx, args) => {
-    await runEngine(ctx, Engine.heartbeat(args));
-  },
+  returns: runAnswerValidator,
+  handler: async (ctx, args) => runAnswerOf(await runEngine(ctx, Engine.heartbeat(args))),
 });
 
 /** Managed workers also need retry promotion when no machine launcher is installed. */

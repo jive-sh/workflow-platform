@@ -62,9 +62,9 @@ export interface WorkflowComponentApi {
     readonly runOf: FunctionReference<"query", "internal", { run: string }, Infer<typeof Wire.workerRunOfResult>>;
     readonly take: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerTakeArgs>, Infer<typeof Wire.workerTakeResult>>;
     readonly oldestTakeable: FunctionReference<"mutation", "internal", Infer<typeof Wire.oldestTakeableArgs>, Infer<typeof Wire.oldestTakeableResult>>;
-    readonly complete: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerCompleteArgs>, NullValue>;
+    readonly complete: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerCompleteArgs>, Infer<typeof Wire.workerRunAnswer>>;
     readonly fail: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerFailArgs>, NullValue>;
-    readonly heartbeat: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerHeartbeatArgs>, NullValue>;
+    readonly heartbeat: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerHeartbeatArgs>, Infer<typeof Wire.workerRunAnswer>>;
   };
   readonly retention: {
     readonly pruneNow: FunctionReference<"action", "internal", Infer<typeof Wire.pruneNowArgs>, Infer<typeof Wire.pruneNowResult>>;

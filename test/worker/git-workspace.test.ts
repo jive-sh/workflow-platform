@@ -433,6 +433,7 @@ describe("GitMirrorWorkspace bare mirror refresh and disposable per-task worktre
       }
       override *complete(input: { readonly run: string }) {
         completed.push(input.run);
+        return Option.none();
       }
       override *fail(input: { readonly run: string }) {
         failed.push(input.run);

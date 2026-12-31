@@ -286,6 +286,13 @@ describe("what a run says or asks while it works", () => {
     expect(calls).toEqual([]);
   });
 
+  test("complete and a heartbeat pass on the end state the run's task was withdrawn to", async () => {
+    const withdrawn = { withdrawn: { endState: "retracted" } };
+    const { machine: worker } = await start({ ...SERVER, runAnswer: withdrawn });
+    expect(await worker.call("heartbeat", { ...ofRun, leaseMs: 60_000 })).toEqual(withdrawn);
+    expect(await worker.call("complete", { ...ofRun, endState: "done" })).toEqual(withdrawn);
+  });
+
   test("a lease is from one second to 30 minutes, for a new run and one under way", async () => {
     const { machine: worker, findAsked } = await start(SERVER);
     for (const leaseMs of [1000, 1_800_000]) {

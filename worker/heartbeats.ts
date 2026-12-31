@@ -1,6 +1,6 @@
-import { Effect, Option } from "effect";
+import { Effect, Option, pipe, Result } from "effect";
 import type { FromHeartbeatThread, HeartbeatsOfRun, ToHeartbeatThread } from "./heartbeat-thread";
-import { PlatformCallFailed } from "./platform-client";
+import { PlatformCallFailed, type TaskWithdrawal } from "./platform-client";
 
 /**
  * Whether the thread keeps the process running. While a run waits for the thread or has heartbeats in it, the process
@@ -26,6 +26,7 @@ interface Thread {
 const thread = (() => {
   let maybeStarted = Option.none<Thread>();
   const lost = new Map<string, (error: string) => void>();
+  const withdrawn = new Map<string, (withdrawal: TaskWithdrawal) => void>();
   const gaps = new Map<string, { last: number; longestMs: number }>();
   const start = (): Thread => {
     const worker = new Worker(new URL("./heartbeat-thread.ts", import.meta.url).href);
@@ -37,6 +38,9 @@ const thread = (() => {
       else if (message.kind === "lost") {
         const maybeOnLost = Option.fromUndefinedOr(lost.get(message.run));
         if (Option.isSome(maybeOnLost)) maybeOnLost.value(message.error);
+      } else if (message.kind === "withdrawn") {
+        const maybeOnWithdrawn = Option.fromUndefinedOr(withdrawn.get(message.run));
+        if (Option.isSome(maybeOnWithdrawn)) maybeOnWithdrawn.value({ endState: message.endState });
       } else {
         const maybeGap = Option.fromUndefinedOr(gaps.get(message.run));
         if (Option.isSome(maybeGap)) {
@@ -54,14 +58,16 @@ const thread = (() => {
   const get = () => Option.getOrElse(maybeStarted, start);
   return {
     ready: () => get().ready,
-    start: (input: HeartbeatsOfRun, onLost: (error: string) => void) => {
-      lost.set(input.run, onLost);
+    start: (input: HeartbeatsOfRun, on: { readonly lost: (error: string) => void; readonly withdrawn: (withdrawal: TaskWithdrawal) => void }) => {
+      lost.set(input.run, on.lost);
+      withdrawn.set(input.run, on.withdrawn);
       gaps.set(input.run, { last: Date.now(), longestMs: 0 });
       keepsProcess(get().worker, true);
       get().worker.postMessage({ kind: "start", ...input } satisfies ToHeartbeatThread);
     },
     stop: (run: string): number => {
       lost.delete(run);
+      withdrawn.delete(run);
       const longestMs = Option.match(Option.fromUndefinedOr(gaps.get(run)), { onNone: () => 0, onSome: (gap) => gap.longestMs });
       gaps.delete(run);
       if (Option.isSome(maybeStarted)) {
@@ -74,10 +80,13 @@ const thread = (() => {
   };
 })();
 
-/** A run's heartbeats running in the heartbeat thread: what fails if they are lost, and what stops them. */
+/** A run's heartbeats: what ends when its task is withdrawn or its heartbeats are lost, and what stops them. */
 export interface RunHeartbeats {
-  /** Never succeeds; fails once the heartbeats failed every try until the lease ran out. */
-  readonly lost: Effect.Effect<never, PlatformCallFailed>;
+  /**
+   * Succeeds once a heartbeat answers that the run's task was withdrawn; fails once the heartbeats failed every try until
+   * the lease ran out; never ends otherwise.
+   */
+  readonly withdrawnOrLost: Effect.Effect<TaskWithdrawal, PlatformCallFailed>;
   /** Stops them when the run ends, warning when two came more than half the lease apart. */
   readonly stop: Effect.Effect<void>;
 }
@@ -89,13 +98,14 @@ export interface RunHeartbeats {
 export const startThreadedHeartbeats = (input: HeartbeatsOfRun) =>
   Effect.promise(async (): Promise<RunHeartbeats> => {
     await thread.ready();
-    let markLost = (_error: string) => {};
-    const lostWith = new Promise<string>((resolve) => (markLost = resolve));
-    thread.start(input, markLost);
+    let markEnded = (_ended: Result.Result<TaskWithdrawal, string>) => {};
+    const endedWith = new Promise<Result.Result<TaskWithdrawal, string>>((resolve) => (markEnded = resolve));
+    thread.start(input, { lost: (error) => markEnded(Result.fail(error)), withdrawn: (withdrawal) => markEnded(Result.succeed(withdrawal)) });
     return {
-      lost: Effect.flatMap(
-        Effect.promise(() => lostWith),
-        (error) => Effect.fail(new PlatformCallFailed({ call: "heartbeat", cause: error })),
+      withdrawnOrLost: pipe(
+        Effect.promise(() => endedWith),
+        Effect.flatMap((ended) => Effect.fromResult(ended)),
+        Effect.mapError((error) => new PlatformCallFailed({ call: "heartbeat", cause: error })),
       ),
       stop: Effect.flatMap(
         Effect.sync(() => thread.stop(input.run)),
