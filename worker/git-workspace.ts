@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { Array as Arr, Data, Effect, Option, pipe, Predicate, Record, Semaphore } from "effect";
+import { Array as Arr, Effect, Option, pipe, Predicate, Record, Semaphore } from "effect";
 import {
   affinityBranchProblems,
   formatAffinityKey,
@@ -12,6 +12,9 @@ import {
 } from "../src/affinity-branch";
 import type { GitWorkspaceCheckout } from "../src/definition/step";
 import { flockMirrorLocks, type IMirrorLocks } from "./mirror-lock";
+import { GitWorkspaceError } from "./git-workspace-error";
+
+export { GitWorkspaceError };
 
 /** Outcome of a single git subprocess invocation. */
 export interface GitCommandResult {
@@ -27,18 +30,6 @@ export interface IGitRunner {
     readonly maybeCwd: Option.Option<string>;
     readonly env: Readonly<Record<string, string>>;
   }): Effect.fn.Return<GitCommandResult, GitWorkspaceError>;
-}
-
-/** Failure raised while validating, refreshing, checking out, or cleaning up a bare-mirror git workspace. */
-export class GitWorkspaceError extends Data.TaggedError("GitWorkspaceError")<{
-  readonly operation: string;
-  readonly repo: string;
-  readonly branch: string;
-  readonly cause: string;
-}> {
-  override get message() {
-    return `git workspace ${this.operation} failed for ${this.repo}#${this.branch}: ${this.cause}`;
-  }
 }
 
 /** Configuration for a worker's bare-mirror volume and its per-task checkouts, after `...GIT_MIRROR_WORKSPACE_DEFAULTS`. */

@@ -3,7 +3,8 @@ import type { AffinityBranch } from "../src/affinity-branch";
 import { findGitMirrorRepository } from "../src/compute/git-mirrors";
 import type { GitWorkspaceCheckout } from "../src/definition/step";
 import type { GraphStep, WorkflowGraph } from "../src/graph";
-import { type GitMirrorWorkspace, GitWorkspaceError } from "./git-workspace";
+import type { GitMirrorWorkspace } from "./git-workspace";
+import { GitWorkspaceError } from "./git-workspace-error";
 import type { IResourceCalls, TakenStep } from "./platform-client";
 
 /** What a git-host connector's `repositories.get` answers, as far as a run's checkout needs it. */

@@ -24,6 +24,10 @@ The package includes the following entry points.
 | `@jive-sh/workflow-platform/worker/index.js` | The worker loop (`workOnce`, `workUntilIdle`, `workForever`) and its Convex client |
 | `@jive-sh/workflow-platform/dashboard/index.js` | [Activity diagrams and inspection](dashboard/README.md) with live counts, comparisons, step and line details, all-time metrics and run transcripts |
 
+Convex can bundle `worker/worker.js` and `worker/platform-client.js` with a package's workflow definitions, so those two
+import no Node builtin, whatever they reach; the rest of `worker/` runs only on workers and may. A test bundles them as
+Convex does and fails on any builtin they reach.
+
 Write `.js` in the import: TypeScript and Convex's bundler both resolve it to the shipped `.ts`. Convex's codegen
 writes `@jive-sh/workflow-platform/component/_generated/component.js` into an app installing the component, for the
 component's API types.
