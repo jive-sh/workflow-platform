@@ -175,6 +175,13 @@ export interface Server {
   readonly writes: unknown;
   /** What `review`'s component recorded of the tasks a sub-workflow step waits for, by their place in its list. */
   readonly recorded: Readonly<Record<string, object>>;
+  /**
+   * What a component says of the first task its sub-workflow step waits for in the newest flow there of the event asked
+   * about: none when no such flow is the newest there or that task has ended, and `task` once that task was made.
+   */
+  readonly newestFlowFirst: unknown;
+  /** Whether a component says a task of its own still waits for a step to take it. */
+  readonly waitsToBeTaken: boolean;
   /** The model a component says it gave a run, of the one it was asked to. */
   readonly gives: (asked: Readonly<Record<string, unknown>>) => object;
   /** The workflows the organization's registration guard refuses, with the tag it refuses each with. */
@@ -213,6 +220,8 @@ export const SERVER: Server = {
   tasks: {},
   writes: NULL,
   recorded: {},
+  newestFlowFirst: NULL,
+  waitsToBeTaken: false,
   gives: (asked) => asked,
   guarded: {},
   invalid: {},
@@ -443,6 +452,8 @@ export const start = async (server: Server) => {
           subWorkflowTaskEnded: mutationGeneric(recording("subWorkflowTaskEnded", () => NULL)),
           moveToFront: mutationGeneric(recording("moveToFront", () => ({ moved: ["t1"], notWaiting: [] }))),
           sweepSubWorkflowSteps: mutationGeneric(recording("sweepSubWorkflowSteps", () => ({ restarted: 0, continued: 0 }))),
+          unendedFirstSubWorkflowTaskOfNewestFlow: queryGeneric(recording("unendedFirstSubWorkflowTaskOfNewestFlow", () => server.newestFlowFirst)),
+          waitsToBeTaken: queryGeneric(recording("waitsToBeTaken", () => server.waitsToBeTaken)),
         }),
       [`./${name}/retention.ts`]: () => Promise.resolve({ pruneNow: actionGeneric(recording("pruneNow", () => ({ runs: 1 }))) }),
     });

@@ -5,6 +5,7 @@ import { installWorkflows, WORKFLOW_FUNCTIONS_DEFAULTS, workflowFunctions, workf
 import { PROVIDERS } from "./providers";
 import {
   BOUND,
+  type Call,
   CHANGE_REFUSED,
   functionsOf,
   graphOf,
@@ -622,6 +623,35 @@ describe("a timer's turn", () => {
     expect(await turn({ ...agent, spending: [{ limit: { limit: 95, setAt: 1 }, reading: { used: 94, readAt: 10 } }] })).toEqual([
       { name: "startTimerTurn", args: tick },
     ]);
+  });
+
+  /** `review` with its first step handing its task to `tally`, as a timer's sub-workflow step does. */
+  const delegating: Server = {
+    ...SERVER,
+    define: (usual) => ({
+      ...usual,
+      graph: {
+        ...usual.graph,
+        steps: usual.graph.steps.map((one) => (one.id === "write" ? { ...one, kind: "workflow" as const, workflow: { name: "tally" } } : one)),
+      },
+    }),
+  };
+  const decided = (calls: ReadonlyArray<Call>) => calls.filter(({ name }) => name === "startTimerTurn" || name === "refuseTimerTurn");
+  const newest = { name: "unendedFirstSubWorkflowTaskOfNewestFlow", args: { workflow: "review", step: "write", startedBy: "arrive" } };
+  const waits = { name: "refuseTimerTurn", args: { ...tick, reason: "an earlier turn still waits in write for tally to take its tasks" } };
+
+  test("that begins with a sub-workflow step waits while the newest turn there has its first task still to be taken", async () => {
+    const notMade = await turn({ ...delegating, newestFlowFirst: {} });
+    expect(decided(notMade)).toEqual([waits]);
+    expect(notMade).toEqual([newest, waits]);
+    const notTaken = await turn({ ...delegating, newestFlowFirst: { task: "c1" }, waitsToBeTaken: true });
+    expect(decided(notTaken)).toEqual([waits]);
+    expect(notTaken).toEqual([newest, { name: "waitsToBeTaken", args: { task: "c1" } }, waits]);
+  });
+
+  test("that begins with a sub-workflow step starts once the newest turn there is taken, and when no turn waits there", async () => {
+    expect(decided(await turn({ ...delegating, newestFlowFirst: { task: "c1" }, waitsToBeTaken: false }))).toEqual([{ name: "startTimerTurn", args: tick }]);
+    expect(decided(await turn({ ...delegating, newestFlowFirst: NULL }))).toEqual([{ name: "startTimerTurn", args: tick }]);
   });
 });
 
