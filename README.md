@@ -814,7 +814,7 @@ steps: (step) => ({
     access: { ...Workflow.NO_ACCESS, resources: ["machines", "mirrors", "source"] },
     maybeMachine: Option.some({
       image: "oven/bun:1.4.4", module: "build-workflow/workflows",
-      command: machineCommand([`${manifest.name}@${manifest.version}`]),
+      command: withGit(machineCommand([`${manifest.name}@${manifest.version}`])), // the image has no git: see below
       cpus: 2, memoryGib: 4, network: { kind: "internet" }, timeoutSeconds: 1800,
       filesystems: [{ filesystem: "mirrors", path: "/mnt/mirrors" }],
       gitMirrors: "mirrors",
@@ -853,9 +853,27 @@ mount of the same machine, or a step with `gitMirrors` that lists no git-host re
 the workflow is registered. `gitMirrors` is left out of the graph when it isn't set, so existing workflows keep their
 graph and version, and the launcher never sends it to the connector.
 
-The machine's image needs `git` and `flock` (util-linux on Debian and Ubuntu, busybox on Alpine). A run on an image
-without them fails, saying which is missing. git is never given the worker's `JIVE_` variables, its session token
-among them, so nothing of the session reaches git, the volume or the checkout.
+**The machine's image needs `git` and `flock`,** and the common Bun images have no git. A run on an image without them
+fails, saying which is missing. None of [Bun's own images](https://github.com/oven-sh/bun/tree/main/dockerhub) adds
+git: `oven/bun:1` and `oven/bun:<version>` are built on `debian:trixie` with only `ca-certificates` and Bun added, the
+`slim` tags on `debian:trixie-slim`, the `alpine` tags on `alpine` with only `libgcc` and `libstdc++`, and the
+`distroless` tags have no shell, so `machineCommand` can't run on them at all. Either use an image of your own that has
+git, or install it when the machine starts, before the worker, as the example does. These images run as root, so a
+step like this works on the Debian ones, and does nothing on an image that already has git:
+
+```ts
+const INSTALL_GIT =
+  "command -v git > /dev/null || (export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -qq -y --no-install-recommends git) > /dev/null";
+/** `command` (from `machineCommand`) with git installed first; the platform still finds its worker in the last statement. */
+const withGit = (command: ReadonlyArray<string>) => [...command.slice(0, 2), `set -e; ${INSTALL_GIT}; ${command[2]}`];
+```
+
+It costs one package download when each machine starts, not per task: a warm machine keeps it.
+[`jive-agentic-workflow-compute-check`](https://github.com/jive-sh/jive-agentic-workflow-compute-check)'s mirror check
+runs `oven/bun:1` this way, and its tests run that image to print `git --version` and `flock --version`.
+
+git is never given the worker's `JIVE_` variables, its session token among them, so nothing of the session reaches git,
+the volume or the checkout.
 
 ### Several machines on one volume
 
