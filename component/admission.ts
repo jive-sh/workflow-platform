@@ -3,7 +3,7 @@ import { Option } from "effect";
 import type { FlowRow, WorkflowRow } from "./store";
 
 /** The adjustable workflow-wide limit and any independent limit per task field in its definition. */
-export function runLimitsOf(workflow: WorkflowRow) {
+export function runLimitsOf(workflow: Pick<WorkflowRow, "graph" | "runLimit">) {
   const maybeDeclared = Option.fromUndefinedOr(workflow.graph.inProgress);
   const maybePer = Option.flatMap(maybeDeclared, (declared) => Option.map(Option.fromUndefinedOr(declared.per), (field) => ({ field, limit: declared.limit })));
   const maybeOverride = Option.fromUndefinedOr(workflow.runLimit);

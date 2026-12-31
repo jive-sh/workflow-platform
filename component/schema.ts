@@ -2,7 +2,7 @@ import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 import { affinityBranchValidator } from "../src/affinity-branch";
 import { modelChoiceValidator } from "../src/model-selection";
-import { registrationSummaryValidator } from "../src/registration-summary";
+import { registrationOverviewValidator, registrationSummaryValidator } from "../src/registration-summary";
 import {
   activityUsageValidator,
   budgetsValidator,
@@ -62,6 +62,11 @@ export default defineSchema({
    * whether to ask anything of it. Written only with its `workflows` row, in the same transaction (`writeWorkflowRow`).
    */
   registrationSummaries: defineTable({ name: v.string(), ...registrationSummaryValidator.fields }).index("by_name", ["name"]),
+  /**
+   * A copy of what the organization's list of its workflows shows of each registration (`RegistrationOverview`), so it
+   * reads no graph. Written only with its `workflows` row, in the same transaction (`writeWorkflowRow`).
+   */
+  registrationOverviews: defineTable({ name: v.string(), ...registrationOverviewValidator.fields }).index("by_name", ["name"]),
 
   /** Immutable input and one binding per source operation, independent of subsequent live task edits. */
   taskImports: defineTable({

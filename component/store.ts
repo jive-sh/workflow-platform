@@ -23,7 +23,7 @@ import type { AffinityBranch } from "../src/affinity-branch";
 import { MACHINE_BATCH } from "../src/compute/machine";
 import type { SelectedModel } from "../src/model-selection";
 import { isTrue, optionalField } from "../src/optional-field";
-import { graphHashOf, type RegistrationSummary } from "../src/registration-summary";
+import { graphHashOf, type RegistrationOverview, type RegistrationSummary } from "../src/registration-summary";
 import { internal } from "./_generated/api";
 import { decide, deleteReview, type Review } from "./review";
 import { notesOfTask } from "./notes";
@@ -322,25 +322,50 @@ export const registrationSummaryOf = (row: WithoutSystemFields<WorkflowRow>): Re
   ...optionalField("package", Option.fromUndefinedOr(row.package)),
 });
 
+/** The copy of what the organization's list shows of a workflow's registration (`registrationOverviews`), once one was written. */
+export const findRegistrationOverview = async (db: DatabaseReader, name: string) =>
+  Option.fromNullOr(
+    await db
+      .query("registrationOverviews")
+      .withIndex("by_name", (q) => q.eq("name", name))
+      .unique(),
+  );
+
+/** What a workflow's row says of what the organization's list shows of it, as its copy keeps it. */
+export const registrationOverviewOf = (row: WithoutSystemFields<WorkflowRow>): RegistrationOverview => ({
+  graphHash: graphHashOf(row.graph),
+  version: row.version,
+  budgets: row.budgets,
+  ...optionalField("runLimit", Option.fromUndefinedOr(row.runLimit)),
+  ...optionalField("package", Option.fromUndefinedOr(row.package)),
+});
+
 /**
  * THE ONE WRITER OF A WORKFLOW'S ROW. Every insert, replacement and deletion of a `workflows` row goes through here, and
- * writes the row's copy (`registrationSummaries`) in the same transaction, so the two never disagree once it commits. The copy is
- * written only when it differs: a write that changes nothing it holds (a timer's generation, a retention pass) writes no
- * copy, so a query that reads the copy doesn't run again for it. Nothing else in the component writes either table
- * (test/component/registration-copy.test.ts reads the component's source to hold it to that).
+ * writes the row's copies (`registrationSummaries` and `registrationOverviews`) in the same transaction, so they never
+ * disagree with it once it commits. A copy is written only when it differs: a write that changes nothing it holds (a
+ * timer's generation, a retention pass) writes no copy, so a query that reads the copy doesn't run again for it. Nothing
+ * else in the component writes any of the three tables (test/component/registration-copy.test.ts reads the component's
+ * source to hold it to that).
  */
 export const writeWorkflowRow = async (db: DatabaseWriter, write: WorkflowRowWrite): Promise<Id<"workflows">> => {
   if (write.kind === "delete") {
-    const maybeCopy = await findRegistrationSummary(db, write.row.name);
+    const maybeSummary = await findRegistrationSummary(db, write.row.name);
+    const maybeOverview = await findRegistrationOverview(db, write.row.name);
     await db.delete(write.row._id);
-    if (Option.isSome(maybeCopy)) await db.delete(maybeCopy.value._id);
+    if (Option.isSome(maybeSummary)) await db.delete(maybeSummary.value._id);
+    if (Option.isSome(maybeOverview)) await db.delete(maybeOverview.value._id);
     return write.row._id;
   }
   const written = await writtenWorkflowRow(db, write);
-  const copy = { name: written.row.name, ...registrationSummaryOf(written.row) };
-  const maybeCopy = await findRegistrationSummary(db, copy.name);
-  if (Option.isNone(maybeCopy)) await db.insert("registrationSummaries", copy);
-  else if (compareValues(Struct.omit(maybeCopy.value, ["_id", "_creationTime"]), copy) !== 0) await db.replace(maybeCopy.value._id, copy);
+  const summary = { name: written.row.name, ...registrationSummaryOf(written.row) };
+  const maybeSummary = await findRegistrationSummary(db, summary.name);
+  if (Option.isNone(maybeSummary)) await db.insert("registrationSummaries", summary);
+  else if (compareValues(Struct.omit(maybeSummary.value, ["_id", "_creationTime"]), summary) !== 0) await db.replace(maybeSummary.value._id, summary);
+  const overview = { name: written.row.name, ...registrationOverviewOf(written.row) };
+  const maybeOverview = await findRegistrationOverview(db, overview.name);
+  if (Option.isNone(maybeOverview)) await db.insert("registrationOverviews", overview);
+  else if (compareValues(Struct.omit(maybeOverview.value, ["_id", "_creationTime"]), overview) !== 0) await db.replace(maybeOverview.value._id, overview);
   return written.id;
 };
 

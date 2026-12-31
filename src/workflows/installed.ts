@@ -52,6 +52,8 @@ export const installedWorkflowsOf = (input: {
  * Every installed workflow, in install order: whether it has agent steps and code steps (which its agent and CPU budgets
  * limit), and, once registered, its version, its tasks queued on lines and in steps, its tasks at each end state and its
  * budgets with what runs on them now. A task waiting at an end state counts only there, never also on the line out of it.
+ * Each workflow's component is asked once (`workflows.overview`), with the installed graph, so it reads no graph while that
+ * is the one registered.
  */
 export const readInstalledOverview = async (ctx: Pick<GenericQueryCtx<GenericDataModel>, "runQuery">, list: ReadonlyArray<InstalledWorkflow>) => {
   const rows = [];
@@ -59,8 +61,7 @@ export const readInstalledOverview = async (ctx: Pick<GenericQueryCtx<GenericDat
     definition: { name, graph },
     component,
   } of list) {
-    const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: name }));
-    const maybeCounts = Option.isSome(maybeRegistered) ? Option.fromNullOr(await ctx.runQuery(component.workflows.counts, { workflow: name })) : Option.none();
+    const maybeOverview = Option.fromNullOr(await ctx.runQuery(component.workflows.overview, { workflow: name, installed: graph }));
     const queuedLines = new Set(graph.lines.filter((line) => !("end" in line.from) && !("end" in line.to)).map((line) => line.id));
     rows.push({
       name,
@@ -69,7 +70,7 @@ export const readInstalledOverview = async (ctx: Pick<GenericQueryCtx<GenericDat
       ...UNREGISTERED,
       ...optionalField(
         "registered",
-        Option.map(Option.all({ registered: maybeRegistered, counts: maybeCounts }), ({ registered, counts }) => ({
+        Option.map(maybeOverview, ({ counts, ...registered }) => ({
           version: registered.version,
           ...Record.getSomes({ package: Option.fromUndefinedOr(registered.package) }),
           queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),

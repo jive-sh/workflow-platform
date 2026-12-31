@@ -19,6 +19,28 @@ export const registrationSummaryValidator = v.object({
 });
 export type RegistrationSummary = Infer<typeof registrationSummaryValidator>;
 
+/**
+ * WHAT THE OVERVIEW SHOWS OF A REGISTRATION, WITHOUT ITS GRAPH: what an organization's list of its workflows reads
+ * (`workflows.overview`), so it reads no graph while the graph registered is the one installed. The component keeps it as a
+ * second copy of the `workflows` row, written with the row and its summary in the same transaction (`writeWorkflowRow`). It
+ * is a table of its own, never more fields on `registrationSummaries`: Convex refuses to deploy a schema that a stored
+ * document doesn't match, and 6.13.0's schema for the summaries has none of these fields, while an earlier release's schema
+ * leaves a table it doesn't list unchecked. Where there is no copy yet, or its graph hash isn't the installed graph's, the
+ * row is read.
+ */
+export const registrationOverviewValidator = v.object({
+  /** `graphHashOf` the graph the workflow is registered with. */
+  graphHash: v.string(),
+  /** `versionOf` that graph: a hash of its JSON in the order its keys were given, so no `graphHashOf`. */
+  version: v.string(),
+  budgets: budgetsValidator,
+  /** The run limit an owner set over the graph's own (`setRunLimit`); absent when there is none. */
+  runLimit: v.optional(v.number()),
+  /** The package the last registration said the workflow comes from; absent when it named none. */
+  package: v.optional(workflowPackageValidator),
+});
+export type RegistrationOverview = Infer<typeof registrationOverviewValidator>;
+
 /** A value with every object's keys sorted and no field without a value, which Convex doesn't store either. */
 const withSortedKeys = (value: unknown): unknown => {
   if (Array.isArray(value)) return value.map(withSortedKeys);

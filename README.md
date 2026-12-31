@@ -368,6 +368,20 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   - `take` and the launcher's claims read the row itself. So a summary an earlier version left stale after a rollback
     (a pause or a budget set while it ran) can only make a machine ask in vain, or wait, between the push and the
     deploy's registration, which rewrites it. It never hands out work a pause or a budget of 0 forbids.
+- **Registration overviews:** the organization's list of its workflows (`workflowViewFunctions`' `list` and
+  `workflowFunctions`' `installedWorkflows`) asks each workflow's component once, `workflows.overview`, with the graph the
+  app installs. While that is the graph registered, the component answers from a second copy of the row,
+  `registrationOverviews` (the graph's hash, its `version`, the budgets, an owner's run limit and the package), and counts
+  the places of the installed graph, so it reads no graph. Otherwise, and for a workflow registered before this copy was
+  kept, it reads the row once. Its answer is what `workflows.get` and `workflows.counts` answered together, `TooManyRows`
+  included; `counts` answers as before.
+  - `writeWorkflowRow` writes it with the row and the summary, in one transaction.
+  - It is a table of its own, never more fields on `registrationSummaries`: Convex refuses to deploy a schema a stored
+    document doesn't match, and an earlier release's schema leaves a table it doesn't list unchecked, so a rollback still
+    deploys.
+  - A copy an earlier release left stale after a rollback (a run limit, a budget or a package changed while it ran) shows
+    in the list until the deploy's registration rewrites it. A graph registered while it ran has another hash, so the row
+    is read.
 - **Reads that go on past their usual size (5.6.1):** these no longer act as if the rows past a limit were not there.
   - A step that starts a sub-workflow task for each item of a list goes on once all of them have ended, up to the 8,192
     items Convex holds in one list.

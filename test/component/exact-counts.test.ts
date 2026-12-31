@@ -153,6 +153,10 @@ describe("a workflow from before the platform kept count of its tasks", () => {
       await backend.mutation(api.workflows.register, { graph });
       await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { n: -1 } });
       await expect(countsOf(backend)).rejects.toThrow("TooManyRows");
+      // The organization's list is refused too, read from the registration's copy or, for another graph, from the row.
+      for (const installed of [graph, changed]) {
+        await expect(backend.query(api.workflows.overview, { workflow: WORKFLOW, installed })).rejects.toThrow("TooManyRows");
+      }
     },
     LONG,
   );

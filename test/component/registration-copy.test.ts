@@ -8,15 +8,16 @@ import { graphHashOf } from "../../src/registration-summary";
 import { findWaitedStep } from "../../src/workflows/waiting";
 import { api, internal } from "../../component/_generated/api";
 import schema from "../../component/schema";
-import { registrationSummaryOf } from "../../component/store";
+import { registrationOverviewOf, registrationSummaryOf } from "../../component/store";
 import { nulls } from "../nulls";
 import { found } from "../present";
 import { modules } from "./modules";
 
 /**
- * A workflow's registration summary (`registrationSummaries`) is a copy of its `workflows` row without the graph, which
- * `writeWorkflowRow` alone writes, with the row, in the same transaction. These tests hold the component to that: its
- * source writes neither table anywhere else, every mutation that changes a row leaves the copy agreeing with it, a row
+ * A workflow's registration summary (`registrationSummaries`) and overview (`registrationOverviews`) are copies of its
+ * `workflows` row without the graph, which `writeWorkflowRow` alone writes, with the row, in the same transaction. These
+ * tests hold the component to that: its source writes none of the tables anywhere else, every mutation that changes a row
+ * leaves both copies agreeing with it, a row
  * with no copy is answered from the row, and a copy an older release left stale after a rollback only changes who asks,
  * never what `take` hands out, until the next registration rewrites it.
  */
@@ -71,9 +72,21 @@ const copiesAndRows = (backend: Backend) =>
     const byName = Order.mapInput(Order.String, ({ name }: { readonly name: string }) => name);
     const rows = await db.query("workflows").withIndex("by_creation_time").take(64);
     const fromRows = [];
-    for (const row of rows) fromRows.push({ name: row.name, ...registrationSummaryOf(row) });
+    const overviewsFromRows = [];
+    for (const row of rows) {
+      fromRows.push({ name: row.name, ...registrationSummaryOf(row) });
+      overviewsFromRows.push({ name: row.name, ...registrationOverviewOf(row) });
+    }
     const copies = (await db.query("registrationSummaries").withIndex("by_creation_time").take(64)).map((copy) => Struct.omit(copy, ["_id", "_creationTime"]));
-    return { copies: Arr.sort(copies, byName), fromRows: Arr.sort(fromRows, byName) };
+    const overviews = (await db.query("registrationOverviews").withIndex("by_creation_time").take(64)).map((copy) =>
+      Struct.omit(copy, ["_id", "_creationTime"]),
+    );
+    return {
+      copies: Arr.sort(copies, byName),
+      fromRows: Arr.sort(fromRows, byName),
+      overviews: Arr.sort(overviews, byName),
+      overviewsFromRows: Arr.sort(overviewsFromRows, byName),
+    };
   });
 
 describe("the registration summary", () => {
@@ -103,7 +116,7 @@ describe("the registration summary", () => {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && WRITES.includes(node.expression.name.text)) {
         // The table a write names: a literal one for an insert, the one an id is of for the rest (`Id` or `GenericId`).
         const maybeTable = Option.flatMap(Arr.head(node.arguments), (first) =>
-          Option.fromNullOr(/"(workflows|registrationSummaries)"/.exec(checker.typeToString(checker.getTypeAtLocation(first)))),
+          Option.fromNullOr(/"(workflows|registrationSummaries|registrationOverviews)"/.exec(checker.typeToString(checker.getTypeAtLocation(first)))),
         );
         if (Option.isSome(maybeTable)) {
           const where = Option.getOrElse(Arr.head(enclosing(node.parent)), () => "(top level)");
@@ -116,11 +129,14 @@ describe("the registration summary", () => {
     // Every write found is in the writer, and the writer's own writes are found, so the scan can see one elsewhere.
     expect(writes.filter((write) => !/^component\/store\.ts (writeWorkflowRow|writtenWorkflowRow) /.test(write))).toEqual([]);
     expect(writes.map((write) => write.split(" ").slice(2).join(" ")).sort()).toEqual([
+      "delete registrationOverviews",
       "delete registrationSummaries",
       "delete workflows",
+      "insert registrationOverviews",
       "insert registrationSummaries",
       "insert workflows",
       "patch workflows",
+      "replace registrationOverviews",
       "replace registrationSummaries",
       "replace workflows",
     ]);
@@ -150,14 +166,15 @@ describe("the registration summary", () => {
     const seen: Array<{ readonly name: string; readonly copies: number }> = [];
     for (const { name, change } of changes) {
       await change();
-      const { copies, fromRows } = await copiesAndRows(backend);
-      expect({ name, copies }).toEqual({ name, copies: fromRows });
+      const { copies, fromRows, overviews, overviewsFromRows } = await copiesAndRows(backend);
+      expect({ name, copies, overviews }).toEqual({ name, copies: fromRows, overviews: overviewsFromRows });
       seen.push({ name, copies: copies.length });
     }
     expect(seen.map(({ copies }) => copies)).toEqual([1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1]);
-    // What is left is `other`'s copy alone, as its registration made it.
-    const { copies } = await copiesAndRows(backend);
+    // What is left is `other`'s copies alone, as its registration made them.
+    const { copies, overviews } = await copiesAndRows(backend);
     expect(copies).toEqual([{ name: "other", graphHash: graphHashOf(other), budgets: { agents: 0, cpu: 1 }, paused: false }]);
+    expect(overviews).toEqual([{ name: "other", graphHash: graphHashOf(other), version: expect.any(String), budgets: { agents: 0, cpu: 1 } }]);
   });
 
   test("is answered from the row where no copy was written, and the row's next write writes one", async () => {

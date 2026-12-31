@@ -57,6 +57,16 @@ export const workflowCountsResult = v.object({
   }),
 });
 
+/**
+ * What the organization's list shows of a workflow (`workflows.overview`), asked with the graph the app installs: its
+ * version, the package it comes from and its `counts`; null for one not registered.
+ */
+export const workflowOverviewArgs = v.object({ workflow: v.string(), installed: graphValidator });
+export const workflowOverviewResult = v.union(
+  v.null(),
+  v.object({ version: v.string(), package: v.optional(workflowPackageValidator), counts: workflowCountsResult }),
+);
+
 export const setRunLimitArgs = v.object({ workflow: v.string(), limit: v.union(v.number(), v.null()) });
 
 export const recentRunResult = v.object({

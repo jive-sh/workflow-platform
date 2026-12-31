@@ -121,21 +121,24 @@ const CODE_RUN = { call: 1, step: "work", startedAt: 1, transcripts: [] };
 const RUN = { ...CODE_RUN, modelChoice: { model: "opus", connector: "Claude", resource: "private" } };
 const RUN_LIMIT = { inProgress: 2, limit: 3, overridden: true, per: NULL };
 const lineTo = (step: string) => Option.getOrThrow(Arr.findFirst(review.graph.lines, ({ to }) => "step" in to && to.step === step)).id;
+const SOURCE = { name: "jive-agentic-workflow-review", version: "1.2.0" };
+const COUNTS = {
+  lines: [
+    { line: lineTo("work"), tasks: 7 },
+    { line: "step.work.done>end.done", tasks: 100 },
+  ],
+  steps: [
+    { step: "work", tasks: 2 },
+    { step: "check", tasks: 3 },
+  ],
+  ends: [{ end: "done", tasks: 9 }],
+  budgets: [{ kind: "cpu", used: 1, limit: 1 }],
+  runLimit: RUN_LIMIT,
+};
 const ANSWERS: Readonly<Record<string, unknown>> = {
-  "workflows.get": { graph: review.graph, version: "v1", package: { name: "jive-agentic-workflow-review", version: "1.2.0" } },
-  "workflows.counts": {
-    lines: [
-      { line: lineTo("work"), tasks: 7 },
-      { line: "step.work.done>end.done", tasks: 100 },
-    ],
-    steps: [
-      { step: "work", tasks: 2 },
-      { step: "check", tasks: 3 },
-    ],
-    ends: [{ end: "done", tasks: 9 }],
-    budgets: [{ kind: "cpu", used: 1, limit: 1 }],
-    runLimit: RUN_LIMIT,
-  },
+  "workflows.get": { graph: review.graph, version: "v1", package: SOURCE },
+  "workflows.counts": COUNTS,
+  "workflows.overview": { version: "v1", package: SOURCE, counts: COUNTS },
   "steps.activityRuntime": { asOf: 5, steps: {}, edges: {} },
   "steps.stepStats": { runs: 4 },
   "steps.stepRuns": { page: [RUN, CODE_RUN], isDone: true, continueCursor: "" },
@@ -180,7 +183,7 @@ const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [rev
     app.registerComponent(workflow, defineSchema({}), {
       [`./${workflow}/_generated/api.ts`]: () => Promise.resolve({}),
       [`./${workflow}/workflows.ts`]: () =>
-        Promise.resolve({ ...reads("workflows", "get", "counts"), ...writes("workflows", "setPaused", "setRunLimit", "setBudgets") }),
+        Promise.resolve({ ...reads("workflows", "get", "counts", "overview"), ...writes("workflows", "setPaused", "setRunLimit", "setBudgets") }),
       [`./${workflow}/steps.ts`]: () => Promise.resolve(reads("steps", "activityRuntime", "stepStats", "stepRuns")),
       [`./${workflow}/places.ts`]: () => Promise.resolve(reads("places", "tasksAt")),
       [`./${workflow}/tasks.ts`]: () => Promise.resolve(reads("tasks", "get")),
@@ -237,27 +240,30 @@ describe("a member", () => {
   test("sees each installed workflow, with the tasks waiting on its lines apart from those that ended", async () => {
     const seen = {
       version: "v1",
-      package: { name: "jive-agentic-workflow-review", version: "1.2.0" },
+      package: SOURCE,
       queued: 7,
       inSteps: 5,
       ends: [{ end: "done", tasks: 9 }],
       budgets: [{ kind: "cpu", used: 1, limit: 1 }],
       runLimit: RUN_LIMIT,
     };
-    expect(await start().member.read("list")).toEqual([
+    const { member: caller, calls } = start();
+    expect(await caller.read("list")).toEqual([
       { name: "review", usesAgents: false, usesCode: true, registered: seen },
       { name: "plain", usesAgents: false, usesCode: true, registered: seen },
       { name: "writing", usesAgents: true, usesCode: false, registered: seen },
     ]);
-    const older = start({ "workflows.get": { graph: review.graph, version: "v1" }, "workflows.counts": { lines: [], steps: [], ends: [], budgets: [] } }, [
-      review,
-    ]);
+    // One question to each workflow's component, with the graph this app installs, so it reads no graph to answer.
+    expect(calls).toEqual(
+      [review, plain, writing].map(({ name, graph }) => ({ workflow: name, name: "workflows.overview", args: { workflow: name, installed: graph } })),
+    );
+    const older = start({ "workflows.overview": { version: "v1", counts: { lines: [], steps: [], ends: [], budgets: [] } } }, [review]);
     expect(await older.member.read("list")).toEqual([
       { name: "review", usesAgents: false, usesCode: true, registered: { version: "v1", queued: 0, inSteps: 0, ends: [], budgets: [] } },
     ]);
-    const early = start({ "workflows.get": NULL }, [review]);
+    const early = start({ "workflows.overview": NULL }, [review]);
     expect(await early.member.read("list")).toEqual([{ name: "review", usesAgents: false, usesCode: true, registered: NULL }]);
-    expect(early.calls.map(({ name }) => name)).toEqual(["workflows.get"]);
+    expect(early.calls.map(({ name }) => name)).toEqual(["workflows.overview"]);
   });
 
   test("sees a workflow that uses models as the organization reads it, which knows its connectors' accounts", async () => {

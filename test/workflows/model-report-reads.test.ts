@@ -4,7 +4,7 @@ import { v } from "convex/values";
 import { convexTest } from "convex-test";
 import { Option, Record, Schema } from "effect";
 import type { ComponentApi } from "../../component/_generated/component";
-import { type DatabaseReader, query } from "../../component/_generated/server";
+import { query } from "../../component/_generated/server";
 import schema from "../../component/schema";
 import * as componentWorkflows from "../../component/workflows";
 import {
@@ -18,6 +18,7 @@ import {
 } from "../../src";
 import { modules } from "../component/modules";
 import { found, nth } from "../present";
+import { type Read, recordReads } from "../reads";
 import { authorizeWorkerFor, sessionFor } from "../sessions";
 import { workflowReferences } from "../worker-access/workflow-references";
 import { functionsOf, graphOf, member, NULL, ORGANIZATION, RESOURCES, review, SERVER, type Server, tally } from "./workflow-server";
@@ -37,54 +38,6 @@ const TURNS_A_DAY = DAY / (5 * MINUTE);
 afterEach(() => {
   setSystemTime();
 });
-
-/** One read of a workflow's component: its table, and how many documents and JSON characters it returned. */
-interface Read {
-  readonly table: string;
-  readonly documents: number;
-  readonly bytes: number;
-}
-
-/** Wraps a component's `db` reader to record each index read the two registration queries make. */
-const recordReads = <Db extends DatabaseReader>(db: Db, reads: Array<Read>): Db => {
-  const ends = new Set<string | symbol>(["first", "unique", "take", "collect"]);
-  const record = (table: string, answer: unknown) => {
-    const documents = Array.isArray(answer) ? answer : Option.toArray(Option.fromNullishOr(answer));
-    reads.push({ table, documents: documents.length, bytes: documents.reduce((sum, document) => sum + JSON.stringify(document).length, 0) });
-  };
-  const wrapRange = (table: string, target: object): object =>
-    new Proxy(target, {
-      get(obj, prop, receiver) {
-        const value: unknown = Reflect.get(obj, prop, receiver);
-        if (typeof value !== "function" || !ends.has(prop)) return value;
-        return async (...args: ReadonlyArray<unknown>) => {
-          const answer: unknown = await value.apply(obj, args);
-          record(table, answer);
-          return answer;
-        };
-      },
-    });
-  const wrapQuery = (table: string, target: object): object =>
-    new Proxy(target, {
-      get(obj, prop, receiver) {
-        const value: unknown = Reflect.get(obj, prop, receiver);
-        if (prop !== "withIndex" || typeof value !== "function") return value;
-        return (...args: ReadonlyArray<unknown>) => {
-          const ranged: unknown = value.apply(obj, args);
-          return Option.match(Option.fromNullishOr(ranged), {
-            onNone: () => ranged,
-            onSome: (present) => (typeof present === "object" ? wrapRange(table, present) : present),
-          });
-        };
-      },
-    });
-  return new Proxy(db, {
-    get(obj, prop, receiver) {
-      if (prop !== "query") return Reflect.get(obj, prop, receiver);
-      return (table: Parameters<Db["query"]>[0]) => wrapQuery(String(table), obj.query(table));
-    },
-  });
-};
 
 /** What a renewal reports: how much of the subscription is left, and the versions, where they aren't `review`'s registered one. */
 interface Renewal {

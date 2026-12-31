@@ -860,6 +860,117 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         Name
       >;
+      overview: FunctionReference<
+        "query",
+        "internal",
+        {
+          installed: {
+            budgets: { agents: number; cpu: number };
+            title?: string;
+            description?: string;
+            endStates: Array<string>;
+            events: Array<
+              | { id: string; kind: "task"; source?: { resource: string; eventTypes: Array<string> } }
+              | { field: string; id: string; kind: "change"; resumes?: string }
+              | {
+                  everyMs: number;
+                  fields?: any;
+                  fieldsProblem?: string;
+                  id: string;
+                  kind: "timer";
+                }
+              | { id: string; kind: "request"; source?: { resource: string; eventTypes: Array<string> } }
+              | { id: string; key: string; kind: "list"; leftAs: string }
+            >;
+            inProgress?: { limit: number; per?: string };
+            keepWarm?: { kind: "idle"; seconds: number } | { kind: "always" };
+            lines: Array<{
+              guard?: string;
+              from:
+                | { event: string }
+                | { endState: string; step: string }
+                | { end: string };
+              id: string;
+              limit?: { giveUp: string; times: number };
+              to: { step: string } | { end: string };
+            }>;
+            modelGroups?: NonNullable<import("../../src/graph").WorkflowGraph["modelGroups"]>;
+            name: string;
+            resources?: Record<
+              string,
+              { permissions?: Array<string>; provider: string; type: string }
+            >;
+            retention?: { days?: number; keepAtLeastRuns?: number };
+            steps: Array<{
+              activity?: NonNullable<import("../../src/graph").GraphStep["activity"]>;
+              affinityBranch?: { branch: string; repo: string };
+              modelGroup?: string;
+              access?: {
+                resources?: Array<string>;
+                services: Array<string>;
+                tasks?: { read: Array<string>; write: Array<string> };
+              };
+              endStates: Array<string>;
+              id: string;
+              inputsSettledBy?: Array<string>;
+              kind: "code" | "agent" | "workflow";
+              machine?: {
+                command: Array<string>;
+                cpus: number;
+                filesystems: Array<{
+                  filesystem: string;
+                  path: string;
+                  readOnly?: boolean;
+                }>;
+                gitMirrors?: string;
+                image: string;
+                memoryGib: number;
+                module?: string;
+                most?: number;
+                network:
+                  | { kind: "none" }
+                  | { kind: "internet" }
+                  | {
+                      addresses: Array<string>;
+                      kind: "addresses";
+                      ports?: Array<number>;
+                    };
+                timeoutSeconds: number;
+              };
+              retention?: { days?: number; keepAtLeastRuns?: number };
+              retries?: { delayMs: number; giveUp: string; limit: number };
+              syncs?: string;
+              workflow?: {
+                collect?: { endState: string; into: string };
+                each?: string;
+                name: string;
+                returns?: Array<string>;
+              };
+            }>;
+          };
+          workflow: string;
+        },
+        null | {
+          counts: {
+            budgets: {
+              agents: { inUse: number; limit: number };
+              cpu: { inUse: number; limit: number };
+            };
+            ends: Array<{ end: string; tasks: number }>;
+            lines: Array<{ line: string; tasks: number }>;
+            runLimit: {
+              inProgress: number;
+              limit: number | null;
+              overridden: boolean;
+              per: { field: string; limit: number } | null;
+            };
+            steps: Array<{ step: string; tasks: number }>;
+          };
+          package?: { name: string; repository?: string; version: string };
+          version: string;
+        },
+        Name
+      >;
       register: FunctionReference<
         "mutation",
         "internal",

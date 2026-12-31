@@ -846,6 +846,7 @@ describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunct
         Promise.resolve({
           get: queryGeneric({ args: { workflow: v.string() }, handler: async () => NULL }),
           counts: queryGeneric({ args: { workflow: v.string() }, handler: async () => ({ lines: [], steps: [], ends: [] }) }),
+          overview: queryGeneric({ args: { workflow: v.string(), installed: v.any() }, handler: async () => NULL }),
           setPaused: mutationGeneric({ args: { workflow: v.string(), paused: v.boolean() }, handler: async () => NULL }),
         }),
     });
@@ -952,6 +953,7 @@ describe("Synced session workflowViewFunctions, proposalFunctions, workflowFunct
         Promise.resolve({
           get: queryGeneric({ args: { workflow: v.string() }, handler: async () => NULL }),
           counts: queryGeneric({ args: { workflow: v.string() }, handler: async () => ({ lines: [], steps: [], ends: [] }) }),
+          overview: queryGeneric({ args: { workflow: v.string(), installed: v.any() }, handler: async () => NULL }),
         }),
     });
 

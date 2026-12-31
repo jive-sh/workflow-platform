@@ -256,6 +256,11 @@ const summaryOf = (registered: unknown) => {
   return { graphHash: hashOf(graph), budgets, paused: false, ...rest };
 };
 
+const Listed = Schema.Struct({ version: Schema.Unknown, package: Schema.optionalKey(Schema.Unknown) });
+/** What a component's `overview` says of what it is registered as: its version and package with its counts; null for a workflow not registered. */
+const overviewOf = (registered: unknown, counts: unknown) =>
+  Option.match(Schema.decodeUnknownOption(Listed)(registered), { onNone: () => NULL, onSome: (listed) => ({ ...listed, counts }) });
+
 /** Of the steps asked of a workflow, those whose `stepStates` say could hand out a task, as a component's `takeableSteps` answers. */
 const takeableOf = (server: Server, { workflow, steps }: Arguments) =>
   Schema.decodeUnknownSync(Schema.Array(Schema.String))(steps).flatMap((step) => {
@@ -398,8 +403,17 @@ export const start = async (server: Server) => {
     "./convex/workflows.ts": () => Promise.resolve({ ...functions, registerOne: guardedRegistration(server), registerDefinition: functions.registerOne }),
   });
   /** The platform's component of one workflow. */
-  const register = (name: string, registered: () => unknown) =>
-    app.registerComponent(name, defineSchema({}), {
+  const register = (name: string, registered: () => unknown) => {
+    const countsOf = () => ({
+      lines: (name === "review" ? graph : tally.graph).lines.map(({ id }, index) => ({
+        line: id,
+        tasks: index === 0 && Record.has(server.waiting, name) ? 1 : 0,
+      })),
+      steps: [{ step: name === "review" ? "write" : "count", tasks: 0 }],
+      ends: [],
+      budgets: {},
+    });
+    return app.registerComponent(name, defineSchema({}), {
       [`./${name}/_generated/api.ts`]: nothing,
       [`./${name}/worker.ts`]: () =>
         Promise.resolve({
@@ -444,17 +458,8 @@ export const start = async (server: Server) => {
           ),
           remove: mutationGeneric(recording("remove", () => NULL)),
           setBudgets: mutationGeneric(recording("setBudgets", () => NULL)),
-          counts: queryGeneric(
-            answering(() => ({
-              lines: (name === "review" ? graph : tally.graph).lines.map(({ id }, index) => ({
-                line: id,
-                tasks: index === 0 && Record.has(server.waiting, name) ? 1 : 0,
-              })),
-              steps: [{ step: name === "review" ? "write" : "count", tasks: 0 }],
-              ends: [],
-              budgets: {},
-            })),
-          ),
+          counts: queryGeneric(answering(countsOf)),
+          overview: queryGeneric(answering(() => overviewOf(registered(), countsOf()))),
         }),
       [`./${name}/steps.ts`]: () =>
         Promise.resolve({ recentRuns: queryGeneric(answering((args) => (args["step"] === "write" ? server.recent.slice(0, Number(args["limit"])) : []))) }),
@@ -482,6 +487,7 @@ export const start = async (server: Server) => {
         }),
       [`./${name}/retention.ts`]: () => Promise.resolve({ pruneNow: actionGeneric(recording("pruneNow", () => ({ runs: 1 }))) }),
     });
+  };
   register("review", () =>
     server.registered({ graph, version: "v", budgets: { agents: 1, cpu: 1 }, package: { name: "review-workflow", version: "1.0.0" } }, graph),
   );
