@@ -157,10 +157,7 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
   const member = (ctx: WorkflowAuthCtx, sessionToken: string) => requireWorkflowPerson(ctx, input.authorizePerson, { ownerOnly: false, sessionToken });
   const owner = (ctx: WorkflowAuthCtx, sessionToken: string) => requireWorkflowPerson(ctx, input.authorizePerson, { ownerOnly: true, sessionToken });
   /** Refuses a binding that names a provider or type unless the workflow declares its resource as exactly that. */
-  const refuseUnlessDeclaredAs = (
-    workflow: string,
-    named: { readonly resource: string; readonly provider?: string | undefined; readonly type?: string | undefined },
-  ): void => {
+  const refuseUnlessDeclaredAs = (workflow: string, named: ObjectType<typeof namedDeclaration> & { readonly resource: string }): void => {
     const maybeProvider = Option.fromUndefinedOr(named.provider);
     const maybeType = Option.fromUndefinedOr(named.type);
     if (Option.isNone(maybeProvider) && Option.isNone(maybeType)) return;

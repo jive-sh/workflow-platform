@@ -596,6 +596,8 @@ describe("binding a workflow's resources together, as a deploy does", () => {
   const MIRROR = { provider: "git-host", type: "repository", permissions: ["write-source"] };
   const DOCS = { provider: "git-host", type: "repository", permissions: ["read", "write-source"] };
   const PINNED_CODE = { resource: "code", connection: "github:g1", instance: "acme/app", immutableId: "11" };
+  /** A binding that holds, of a resource no refused binding in REFUSED_BINDINGS names. */
+  const HOLDING = { resource: "judge", connection: "models:a1", instance: "jev" };
 
   test("pins two resources of one repository to the id the deploy read, where both were stored without it", async () => {
     const { orgResources, runWrite, grantsOn, rows } = await start({
@@ -611,10 +613,7 @@ describe("binding a workflow's resources together, as a deploy does", () => {
         grant("repository", "acme/app", "write-source", Option.some("11")),
       ),
     );
-    expect(await rows()).toEqual([
-      { ...BOUND.code, immutableId: "11" },
-      { ...BOUND.code, resource: "mirror", immutableId: "11" },
-    ]);
+    expect(await rows()).toEqual([{ ...BOUND.code, immutableId: "11" }, { ...BOUND.code, resource: "mirror", immutableId: "11" }]);
   });
 
   test.each([
@@ -644,9 +643,7 @@ describe("binding a workflow's resources together, as a deploy does", () => {
   test.each(REFUSED_BINDINGS)("is refused for $name after a binding that holds, writing no row and no grant", async ({ args, tag, message }) => {
     const { orgResources, runWrite, allowCalls, rows } = await start({ ...SERVER, resources: { ...RESOURCES, reader: READER }, bindings: [BOUND.opus] });
     const { workflow, ...refusedBinding } = { workflow: "review", ...args };
-    await expect(runWrite((ctx) => orgResources.bindAll(ctx, { workflow, bindings: [PINNED_CODE, refusedBinding] }))).rejects.toMatchObject(
-      refused(tag, message),
-    );
+    await expect(runWrite((ctx) => orgResources.bindAll(ctx, { workflow, bindings: [HOLDING, refusedBinding] }))).rejects.toMatchObject(refused(tag, message));
     expect(allowCalls).toEqual([]);
     expect(await rows()).toEqual([BOUND.opus]);
   });
@@ -693,9 +690,9 @@ describe("binding a workflow's resources together, as a deploy does", () => {
 
   test("waits for a machine started before machines kept receipts, writing no row and no grant", async () => {
     const { orgResources, runWrite, allowCalls, rows } = await start({ ...SERVER, bindings: [], launches: [{ state: "running" }] });
-    await expect(
-      runWrite((ctx) => orgResources.bindAll(ctx, { workflow: "review", bindings: [PINNED_CODE, machines] })),
-    ).rejects.toMatchObject(refused("ComputeDrainRequired", "Drain legacy workers"));
+    await expect(runWrite((ctx) => orgResources.bindAll(ctx, { workflow: "review", bindings: [PINNED_CODE, machines] }))).rejects.toMatchObject(
+      refused("ComputeDrainRequired", "Drain legacy workers"),
+    );
     expect(allowCalls).toEqual([]);
     expect(await rows()).toEqual([]);
   });
@@ -721,17 +718,13 @@ describe("binding a workflow's resources together, as a deploy does", () => {
       ],
     });
     await runWrite((ctx) => orgResources.bindAll(ctx, { workflow: "review", bindings: [PINNED_CODE] }));
-    expect(grantsOn("github:g1")).toEqual(
-      given(grant("repository", "acme/app", "read"), grant("repository", "acme/app", "write-source", Option.some("11"))),
-    );
+    expect(grantsOn("github:g1")).toEqual(given(grant("repository", "acme/app", "read"), grant("repository", "acme/app", "write-source", Option.some("11"))));
   });
 
   test("takes the grants away from a connection a resource left, and leaves other connections alone", async () => {
     const { orgResources, runWrite, grantsOn, rows } = await start({ ...SERVER, bindings: [BOUND.code, BOUND.opus] });
     await runWrite((ctx) => orgResources.bindAll(ctx, { workflow: "review", bindings: [{ ...PINNED_CODE, connection: "github:g2" }] }));
-    expect(grantsOn("github:g2")).toEqual(
-      given(grant("repository", "acme/app", "read"), grant("repository", "acme/app", "write-source", Option.some("11"))),
-    );
+    expect(grantsOn("github:g2")).toEqual(given(grant("repository", "acme/app", "read"), grant("repository", "acme/app", "write-source", Option.some("11"))));
     expect(grantsOn("github:g1")).toEqual(given());
     expect(grantsOn("models:a1")).toEqual(Option.none());
     expect(await rows()).toEqual([{ ...BOUND.code, connection: "github:g2", immutableId: "11" }, BOUND.opus]);
