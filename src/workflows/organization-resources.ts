@@ -1,6 +1,6 @@
 import type { DocumentByName } from "convex/server";
 import { ConvexError } from "convex/values";
-import { Array as Arr, Equal, Option, pipe, Record, Result } from "effect";
+import { Array as Arr, Equal, Option, pipe, Record, Result, Struct } from "effect";
 import { validComputeInstance, validDigitalOceanShareId } from "../compute/instance";
 import { workflowHolder } from "../compute/tables";
 import { everyRow } from "../rows";
@@ -30,6 +30,18 @@ const MAX_CONNECTOR_GRANTS = 8192;
 interface OfWorkflow {
   readonly workflow: string;
   readonly resource: string;
+}
+
+type StoredBinding = DocumentByName<ResourceDataModel, "resourceBindings">;
+/** A binding as it is stored, or is about to be. */
+type BindingRow = Omit<StoredBinding, "_id" | "_creationTime">;
+/** One binding of a workflow by its resource's name, from the table or from bindings about to be written. */
+type FindBindingRow = (resource: string) => Promise<Option.Option<BindingRow>>;
+/** Every grant a workflow holds on one connection, as the connector's `allow` replaces them. */
+interface ConnectionGrants {
+  readonly connection: string;
+  readonly holder: string;
+  readonly grants: ReadonlyArray<ConnectorGrant>;
 }
 
 /** The resource a run may call, or why it may not, in words a step's record can keep. */
@@ -226,16 +238,13 @@ export class OrganizationResources {
     );
   }
 
-  /** The bindings of a workflow on one connection that still are what it declares, each with its declaration. */
-  private async boundOn(ctx: ResourceReads, { workflow, connection }: { readonly workflow: string; readonly connection: string }) {
+  /** The bindings of a workflow on one connection that still are what it declares, each with its declaration, as `findRow` reads them. */
+  private async boundOn({ workflow, connection }: { readonly workflow: string; readonly connection: string }, findRow: FindBindingRow) {
     const local = this.declarations.workerResources(workflow);
     const found = [];
     for (const [resource, declared] of Object.entries(this.declarations.resourcesOf(workflow))) {
       if (local.includes(resource)) continue;
-      const maybeBinding = Option.filter(
-        await this.findBinding(ctx, { workflow, resource }),
-        (binding) => binding.connection === connection && isSameType(binding, declared),
-      );
+      const maybeBinding = Option.filter(await findRow(resource), (binding) => binding.connection === connection && isSameType(binding, declared));
       if (Option.isSome(maybeBinding)) found.push({ declared, binding: maybeBinding.value });
     }
     return found;
@@ -277,13 +286,29 @@ export class OrganizationResources {
     input: { readonly workflow: string; readonly connection: string },
     maybeChecked: Option.Option<ConnectorConnection>,
   ): Promise<void> {
-    if (Option.isNone(this.inventory.findAddress(input.connection))) return;
+    const findStored: FindBindingRow = (resource) => this.findBinding(ctx, { workflow: input.workflow, resource });
+    const maybeGrants = await this.grantsOn(ctx, input, maybeChecked, findStored);
+    if (Option.isSome(maybeGrants)) await this.inventory.allow(ctx, maybeGrants.value);
+  }
+
+  /**
+   * The declared permissions of the workflow's bindings on this connection, as `findRow` reads them, or none for a
+   * connection no connector of the organization has. Refuses a pin the bindings can't keep, more grants than a
+   * connector takes, and a connection a machine started before machines kept a receipt still runs on.
+   */
+  private async grantsOn(
+    ctx: ResourceWrites,
+    input: { readonly workflow: string; readonly connection: string },
+    maybeChecked: Option.Option<ConnectorConnection>,
+    findRow: FindBindingRow,
+  ): Promise<Option.Option<ConnectionGrants>> {
+    if (Option.isNone(this.inventory.findAddress(input.connection))) return Option.none();
     const maybeAccount = Option.isSome(maybeChecked) ? maybeChecked : await this.inventory.findConnection(ctx, input.connection);
-    if (Option.isNone(maybeAccount)) return;
+    if (Option.isNone(maybeAccount)) return Option.none();
     const { system, types } = maybeAccount.value;
     const grants: Array<ConnectorGrant> = [];
     const pins = new Map<string, Option.Option<string>>();
-    for (const { declared, binding } of await this.boundOn(ctx, input)) {
+    for (const { declared, binding } of await this.boundOn(input, findRow)) {
       const { instance, connection, provider } = binding;
       const permissions = permissionsOf(declared);
       const pinned = this.pinnedPermissionsOf(declared);
@@ -318,7 +343,7 @@ export class OrganizationResources {
     }
     if (grants.length > MAX_CONNECTOR_GRANTS) throw new Error("Too many connector grants to replace safely");
     if (types.some(isComputeWorker)) await this.refuseLegacyMachines(ctx, input);
-    await this.inventory.allow(ctx, { connection: input.connection, holder: workflowHolder(input.workflow), grants });
+    return Option.some({ connection: input.connection, holder: workflowHolder(input.workflow), grants });
   }
 
   /**
@@ -337,12 +362,11 @@ export class OrganizationResources {
   }
 
   /**
-   * Binds a declared resource to one resource of one of the organization's connections, replacing what it was bound to,
-   * and grants the workflow the declared permissions on it at the connector, in the same transaction: the organization's
-   * binding is its consent to the workflow using that resource. The grant on a connection it was bound to before is
-   * taken away. A permission the connector doesn't have refuses the binding.
+   * The row `bind` writes for one binding, once every check on that binding alone holds, with the connection it names:
+   * the resource is declared and no worker's own model, the connection is the organization's and provides its type, it
+   * names one instance, its pin is one its provider takes, and a compute resource is available.
    */
-  async bind(ctx: ResourceWrites, input: ResourceBinding): Promise<void> {
+  private async checkedBinding(ctx: ResourceReads, input: ResourceBinding): Promise<{ readonly row: BindingRow; readonly account: ConnectorConnection }> {
     const { workflow, resource, connection, instance } = input;
     const declared = this.declared(input);
     if (this.declarations.workerResources(workflow).includes(resource)) {
@@ -385,16 +409,78 @@ export class OrganizationResources {
       type: declared.type,
       ...Record.getSomes({ immutableId: maybeImmutableId }),
     };
-    const maybeExisting = await this.findBinding(ctx, input);
-    await Option.match(maybeExisting, { onNone: () => ctx.db.insert("resourceBindings", row), onSome: ({ _id }) => ctx.db.replace(_id, row) });
-    await this.regrant(ctx, { workflow, connection }, Option.some(account));
-    const maybeLeft = Option.filter(maybeExisting, (existing) => existing.connection !== connection);
-    if (Option.isSome(maybeLeft)) await this.regrant(ctx, { workflow, connection: maybeLeft.value.connection }, Option.none());
+    return { row, account };
   }
 
-  /** Binds each of a workflow's bindings in turn, one `bind` at a time, as a deploy does today. */
+  /**
+   * Binds a declared resource to one resource of one of the organization's connections, replacing what it was bound to,
+   * and grants the workflow the declared permissions on it at the connector, in the same transaction: the organization's
+   * binding is its consent to the workflow using that resource. The grant on a connection it was bound to before is
+   * taken away. A permission the connector doesn't have refuses the binding. `bindAll` of this one binding.
+   */
+  bind(ctx: ResourceWrites, input: ResourceBinding): Promise<void> {
+    return this.bindAll(ctx, { workflow: input.workflow, bindings: [Struct.omit(input, ["workflow"])] });
+  }
+
+  /**
+   * Binds every resource a deploy binds of one workflow, as `bind` binds each, in one transaction. Each connection's
+   * grants are worked out once, from the workflow's bindings as they are when every one of these is written, so a
+   * binding stored before, which one of these replaces, never decides them. Anything refused, any one binding or a
+   * connection's grants, leaves every row and every grant as it was.
+   */
   async bindAll(ctx: ResourceWrites, { workflow, bindings }: WorkflowBindings): Promise<void> {
-    for (const binding of bindings) await this.bind(ctx, { workflow, ...binding });
+    const written = new Map<string, { readonly row: BindingRow; readonly account: ConnectorConnection; readonly maybeStored: Option.Option<StoredBinding> }>();
+    for (const binding of bindings) {
+      if (written.has(binding.resource)) throw refusal("ResourceBoundTwice", `resource ${binding.resource} of ${workflow} is bound twice in one deploy`);
+      const { row, account } = await this.checkedBinding(ctx, { workflow, ...binding });
+      written.set(binding.resource, { row, account, maybeStored: await this.findBinding(ctx, { workflow, resource: binding.resource }) });
+    }
+    const findFinished: FindBindingRow = (resource) =>
+      Option.match(Option.fromUndefinedOr(written.get(resource)), {
+        onNone: () => this.findBinding(ctx, { workflow, resource }),
+        onSome: ({ row }) => Promise.resolve(Option.some(row)),
+      });
+    // Each connection a binding names, then each one a binding leaves, whose grants come from the bindings left on it.
+    const connections = new Map<string, Option.Option<ConnectorConnection>>();
+    for (const { row, account } of written.values()) connections.set(row.connection, Option.some(account));
+    for (const { row, maybeStored } of written.values()) {
+      const maybeLeft = Option.filter(maybeStored, (stored) => stored.connection !== row.connection && !connections.has(stored.connection));
+      if (Option.isSome(maybeLeft)) connections.set(maybeLeft.value.connection, Option.none());
+    }
+    const allowed: Array<ConnectionGrants> = [];
+    for (const [connection, maybeChecked] of connections) {
+      allowed.push(...Arr.fromOption(await this.grantsOn(ctx, { workflow, connection }, maybeChecked, findFinished)));
+    }
+    // Nothing is refused past here: every row and every connection's grants are written.
+    for (const { row, maybeStored } of written.values()) {
+      await Option.match(maybeStored, { onNone: () => ctx.db.insert("resourceBindings", row), onSome: ({ _id }) => ctx.db.replace(_id, row) });
+    }
+    for (const grants of allowed) await this.inventory.allow(ctx, grants);
+  }
+
+  /**
+   * Binds as an owner does from the app, which reads no immutable id. A resource whose provider pins a permission the
+   * workflow declares keeps the id it is stored with when it is bound again to the same instance on the same connection,
+   * and is refused otherwise, since only the deploy reads an id from the resource's connector: no grant of a pinned
+   * permission is written without its id this way.
+   */
+  async bindKeepingPin(ctx: ResourceWrites, input: Omit<ResourceBinding, "immutableId">): Promise<void> {
+    const declared = this.declared(input);
+    const pinned = this.pinnedPermissionsOf(declared);
+    if (pinned.length === 0) return this.bind(ctx, input);
+    const instance = this.canonicalizeBindingId(declared, input.instance);
+    const maybePin = pipe(
+      await this.findBinding(ctx, input),
+      Option.filter((stored) => stored.connection === input.connection && stored.instance === instance && isSameType(stored, declared)),
+      Option.flatMap((stored) => Option.fromUndefinedOr(stored.immutableId)),
+    );
+    if (Option.isNone(maybePin)) {
+      throw refusal(
+        "ResourcePinRequired",
+        `resource ${input.resource} of ${input.workflow} grants ${pinned.join(", ")} only pinned to its immutable id, which the deploy reads from its connector: bind it in the organization's manifest and deploy`,
+      );
+    }
+    return this.bind(ctx, { ...input, immutableId: maybePin.value });
   }
 
   /**

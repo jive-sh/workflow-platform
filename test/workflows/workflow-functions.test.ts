@@ -110,7 +110,7 @@ describe("the functions people call", () => {
         "resource code of review grants write-source only pinned to its immutable id, which the deploy reads from its connector: bind it in the organization's manifest and deploy",
       ),
     );
-    expect(await rows()).toEqual(stored);
+    expect(await rows()).toEqual([...stored]);
     expect(asked("allow")).toEqual([]);
   });
 

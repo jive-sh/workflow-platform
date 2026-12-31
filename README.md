@@ -1061,6 +1061,21 @@ pinned under 5.8.0 when the organization's provider registry still has `jive-res
 Move the organization to `jive-abstract-organization` 0.79.0 together with 5.9.0. Compute keeps the rules it had
 before 5.9.0: only a declared filesystem `mount` on a DigitalOcean connection is pinned, to a share UUID.
 
+A deploy binds all of one workflow's resources in one `bindResources` call (`{ workflow, bindings }`, 6.12.0), one
+transaction (`OrganizationResources.bindAll`). Each binding is checked as `bindResource` checks it. Then each connection's
+grants are worked out once, from the workflow's bindings as they will be once every one of these is written, so a binding
+stored before, which this deploy replaces, never refuses it: two resources of one repository both stored without an id
+take the id the deploy read, and a resource whose release no longer declares a pinned permission loses its id, in any
+order. The finished bindings are still refused where two pin one resource to different ids (`ResourcePinConflict`), or
+where one the deploy leaves alone is pinned and its provider pins nothing it declares (`ResourcePinInvalid`), and a
+resource named twice is refused (`ResourceBoundTwice`). Any refusal leaves every row and every grant as it was.
+`bindResource` binds one resource at a time, as before, for deployers older than `bindResources`.
+
+An owner's `bind`, which the app calls, reads no immutable id. For a resource whose provider pins a permission the
+workflow declares, binding it again to the same instance on the same connection keeps the id it is stored with. Binding
+it anywhere else, or where it is stored without an id, is refused (`ResourcePinRequired`), naming the deploy as the way
+to bind it, so the app never writes a grant of a pinned permission without its id (6.12.0).
+
 ### Agent models and Decision models
 
 Declare `modelGroups` alongside `resources` in `Workflow.make`. Each choice pairs a workflow resource with an exact
@@ -1156,7 +1171,7 @@ circular dependency on `jive-abstract-organization`:
   (`register`, `registerOne`, `remove`), giving out and ending work (`take`, `waiting`, `reportModels`, `complete`, `fail`,
   `heartbeat`, `findTasks`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
   workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`, `sweepSubWorkflowTasks`), step timing telemetry
-  (`emitStepTelemetry`), resources (`bindResource`,
+  (`emitStepTelemetry`), resources (`bindResources`, `bindResource`,
   `unbindResource`, `moveBindings`, `unboundResources`, `resourceRequirements`, `resourceOfRun`, `callResource`,
   `provisionResource`), and readings (`counts`, `modelGroups`, `installedWorkflows`, `tasksAt`, `stepStats`, `stepRuns`,
   `workflow`, `task`, `budgets`, `spendingLimit`, `recordSpendingReading`, `prune`). The organization supplies who a person

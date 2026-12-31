@@ -64,6 +64,8 @@ const SUB_WORKFLOW_TASKS_PER_TRANSACTION = 5;
 /** The hooks a workflow's component schedules in the organization's workflow functions module. */
 type WorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded" | "timerTurnDue";
 const registerOneArguments = { workflow: v.string(), hooks: workforceHooksValidator };
+/** The provider and type a deploy's binding may name, to say which declaration it means. */
+const namedDeclaration = { provider: v.optional(v.string()), type: v.optional(v.string()) };
 export const modelGroupsArguments = { workflow: v.string(), sessionToken: v.string() };
 
 /** A workflow's budget limits as `budgets` answers them: null for one not registered. */
@@ -154,6 +156,20 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
   const registerOne = makeFunctionReference<"mutation", ObjectType<typeof registerOneArguments>>(`${input.workflowModule}:registerOne`);
   const member = (ctx: WorkflowAuthCtx, sessionToken: string) => requireWorkflowPerson(ctx, input.authorizePerson, { ownerOnly: false, sessionToken });
   const owner = (ctx: WorkflowAuthCtx, sessionToken: string) => requireWorkflowPerson(ctx, input.authorizePerson, { ownerOnly: true, sessionToken });
+  /** Refuses a binding that names a provider or type unless the workflow declares its resource as exactly that. */
+  const refuseUnlessDeclaredAs = (
+    workflow: string,
+    named: { readonly resource: string; readonly provider?: string | undefined; readonly type?: string | undefined },
+  ): void => {
+    const maybeProvider = Option.fromUndefinedOr(named.provider);
+    const maybeType = Option.fromUndefinedOr(named.type);
+    if (Option.isNone(maybeProvider) && Option.isNone(maybeType)) return;
+    const isDeclared = Option.exists(
+      declarations.findResource(installed(workflow).definition.name, named.resource),
+      (declared) => Option.contains(maybeProvider, declared.provider) && Option.contains(maybeType, declared.type),
+    );
+    if (!isDeclared) throw new Error("Named resource does not match the workflow declaration");
+  };
   /** A task's fields with some of them changed, as Convex stores them. */
   const changedFields = (workflow: string, { fields }: { readonly fields: unknown }, changes: unknown) =>
     checkedFields(workflow, Object.assign({}, fields, changes));
@@ -190,12 +206,13 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
         return checkWorkflowNeeds(ctx, inventory, args.workflows);
       },
     }),
+    /** An owner binds a resource from the app, which reads no immutable id (`OrganizationResources.bindKeepingPin`). */
     bind: mutation({
       args: { ...resourceBindingArgs, sessionToken: v.string() },
       returns: v.null(),
       handler: async (ctx, args) => {
         await owner(ctx, args.sessionToken);
-        await resources.bind(ctx, Struct.omit(args, ["sessionToken"]));
+        await resources.bindKeepingPin(ctx, Struct.omit(args, ["sessionToken"]));
         return answerNull();
       },
     }),
@@ -299,22 +316,29 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       findConnectionAddress: (connection) => inventory.findAddress(connection),
       findComputeConnection: (ctx, connection, type) => inventory.findComputeConnection(ctx, connection, type),
     }),
-    /** Binds a resource a workflow declares to one resource (`instance`) of one of the organization's connections. */
+    /**
+     * Binds a resource a workflow declares to one resource (`instance`) of one of the organization's connections. A
+     * deployer from before `bindResources` binds with this, one resource at a time.
+     */
     bindResource: internalMutation({
-      args: { ...resourceBindingValidator.fields, provider: v.optional(v.string()), type: v.optional(v.string()) },
+      args: { ...resourceBindingValidator.fields, ...namedDeclaration },
       returns: v.null(),
       handler: async (ctx, named) => {
-        const maybeProvider = Option.fromUndefinedOr(named.provider);
-        const maybeType = Option.fromUndefinedOr(named.type);
-        const args = Struct.omit(named, ["provider", "type"]);
-        if (Option.isSome(maybeProvider) || Option.isSome(maybeType)) {
-          const isDeclared = Option.exists(
-            declarations.findResource(installed(args.workflow).definition.name, args.resource),
-            (declared) => Option.contains(maybeProvider, declared.provider) && Option.contains(maybeType, declared.type),
-          );
-          if (!isDeclared) throw new Error("Named resource does not match the workflow declaration");
-        }
-        await resources.bind(ctx, args);
+        refuseUnlessDeclaredAs(named.workflow, named);
+        await resources.bind(ctx, Struct.omit(named, ["provider", "type"]));
+        return answerNull();
+      },
+    }),
+    /**
+     * Binds every resource a deploy binds of one workflow in one transaction, its grants worked out from all of them
+     * together (`OrganizationResources.bindAll`): one binding refused leaves every row and grant as it was.
+     */
+    bindResources: internalMutation({
+      args: { workflow: v.string(), bindings: v.array(v.object({ ...Struct.omit(resourceBindingValidator.fields, ["workflow"]), ...namedDeclaration })) },
+      returns: v.null(),
+      handler: async (ctx, { workflow, bindings }) => {
+        for (const named of bindings) refuseUnlessDeclaredAs(workflow, named);
+        await resources.bindAll(ctx, { workflow, bindings: bindings.map((named) => Struct.omit(named, ["provider", "type"])) });
         return answerNull();
       },
     }),
