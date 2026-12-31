@@ -16,6 +16,7 @@ import {
 } from "../../src";
 import type { AnyWorkflow } from "../../src/definition/workflow";
 import { providerMachineValidator } from "../../src/compute/machine";
+import { HELD_STEP_RETRY_MS } from "../../src/compute/start-failures";
 import schema from "../../component/schema";
 import { RenewAnswer } from "../../worker/compute-worker";
 import { WaitingAnswer } from "../../worker/warm-machine";
@@ -392,6 +393,27 @@ describe("removing warm machines", () => {
     await f.turn();
     await f.turn();
     expect(f.created).toHaveLength(2);
+  });
+
+  test("always stops starting machines that end before taking a task after three in a row, and tries one an hour after", async () => {
+    const f = await fixture({ kind: "always" });
+    f.state.connector = "failed";
+    for (let turn = 0; turn < 10; turn++) await f.turn();
+    expect(f.created).toHaveLength(3);
+    setSystemTime(new Date(START + HELD_STEP_RETRY_MS + 1));
+    for (let turn = 0; turn < 4; turn++) await f.turn();
+    expect(f.created).toHaveLength(4);
+  });
+
+  test("a machine started by another platform version is refused a renewal and drained", async () => {
+    const f = await fixture({ kind: "always" });
+    await f.turn();
+    const row = await f.row();
+    await f.t.run((ctx) => ctx.db.patch(row._id, { assignment: { ...Option.getOrThrow(Option.fromUndefinedOr(row.assignment)), platformVersion: "6.2.0" } }));
+    expect(await f.renew(row.worker, f.sessionOf(row))).toEqual({ status: "refused", reason: "the launch's assignment changed" });
+    await f.turn();
+    await f.turn();
+    expect(f.removed).toEqual([row.worker]);
   });
 
   test("a reservation is checked again just before the machine is created: one paused in between is never created", async () => {

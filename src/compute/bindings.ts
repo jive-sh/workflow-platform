@@ -89,6 +89,7 @@ export interface LauncherComponent {
   worker: {
     machineDemand: FunctionReference<"mutation", "internal", Infer<typeof Wire.demand>, { start: string[]; drain: string[]; more: boolean }>;
     waiting: FunctionReference<"query", "internal", Infer<typeof Wire.waitingFor>, Infer<typeof Wire.waitingAnswer>>;
+    hasTaken: FunctionReference<"query", "internal", Infer<typeof Wire.takenBy>, boolean>;
   };
 }
 

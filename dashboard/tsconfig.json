@@ -14,6 +14,8 @@
     "skipLibCheck": true,
     "types": ["bun"],
     "preserveSymlinks": true,
+    // As the package's own tsconfig.json: src reads its version from its package.json.
+    "resolveJsonModule": true,
 
     "strict": true,
     "noUncheckedIndexedAccess": true,

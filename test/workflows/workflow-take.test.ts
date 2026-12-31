@@ -2,6 +2,7 @@ import { describe, expect, setSystemTime, test } from "bun:test";
 import { Array as Arr, Option, Record, Schema } from "effect";
 import type { WorkflowGraph } from "../../src";
 import { boundMachines } from "../../src/compute/bindings";
+import { PLATFORM_VERSION } from "../../src/platform-version";
 import { BOUND, graphOf, member, NULL, ORGANIZATION, owner, RESOURCES, review, SERVER, start, type Server } from "./workflow-server";
 
 /**
@@ -492,7 +493,7 @@ describe("a machine the launcher started", () => {
           step: "write",
           deadline: Date.now() + 600_000,
           receipt: { organization: ORGANIZATION, pool: "pool", getBound: "a", removeBound: "b" },
-          assignment: { mount: "compute", module, machine: rest, identity },
+          assignment: { mount: "compute", module, machine: rest, identity, platformVersion: PLATFORM_VERSION },
         },
       ],
     };

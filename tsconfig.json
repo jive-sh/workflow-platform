@@ -1,5 +1,6 @@
 {
   "extends": "jive-abstract-library/tsconfig.json",
+  "compilerOptions": { "resolveJsonModule": true },
   "include": ["src", "component", "worker", "test", "scripts"],
   "exclude": ["test/dashboard", "dist", "node_modules"]
 }

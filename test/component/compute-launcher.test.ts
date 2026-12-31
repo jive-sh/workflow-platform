@@ -13,6 +13,9 @@ import {
   computeLauncherTables,
   computeTakeAllowed,
   COMPUTE_WORKER_ENTRY,
+  findLatestMachineLaunchUse,
+  type Launch,
+  workflowHolder,
   type WorkerRequest,
   machineCommand,
   RESULT_GRACE_MS,
@@ -25,12 +28,14 @@ import {
 } from "../../src";
 import { boundMachines, type LauncherComponent, type Requirement } from "../../src/compute/bindings";
 import { providerMachineValidator } from "../../src/compute/machine";
+import { HELD_STEP_RETRY_MS, KEPT_OUTPUT_CHARACTERS } from "../../src/compute/start-failures";
 import { computeStepsOf } from "../../worker/compute-worker";
 import { api } from "../../component/_generated/api";
 import schema from "../../component/schema";
 import { mutation } from "../../component/_generated/server";
 import { entryOf, found, itemOf, nth } from "../present";
 import { modules } from "./modules";
+import manifest from "../../package.json" with { type: "json" };
 
 const workflow = "reports";
 const workerScopedPool = "jive-compute-test";
@@ -211,6 +216,7 @@ async function fixture(
     refuseRemoval: false,
     failRemoval: false,
     refuseCreation: false,
+    output: "fixture output",
   };
   const bound = { instance: `${options.filesystemPool}/data`, maybeImmutableId: options.maybeImmutableId };
   const requirementsFor = async (): Promise<Requirement[]> => {
@@ -346,7 +352,7 @@ async function fixture(
               pool: args.id,
               state: result.state,
               exitCode: result.exitCode,
-              output: "fixture output",
+              output: result.output,
             },
           };
         },
@@ -1336,6 +1342,129 @@ test("the next launch preserves authorized connector output for a finished machi
     status: "found",
     resource: { output: "fixture output" },
   });
+});
+
+/** What the workflow page says of the newest failed machine of the workflow's `machines`: one reason, or none when none failed. */
+const latestFailedLaunchReasons = (t: Awaited<ReturnType<typeof fixture>>["t"]) =>
+  t.run(async (ctx) => Option.toArray(Option.map(await findLatestMachineLaunchUse(ctx.db, { workflow, resource: "machines" }), ({ reason }) => reason)));
+
+/** The platform version a launch row says started its machine. */
+const platformVersionOf = (row: Launch) => Option.flatMap(Option.fromUndefinedOr(row.assignment), (own) => Option.fromUndefinedOr(own.platformVersion));
+
+test("every machine is told the platform version its organization's server runs", async () => {
+  const f = await fixture();
+  await f.enqueue();
+  await f.turn();
+  expect(Option.fromUndefinedOr(nth(f.created, 0).spec.environment["JIVE_PLATFORM_VERSION"])).toEqual(Option.some(manifest.version));
+});
+
+test("machines that end before taking a task say why, and stop being started once three in a row have", async () => {
+  const f = await fixture();
+  // The holder an organization's grants name, which the workflow page's record of failed launches reads by.
+  f.control.holder = workflowHolder(workflow);
+  await f.enqueue();
+  Object.assign(f.result, { state: "failed", exitCode: 1 });
+  // Each turn reads the last machine's end and may start the next: far more turns than a held step needs.
+  for (let turn = 0; turn < 8; turn++) await f.turn();
+  expect(f.created).toHaveLength(3);
+  const reason = nth(await latestFailedLaunchReasons(f.t), 0);
+  expect(reason).toContain("failed (exit 1) before taking a task (3 in a row for step render, so its next machine starts no earlier than ");
+  expect(reason).toContain("or once its package, image, binding or platform version changes): fixture output");
+});
+
+/** Moves every ended launch's end back past a held step's wait, as if that wait had passed. */
+const passHeldWait = (f: Awaited<ReturnType<typeof fixture>>) =>
+  f.t.run(async (ctx) => {
+    for (const row of await ctx.db.query("computeLaunches").withIndex("by_creation_time").take(2048))
+      if (row.state === "ended") await ctx.db.patch(row._id, { endedAt: Date.now() - HELD_STEP_RETRY_MS - 1 });
+  });
+
+test("a held step tries one machine at a time once its wait has passed, and a machine that takes a task ends the hold", async () => {
+  const f = await fixture({ ...FIXTURE, maybeMost: Option.some(3) });
+  for (let task = 0; task < 3; task++) await f.enqueue();
+  Object.assign(f.result, { state: "failed", exitCode: 1 });
+  for (let turn = 0; turn < 4; turn++) await f.turn();
+  expect(f.created).toHaveLength(3);
+  // Three tasks wait and the step may have three machines, but a held step gets one.
+  await passHeldWait(f);
+  for (let turn = 0; turn < 4; turn++) await f.turn();
+  expect(f.created).toHaveLength(4);
+  await passHeldWait(f);
+  Object.assign(f.result, { state: "running", exitCode: jsonNull });
+  await f.turn();
+  await f.turn();
+  expect(f.created).toHaveLength(5);
+  const worker = Option.getOrThrow(Arr.last(f.sessions)).worker;
+  Option.getOrThrow(await f.take(`compute:${worker}`, "render"));
+  await f.turn();
+  expect(stepsStarted(f.created)).toEqual(Arr.replicate(Option.some("render"), 7));
+});
+
+test("a step's hold ends at once when the fingerprint its machines would have changes", async () => {
+  const f = await fixture();
+  await f.enqueue();
+  Object.assign(f.result, { state: "failed", exitCode: 1 });
+  for (let turn = 0; turn < 8; turn++) await f.turn();
+  expect(f.created).toHaveLength(3);
+  await f.t.run(async (ctx) => {
+    for (const row of await ctx.db.query("computeLaunches").withIndex("by_creation_time").take(2048))
+      await ctx.db.patch(row._id, { assignment: { ...Option.getOrThrow(Option.fromUndefinedOr(row.assignment)), identity: "another" } });
+  });
+  await f.turn();
+  expect(f.created).toHaveLength(4);
+});
+
+test("a machine's kept output has no session token in it, and only its end is kept", async () => {
+  const f = await fixture();
+  f.control.holder = workflowHolder(workflow);
+  await f.enqueue();
+  const token = "jive_org_machine";
+  Object.assign(f.result, {
+    state: "failed",
+    exitCode: 1,
+    output: `${"installing\n".repeat(200)}JIVE_ORG_SESSION_TOKEN=${token}\nauthorization: Bearer ${token}"\nthis compute worker can't start: broken`,
+  });
+  await f.turn();
+  await f.turn();
+  const kept = Option.getOrThrow(Option.fromUndefinedOr(nth(await f.rows(), 0).output));
+  expect(kept.length).toBeLessThanOrEqual(KEPT_OUTPUT_CHARACTERS);
+  expect(kept).not.toContain("jive_org_");
+  expect(kept).toEndWith(
+    `JIVE_ORG_SESSION_TOKEN=[session token removed]\nauthorization: Bearer [session token removed]\nthis compute worker can't start: broken`,
+  );
+  expect(nth(await latestFailedLaunchReasons(f.t), 0)).not.toContain("jive_org_");
+});
+
+test("a machine started by another platform version takes nothing more and is drained, and a current one replaces it", async () => {
+  const f = await fixture();
+  await f.enqueue();
+  await f.turn();
+  const row = nth(await f.rows(), 0);
+  expect(platformVersionOf(row)).toEqual(Option.some(manifest.version));
+  await f.t.run((ctx) => ctx.db.patch(row._id, { assignment: { ...Option.getOrThrow(Option.fromUndefinedOr(row.assignment)), platformVersion: "6.2.0" } }));
+  expect(await f.take(`compute:${row.worker}`, "render")).toEqual(Option.none());
+  await f.turn();
+  await f.turn();
+  expect(f.removed).toEqual([row.worker]);
+  expect(f.created).toHaveLength(2);
+  expect(platformVersionOf(nth(await f.rows(), 1))).toEqual(Option.some(manifest.version));
+});
+
+test("a machine that took a task and then failed neither holds its step nor keeps its output", async () => {
+  const f = await fixture();
+  f.control.holder = workflowHolder(workflow);
+  for (let task = 0; task < 4; task++) await f.enqueue();
+  for (let machine = 0; machine < 4; machine++) {
+    await f.turn();
+    const worker = Option.getOrThrow(Arr.last(f.sessions)).worker;
+    const taken = Option.getOrThrow(await f.take(`compute:${worker}`, "render"));
+    await f.t.mutation(f.component.worker.complete, { workflow, run: taken.run, endState: "done" });
+    Object.assign(f.result, { state: "failed", exitCode: 1 });
+    await f.turn();
+    Object.assign(f.result, { state: "running", exitCode: jsonNull });
+  }
+  expect(f.created).toHaveLength(4);
+  expect(await latestFailedLaunchReasons(f.t)).toEqual(["failed (exit 1)"]);
 });
 
 for (const continuation of [false, true])

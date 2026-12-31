@@ -173,6 +173,25 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
     connector only creates and removes what it is told to.
   - An idle warm machine never holds back another step's waiting task: the launcher drains it for the room.
 
+- **Decided (2026-12-30): a machine runs the platform version its organization's server runs, and a workflow package
+  names only its own packages** ([issue 57](https://github.com/jive-sh/workflow-platform/issues/57)). 6.0.0 changed what
+  a machine is told at start, and machines of packages that still installed 5.x ended before taking a task.
+  - The launcher sets the version when it starts a machine (`JIVE_PLATFORM_VERSION`, from its own stamped
+    `package.json`), so the graph never names one: a platform upgrade changes no workflow's graph or version.
+    `machineCommand` installs that version and leaves out any platform version a package names. Rejected: writing the
+    version into the command, which would give every machine workflow a new graph on every release, and read a nested
+    copy's version where a package depends on the platform directly.
+  - Each launch records the version that started it, and the launcher's check of whether a machine is still its step's
+    current one compares it beside the fingerprint, so an upgrade drains the previous version's machines. The worker
+    checks its own version at start and says so when it differs.
+- **Decided (2026-12-30): a machine that ends before taking a task is shown with its reason, and its step is held after 3
+  in a row** ([issue 57](https://github.com/jive-sh/workflow-platform/issues/57)). Without it, the launcher started a new
+  machine about every two minutes for as long as the task waited.
+  - The launch keeps the end of the machine's output, with session tokens removed, for members reading the workflow.
+  - A held step starts nothing, `always` included, and tries one machine an hour after its last failure, so a temporary
+    cause such as a registry outage doesn't stop it until a person changes something. A machine that takes a task, or a
+    change of fingerprint or platform version, ends the hold.
+
 ## Constraints found (2026-11-27)
 
 - **Confect 10.6.0** needs effect ~4.1 and convex ^1.48; this package and decomp-service are on effect 4.0.0, so both

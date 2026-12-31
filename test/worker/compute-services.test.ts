@@ -15,6 +15,7 @@ import { FetchHttpClient } from "effect/http";
 import { Resources } from "../../src/definition/resources";
 import * as TaskSchema from "../../src/definition/task-schema";
 import * as Workflow from "../../src/definition/workflow";
+import { PLATFORM_VERSION } from "../../src/platform-version";
 import { type ComputeWorkerEnvironment, runComputeWorker } from "../../worker/compute-worker";
 import { QuietOrganization, takenFrom } from "./fakes";
 import { type CompleteInput, type IResourceCalls, type TakeInput, type TakenStep, WorkflowPlatformClient } from "../../worker/platform-client";
@@ -132,6 +133,7 @@ const environment = (resource: string): ComputeWorkerEnvironment => ({
   JIVE_WORKFLOW_MODULE: "fixture-package/workflows",
   JIVE_COMPUTE_RESOURCE: resource,
   JIVE_COMPUTE_STEP: Option.some("compile"),
+  JIVE_PLATFORM_VERSION: Option.some(PLATFORM_VERSION),
 });
 
 const taken = (input: { readonly run: string; readonly source: string }) =>

@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, expect, jest, setSystemTime, spyOn, test } from "bun:test";
 import { Array as Arr, Option, Record, Schema } from "effect";
 import { join } from "node:path";
+import { PLATFORM_VERSION } from "../../src/platform-version";
+import { type Entry } from "./backend";
 import { launcherScenarios } from "./launcher-scenarios";
 import { Transcript } from "./scenarios";
 
 /**
  * What an organization stores of the machines it starts, and what it asks its connector, pinned value by value in
  * launcher-transcript.json. Version 6.0.0 wrote that file, and organizations hold its rows: a machine started by one version
- * is read and deleted by the next, by its receipt and its fingerprint.
+ * is read and deleted by the next, by its receipt and its fingerprint. Since 6.3.0 each launch also records the platform
+ * version that started it, written there as `<platform version>`, and a machine of another version is drained.
  *
  * `WRITE_TRANSCRIPT=true bun test test/wire` writes the file again.
  */
@@ -29,11 +32,21 @@ afterEach(() => {
   else delete process.env["CONVEX_CLOUD_URL"];
 });
 
+const decodeEntry = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ step: Schema.String, value: Schema.Unknown })));
+/**
+ * A call with this platform's own version written as `<platform version>` wherever it is: on the launches it writes and
+ * reads back, and in each machine's environment. The transcript pins where the version goes without changing on every release.
+ */
+const withoutPlatformVersion = (entry: Entry): Entry =>
+  decodeEntry(JSON.stringify(entry).replaceAll(JSON.stringify(PLATFORM_VERSION), JSON.stringify("<platform version>")));
+
 const play = async (name: string) =>
-  await Option.match(Record.get(launcherScenarios, name), {
-    onNone: () => Promise.reject(new Error(`no scenario ${name}`)),
-    onSome: (scenario) => scenario(),
-  });
+  (
+    await Option.match(Record.get(launcherScenarios, name), {
+      onNone: () => Promise.reject(new Error(`no scenario ${name}`)),
+      onSome: (scenario) => scenario(),
+    })
+  ).map(withoutPlatformVersion);
 
 if (Option.contains(Option.fromUndefinedOr(process.env["WRITE_TRANSCRIPT"]), "true")) {
   test("the launcher's transcript is written again", async () => {

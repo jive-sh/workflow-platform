@@ -12,6 +12,7 @@ import { type Entry } from "./backend";
 import { type Answers, bareClient, type Organization, organization, TOKEN, URL_OF_ROUTES, wholeClient } from "./organization";
 import { choosing, choosingWithoutGroups, computing, working } from "./worker-workflows";
 import { jsonNull } from "../nulls";
+import { PLATFORM_VERSION } from "../../src/platform-version";
 
 /**
  * Everything a worker sends an organization and gives a step, one scenario per kind of step. worker-transcript.json holds
@@ -403,6 +404,8 @@ const environment = (more: object): ComputeWorkerEnvironment =>
     JIVE_WORKFLOW: "computing",
     JIVE_WORKFLOW_MODULE: "a-package/workflows",
     JIVE_COMPUTE_RESOURCE: "machines",
+    // What the launcher puts there since 6.3.0: the server's platform version, which the worker must run too.
+    JIVE_PLATFORM_VERSION: PLATFORM_VERSION,
     ...more,
   });
 /** A machine's worker, from its environment on: its token on every request, and its files under its run. */

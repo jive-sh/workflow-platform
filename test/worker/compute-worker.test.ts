@@ -4,6 +4,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { FileStore } from "../../src/definition/file-store";
 import * as TaskSchema from "../../src/definition/task-schema";
 import * as Workflow from "../../src/definition/workflow";
+import { PLATFORM_VERSION } from "../../src/platform-version";
 import { type ComputeWorkerEnvironment, runComputeWorker, WorkerRouteFileStore } from "../../worker/compute-worker";
 import { QuietOrganization, takenFrom } from "./fakes";
 import { type CompleteInput, type TakeInput, type TakenStep, WorkflowPlatformClient } from "../../worker/platform-client";
@@ -69,6 +70,7 @@ const environment = (site: string): ComputeWorkerEnvironment => ({
   JIVE_WORKFLOW_MODULE: "checked-package/workflows",
   JIVE_COMPUTE_RESOURCE: "machines",
   JIVE_COMPUTE_STEP: Option.some("onMachine"),
+  JIVE_PLATFORM_VERSION: Option.some(PLATFORM_VERSION),
 });
 
 /** The organization's file routes on 127.0.0.1: they keep what a run posts, under the run, for the right token only. */
@@ -134,6 +136,26 @@ describe("a compute worker", () => {
     const platform = new FakePlatform([]);
     const exit = await work({ platform, environment: { ...environment("http://127.0.0.1:1"), JIVE_COMPUTE_RESOURCE: resource }, exports });
     expect(Exit.isFailure(exit) && String(exit.cause).includes(reason)).toBe(true);
+    expect(platform.takes).toEqual([]);
+  });
+
+  test.each([
+    {
+      name: "another platform version than its organization's server",
+      maybeServer: Option.some("0.0.1"),
+      reason: `it runs @jive-sh/workflow-platform ${PLATFORM_VERSION}, but its organization's server runs 0.0.1`,
+    },
+    {
+      name: "a server that doesn't say its platform version",
+      maybeServer: Option.none(),
+      reason: `it runs @jive-sh/workflow-platform ${PLATFORM_VERSION}, but its organization's server runs a version before 6.3.0`,
+    },
+  ])("takes nothing and says why when it runs $name", async ({ maybeServer, reason }) => {
+    const platform = new FakePlatform([
+      takenFrom({ run: "run-1", workflow: "checked", step: "onMachine", task: { id: "task-1", fields: { n: 1 }, files: [], notes: [] } }),
+    ]);
+    const exit = await work({ platform, environment: { ...environment("http://127.0.0.1:1"), JIVE_PLATFORM_VERSION: maybeServer }, exports: { checked } });
+    expect(Exit.isFailure(exit) && String(exit.cause).includes(`this compute worker can't start: ${reason}`)).toBe(true);
     expect(platform.takes).toEqual([]);
   });
 });

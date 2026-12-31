@@ -7,6 +7,7 @@ import { isTrue } from "../optional-field";
 import { isAssigned } from "./assignment";
 import { boundMachines, type Registration, type Requirement } from "./bindings";
 import { providerMachineValidator } from "./machine";
+import { findStartHold, isFailedEnd } from "./start-failures";
 
 /** The tables the compute launcher keeps, which an organization's schema spreads: `defineSchema({ ...computeLauncherTables })`. */
 export const computeLauncherTables = {
@@ -45,6 +46,8 @@ export const computeLauncherTables = {
         module: v.string(),
         machine: providerMachineValidator,
         identity: v.optional(v.string()),
+        /** The platform version the launcher ran when it started the machine, which the machine installs. Absent before 6.3.0. */
+        platformVersion: v.optional(v.string()),
       }),
     ),
     /** Cleared in the transaction that authorizes exactly one provider dispatch. */
@@ -61,6 +64,13 @@ export const computeLauncherTables = {
     /** How it ended: the connector's state (`succeeded`, `failed`, `timedOut`), `removed` by the launcher, or why it never started. */
     result: v.optional(v.string()),
     exitCode: v.optional(v.union(v.number(), v.null())),
+    /** The machine ended in failure before taking any task. The launcher holds its step after a few of these in a row. */
+    endedBeforeTask: v.optional(v.boolean()),
+    /**
+     * The end of the output of a machine that ended before taking a task, with session tokens removed (`keptOutputOf`).
+     * Only members who may read the workflow see it, through its resource requirements.
+     */
+    output: v.optional(v.string()),
   })
     .index("by_worker", ["worker"])
     .index("by_state", ["state"])
@@ -141,13 +151,37 @@ export interface FailedMachineLaunchUse {
   readonly reason: string;
 }
 
-/** How a launched machine ended that says nothing about its resource: the launcher removed it, or it exited cleanly. */
-const NEUTRAL_ENDS: ReadonlySet<string> = new Set(["removed", "succeeded"]);
+/**
+ * Why a failed machine ended, as a member reads it: its result and exit code, and for a machine that ended before taking a
+ * task, that it did, whether its step is held and until when (from `ended`, the workflow's other ended launches, newest
+ * first), and the end of its output.
+ */
+const failureReasonOf = (row: Launch, ended: ReadonlyArray<Launch>): string => {
+  const exit = Option.match(Option.fromNullishOr(row.exitCode), { onNone: () => "", onSome: (code) => ` (exit ${code})` });
+  const reason = `${Option.getOrElse(Option.fromUndefinedOr(row.result), () => "unknown")}${exit}`;
+  if (!isTrue(Option.fromUndefinedOr(row.endedBeforeTask))) return reason;
+  const maybeHeld = Option.flatMap(
+    Option.all({
+      step: Option.fromUndefinedOr(row.step),
+      identity: Option.flatMap(Option.fromUndefinedOr(row.assignment), (own) => Option.fromUndefinedOr(own.identity)),
+      platformVersion: Option.flatMap(Option.fromUndefinedOr(row.assignment), (own) => Option.fromUndefinedOr(own.platformVersion)),
+    }),
+    (assignment) =>
+      Option.map(
+        findStartHold(ended, assignment),
+        ({ failures, nextTryAt }) =>
+          ` (${failures} in a row for step ${assignment.step}, so its next machine starts no earlier than ${new Date(nextTryAt).toISOString()}, or once its package, image, binding or platform version changes)`,
+      ),
+  );
+  const output = Option.match(Option.fromUndefinedOr(row.output), { onNone: () => "", onSome: (text) => `: ${text}` });
+  return `${reason} before taking a task${Option.getOrElse(maybeHeld, () => "")}${output}`;
+};
 
 /**
  * The newest machine started for `input.workflow`'s `input.resource` that ended in a way that means the resource failed
  * (never started, failed, timed out, past its deadline, missing at the connector). A machine that worked shows in the
- * step runs it took, so it is omitted here.
+ * step runs it took, so it is omitted here. Read only for members who may read the workflow: a machine that ended before
+ * taking a task carries the end of its output.
  */
 export const findLatestMachineLaunchUse = async (
   db: LaunchReader,
@@ -158,27 +192,21 @@ export const findLatestMachineLaunchUse = async (
     .withIndex("by_holder", (q) => q.eq("holder", workflowHolder(input.workflow)))
     .order("desc")
     .take(256);
-  let maybeLatest = Option.none<FailedMachineLaunchUse>();
-  for (const row of rows) {
+  const ended = rows.filter((row) => row.state === "ended");
+  let maybeLatest = Option.none<{ readonly row: Launch; readonly at: number }>();
+  for (const row of ended) {
     const maybeEndedAt = Option.fromUndefinedOr(row.endedAt);
-    const maybeResult = Option.fromUndefinedOr(row.result);
     if (
       !Option.contains(Option.fromNullOr(row.resource), input.resource) ||
-      row.state !== "ended" ||
       Option.isNone(maybeEndedAt) ||
-      NEUTRAL_ENDS.has(Option.getOrElse(maybeResult, () => ""))
+      !isFailedEnd(Option.getOrElse(Option.fromUndefinedOr(row.result), () => ""))
     ) {
       continue;
     }
     if (Option.exists(maybeLatest, ({ at }) => maybeEndedAt.value <= at)) continue;
-    const exit = Option.match(Option.fromNullishOr(row.exitCode), {
-      onNone: () => "",
-      onSome: (code) => ` (exit ${code})`,
-    });
-    const reason = `${Option.getOrElse(maybeResult, () => "unknown")}${exit}`;
-    maybeLatest = Option.some({ status: "failed", at: maybeEndedAt.value, by: "machine", name: row.worker, reason });
+    maybeLatest = Option.some({ row, at: maybeEndedAt.value });
   }
-  return maybeLatest;
+  return Option.map(maybeLatest, ({ row, at }) => ({ status: "failed", at, by: "machine", name: row.worker, reason: failureReasonOf(row, ended) }));
 };
 
 /**

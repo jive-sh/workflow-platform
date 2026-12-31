@@ -24,6 +24,8 @@ export const waitingAnswer = v.union(
   v.null(),
   v.object({ paused: v.boolean(), heads: v.array(v.string()), running: v.number(), limit: v.number(), inProgress: v.optional(v.number()) }),
 );
+/** Which worker's runs of a workflow are asked for (`worker.hasTaken`): its device, `compute:<pool>/<name>` for a machine. */
+export const takenBy = v.object({ workflow: v.string(), worker: v.string() });
 export const demand = v.object({
   workflow: v.string(),
   live: v.array(reservation),

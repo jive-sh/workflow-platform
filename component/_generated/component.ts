@@ -593,6 +593,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      hasTaken: FunctionReference<
+        "query",
+        "internal",
+        { worker: string; workflow: string },
+        boolean,
+        Name
+      >;
       heartbeat: FunctionReference<
         "mutation",
         "internal",

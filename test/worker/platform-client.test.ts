@@ -29,6 +29,7 @@ test("a machine's worker gives the heartbeat thread its token, and an owner's cl
     JIVE_WORKFLOW_MODULE: "a-package",
     JIVE_COMPUTE_RESOURCE: "machines",
     JIVE_COMPUTE_STEP: Option.none(),
+    JIVE_PLATFORM_VERSION: Option.none(),
   });
   const convex = new ConvexHttpClient(url, { logger: false });
   expect(machine.heartbeatTarget()).toEqual(Option.some({ url, heartbeat, sessionToken: "jive_org_machine" }));

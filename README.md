@@ -455,8 +455,9 @@ List one worker resource with `run` permission in the step's access and include 
 with `mount` permission. Use `filesystems: []` for no mounts. Omitting `readOnly` or setting it to `false` permits writes.
 The network can be `none`, `internet`, or `addresses` with an address list and optional ports. The worker needs
 access to the organization's Convex and HTTP endpoints. A command that installs packages also needs registry access.
-`machineCommand(packages)` builds a Bun install command for versioned packages including the platform.
-The bundled worker has no `AgentRunner`. A step that declares that service needs a custom worker command
+`machineCommand(packages)` builds a Bun install command for the workflow package's own versioned packages; the machine
+installs the platform beside them at the version its organization's server runs
+([Which platform a machine runs](#which-platform-a-machine-runs-630)). The bundled worker has no `AgentRunner`. A step that declares that service needs a custom worker command
 that provides it. For a model bound through a connector, the runner must implement `maybeForResource`. The graph
 validator recognizes the bundled entry point and the generated install command. A custom wrapper is responsible
 for providing the services its steps declare.
@@ -498,7 +499,8 @@ How a warm machine works:
 - Its session still ends. The launcher gives it a session that ends 30 minutes past one task's limit, and the machine
   renews it between tasks through the launcher's `renew`, about every 25 minutes. It takes a task only while its session
   covers the task's whole `timeoutSeconds`, and the organization's take check refuses one otherwise. The launcher
-  refuses a renewal once the launch is draining or has ended, or once its assignment, binding or `keepWarm` has changed.
+  refuses a renewal once the launch is draining or has ended, or once its assignment, binding, `keepWarm` or platform
+  version has changed.
   A thread of the worker's own ends the worker process with exit code 1 once the session passes its deadline without a
   renewal, whatever the step is doing, and the connector then removes the machine.
 - It waits without asking on a timer: it watches the launcher's `waiting`, a live query, and asks `take` once each time
@@ -508,8 +510,8 @@ How a warm machine works:
 - Pauses, the spending hold, budgets, `most` and the checks before a machine is created apply to warm machines too,
   including the one `always` starts with no task waiting. A paused workflow keeps no machine warm, and `always` starts
   none for it.
-- A warm machine is removed when its workflow is uninstalled, its binding or `keepWarm` changes, or its session's
-  deadline passes.
+- A warm machine is removed when its workflow is uninstalled, its binding or `keepWarm` changes, the organization
+  upgrades the platform (6.3.0), or its session's deadline passes.
 
 What the organization needs:
 
@@ -525,6 +527,47 @@ A droplet the platform can't remove: a warm machine removes itself when its laun
 uninstall or a move of its worker binding to another pool. If its whole system is dead at that same moment, so that its
 own thread can't end it either, its launch ends as `expired with connector cleanup unconfirmed` and the droplet stays.
 Find it in the DigitalOcean control panel by its `jive-worker-…` tag and delete it by hand.
+
+### Which platform a machine runs (6.3.0)
+
+A machine runs the platform version its organization's server runs, and a workflow package names only its own packages:
+
+```ts
+command: machineCommand(["convex@1.51.0", "effect@4.1.7", `${manifest.name}@${manifest.version}`]),
+```
+
+- The launcher puts the version it runs in each machine's environment as `JIVE_PLATFORM_VERSION`, read from the
+  platform's own `package.json`, as its release stamped it (`6.3.0`, or `6.3.0-preview-<sha>` for a preview).
+  `machineCommand` installs `@jive-sh/workflow-platform@$JIVE_PLATFORM_VERSION`.
+- A `@jive-sh/workflow-platform@…` entry in the list is left out, so a package published before 6.3.0 that still names
+  one installs its organization's version without a new release. Its graph changes once, when its organization upgrades
+  to 6.3.0, because the install command does; after that, a platform upgrade changes no workflow's graph or version.
+- Each launch records the platform version that started it. Upgrading the platform drains every machine started by the
+  previous version, as a changed binding does: a machine finishes the run it holds, takes no other, a warm one is
+  refused its next renewal, and the launcher starts machines of the new version for the waiting tasks.
+- The compute worker checks at start that it runs the version in `JIVE_PLATFORM_VERSION`. When it doesn't, it takes no
+  task and exits with code 1, saying for example `this compute worker can't start: it runs @jive-sh/workflow-platform
+  6.3.0, but its organization's server runs 6.4.0`. An image with the worker already in it needs rebuilding at the new
+  version after each platform upgrade, or its command can install the worker at start with `$JIVE_PLATFORM_VERSION`.
+  Workers from before 6.3.0 don't check.
+
+### A machine that ends before taking a task (6.3.0)
+
+A machine whose worker fails before it takes any task (a wrong version, a package that doesn't install, a missing
+variable) costs a machine and leaves its task waiting. The launcher keeps why, and stops starting such machines:
+
+- It records `endedBeforeTask` on the launch and keeps the last 500 characters of the machine's output as the connector
+  returned it, with every organization session token in it replaced by `[session token removed]`. The output stays on
+  the launch row. Members read it on the workflow page's `machines` resource, through `machineLaunchUses` and the
+  member-only `requirements` query, for example `failed (exit 1) before taking a task: this compute worker can't
+  start: …`. No public function returns it.
+- Once 3 machines of a step in a row, with the same fingerprint and platform version, end before taking a task, the
+  launcher holds the step: it starts none of its machines, the one `keepWarm: { kind: "always" }` keeps included. An hour
+  after the last one ended, it tries one machine, and only one at a time, however many tasks wait. The page says when:
+  `… (3 in a row for step render, so its next machine starts no earlier than 2026-12-31T01:23:45.000Z, or once its
+  package, image, binding or platform version changes)`.
+- The hold ends when a machine of the step takes a task, when the next try exits cleanly, and at once when the step's
+  fingerprint or the platform version changes, as a fixed release of the workflow package does.
 
 ### Bind the launcher in the organization
 

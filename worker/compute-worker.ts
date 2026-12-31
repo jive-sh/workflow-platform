@@ -15,6 +15,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { FileStore, FileStoreError, type IFileStore } from "../src/definition/file-store";
 import type { AnyWorkflow } from "../src/definition/workflow";
 import { WARM_RETAKE_AFTER_MS } from "../src/compute/machine";
+import { PLATFORM_VERSION } from "../src/platform-version";
 import { computeResourcesOf, warmKeepingOf } from "../src/graph";
 import { ConvexWorkflowPlatformClient, PlatformCallFailed, type TakenStep, WorkflowPlatformClient } from "./platform-client";
 import { SessionDeadline, startSessionWatchdog } from "./session-watchdog";
@@ -40,6 +41,8 @@ export const ComputeWorkerEnvironment = Schema.Struct({
   JIVE_COMPUTE_RESOURCE: Schema.String,
   /** The one step this machine was started for. None on a machine of a resource whose steps name no machine. */
   JIVE_COMPUTE_STEP: Schema.OptionFromOptionalKey(Schema.String),
+  /** The platform version the organization's server runs, which this worker must run too. None from a server before 6.3.0. */
+  JIVE_PLATFORM_VERSION: Schema.OptionFromOptionalKey(Schema.String),
 });
 
 /** What the launcher adds to a warm machine's environment, both or neither. */
@@ -239,6 +242,15 @@ export const runComputeWorker = function* (input: {
   readonly importWorkflowModule: (specifier: string) => Promise<Readonly<Record<string, unknown>>>;
 }) {
   const env = input.environment;
+  // A worker of another version than its server's may not speak what the server expects, so it takes nothing.
+  if (!Option.contains(env.JIVE_PLATFORM_VERSION, PLATFORM_VERSION)) {
+    const server = Option.match(env.JIVE_PLATFORM_VERSION, { onNone: () => "a version before 6.3.0", onSome: (version) => version });
+    return yield* Effect.fail(
+      new ComputeWorkerMisconfigured({
+        reason: `it runs @jive-sh/workflow-platform ${PLATFORM_VERSION}, but its organization's server runs ${server}. machineCommand installs the server's version; an image with the worker in it needs that version too`,
+      }),
+    );
+  }
   const exports = yield* Effect.tryPromise({
     try: () => input.importWorkflowModule(env.JIVE_WORKFLOW_MODULE),
     catch: (cause) => new ComputeWorkerMisconfigured({ reason: `${env.JIVE_WORKFLOW_MODULE} could not be imported: ${String(cause)}` }),

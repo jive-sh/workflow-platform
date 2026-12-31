@@ -49,20 +49,25 @@ export function runsBundledWorker(command: ReadonlyArray<string>): boolean {
   return passes(last, 0, isBun) && passes(last, script, (word) => entry(word.replace(/^['"]|['"]$/g, "")));
 }
 
+/** A platform version a workflow package names, which a machine never installs: it runs its organization's. */
+const isPlatformSpec = (spec: string): boolean => spec.startsWith("@jive-sh/workflow-platform@");
+
 /**
- * The machine's command: install `packages` with Bun into an empty directory, then run the platform's compute worker,
- * which exits once no task is left. Refuses a package spec that is not plainly a name and a version.
+ * The machine's command: install the platform at the version its organization's server runs, which the launcher puts in
+ * `JIVE_PLATFORM_VERSION`, and `packages` beside it, with Bun into an empty directory, then run the platform's compute
+ * worker, which exits once no task is left. A workflow package names only its own packages: a platform version among them
+ * is left out, so a package published before 6.3.0 installs its organization's platform too. Refuses a package spec that
+ * is not plainly a name and a version.
  */
 export const machineCommand = (packages: ReadonlyArray<string>): ReadonlyArray<string> => {
   const maybeBad = Arr.findFirst(packages, (one) => !PACKAGE_SPEC.test(one));
   if (Option.isSome(maybeBad)) throw new Error(`"${maybeBad.value}" is no package name and version a machine may install`);
-  if (!packages.some((one) => one.startsWith("@jive-sh/workflow-platform@")))
-    throw new Error("a machine installs @jive-sh/workflow-platform, whose compute worker it runs");
+  const installed = ['"@jive-sh/workflow-platform@$JIVE_PLATFORM_VERSION"', ...packages.filter((one) => !isPlatformSpec(one))];
   const script = [
     "set -e",
     "mkdir -p /work && cd /work",
     `echo '{"private":true}' > package.json`,
-    `bun add --no-progress ${packages.join(" ")} > /dev/null`,
+    `bun add --no-progress ${installed.join(" ")} > /dev/null`,
     `exec bun ${COMPUTE_WORKER_ENTRY}`,
   ].join("; ");
   return ["sh", "-c", script];

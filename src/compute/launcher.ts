@@ -16,6 +16,7 @@ import { isOrganizationSessionToken, isSameSessionToken } from "../session";
 import { computeWorker, warmKeepingOf } from "../graph";
 import { allows, declaredResource, resourcesOf } from "../graph-reads";
 import { isTrue, optionalField } from "../optional-field";
+import { PLATFORM_VERSION } from "../platform-version";
 import { isAssigned } from "./assignment";
 import {
   boundMachines,
@@ -29,6 +30,7 @@ import {
 } from "./bindings";
 import { workerNameOf } from "./command";
 import { MACHINE_BATCH, warmSessionDeadline } from "./machine";
+import { findStartHold, isFailedMachine, keptOutputOf, type StartHold } from "./start-failures";
 import { RESULT_GRACE_MS, type Launch, type LauncherModel } from "./tables";
 
 export type { ComputeLauncherInput, WorkerCapability, WorkerRequest } from "./bindings";
@@ -104,9 +106,13 @@ const Named = Schema.Struct({
     pool: Schema.optionalKey(Schema.Unknown),
     state: Schema.optionalKey(Schema.Unknown),
     exitCode: Schema.optionalKey(Schema.Unknown),
+    output: Schema.optionalKey(Schema.Unknown),
   }),
 });
 const resourceOf = (answer: unknown) => Schema.decodeUnknownSync(Named)(answer).resource;
+
+/** How many of a workflow's newest launches in one state a hold is read from. */
+const HOLD_READS = 64;
 
 const WAKE_INTERVAL_MS = 60_000;
 const scheduleWake = async (ctx: Mutation, module: string) => {
@@ -224,6 +230,54 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     return Option.liftPredicate(handle, (one) => one === receipt[operation]);
   };
 
+  /** Whether a launch's worker has taken any run of its workflow. */
+  const hasTaken = (ctx: Mutation, input: { readonly component: LauncherComponent; readonly workflow: string; readonly row: Launch }) =>
+    ctx.runQuery(input.component.worker.hasTaken, { workflow: input.workflow, worker: `compute:${input.row.worker}` });
+
+  /**
+   * What a launch's first result adds to its row: for a machine that failed before taking any task, that it did and the end
+   * of its output, with session tokens removed; nothing for any other end.
+   */
+  const startFailureOf = async (ctx: Mutation, input: { readonly row: Launch; readonly result: string; readonly maybeOutput: Option.Option<string> }) => {
+    const { row } = input;
+    if (!isFailedMachine(input.result)) return {};
+    const maybeOwned = Option.all({
+      workflow: named(Option.fromNullOr(row.workflow)),
+      component: Option.flatMap(named(Option.fromNullOr(row.workflow)), componentOf),
+    });
+    if (Option.isNone(maybeOwned) || (await hasTaken(ctx, { ...maybeOwned.value, row }))) return {};
+    return { endedBeforeTask: true, ...optionalField("output", Option.flatMap(input.maybeOutput, keptOutputOf)) };
+  };
+
+  /**
+   * The held steps of a workflow, each with when its next machine may start: those whose last machines with the fingerprint
+   * and platform version they would be given now all ended before taking a task, unless one of them still running has
+   * since taken one.
+   */
+  const startHoldsOf = async (
+    ctx: Mutation,
+    input: { readonly workflow: string; readonly component: LauncherComponent; readonly byStep: ReadonlyMap<string, FingerprintedMachine> },
+  ): Promise<ReadonlyMap<string, StartHold>> => {
+    const { workflow, component } = input;
+    const holds = new Map<string, StartHold>();
+    if (input.byStep.size === 0) return holds;
+    const ofState = (state: Launch["state"]) =>
+      ctx.db
+        .query("computeLaunches")
+        .withIndex("by_workflow_state", (q) => q.eq("workflow", workflow).eq("state", state))
+        .order("desc")
+        .take(HOLD_READS);
+    const ended = await ofState("ended");
+    for (const [step, { identity }] of input.byStep) {
+      const maybeHold = findStartHold(ended, { step, identity, platformVersion: PLATFORM_VERSION });
+      if (Option.isNone(maybeHold)) continue;
+      const live = [...(await ofState("starting")), ...(await ofState("running"))].filter((row) => Option.contains(Option.fromUndefinedOr(row.step), step));
+      const taken = await Promise.all(live.map((row) => hasTaken(ctx, { workflow, component, row })));
+      if (!taken.includes(true)) holds.set(step, maybeHold.value);
+    }
+    return holds;
+  };
+
   const resolve = async (ctx: Mutation, workflow: string) => {
     const maybeInstalled = Option.all({ definition: Option.fromUndefinedOr(installed.get(workflow)), component: componentOf(workflow) });
     if (Option.isNone(maybeInstalled)) return Option.none();
@@ -250,8 +304,11 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
       );
       if (Option.isSome(maybeCapability)) capabilities.set(step, maybeCapability.value);
     }
-    const available = machines.available.map((one) => ({ ...one, steps: one.steps.filter((step) => capabilities.has(step)) }));
-    return Option.some({ component, available, byStep: machines.byStep, capabilities });
+    // A held step starts nothing until its next try, `always` included; then one machine of it at a time.
+    const holds = await startHoldsOf(ctx, { workflow, component, byStep: machines.byStep });
+    const isWaiting = (step: string) => Option.exists(Option.fromUndefinedOr(holds.get(step)), ({ nextTryAt }) => Date.now() < nextTryAt);
+    const available = machines.available.map((one) => ({ ...one, steps: one.steps.filter((step) => capabilities.has(step) && !isWaiting(step)) }));
+    return Option.some({ component, available, byStep: machines.byStep, capabilities, retrying: new Set(holds.keys()) });
   };
 
   /**
@@ -417,7 +474,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         let drain: string[] = [];
         const maybeCurrent = !refreshOnly && (!fenced || live.length > 0) ? await resolve(ctx, workflow) : Option.none();
         if (Option.isSome(maybeCurrent)) {
-          const { component, available, byStep, capabilities } = maybeCurrent.value;
+          const { component, available, byStep, capabilities, retrying } = maybeCurrent.value;
           const currentAssignment = (row: Launch) => isCurrentAssignment(row, maybeCurrent.value);
           if (Option.isSome(maybeReservation)) {
             if (!currentAssignment(maybeReservation.value)) return false;
@@ -461,7 +518,12 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             await ctx.scheduler.runAfter(0, launch, { resume: { workflow } });
             return { workflow, started: [], drain: [], refreshed: 0 };
           }
+          /** Whether a held step whose next try has come already has its one machine, live or started in this turn. */
+          const isTrying = (step: string) =>
+            retrying.has(step) &&
+            (starts.some((one) => one.step === step) || live.some((row) => Option.contains(Option.fromUndefinedOr(row.step), step) && !isDraining(row)));
           for (const step of demand.start) {
+            if (isTrying(step)) continue;
             const machine = present(Option.fromUndefinedOr(byStep.get(step)), `the machine of step ${step}`);
             starts.push({ ...machine, step, capability: present(Option.fromUndefinedOr(capabilities.get(step)), `the permission of step ${step}`) });
           }
@@ -514,7 +576,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             resource,
             step,
             receipt,
-            assignment: { mount, module, machine, identity },
+            assignment: { mount, module, machine, identity, platformVersion: PLATFORM_VERSION },
             worker,
             connection,
             holder: caller.holder,
@@ -595,6 +657,9 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             JIVE_WORKFLOW_MODULE: assignment.module,
             JIVE_COMPUTE_RESOURCE: resource,
             JIVE_COMPUTE_STEP: step,
+            // The version the machine installs (`machineCommand`) and its worker checks it runs: the one this server runs. A
+            // reservation made by another version is refused before creation, as one whose assignment changed.
+            JIVE_PLATFORM_VERSION: PLATFORM_VERSION,
             // A warm machine renews its session and watches for tasks through this module's `renew` and `waiting`.
             ...(warm ? { JIVE_LAUNCHER_MODULE: input.module, JIVE_SESSION_EXPIRES_AT: String(deadline) } : {}),
           };
@@ -653,7 +718,13 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         const maybeEnd = Option.filter(maybeFound, ({ state }) => state === "succeeded" || state === "failed" || state === "timedOut");
         if (Option.isSome(maybeEnd) || isDraining(row) || Date.now() >= deadline) {
           const result = Option.match(maybeEnd, { onNone: () => (Date.now() >= deadline ? "past its deadline" : "removed"), onSome: ({ state }) => state });
-          const exit = Option.match(maybeEnd, { onNone: () => ({}), onSome: Struct.pick(["exitCode"]) });
+          const exit = Option.match(maybeEnd, {
+            onNone: () => ({}),
+            onSome: (found) => ({
+              ...Struct.pick(found, ["exitCode"]),
+              ...optionalField("output", Option.filter(Option.fromUndefinedOr(found.output), Predicate.isString)),
+            }),
+          });
           if (Option.isSome(maybeEnd)) await ctx.runMutation(settle, { worker, result, ...exit, ended: false });
           // Reading a result may span a rebind. Check the named permission again before deletion.
           const maybeRemoveBound = await authorize("removeBound");
@@ -741,6 +812,8 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         worker: v.string(),
         result: v.optional(v.string()),
         exitCode: v.optional(v.union(v.number(), v.null())),
+        /** The end of the machine's output, as the connector answered it. */
+        output: v.optional(v.string()),
         ended: v.boolean(),
         pendingOnly: v.optional(v.boolean()),
         cleanupUnconfirmed: v.optional(v.boolean()),
@@ -776,7 +849,13 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           return;
         }
         // The first result stays: what comes after it is the launcher's own cleaning up.
-        const reported = Option.isSome(maybeKept) ? {} : { result: maybeResult.value, ...encodeExit({ exitCode: Option.fromNullishOr(args.exitCode) }) };
+        const reported = Option.isSome(maybeKept)
+          ? {}
+          : {
+              result: maybeResult.value,
+              ...encodeExit({ exitCode: Option.fromNullishOr(args.exitCode) }),
+              ...(await startFailureOf(ctx, { row, result: maybeResult.value, maybeOutput: Option.fromUndefinedOr(args.output) })),
+            };
         if (args.ended) await ctx.db.replace(row._id, { ...Struct.omit(row, ["awaitingCreate"]), state: "ended", endedAt: Date.now(), ...reported });
         else await ctx.db.patch(row._id, { draining: true, ...reported });
       },

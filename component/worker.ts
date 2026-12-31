@@ -12,7 +12,7 @@ import {
   taskFileValidator,
   taskNoteValidator,
 } from "../src/graph";
-import { waitingAnswer, waitingFor } from "../src/compute/component-validators";
+import { takenBy, waitingAnswer, waitingFor } from "../src/compute/component-validators";
 import { readWorkflowPlaceTotals } from "./placeCounts";
 import { internal } from "./_generated/api";
 import { internalMutation, mutation, query } from "./_generated/server";
@@ -213,6 +213,21 @@ export const waiting = query({
       ...optionalField("inProgress", maybeInProgress),
     };
   },
+});
+
+/** Whether a worker has taken any run of a workflow, whatever became of it. The launcher reads it when a machine ends. */
+export const hasTaken = query({
+  args: takenBy.fields,
+  returns: v.boolean(),
+  handler: async (ctx, args) =>
+    Option.isSome(
+      Option.fromNullOr(
+        await ctx.db
+          .query("stepRuns")
+          .withIndex("by_workflow_worker_status", (q) => q.eq("workflow", args.workflow).eq("worker", args.worker))
+          .first(),
+      ),
+    ),
 });
 
 /** Which step a run is of, its task, and whether it is still running; the workforce reads it to check the step's access. */
