@@ -73,7 +73,7 @@ const UNREPORTED = { maybeMeasurements: Option.none<StepMeasurements>(), maybeNo
 
 const countOf = (counts: ReadonlyMap<string, number>, key: string): number => Option.getOrElse(Option.fromUndefinedOr(counts.get(key)), () => 0);
 
-const stepPlace = (step: string) => `step:${step}`;
+export const stepPlace = (step: string) => `step:${step}`;
 
 const isHumanStep = (step: GraphStep): boolean =>
   Option.exists(Option.fromUndefinedOr(step.activity), (activity) => Option.contains(Option.fromUndefinedOr(activity.kind), "human"));
@@ -1036,7 +1036,9 @@ const startTimerTask = function* ({ workflow, event }: Timer): Run<void> {
  * A timer's turn (`timerFired`), unless its registration was replaced since. A RUN STARTS ONLY WHEN IT CAN MAKE PROGRESS:
  * a turn no step could take now, by the workflow's budgets, starts no task and is kept as skipped, with why. Otherwise
  * a workflow its workforce registered asks the workforce first (`timerTurnDue`), which starts the task through
- * `startTimerTurn` or refuses it through `refuseTimerTurn`. A standalone timer can start when it declares no resources.
+ * `startTimerTurn` or refuses it through `refuseTimerTurn`; the workforce, which sees every workflow, refuses one whose
+ * first step is a sub-workflow step while the newest turn there still has its first sub-workflow task to be taken. A
+ * standalone timer can start when it declares no resources.
  */
 export const timerTurn = function* (input: TimerTurn): Run<void> {
   const store = yield* WorkflowStore;

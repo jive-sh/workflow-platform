@@ -272,7 +272,12 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   required one left out, refuses the workflow at registration. A timer's turn starts a task only when it can make
   progress: not while the workflow is paused, its first step's budget is full, or an earlier turn of the same timer
   still waits to be taken (2.1.0; before, a timer no worker took from added a waiting turn every period, 659 of them on
-  one 5-minute timer). A turn that starts none is kept as skipped with why (`events.skippedTimerTurns`).
+  one 5-minute timer). A first step that is a sub-workflow takes its task off the line at once, so there the earlier
+  turn waits on its sub-workflow tasks instead: the workforce starts no turn while the newest turn in that step still
+  has its first sub-workflow task to be taken, which no step has run or ended (6.12.1; before, an hourly timer whose
+  sub-workflow no worker took from added a parent and its children every hour). Tasks are taken in the order they were
+  made, so turns start again once that task is taken. The check reads at most four rows, each through an index, however
+  many turns wait. A turn that starts none is kept as skipped with why (`events.skippedTimerTurns`).
 - **Description (2.1.0)** comes from the workflow’s process documentation. `Workflow.make` stores it as
   `graph.description`. The host can display it above the diagram with [`showDescription`](dashboard/description.ts).
 - **Steps:** code, a decision by a classifier, an agent, a sub-workflow (`step.workflow`, or `step.each` with `maybeCollect`), an inputs gate

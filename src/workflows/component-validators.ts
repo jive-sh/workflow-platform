@@ -243,6 +243,8 @@ export const writeOtherResult = v.union(v.null(), v.string());
 
 export const subWorkflowTaskOfArgs = v.object({ flow: v.string(), entryIndex: v.number() });
 export const subWorkflowTaskOfResult = v.union(v.null(), v.object({ task: v.optional(v.string()) }));
+export const unendedFirstSubWorkflowTaskOfNewestFlowArgs = v.object({ workflow: v.string(), step: v.string(), startedBy: v.string() });
+export const waitsToBeTakenArgs = v.object({ task: v.string() });
 export const recordSubWorkflowTaskArgs = v.object({ flow: v.string(), entryIndex: v.number(), task: v.string() });
 export const subWorkflowTaskEndedArgs = v.object({
   flow: v.string(),

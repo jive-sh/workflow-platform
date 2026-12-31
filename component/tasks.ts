@@ -19,7 +19,7 @@ import {
   type WorkflowGraph,
 } from "../src/graph";
 import type { Doc, Id } from "./_generated/dataModel";
-import { internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
+import { type DatabaseReader, internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
 import { withdrawalValidator } from "./schema";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
@@ -208,6 +208,76 @@ export const subWorkflowTaskOf = query({
     if (Option.isNone(maybeRow)) return;
     return optionalField("task", Option.fromUndefinedOr(maybeRow.value.task));
   },
+});
+
+/**
+ * The first task the newest flow in sub-workflow step `step` waits for, when `startedBy` started that flow and the task
+ * has not ended: `maybeTask` once the task was made. Tasks are taken in the order they were made, so while this one
+ * waits to be taken no task of that flow, nor of a flow that entered the step before it, has been. Two reads: the newest
+ * flow in the step, and the record of its first task.
+ */
+export const findUnendedFirstSubWorkflowTaskOfNewestFlow = async (
+  db: DatabaseReader,
+  input: { readonly workflow: string; readonly step: string; readonly startedBy: string },
+): Promise<Option.Option<{ readonly maybeTask: Option.Option<string> }>> => {
+  const maybeNewest = Option.filter(
+    Option.fromNullOr(
+      await db
+        .query("flows")
+        .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", input.workflow).eq("place", Engine.stepPlace(input.step)))
+        .order("desc")
+        .first(),
+    ),
+    (flow) => flow.startedBy === input.startedBy,
+  );
+  if (Option.isNone(maybeNewest)) return Option.none();
+  const newest = maybeNewest.value;
+  const maybeFirst = Option.filter(
+    Option.fromNullOr(
+      await db
+        .query("subWorkflowTasks")
+        .withIndex("by_flow_entry", (q) => q.eq("flow", newest._id).eq("entryIndex", 0))
+        .unique(),
+    ),
+    (row) => Option.isNone(Option.fromUndefinedOr(row.endedAs)),
+  );
+  return Option.map(maybeFirst, (row) => ({ maybeTask: Option.fromUndefinedOr(row.task) }));
+};
+
+/** What `findUnendedFirstSubWorkflowTaskOfNewestFlow` finds, for the workforce to ask before a timer's turn (`timerTurnDue`). */
+export const unendedFirstSubWorkflowTaskOfNewestFlow = query({
+  args: { workflow: v.string(), step: v.string(), startedBy: v.string() },
+  returns: v.union(v.null(), v.object({ task: v.optional(v.string()) })),
+  handler: async (ctx, args) => {
+    const maybeFirst = await findUnendedFirstSubWorkflowTaskOfNewestFlow(ctx.db, args);
+    if (Option.isNone(maybeFirst)) return;
+    return optionalField("task", maybeFirst.value.maybeTask);
+  },
+});
+
+/**
+ * Whether this task still waits for a step to take it: it is there, has not ended, and no step has run it. A run of a
+ * task that has not ended is never deleted (`retention.ts`), so one read of its runs answers. Two reads.
+ */
+export const isWaitingToBeTaken = async (db: DatabaseReader, task: string): Promise<boolean> => {
+  const maybeId = Option.fromNullOr(db.normalizeId("tasks", task));
+  if (Option.isNone(maybeId)) return false;
+  const maybeTask = Option.fromNullOr(await db.get(maybeId.value));
+  if (Option.isNone(maybeTask) || Option.isSome(Option.fromUndefinedOr(maybeTask.value.endedAs))) return false;
+  const maybeRun = Option.fromNullOr(
+    await db
+      .query("stepRuns")
+      .withIndex("by_task", (q) => q.eq("task", maybeId.value))
+      .first(),
+  );
+  return Option.isNone(maybeRun);
+};
+
+/** What `isWaitingToBeTaken` says of a task here, for the workforce to ask of a parent's sub-workflow task (`timerTurnDue`). */
+export const waitsToBeTaken = query({
+  args: { task: v.string() },
+  returns: v.boolean(),
+  handler: (ctx, args) => isWaitingToBeTaken(ctx.db, args.task),
 });
 
 /** Sends again what a sub-workflow step lost (`Engine.sweepSubWorkflowSteps`): the workforce's sweep runs it per workflow. */

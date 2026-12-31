@@ -44,6 +44,7 @@ import { otherTasks, otherWriteValidator } from "./other-tasks";
 import { resourceBindingArgs, resourceBindingValidator, resourceRequirementWithUseValidator, unboundResourceValidator } from "./resources";
 import { callResourceArguments, resourceOfRunArguments, runResourceCaller, runResourceReader, type FindConnectorResourceFunction } from "./run-resources";
 import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit";
+import { whyEarlierTurnWaitsInSubWorkflowStep } from "./sub-workflow-turns";
 import { modelReportArguments, modelReporter, takeArguments, taskTaker } from "./take";
 import { readTakeableSteps, takeableSteps, waitingArguments } from "./waiting";
 import { encodedTaskFields } from "./task-fields";
@@ -493,6 +494,8 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
         if (startsAgent && (await readSpendingLimit(ctx)).holds) {
           return ctx.runMutation(events.refuseTimerTurn, { ...args, reason: "the organization's spending limit holds agent steps" });
         }
+        const maybeWaits = await whyEarlierTurnWaitsInSubWorkflowStep(ctx, { installed, workflow: args.workflow, event: args.event });
+        if (Option.isSome(maybeWaits)) return ctx.runMutation(events.refuseTimerTurn, { ...args, reason: maybeWaits.value });
         return ctx.runMutation(events.startTimerTurn, args);
       },
     }),

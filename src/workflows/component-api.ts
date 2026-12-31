@@ -40,6 +40,13 @@ export interface WorkflowComponentApi {
     readonly setFields: FunctionReference<"mutation", "internal", Infer<typeof Wire.setFieldsArgs>, NullValue>;
     readonly writeOther: FunctionReference<"mutation", "internal", Infer<typeof Wire.writeOtherArgs>, Infer<typeof Wire.writeOtherResult>>;
     readonly subWorkflowTaskOf: FunctionReference<"query", "internal", Infer<typeof Wire.subWorkflowTaskOfArgs>, Infer<typeof Wire.subWorkflowTaskOfResult>>;
+    readonly unendedFirstSubWorkflowTaskOfNewestFlow: FunctionReference<
+      "query",
+      "internal",
+      Infer<typeof Wire.unendedFirstSubWorkflowTaskOfNewestFlowArgs>,
+      Infer<typeof Wire.subWorkflowTaskOfResult>
+    >;
+    readonly waitsToBeTaken: FunctionReference<"query", "internal", Infer<typeof Wire.waitsToBeTakenArgs>, boolean>;
     readonly recordSubWorkflowTask: FunctionReference<"mutation", "internal", Infer<typeof Wire.recordSubWorkflowTaskArgs>, NullValue>;
     readonly subWorkflowTaskEnded: FunctionReference<"mutation", "internal", Infer<typeof Wire.subWorkflowTaskEndedArgs>, NullValue>;
     readonly sweepSubWorkflowSteps: FunctionReference<

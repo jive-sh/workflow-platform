@@ -8,6 +8,7 @@ import * as Engine from "../../component/engine";
 import { readWorkflowPlaceTotals } from "../../component/placeCounts";
 import schema from "../../component/schema";
 import { ConvexWorkflowStore, WorkflowStore } from "../../component/store";
+import { findUnendedFirstSubWorkflowTaskOfNewestFlow, isWaitingToBeTaken } from "../../component/tasks";
 import { modules } from "./modules";
 import { found } from "../present";
 
@@ -445,5 +446,83 @@ describe("bounded stepRuns reads in take, notesOfTask, and fail", () => {
       return { taken: Option.isSome(maybeTaken), flowsRead: tracker.readsOf("flows") };
     });
     expect(emptyArrivalReads).toEqual({ taken: false, flowsRead: 0 });
+  });
+});
+
+describe("what a timer's turn reads of earlier turns in its sub-workflow step", () => {
+  const STUCK = 500;
+  const newestOfTimer = { workflow: "hourly", step: "maintain", startedBy: "hour" };
+  /** `STUCK` turns of an hourly timer waiting in its sub-workflow step, each on four tasks that no step took. */
+  const withStuckTurns = async () => {
+    const backend = makeBackend();
+    for (let from = 0; from < STUCK; from += 100)
+      await backend.run(async ({ db }) => {
+        for (let n = from; n < from + 100; n += 1) {
+          const task = await db.insert("tasks", { workflow: "hourly", fields: { projects: [0, 1, 2, 3] }, files: [] });
+          const flow = await db.insert("flows", { workflow: "hourly", task, startedBy: "hour", place: "step:maintain", enteredAt: START + n });
+          for (let entryIndex = 0; entryIndex < 4; entryIndex += 1)
+            await db.insert("subWorkflowTasks", { flow, entryIndex, workflow: "project", task: `child.${n}.${entryIndex}` });
+        }
+      });
+    return backend;
+  };
+  const firstOfNewest = (backend: Backend) =>
+    backend.run(async ({ db }) => {
+      const tracker = trackReads(db);
+      const maybeFirst = await findUnendedFirstSubWorkflowTaskOfNewestFlow(tracker.db, newestOfTimer);
+      return {
+        first: Option.match(maybeFirst, { onNone: () => "none", onSome: ({ maybeTask }) => Option.getOrElse(maybeTask, () => "not made") }),
+        flowsRead: tracker.readsOf("flows"),
+        recordsRead: tracker.readsOf("subWorkflowTasks"),
+      };
+    });
+
+  test(`finds the newest turn's first task behind ${STUCK} stuck turns in one flow and one record`, async () => {
+    const backend = await withStuckTurns();
+    expect(await firstOfNewest(backend)).toEqual({ first: `child.${STUCK - 1}.0`, flowsRead: 1, recordsRead: 1 });
+  });
+
+  test("finds none once that task has ended, nor when the newest task in the step came by another event", async () => {
+    const backend = await withStuckTurns();
+    await backend.run(async ({ db }) => {
+      const flow = await found(
+        db
+          .query("flows")
+          .withIndex("by_workflow_place_entered", (q) => q.eq("workflow", "hourly").eq("place", "step:maintain"))
+          .order("desc")
+          .first(),
+      );
+      const first = await found(
+        db
+          .query("subWorkflowTasks")
+          .withIndex("by_flow_entry", (q) => q.eq("flow", flow._id).eq("entryIndex", 0))
+          .unique(),
+      );
+      await db.patch(first._id, { endedAs: "done" });
+    });
+    expect(await firstOfNewest(backend)).toEqual({ first: "none", flowsRead: 1, recordsRead: 1 });
+
+    const other = await withStuckTurns();
+    await other.run(async ({ db }) => {
+      const task = await db.insert("tasks", { workflow: "hourly", fields: { projects: [] }, files: [] });
+      await db.insert("flows", { workflow: "hourly", task, startedBy: "arrive", place: "step:maintain", enteredAt: START + STUCK });
+    });
+    expect(await firstOfNewest(other)).toEqual({ first: "none", flowsRead: 1, recordsRead: 0 });
+  });
+
+  test("says a sub-workflow task waits to be taken until a step takes it, reading the task and at most one of its runs", async () => {
+    setSystemTime(new Date(START));
+    const backend = makeBackend();
+    await backend.mutation(api.workflows.register, { graph });
+    const task = await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { version: 1, ready: false } });
+    const waits = () =>
+      backend.run(async ({ db }) => {
+        const tracker = trackReads(db);
+        const answer = await isWaitingToBeTaken(tracker.db, task);
+        return { answer, tasksRead: tracker.readsOf("get"), runsRead: tracker.readsOf("stepRuns") };
+      });
+    expect(await waits()).toEqual({ answer: true, tasksRead: 1, runsRead: 0 });
+    await found(backend.mutation(api.worker.take, { worker: "w", steps: [{ workflow: WORKFLOW, step: "first" }], leaseMs: 60_000 }));
+    expect(await waits()).toEqual({ answer: false, tasksRead: 1, runsRead: 1 });
   });
 });

@@ -493,6 +493,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         { continued: number; restarted: number },
         Name
       >;
+      unendedFirstSubWorkflowTaskOfNewestFlow: FunctionReference<
+        "query",
+        "internal",
+        { startedBy: string; step: string; workflow: string },
+        null | { task?: string },
+        Name
+      >;
+      waitsToBeTaken: FunctionReference<
+        "query",
+        "internal",
+        { task: string },
+        boolean,
+        Name
+      >;
       withdraw: FunctionReference<
         "mutation",
         "internal",
