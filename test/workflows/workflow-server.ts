@@ -166,6 +166,8 @@ export interface Server {
   readonly installs: (usual: ReadonlyArray<OrganizationWorkflow>) => ReadonlyArray<OrganizationWorkflow>;
   /** What `review` is registered as, of what its definition says. */
   readonly registered: (usual: object, graph: WorkflowGraph) => unknown;
+  /** What a component says of a step for a waiting worker (`worker.waiting`), by `workflow/step`: none for one not registered. */
+  readonly stepStates: Readonly<Record<string, object>>;
   /** When each workflow's oldest task began to wait. A workflow that isn't named has none waiting. */
   readonly waiting: Readonly<Record<string, number>>;
   /** The tasks every workflow has, by id, and what a component says of a write to one. */
@@ -206,6 +208,7 @@ export const SERVER: Server = {
   define: (usual) => usual,
   installs: (usual) => usual,
   registered: (usual) => usual,
+  stepStates: {},
   waiting: { review: 1 },
   tasks: {},
   writes: NULL,
@@ -391,6 +394,9 @@ export const start = async (server: Server) => {
           complete: mutationGeneric(recording("complete", () => NULL)),
           fail: mutationGeneric(recording("fail", () => NULL)),
           heartbeat: mutationGeneric(recording("heartbeat", () => NULL)),
+          waiting: queryGeneric(
+            answering(({ workflow, step }) => Option.getOrElse(Record.get(server.stepStates, `${String(workflow)}/${String(step)}`), () => NULL)),
+          ),
         }),
       [`./${name}/workflows.ts`]: () =>
         Promise.resolve({

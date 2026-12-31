@@ -3,6 +3,7 @@ import { getFunctionName } from "convex/server";
 import { Option, Schema } from "effect";
 import { WORKER_ACCESS_DEFAULTS } from "../../src";
 import { NULL, SERVER, TAKEN, compute, intake, launchOf, machine, managed, start, type Server } from "./worker-server";
+import { workflowReferences } from "./workflow-references";
 
 /** What a worker may ask of its organization's server, by the token it calls with and the runs its machine took. */
 const NOT_ALLOWED = { data: { tag: "WorkerRefused", message: "This worker's token doesn't allow this." } };
@@ -19,6 +20,7 @@ const CALLS: ReadonlyArray<{ readonly name: string; readonly args: Readonly<Reco
   { name: "heartbeat", args: { ...ofRun, leaseMs: 60_000 } },
   { name: "findTasks", args: { ...ofRun, in: "tally", limit: 1 } },
   { name: "budgets", args: {} },
+  { name: "waiting", args: { steps: [{ workflow: "review", step: "write" }] } },
   { name: "resourceCall", args: { run: "r1", resource: "code", module: "repositories", function: "get" } },
 ];
 const OF_RUN = CALLS.filter(({ args }) => Object.hasOwn(args, "run"));
@@ -191,6 +193,45 @@ describe("the models of a worker's own machine", () => {
     await expect(passedOn({ ...managed, subject: "" }, asking)).rejects.toMatchObject(NOT_ALLOWED);
   });
 
+  describe("while it waits between takes", () => {
+    const reporting = { packageVersions: { review: "1.0.0" }, modelOffers: offers };
+    const reported = async (identity: object, args: object = reporting, server: Server = provided) => {
+      const { as, findAsked } = await start(server);
+      const answer = await as(Option.some(identity)).call("reportModels", args);
+      return { answer, asked: findAsked("reportModels") };
+    };
+
+    test("are kept as a take keeps them, for the resources the organization lets its workers provide, and renewed every two minutes", async () => {
+      expect(await reported(managed)).toEqual({
+        answer: { renewInMs: 120_000 },
+        asked: Option.some({ worker: "d1", modelReports: [{ ...report, offers: [offer("review", "opus")] }] }),
+      });
+    });
+
+    test("count only with the version of the package that is registered", async () => {
+      for (const packageVersions of [{}, { review: "" }, { review: "0.9.0" }]) {
+        expect((await reported(managed, { ...reporting, packageVersions })).asked).toEqual(Option.none());
+      }
+    });
+
+    test("are refused for a compute worker, a workflow the token doesn't name, and an organization that keeps none", async () => {
+      await expect(reported(compute)).rejects.toMatchObject(refusal("WorkerRefused", "has no models of its own"));
+      await expect(reported(managed, { ...reporting, packageVersions: { secret: "1.0.0" } })).rejects.toMatchObject(NOT_ALLOWED);
+      const { as } = await start(provided, { ...workflowReferences, maybeReportModels: Option.none() });
+      await expect(as(Option.some(managed)).call("reportModels", reporting)).rejects.toMatchObject(refusal("WorkerRefused", "keeps no model report"));
+    });
+
+    test.each([
+      { name: "no token", maybeIdentity: Option.none() },
+      { name: "a token to add feedback", maybeIdentity: Option.some(intake) },
+      { name: "another organization's token", maybeIdentity: Option.some({ ...machine, organization: "other" }) },
+    ])("are refused with $name", async ({ maybeIdentity }) => {
+      const { as, calls } = await start(provided);
+      await expect(as(maybeIdentity).call("reportModels", reporting)).rejects.toMatchObject(NOT_ALLOWED);
+      expect(calls).toEqual([]);
+    });
+  });
+
   test("count only with the version of the package that is registered", async () => {
     for (const packageVersions of [{}, { review: "" }, { review: "0.9.0" }]) {
       expect(await passedOn(managed, { ...asking, packageVersions })).toEqual(Option.none());
@@ -198,6 +239,40 @@ describe("the models of a worker's own machine", () => {
     const { as, findAsked } = await start({ ...provided, registered: { graph: { steps: [] } } });
     expect(await as(Option.some(managed)).call("take", asking)).toEqual(NULL);
     expect(findAsked("take")).toEqual(Option.none());
+  });
+});
+
+describe("a machine waiting for tasks", () => {
+  const write = { workflow: "review", step: "write" };
+  const steps = [write];
+
+  test("is answered what the organization says of the steps it names, and nothing is passed on of its token", async () => {
+    const { machine: worker, findAsked } = await start(SERVER);
+    expect(await worker.call("waiting", { steps })).toEqual([{ workflow: "review", step: "write", heads: ["f1"] }]);
+    expect(findAsked("waiting")).toEqual(Option.some({ steps }));
+  });
+
+  test("is refused a step of a workflow its token doesn't name", async () => {
+    const { machine: worker, calls } = await start(SERVER);
+    await expect(worker.call("waiting", { steps: [...steps, { workflow: "secret", step: "write" }] })).rejects.toMatchObject(NOT_ALLOWED);
+    expect(calls).toEqual([]);
+  });
+
+  test("is refused when the launcher started it: it watches its launch instead", async () => {
+    const { as, calls } = await start({ ...SERVER, computeLaunches: [launchOf({})] });
+    await expect(as(Option.some(compute)).call("waiting", { steps })).rejects.toMatchObject(refusal("WorkerRefused", "watches its launch instead"));
+    expect(calls).toEqual([]);
+  });
+
+  test("is refused more steps than a take may name", async () => {
+    const { machine: worker } = await start(SERVER);
+    await expect(worker.call("waiting", { steps: Array.from({ length: 201 }, () => write) })).rejects.toMatchObject(tooLarge("the list of steps"));
+  });
+
+  test("is refused by an organization that offers no live wait, so it asks take on its own timer", async () => {
+    const { machine: worker, calls } = await start(SERVER, { ...workflowReferences, maybeWaiting: Option.none() });
+    await expect(worker.call("waiting", { steps })).rejects.toMatchObject(refusal("WorkerRefused", "offers no live wait"));
+    expect(calls).toEqual([]);
   });
 });
 
@@ -370,7 +445,7 @@ test("a worker reaches the functions made for it, and the routes' own functions 
           ),
       )
       .map(([name]) => name);
-  expect(namesOf("isPublic")).toEqual(["take", "complete", "fail", "heartbeat", "findTasks", "budgets", "resourceCall"]);
+  expect(namesOf("isPublic")).toEqual(["take", "complete", "fail", "heartbeat", "findTasks", "waiting", "reportModels", "budgets", "resourceCall"]);
   expect(namesOf("isInternal")).toEqual(["runAllowed", "fileAllowed", "recordFile", "recordFeedback", "retractFeedback", "forgetFile"]);
   // The routes find them in the module that exports them, so no client can point a route elsewhere.
   expect(Object.values(functions.references).map((reference) => getFunctionName(reference))).toEqual(namesOf("isInternal").map((name) => `workers:${name}`));

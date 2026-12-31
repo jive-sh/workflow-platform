@@ -2,6 +2,7 @@ import type { FunctionReference } from "convex/server";
 import type { Infer } from "convex/values";
 import type { ActivityRuntime } from "../activity";
 import type { budgetsValidator } from "../graph";
+import type * as ComputeWire from "../compute/component-validators";
 import type * as Wire from "./component-validators";
 
 type NullValue = Infer<typeof Wire.nullValue>;
@@ -65,6 +66,7 @@ export interface WorkflowComponentApi {
     readonly complete: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerCompleteArgs>, Infer<typeof Wire.workerRunAnswer>>;
     readonly fail: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerFailArgs>, NullValue>;
     readonly heartbeat: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerHeartbeatArgs>, Infer<typeof Wire.workerRunAnswer>>;
+    readonly waiting: FunctionReference<"query", "internal", Infer<typeof ComputeWire.waitingFor>, Infer<typeof ComputeWire.waitingAnswer>>;
   };
   readonly retention: {
     readonly pruneNow: FunctionReference<"action", "internal", Infer<typeof Wire.pruneNowArgs>, Infer<typeof Wire.pruneNowResult>>;

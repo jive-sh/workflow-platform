@@ -28,6 +28,16 @@ export interface WorkflowReferences {
    * none, `POST /worker/feedback/retract` refuses every item.
    */
   readonly maybeWithdrawTask: Option.Option<WorkerFunctionReference<"mutation">>;
+  /**
+   * Which of a long-lived worker's steps could hand out a task now (`workflowFunctions`' `waiting`). With none, the
+   * worker query `waiting` refuses, and workers ask `take` on their own timer as before.
+   */
+  readonly maybeWaiting: Option.Option<WorkerFunctionReference<"query">>;
+  /**
+   * Keeps a waiting worker's report of its own models current between takes (`workflowFunctions`' `reportModels`). With
+   * none, `reportModels` refuses, and a worker's report lasts only as long after its last take.
+   */
+  readonly maybeReportModels: Option.Option<WorkerFunctionReference<"mutation">>;
 }
 
 /**

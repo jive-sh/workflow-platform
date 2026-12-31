@@ -26,6 +26,11 @@ export const takeArguments = {
 };
 type Taking = ObjectType<typeof takeArguments>;
 type Offered = Taking["steps"][number];
+/** What a waiting worker's machine reports of its own models, with no task asked for (`modelReporter`). */
+export const modelReportArguments = { worker: v.string(), modelReports: v.array(modelReport) };
+type Reporting = ObjectType<typeof modelReportArguments>;
+/** What `readReports` reads of a take or a report: `requested` names the workflows a report may be kept for. */
+type ReportRequest = Pick<Taking, "worker" | "managed" | "modelGroups" | "modelReports" | "reportOnly"> & { readonly requested: ReadonlySet<string> };
 type Context = GenericMutationCtx<WorkflowModel>;
 type Taken = NonNullable<FunctionReturnType<WorkflowComponentApi["worker"]["take"]>>;
 
@@ -33,6 +38,11 @@ type Taken = NonNullable<FunctionReturnType<WorkflowComponentApi["worker"]["take
 const MODEL_REPORT_TTL_MS = 3 * 60_000;
 /** Only renew an unchanged report once half of its lifetime has elapsed so concurrent idle polls avoid OCC write conflicts. */
 const MODEL_REPORT_REFRESH_BEFORE_MS = MODEL_REPORT_TTL_MS / 2;
+/**
+ * How often a waiting worker renews its report (`reportModels`): as seldom as keeps it from expiring, with a minute to
+ * spare for a slow call. Each renewal finds less than half its lifetime left, so it is written.
+ */
+export const MODEL_REPORT_RENEW_EVERY_MS = MODEL_REPORT_TTL_MS - 60_000;
 
 const sameReportContent = (existing: Pick<ModelReport, "workflow" | "account" | "device" | "version" | "offers">, incoming: ModelReport): boolean =>
   compareValues(
@@ -63,34 +73,14 @@ interface Candidate {
 const isComputeDevice = (device: string): boolean => device.startsWith("compute:");
 const choiceOf = ({ maybeModel }: Eligible) => Option.flatMap(maybeModel, ({ maybeChoice }) => maybeChoice);
 
-/** Gives a worker the task that has waited longest in front of any of its steps (`workflowFunctions`' `take`). */
-export const taskTaker = ({ organization, installed, declarations, resources, models }: Installation) => {
-  /** A task may have waited across a deploy or rebind. A machine's launch is checked again before any queue or model claim. */
-  const mayComputeTake = async (ctx: Context, { worker, steps }: Taking): Promise<boolean> => {
-    const maybeName = Option.filter(
-      Option.map(Arr.head(steps), ({ workflow }) => workflow),
-      (name) => name !== "",
-    );
-    if (Option.isNone(maybeName)) return false;
-    const maybePreparation = Option.filter(
-      Option.fromNullOr(await ctx.db.query("computePreparation").withIndex("by_creation_time").unique()),
-      (one) => one.active && one.organization === organization,
-    );
-    if (Option.isNone(maybePreparation)) return false;
-    const { component, definition } = installed(maybeName.value);
-    return computeTakeAllowed({
-      db: ctx.db,
-      device: worker,
-      steps,
-      definition,
-      maybeWorkerScopedPool: Option.fromUndefinedOr(maybePreparation.value.workerScopedPool),
-      maybeRegistered: Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: maybeName.value })),
-      requirements: await resources.requirementsFor(ctx, maybeName.value),
-    });
-  };
-
-  /** Keeps what the worker's machine reports of its own models, where it runs the version of the package that is registered. */
-  const readReports = async (ctx: Context, args: Taking): Promise<Reported> => {
+/**
+ * Keeps what a worker's machine reports of its own models, where it runs the version of the package that is registered,
+ * and says which of the workflows it named it may be given steps of: a take's reports, a run's refresh (`reportOnly`), or
+ * a waiting worker's renewal (`modelReporter`).
+ */
+const reportReader =
+  ({ installed, declarations, models }: Installation) =>
+  async (ctx: Context, args: ReportRequest): Promise<Reported> => {
     const reports = new Map<string, ModelReport>();
     const draining = new Map<string, WorkflowGraph>();
     const mayOffer = isTrue(Option.fromUndefinedOr(args.managed)) && isTrue(Option.fromUndefinedOr(args.modelGroups));
@@ -104,7 +94,7 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
     }
     for (const { workflow, account, device, version, offers } of incoming) {
       if (device !== args.worker || isComputeDevice(device)) continue;
-      if (Option.isSome(maybeRefresh) ? maybeRefresh.value.workflow !== workflow : !args.steps.some((one) => one.workflow === workflow)) continue;
+      if (Option.isSome(maybeRefresh) ? maybeRefresh.value.workflow !== workflow : !args.requested.has(workflow)) continue;
       const { component, definition } = installed(workflow);
       const grants = declarations.workerResources(workflow);
       const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }));
@@ -164,6 +154,48 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
     }
     return { reports, draining };
   };
+
+/**
+ * Keeps a waiting worker's report of its own models current between its takes (`workflowFunctions`' `reportModels`), as a
+ * take would keep it: only for a managed machine with model groups, and only where it runs the registered version.
+ */
+export const modelReporter = (installation: Installation) => {
+  const readReports = reportReader(installation);
+  return async (ctx: Context, { worker, modelReports }: Reporting): Promise<void> => {
+    await readReports(ctx, { worker, managed: true, modelGroups: true, modelReports, requested: new Set(modelReports.map(({ workflow }) => workflow)) });
+  };
+};
+
+/** Gives a worker the task that has waited longest in front of any of its steps (`workflowFunctions`' `take`). */
+export const taskTaker = (installation: Installation) => {
+  const { organization, installed, declarations, resources, models } = installation;
+  const readReports = reportReader(installation);
+  /** A task may have waited across a deploy or rebind. A machine's launch is checked again before any queue or model claim. */
+  const mayComputeTake = async (ctx: Context, { worker, steps }: Taking): Promise<boolean> => {
+    const maybeName = Option.filter(
+      Option.map(Arr.head(steps), ({ workflow }) => workflow),
+      (name) => name !== "",
+    );
+    if (Option.isNone(maybeName)) return false;
+    const maybePreparation = Option.filter(
+      Option.fromNullOr(await ctx.db.query("computePreparation").withIndex("by_creation_time").unique()),
+      (one) => one.active && one.organization === organization,
+    );
+    if (Option.isNone(maybePreparation)) return false;
+    const { component, definition } = installed(maybeName.value);
+    return computeTakeAllowed({
+      db: ctx.db,
+      device: worker,
+      steps,
+      definition,
+      maybeWorkerScopedPool: Option.fromUndefinedOr(maybePreparation.value.workerScopedPool),
+      maybeRegistered: Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: maybeName.value })),
+      requirements: await resources.requirementsFor(ctx, maybeName.value),
+    });
+  };
+  /** What a take asks reads as a report for the workflows of its steps. */
+  const reportsOfTake = (ctx: Context, args: Taking): Promise<Reported> =>
+    readReports(ctx, { ...args, requested: new Set(args.steps.map(({ workflow }) => workflow)) });
 
   /** The steps a worker may be given while the organization's spending limit holds: no agent's. */
   const affordable = async (ctx: Context, steps: Taking["steps"], { draining }: Reported): Promise<Taking["steps"]> => {
@@ -383,11 +415,11 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
 
   return async (ctx: Context, args: Taking) => {
     if (Option.isSome(Option.fromUndefinedOr(args.reportOnly))) {
-      if (args.steps.length === 0 && !isComputeDevice(args.worker)) await readReports(ctx, args);
+      if (args.steps.length === 0 && !isComputeDevice(args.worker)) await reportsOfTake(ctx, args);
       return Option.none();
     }
     if (isComputeDevice(args.worker) && !(await mayComputeTake(ctx, args))) return Option.none();
-    const reported = await readReports(ctx, args);
+    const reported = await reportsOfTake(ctx, args);
     const workflowRequirements = new Map<string, ReadonlyArray<ResourceRequirement>>();
     const maybeOldest = await findOldest(ctx, args, reported, await affordable(ctx, args.steps, reported), workflowRequirements);
     if (Option.isNone(maybeOldest)) return Option.none();

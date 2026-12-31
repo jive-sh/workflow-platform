@@ -44,7 +44,8 @@ import { otherTasks, otherWriteValidator } from "./other-tasks";
 import { resourceBindingArgs, resourceBindingValidator, resourceRequirementWithUseValidator, unboundResourceValidator } from "./resources";
 import { callResourceArguments, resourceOfRunArguments, runResourceCaller, runResourceReader, type FindConnectorResourceFunction } from "./run-resources";
 import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit";
-import { takeArguments, taskTaker } from "./take";
+import { modelReportArguments, modelReporter, takeArguments, taskTaker } from "./take";
+import { readTakeableSteps, takeableSteps, waitingArguments } from "./waiting";
 import { encodedTaskFields } from "./task-fields";
 import { buildStepTelemetryMetrics, stepTelemetryEventValidator, type EmitStepTelemetry } from "./telemetry";
 
@@ -146,6 +147,7 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
   const { organization, components, list, installed, inventory, declarations, resources, models, checkedFields } = installation;
   const { refuseReading, write } = otherTasks(installation);
   const take = taskTaker(installation);
+  const reportModels = modelReporter(installation);
   const readResourceOfRun = runResourceReader(installation);
   const callResource = runResourceCaller(installation, input);
   const workflowHook = (name: WorkflowHook) => makeFunctionReference<"mutation">(`${input.workflowModule}:${name}`);
@@ -653,6 +655,25 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
         const maybeTaken = await take(ctx, args);
         if (Option.isNone(maybeTaken)) return;
         return maybeTaken.value;
+      },
+    }),
+    /**
+     * Of the steps a long-lived worker serves, those that could hand out a task now, each with the flows at the head of its
+     * queues (`readTakeableSteps`): what a waiting worker watches live (`WorkerFunctions.waiting`) instead of asking `take`
+     * on a timer. A step of a workflow not installed or not registered is left out.
+     */
+    waiting: internalQuery({
+      args: waitingArguments,
+      returns: takeableSteps,
+      handler: (ctx, args) => readTakeableSteps(ctx, list, args.steps),
+    }),
+    /** Keeps a waiting worker's report of its own models current between takes, as `take` keeps it (`modelReporter`). */
+    reportModels: internalMutation({
+      args: modelReportArguments,
+      returns: v.null(),
+      handler: async (ctx, args) => {
+        await reportModels(ctx, args);
+        return answerNull();
       },
     }),
     complete: internalMutation({

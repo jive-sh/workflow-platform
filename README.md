@@ -1081,8 +1081,8 @@ circular dependency on `jive-abstract-organization`:
 - **Workflow functions (`src/workflows/functions.ts`):** `workflowFunctions` (`WORKFLOW_FUNCTIONS_DEFAULTS`,
   `WorkflowFunctionsInput`) makes every Convex function the app exports from its `workflows` module. A member may call
   `list`, `requirements` and `checkNeeds`; an owner may call `bind` and `unbind`; everything else is internal: registering
-  (`register`, `registerOne`, `remove`), giving out and ending work (`take`, `complete`, `fail`, `heartbeat`,
-  `findTasks`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
+  (`register`, `registerOne`, `remove`), giving out and ending work (`take`, `waiting`, `reportModels`, `complete`, `fail`,
+  `heartbeat`, `findTasks`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
   workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`, `sweepSubWorkflowTasks`), step timing telemetry
   (`emitStepTelemetry`), resources (`bindResource`,
   `unbindResource`, `moveBindings`, `unboundResources`, `resourceRequirements`, `resourceOfRun`, `callResource`,
@@ -1130,6 +1130,27 @@ circular dependency on `jive-abstract-organization`:
   local permissions for the requested organization and purpose (`work` or `intake`). Supply the same authorizer
   as `maybeAuthorizeWorkerSession` for worker comments. For people, `authorizePerson(ctx, { ownerOnly, sessionToken })`
   checks membership and any required management permission. Return the verified account for comments and model reports.
+- **Waiting between takes (6.8.0):** a signed-in person's machine, such as a laptop serving workflows through skill-sync,
+  needn't ask `take` on a timer. It subscribes to the worker query `waiting({ sessionToken, steps })`, naming the
+  steps it serves as it names them to `take`, at most 200:
+  - The answer lists each named step that could hand out a task now, with the flows at the head of its queues:
+    `[{ workflow, step, heads }]`. A step qualifies when its workflow isn't paused, a task waits at it, and its budget
+    has room. The answer holds no task's fields, files or notes.
+  - It reads each step through its workflow's component (`worker.waiting`, the query warm machines watch), so every read
+    is indexed and bounded, and Convex re-runs it only when one of those reads changes.
+  - The machine calls `take` once for each answer that lists a step. `take` still decides everything else (budgets,
+    pauses, the spending hold, model accounts, versions). A machine that gets nothing from it asks again no sooner
+    than a minute later while the answer stays the same.
+  - The session check runs only when the query does. Convex doesn't re-run a subscription as time passes, so a waiting
+    machine subscribes again at least every 10 minutes, and an expired session is refused then. A revoked one is
+    refused at once.
+  - It refuses a token that may not serve one of the named workflows, a machine the launcher started (which watches its
+    launch), and an organization without `workflows.maybeWaiting`.
+  - While it waits, the machine keeps its model offers in the activity view with `reportModels({ sessionToken,
+    packageVersions, modelOffers })`. This is the same report `take` carries, admitted the same way, and it answers
+    `{ renewInMs }`: two minutes, which keeps the three-minute report from expiring.
+  - Upgrading from 6.7: `WorkflowReferences.maybeWaiting` and `maybeReportModels` are required, so an organization
+    that offers neither sets both to `Option.none()`. Its machines then keep asking `take` on their own timer.
 - **Retracting feedback (5.4.0):** `workerHttp`'s `retractFeedback` serves `POST /worker/feedback/retract` with
   `{ "item": "<id>" }`, beside `POST /worker/feedback`, under the same intake session credential. The internal
   `retractFeedback` works in one transaction:

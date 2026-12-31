@@ -2,7 +2,15 @@ import { authorizeWorkerFor, testCredential } from "../sessions";
 import { defineSchema, httpRouter, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
 import { Array as Arr, Option } from "effect";
-import { WORKER_ACCESS_DEFAULTS, computeLauncherTables, workerFunctions, workerHttp, workerTables, type WorkerAccessInput } from "../../src";
+import {
+  WORKER_ACCESS_DEFAULTS,
+  computeLauncherTables,
+  workerFunctions,
+  workerHttp,
+  workerTables,
+  type WorkerAccessInput,
+  type WorkflowReferences,
+} from "../../src";
 import { jsonNull } from "../nulls";
 import { workflowReferences } from "./workflow-references";
 
@@ -106,7 +114,7 @@ export interface Call {
   readonly args: unknown;
 }
 
-export const start = async (server: Server) => {
+export const start = async (server: Server, references: WorkflowReferences = workflowReferences) => {
   const calls: Array<Call> = [];
   const answering = (name: string, answer: unknown) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
     calls.push({ name, args });
@@ -116,7 +124,7 @@ export const start = async (server: Server) => {
     ...server.settings,
     organization: ORGANIZATION,
     module: "workers",
-    workflows: { ...workflowReferences, maybeCallResource: Option.filter(workflowReferences.maybeCallResource, () => server.callsResources) },
+    workflows: { ...references, maybeCallResource: Option.filter(references.maybeCallResource, () => server.callsResources) },
   };
   const functions = workerFunctions(access);
   const routes = workerHttp(access, functions.references);
@@ -136,6 +144,8 @@ export const start = async (server: Server) => {
         heartbeat: internalMutationGeneric(answering("heartbeat", server.runAnswer)),
         createTask: internalMutationGeneric(answering("createTask", "made")),
         findTasks: internalQueryGeneric(answering("findTasks", [{ id: "found" }])),
+        waiting: internalQueryGeneric(answering("waiting", [{ workflow: "review", step: "write", heads: ["f1"] }])),
+        reportModels: internalMutationGeneric(answering("reportModels", NULL)),
         budgets: internalQueryGeneric(
           answering("budgets", [
             { workflow: "review", budgets: { agents: 1, cpu: 1 } },
@@ -160,7 +170,7 @@ export const start = async (server: Server) => {
     return {
       call: (name: string, args: object): Promise<unknown> => {
         if (name === "resourceCall") return app.action(makeFunctionReference<"action">("workers:resourceCall"), { ...args, sessionToken });
-        return name === "findTasks" || name === "budgets"
+        return ["findTasks", "budgets", "waiting"].includes(name)
           ? app.query(makeFunctionReference<"query">(`workers:${name}`), { ...args, sessionToken })
           : app.mutation(makeFunctionReference<"mutation">(`workers:${name}`), { ...args, sessionToken });
       },

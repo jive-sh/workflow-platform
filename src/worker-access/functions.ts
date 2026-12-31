@@ -14,7 +14,8 @@ import {
 import { ConvexError, v, type GenericId, type ObjectType } from "convex/values";
 import { Array as Arr, Option, Result, Schema, Struct } from "effect";
 import { outsideFailureValidator, stepOfPlace } from "../graph";
-import { workerChecks, type WorkerCtx, type WorkerModel, type WorkerRun } from "./checks";
+import { waitingArguments } from "../workflows/waiting";
+import { isComputeWorker, workerChecks, type WorkerCtx, type WorkerModel, type WorkerRun } from "./checks";
 import { allowsWorkflow, refuseWorkflow, type Worker } from "./claims";
 import {
   MAX_ERROR_BYTES,
@@ -35,7 +36,7 @@ import { readsOfStep, stepsActingOutside } from "./registered";
 import { attempt, findRefusalTag } from "./refusals";
 import { changesOf, RETRACTION_NOT_OFFERED, RETRACTION_RUNS_LEFT_OUT, TaskRead, Withdrawal, type FeedbackRetraction } from "./retraction";
 import type { FeedbackSettings, WorkerAccessInput } from "./settings";
-import { takeArguments, taskFinder } from "./take";
+import { modelReportKeeper, reportModelsArguments, takeArguments, taskFinder } from "./take";
 
 const query: QueryBuilder<WorkerModel, "public"> = queryGeneric;
 const mutation: MutationBuilder<WorkerModel, "public"> = mutationGeneric;
@@ -44,6 +45,8 @@ const internalQuery: QueryBuilder<WorkerModel, "internal"> = internalQueryGeneri
 const internalMutation: MutationBuilder<WorkerModel, "internal"> = internalMutationGeneric;
 
 const refusal = (tag: string, message: string) => new ConvexError({ tag, message });
+/** What a worker is told by an organization whose workflow functions answer no `waiting`. */
+const WAITING_NOT_OFFERED = "this organization offers no live wait for tasks";
 const FOREIGN_FILE = "a file the run reports wasn't stored for its task";
 
 /** A write to another task, as a run reports it: the platform reads the rest of it. */
@@ -77,16 +80,17 @@ const isOfTask = (file: Pick<WorkerRun, "workflow" | "task">, run: WorkerRun): b
 const answerNull = (): void => {};
 
 /**
- * The functions an organization's workers call: `take`, `complete`, `fail`, `heartbeat`, `findTasks`, `budgets` and
- * `resourceCall` (purpose `work`), plus the internal helpers for `workerHttp` (`POST /worker/files`, `GET /worker/files`,
- * `POST /worker/feedback`, `POST /worker/feedback/retract`). Local workers reach these through `jive-daemon` with a
- * derived per-organization `sessionToken` (`maybeAuthorizeSession`).
+ * The functions an organization's workers call: `take`, `complete`, `fail`, `heartbeat`, `findTasks`, `budgets`,
+ * `resourceCall`, and for a waiting machine `waiting` and `reportModels` (purpose `work`), plus the internal helpers for
+ * `workerHttp` (`POST /worker/files`, `GET /worker/files`, `POST /worker/feedback`, `POST /worker/feedback/retract`). Local
+ * workers reach these through `jive-daemon` with a derived per-organization `sessionToken` (`maybeAuthorizeSession`).
  * Exported under their own names by the app module `input.module`; every other workflow function stays internal.
  */
 export const workerFunctions = (input: WorkerAccessInput) => {
   const { organization, workflows, module, maybeFeedback, maybeAuthorizeSession, maybeWorkerWorkflows } = input;
   const { worker, ownRun } = workerChecks({ organization, maybeAuthorizeSession, maybeWorkerWorkflows });
   const findTask = taskFinder(input);
+  const keepModelReport = modelReportKeeper(input);
   const runAllowedArgs = { run: v.string(), sessionToken: v.string() };
   const fileAllowedArgs = { run: v.string(), ref: v.string(), sessionToken: v.string() };
   const recordFileArgs = { run: v.string(), ref: v.string(), name: v.string(), size: v.number(), sessionToken: v.string() };
@@ -235,6 +239,32 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 500) throw refusal("WorkerRefused", "a limit is from 1 to 500");
         return ctx.runQuery(workflows.findTasks, Struct.omit(args, ["sessionToken"]));
       },
+    }),
+    /**
+     * What a signed-in person's machine watches live between takes, instead of asking `take` on a timer: of the steps it
+     * names (as it names them to `take`), those that could hand out a task now, each with the flows at the head of its
+     * queues and nothing of any task's content. Only a workflow the session may serve may be named. A machine the
+     * launcher started is refused: it watches its launch (the launcher's `waiting`). Its answer changes only when one of
+     * the reads behind it does, and Convex re-runs it then; a refusal reaches a subscriber when its session is revoked.
+     */
+    waiting: query({
+      args: { sessionToken: v.string(), ...waitingArguments },
+      handler: async (ctx, args) => {
+        const who = await worker(ctx, "work", args.sessionToken);
+        if (isComputeWorker(who)) throw refusal("WorkerRefused", "a machine the launcher started watches its launch instead");
+        refuseMoreThan("the list of steps", args.steps.length, 200);
+        for (const step of args.steps) refuseWorkflow(who, step.workflow);
+        const waiting = Option.getOrThrowWith(workflows.maybeWaiting, () => refusal("WorkerRefused", WAITING_NOT_OFFERED));
+        return ctx.runQuery(waiting, { steps: args.steps });
+      },
+    }),
+    /**
+     * Keeps this machine's report of its own models current while it waits, as `take` keeps it (`modelReportKeeper`), so
+     * the activity view keeps showing a waiting machine's models. Answers how soon to renew it again.
+     */
+    reportModels: mutation({
+      args: reportModelsArguments,
+      handler: async (ctx, args) => keepModelReport(ctx, await worker(ctx, "work", args.sessionToken), args),
     }),
     budgets: query({
       args: { sessionToken: v.string() },

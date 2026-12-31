@@ -21,7 +21,8 @@ import { authorizeWorkerFor, sessionFor } from "../sessions";
 import { workflowReferences } from "../worker-access/workflow-references";
 import { functionsOf, graphOf, member, NULL, ORGANIZATION, owner, RESOURCES, review, SERVER, type Server } from "./workflow-server";
 
-test("a lease heartbeat cannot refresh a member's writer reading during a long run, but the next poll can", async () => {
+/** A member's machine that brings `review`'s writer, the member and another one reading the activity view, and an owner. */
+const memberMachine = () => {
   const workflow = review.name;
   const choice = { resource: "opus", model: "big" };
   const server: Server = {
@@ -77,6 +78,16 @@ test("a lease heartbeat cannot refresh a member's writer reading during a long r
   const decodeActivity = Schema.decodeUnknownSync(Schema.Struct({ modelGroups: Schema.Unknown }));
   const groups = async (token: string) => decodeActivity(await activity(token)).modelGroups;
   const leaseMs = 120_000;
+  const offersAt = (remainingPercent: number) => [
+    {
+      ...choice,
+      workflow,
+      connector: "First",
+      plan: "Claude Max",
+      available: true,
+      windows: [{ window: "Weekly", remainingPercent, resetsAt: 4_000_000 }],
+    },
+  ];
   const poll = (remainingPercent: number) =>
     app.mutation(makeFunctionReference<"mutation">("workers:take"), {
       sessionToken,
@@ -85,28 +96,31 @@ test("a lease heartbeat cannot refresh a member's writer reading during a long r
       packageVersions: { [workflow]: source.version },
       modelGroups: true,
       modelPriority: true,
-      modelOffers: [
-        {
-          ...choice,
-          workflow,
-          connector: "First",
-          plan: "Claude Max",
-          available: true,
-          windows: [{ window: "Weekly", remainingPercent, resetsAt: 4_000_000 }],
-        },
-      ],
+      modelOffers: offersAt(remainingPercent),
     });
+  /** What a waiting machine sends between takes (`reportModels`). */
+  const renew = (remainingPercent: number) =>
+    app.mutation(makeFunctionReference<"mutation">("workers:reportModels"), {
+      sessionToken,
+      packageVersions: { [workflow]: source.version },
+      modelOffers: offersAt(remainingPercent),
+    });
+  const hidden = { writer: { active: NULL, choices: [{ name: choice.model, icon: "", windows: NULL }] } };
+  const reading = (remainingPercent: number) => ({
+    connector: "First",
+    subscription: { plan: "Claude Max" },
+    windows: [{ window: "Weekly", remainingPercent, resetsAt: 4_000_000 }],
+  });
+  return { app, component, workflow, graph, source, reporter, other, sessionToken, activity, groups, leaseMs, poll, renew, hidden, reading };
+};
+
+test("a lease heartbeat cannot refresh a member's writer reading during a long run, but the next poll can", async () => {
+  const { app, component, workflow, graph, source, reporter, other, sessionToken, activity, groups, leaseMs, poll, hidden, reading } = memberMachine();
 
   setSystemTime(new Date(1_000_000));
   try {
     await app.mutation(component.workflows.register, { graph, package: source });
     await app.finishAllScheduledFunctions(() => {});
-    const hidden = { writer: { active: NULL, choices: [{ name: choice.model, icon: "", windows: NULL }] } };
-    const reading = (remainingPercent: number) => ({
-      connector: "First",
-      subscription: { plan: "Claude Max" },
-      windows: [{ window: "Weekly", remainingPercent, resetsAt: 4_000_000 }],
-    });
     expect(await poll(63)).toEqual(NULL);
     expect(await groups(reporter)).toMatchObject({ writer: { active: 0, choices: [reading(63)] } });
     expect(await groups(other)).toEqual(hidden);
@@ -135,6 +149,33 @@ test("a lease heartbeat cannot refresh a member's writer reading during a long r
     expect(await poll(37)).toEqual(NULL);
     expect(await groups(reporter)).toMatchObject({ writer: { active: 0, choices: [reading(37)] } });
     expect(await groups(other)).toEqual(hidden);
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("a waiting machine stays in its member's activity view while it renews its report every two minutes, with its newest usage", async () => {
+  const { app, component, graph, source, reporter, other, groups, poll, renew, hidden, reading } = memberMachine();
+  setSystemTime(new Date(1_000_000));
+  try {
+    await app.mutation(component.workflows.register, { graph, package: source });
+    await app.finishAllScheduledFunctions(() => {});
+    expect(await poll(63)).toEqual(NULL);
+    // Two minutes on, nothing changed: the renewal finds less than half the report's lifetime left and writes it.
+    setSystemTime(new Date(1_120_000));
+    expect(await renew(63)).toEqual({ renewInMs: 120_000 });
+    setSystemTime(new Date(1_180_000));
+    expect(await groups(reporter)).toMatchObject({ writer: { choices: [reading(63)] } });
+    // The machine's subscription was used meanwhile, by its own runs: the next renewal shows what is left.
+    setSystemTime(new Date(1_240_000));
+    expect(await renew(50)).toEqual({ renewInMs: 120_000 });
+    expect(await groups(reporter)).toMatchObject({ writer: { choices: [reading(50)] } });
+    expect(await groups(other)).toEqual(hidden);
+    // A machine that stops renewing (asleep, gone) drops out once its last report runs out.
+    setSystemTime(new Date(1_419_999));
+    expect(await groups(reporter)).toMatchObject({ writer: { choices: [reading(50)] } });
+    setSystemTime(new Date(1_420_000));
+    expect(await groups(reporter)).toEqual(hidden);
   } finally {
     setSystemTime();
   }

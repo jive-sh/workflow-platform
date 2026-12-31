@@ -11,6 +11,7 @@ import { Clock, Context, Duration, Effect, Option, pipe, Result, Schema } from "
 import type { AnyWorkflow } from "../src/definition/workflow";
 import { WARM_RENEWAL_MARGIN_MS } from "../src/compute/machine";
 import type { WarmKeeping } from "../src/graph";
+import { couldHandOut } from "../src/workflows/waiting";
 import { type IWorkflowPlatformClient, PlatformCallFailed, WorkflowPlatformClient } from "./platform-client";
 import { SessionDeadline } from "./session-watchdog";
 import { type ServicesOfWorkflows, type WorkerOptions, type WorkerServices, type WorkResult, workOnce } from "./worker";
@@ -41,8 +42,7 @@ export const WaitingAnswer = Schema.Union([
 export type WaitingAnswer = typeof WaitingAnswer.Type;
 
 /** Whether an answer shows a task the machine's step could take now. Pure. */
-export const showsTakeableTask = (answer: WaitingAnswer): boolean =>
-  answer.status === "waiting" && !answer.paused && answer.heads.length > 0 && answer.running < answer.limit;
+export const showsTakeableTask = (answer: WaitingAnswer): boolean => answer.status === "waiting" && couldHandOut(answer);
 
 /** What a warm machine asks of the launcher that started it, beside the organization's worker functions. */
 export interface IMachineLaunch {
