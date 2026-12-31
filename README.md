@@ -858,19 +858,30 @@ fails, saying which is missing. None of [Bun's own images](https://github.com/ov
 git: `oven/bun:1` and `oven/bun:<version>` are built on `debian:trixie` with only `ca-certificates` and Bun added, the
 `slim` tags on `debian:trixie-slim`, the `alpine` tags on `alpine` with only `libgcc` and `libstdc++`, and the
 `distroless` tags have no shell, so `machineCommand` can't run on them at all. Either use an image of your own that has
-git, or install it when the machine starts, before the worker, as the example does. These images run as root, so a
-step like this works on the Debian ones, and does nothing on an image that already has git:
+git, or wrap the command in `withGit` (6.10.0), as the example does:
 
 ```ts
-const INSTALL_GIT =
-  "command -v git > /dev/null || (export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -qq -y --no-install-recommends git) > /dev/null";
-/** `command` (from `machineCommand`) with git installed first; the platform still finds its worker in the last statement. */
-const withGit = (command: ReadonlyArray<string>) => [...command.slice(0, 2), `set -e; ${INSTALL_GIT}; ${command[2]}`];
+import { machineCommand, withGit } from "@jive-sh/workflow-platform";
+
+command: withGit(machineCommand([`${manifest.name}@${manifest.version}`])),
 ```
 
-It costs one package download when each machine starts, not per task: a warm machine keeps it.
-[`jive-agentic-workflow-compute-check`](https://github.com/jive-sh/jive-agentic-workflow-compute-check)'s mirror check
-runs `oven/bun:1` this way, and its tests run that image to print `git --version` and `flock --version`.
+`withGit` puts one step (`INSTALL_GIT`) before the command's script, and leaves the script's last statement alone, so
+the graph validator still finds the platform's worker. It takes only a command of the form `sh -c <script>`, which
+`machineCommand` makes, and throws for any other. When the machine starts, the step:
+
+- does nothing on an image that has git, whatever user it runs as;
+- installs git with `apt-get` on a Debian or Ubuntu image, and with `apk` on an Alpine one. Every `oven/bun` image runs as
+  root, which both need;
+- on an image without git that doesn't run as root, stops the machine before the worker starts, printing
+  `withGit: this image has no git, and it runs as user <uid>, so git can't be installed`. The launcher keeps the end of
+  that output on the launch (`endedBeforeTask`), and holds the step after three such machines in a row, as for any
+  machine that ends before taking a task;
+- does the same, saying so, on an image with neither `apt-get` nor `apk`.
+
+It costs one package download when each machine starts, not per task: a warm machine keeps it. CI runs `oven/bun:1` and
+`oven/bun:1-alpine` with it to print `git --version` and find `flock`, `oven/bun:1` as user 1000 to see it refuse, and
+an image that has git as user 1000 to see it do nothing.
 
 git is never given the worker's `JIVE_` variables, its session token among them, so nothing of the session reaches git,
 the volume or the checkout.

@@ -72,3 +72,35 @@ export const machineCommand = (packages: ReadonlyArray<string>): ReadonlyArray<s
   ].join("; ");
   return ["sh", "-c", script];
 };
+
+/**
+ * The shell step `withGit` puts before a machine's command. It does nothing on an image that has git. Otherwise it
+ * installs git with apt-get on Debian and Ubuntu, or apk on Alpine, which needs root, as every `oven/bun` image runs.
+ * When it can't, it stops the machine before the worker starts, saying why on stderr: no package manager it knows, or no
+ * root. The launcher keeps the end of that output on the launch (`endedBeforeTask`).
+ */
+export const INSTALL_GIT = [
+  "if ! command -v git > /dev/null; then",
+  'if [ "$(id -u)" != 0 ]; then echo "withGit: this image has no git, and it runs as user $(id -u), so git can\'t be installed: use an image with git, or one that runs as root" >&2; exit 1;',
+  "elif command -v apt-get > /dev/null; then export DEBIAN_FRONTEND=noninteractive; apt-get update -qq > /dev/null; apt-get install -qq -y --no-install-recommends git > /dev/null;",
+  "elif command -v apk > /dev/null; then apk add --no-cache -q git > /dev/null;",
+  'else echo "withGit: this image has no git, and neither apt-get nor apk to install it with: use an image with git" >&2; exit 1;',
+  "fi;",
+  "fi",
+].join(" ");
+
+/**
+ * `command`, a machine's `sh -c <script>` such as `machineCommand` makes, with git installed first when the image lacks it,
+ * as a step that keeps git mirrors (`gitMirrors`) needs: no `oven/bun` image has git. It costs one package download when
+ * each machine starts, not per task. The script's last statement is unchanged, so the graph validator still finds the
+ * platform's bundled worker. Refuses a command that is not `sh -c <script>`.
+ */
+export const withGit = (command: ReadonlyArray<string>): ReadonlyArray<string> => {
+  const maybeScript = Option.filter(
+    Arr.get(command, 2),
+    () => command.length === 3 && Option.contains(Arr.get(command, 0), "sh") && Option.contains(Arr.get(command, 1), "-c"),
+  );
+  if (Option.isNone(maybeScript))
+    throw new Error(`withGit adds git to a command of the form sh -c <script>, such as machineCommand makes; this one is ${JSON.stringify(command)}`);
+  return ["sh", "-c", `set -e; ${INSTALL_GIT}; ${maybeScript.value}`];
+};
