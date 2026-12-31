@@ -613,7 +613,10 @@ describe("binding a workflow's resources together, as a deploy does", () => {
         grant("repository", "acme/app", "write-source", Option.some("11")),
       ),
     );
-    expect(await rows()).toEqual([{ ...BOUND.code, immutableId: "11" }, { ...BOUND.code, resource: "mirror", immutableId: "11" }]);
+    expect(await rows()).toEqual([
+      { ...BOUND.code, immutableId: "11" },
+      { ...BOUND.code, resource: "mirror", immutableId: "11" },
+    ]);
   });
 
   test.each([
