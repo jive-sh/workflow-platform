@@ -1,12 +1,12 @@
 import { Effect, Option } from "effect";
 import { type ITasks, TasksCallFailed } from "../src/definition/tasks";
 import { optionalField } from "../src/optional-field";
-import type { IWorkflowPlatformClient, TakenStep } from "./platform-client";
+import type { TakenStep, WorkflowPlatformClient } from "./platform-client";
 
 /** The `Tasks` a worker gives one run: every read goes to Convex as that run's, which checks the step may make it. */
 export class RunTasks implements ITasks {
   constructor(
-    private readonly client: IWorkflowPlatformClient,
+    private readonly client: typeof WorkflowPlatformClient.Service,
     private readonly taken: TakenStep,
   ) {}
 

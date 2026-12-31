@@ -76,7 +76,7 @@ export type Organization = ReturnType<typeof organization>;
 /** The functions a worker calls, by the names an organization exports them under. */
 const mutation = (name: string) => makeFunctionReference<"mutation">(`workers:${name}`);
 const query = (name: string) => makeFunctionReference<"query">(`workers:${name}`);
-const FUNCTIONS = {
+export const FUNCTIONS = {
   take: mutation("take"),
   complete: mutation("complete"),
   fail: mutation("fail"),
@@ -84,7 +84,7 @@ const FUNCTIONS = {
   findTasks: query("findTasks"),
 };
 
-const convex = () => {
+export const convex = () => {
   const client = new ConvexHttpClient(URL_OF_FUNCTIONS, { logger: false });
   return client;
 };

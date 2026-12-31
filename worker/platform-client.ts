@@ -106,7 +106,7 @@ export type TakeInput = Immutable<Infer<typeof Wire.taking>>;
 export type FindTasksInput = Immutable<Infer<typeof Wire.findingTasks>>;
 
 /** What a worker asks of the workflow platform in Convex: take a task, report on it, and read other tasks for its run. */
-export interface IWorkflowPlatformClient {
+export interface IWorkflowPlatformClient<Completion extends Option.Option<TaskWithdrawal> | void = Option.Option<TaskWithdrawal>> {
   /**
    * Each workflow's budget limits, so a worker asks `takeNext` only for steps a budget can admit. Every component call in
    * a take costs tens of milliseconds, and a take makes one per workflow it is given, so asking for all 30 of a
@@ -121,7 +121,7 @@ export interface IWorkflowPlatformClient {
    * Reports a step's end state. Answers the withdrawal of its task when the task was withdrawn while the step ran: what
    * it reported is kept on the task, but the task goes to the withdrawal's end state, not on.
    */
-  complete(input: CompleteInput): Effect.fn.Return<Option.Option<TaskWithdrawal>, PlatformCallFailed>;
+  complete(input: CompleteInput): Effect.fn.Return<Completion, PlatformCallFailed>;
   /** Reports a failed run; `outside`, sent only when an outside service failed it, makes it no try. */
   fail(input: FailInput): Effect.fn.Return<void, PlatformCallFailed>;
   /** Extends a run's lease. Answers the withdrawal of its task when the task was withdrawn while the step runs, so the step is stopped. */
@@ -187,7 +187,26 @@ export interface ICommentCalls {
  */
 export type HeartbeatTarget = Immutable<Infer<typeof Wire.heartbeatTarget>>;
 
-export class WorkflowPlatformClient extends Context.Service<WorkflowPlatformClient, IWorkflowPlatformClient>()("WorkflowPlatformClient") {}
+/** Before 6.4.0, managed workers recorded a successful report without returning the answer from super.complete. */
+type WorkerClient = IWorkflowPlatformClient<Option.Option<TaskWithdrawal> | void>;
+
+export class WorkflowPlatformClient extends Context.Service<WorkflowPlatformClient, WorkerClient>()("WorkflowPlatformClient") {}
+
+/** Keep the decoded withdrawal local to one attempt, even when an override discards the return value. */
+class CompletionAnswer extends Context.Service<CompletionAnswer, { maybeWithdrawal: Option.Option<TaskWithdrawal> }>()("WorkflowPlatform/CompletionAnswer") {}
+
+export const completeRun = function* (input: {
+  readonly client: WorkerClient;
+  readonly report: CompleteInput;
+}): Effect.fn.Return<Option.Option<TaskWithdrawal>, PlatformCallFailed> {
+  const answer = { maybeWithdrawal: Option.none<TaskWithdrawal>() };
+  const returned = yield* Effect.provideService(
+    Effect.gen(() => input.client.complete(input.report)),
+    CompletionAnswer,
+    answer,
+  );
+  return Option.isOption(returned) ? returned : answer.maybeWithdrawal;
+};
 
 /** The organization's comment functions, as a run's worker calls them. */
 export interface CommentFunctions {
@@ -215,7 +234,7 @@ export interface WorkerFunctions {
 /** A workforce that has only the functions every one has. */
 export const WORKER_FUNCTION_DEFAULTS = { maybeBudgets: Option.none(), maybeComments: Option.none(), maybeResourceCall: Option.none() } as const;
 
-export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
+class ConvexClient implements IWorkflowPlatformClient {
   constructor(
     private readonly client: ConvexHttpClient,
     private readonly functions: WorkerFunctions,
@@ -250,7 +269,12 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
   }
 
   *complete(input: CompleteInput) {
-    return yield* withdrawalOf("complete", yield* this.call("complete", { ...input }));
+    const maybeWithdrawal = yield* withdrawalOf("complete", yield* this.call("complete", { ...input }));
+    if (Option.isSome(maybeWithdrawal)) {
+      const maybeAnswer = yield* Effect.serviceOption(CompletionAnswer);
+      if (Option.isSome(maybeAnswer)) maybeAnswer.value.maybeWithdrawal = maybeWithdrawal;
+    }
+    return maybeWithdrawal;
   }
 
   *fail(input: FailInput) {
@@ -323,3 +347,12 @@ export class ConvexWorkflowPlatformClient implements IWorkflowPlatformClient {
     }));
   }
 }
+
+type ClientArguments = ConstructorParameters<typeof ConvexClient>;
+export type ConvexWorkflowPlatformClient = ConvexClient;
+
+/** Direct construction infers the arguments and returns the current client. Subclasses can still override complete with a void result. */
+export const ConvexWorkflowPlatformClient: {
+  new <Args extends ClientArguments>(...args: Args): ConvexClient;
+  new (...args: ClientArguments): WorkerClient;
+} = ConvexClient;

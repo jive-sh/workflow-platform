@@ -12,6 +12,7 @@ import { WorkflowComments } from "../src/definition/workflow-comments";
 import { budgetOfStepKind, generativeResourceNames, nothingUsed, noSpend, type OutsideFailure, type StepMeasurements, type TaskFile } from "../src/graph";
 import { optionalField } from "../src/optional-field";
 import {
+  completeRun,
   type PlatformCallFailed,
   type ReportedOtherWrite,
   type TakenStep,
@@ -442,7 +443,7 @@ const runOnce = function* <Services>(input: {
     return { _tag: "Ran", taken, outcome: "unreported" };
   }
   const ended = maybeEnded.value;
-  const completed = yield* reportedWithRetries(() => client.complete({ run: taken.run, workflow: workflow.name, ...ended }));
+  const completed = yield* reportedWithRetries(() => completeRun({ client, report: { run: taken.run, workflow: workflow.name, ...ended } }));
   if (Result.isSuccess(completed)) return { _tag: "Ran", taken, outcome: Option.isSome(completed.success) ? "withdrawn" : "completed" };
   // Convex refused the end state, or never answered: the run fails with why, so its task is tried again.
   const reported = yield* reportFailure({

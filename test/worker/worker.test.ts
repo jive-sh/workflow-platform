@@ -8,17 +8,23 @@ import * as TaskSchema from "../../src/definition/task-schema";
 import * as Workflow from "../../src/definition/workflow";
 import { OutsideServiceUnavailable } from "../../src/definition/outside-service";
 import { noSpend, type OutsideFailure, problemsOf, type TaskFile } from "../../src/graph";
-import { nulls } from "../nulls";
+import { jsonNull, nulls } from "../nulls";
+import { convex, FUNCTIONS, organization } from "../wire/organization";
 import { findWorkflow } from "../../worker/compute-worker";
 import { QuietOrganization, takenFrom } from "./fakes";
 import {
+  type CompleteInput,
+  ConvexWorkflowPlatformClient,
   type FailInput,
   type FindTasksInput,
   type IResourceCalls,
+  type IWorkflowPlatformClient,
   PlatformCallFailed,
   type TakenStep,
   type TakeInput,
+  type TaskWithdrawal,
   type WorkflowBudgets,
+  WORKER_FUNCTION_DEFAULTS,
   WorkflowPlatformClient,
 } from "../../worker/platform-client";
 import { admittedSteps, workOnce, type WorkerOptions, WORKER_DEFAULTS } from "../../worker/worker";
@@ -111,7 +117,7 @@ class UnusedFileStore {
   }
 }
 
-const workWith = (platform: FakePlatform) =>
+const workWith = (platform: typeof WorkflowPlatformClient.Service) =>
   Effect.runPromise(
     pipe(
       Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [counted], leaseMs: 60_000 })),
@@ -119,6 +125,34 @@ const workWith = (platform: FakePlatform) =>
       Effect.provideService(FileStore, new UnusedFileStore()),
     ),
   );
+
+test.each([
+  { answer: jsonNull, outcome: "completed" },
+  { answer: { withdrawn: { endState: "retracted" } }, outcome: "withdrawn" },
+])("a managed worker whose complete override returns void still reports $outcome", async ({ answer, outcome }) => {
+  const reported: CompleteInput[] = [];
+  class WorkerClient extends ConvexWorkflowPlatformClient {
+    override heartbeatTarget() {
+      return Option.none();
+    }
+    override *complete(args: Parameters<ConvexWorkflowPlatformClient["complete"]>[0]) {
+      yield* super.complete(args);
+      reported.push(args);
+    }
+  }
+  const functions = { ...WORKER_FUNCTION_DEFAULTS, ...FUNCTIONS };
+  const server = organization({ take: () => handedOut, complete: () => answer });
+  try {
+    expect(await workWith(new WorkerClient(convex(), functions))).toEqual({ _tag: "Ran", taken, outcome });
+    expect(reported.map(({ endState }) => endState)).toEqual(["done"]);
+    expect(server.entries).toHaveLength(2);
+    const current: IWorkflowPlatformClient = new ConvexWorkflowPlatformClient(convex(), functions);
+    const maybeWithdrawal: Option.Option<TaskWithdrawal> = await Effect.runPromise(Effect.gen(() => current.complete(nth(reported, 0))));
+    expect(maybeWithdrawal).toEqual(outcome === "withdrawn" ? Option.some({ endState: "retracted" }) : Option.none());
+  } finally {
+    server.close();
+  }
+});
 
 describe("a worker reporting to a platform that times out", () => {
   test("a complete that keeps timing out is tried 5 times, then reported as the run's failure", async () => {
