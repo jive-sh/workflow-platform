@@ -7,7 +7,7 @@ import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { action, type ActionCtx, internalAction, internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
 import { recordFlowDeleted } from "./placeCounts";
-import { everyFlowOf, findWorkflow, PRUNE_EVERY_MS } from "./store";
+import { everyFlowOf, findWorkflow, PRUNE_EVERY_MS, writeWorkflowRow } from "./store";
 
 /**
  * RETENTION: once a day each workflow deletes the records it no longer keeps (`retentionOf` in `graph.ts`, where what
@@ -169,7 +169,11 @@ export const recordPass = internalMutation({
     const pruning = args.scheduleNext
       ? { pruning: await ctx.scheduler.runAfter(PRUNE_EVERY_MS, internal.retention.scheduledPass, { workflow: args.workflow }) }
       : {};
-    await ctx.db.patch(maybeWorkflow.value._id, { lastPruned: { at: args.at, runs: args.runs, turnTasks: args.turnTasks }, ...pruning });
+    await writeWorkflowRow(ctx.db, {
+      kind: "patch",
+      id: maybeWorkflow.value._id,
+      changes: { lastPruned: { at: args.at, runs: args.runs, turnTasks: args.turnTasks }, ...pruning },
+    });
   },
 });
 

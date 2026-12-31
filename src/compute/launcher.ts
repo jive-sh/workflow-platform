@@ -17,6 +17,7 @@ import { budgetOfStepKind, computeWorker, inputPlacesOf, warmKeepingOf, type Bud
 import { allows, declaredResource, resourcesOf } from "../graph-reads";
 import { isTrue, optionalField } from "../optional-field";
 import { PLATFORM_VERSION } from "../platform-version";
+import { graphHashOf } from "../registration-summary";
 import { isAssigned } from "./assignment";
 import {
   boundMachines,
@@ -163,6 +164,21 @@ const hasNoMachineRoom = (registered: { readonly graph: Pick<WorkflowGraph, "ste
     const budget = budgetOfStepKind(step.kind);
     return !hasMachine(step) || budget === "none" || registered.budgets[budget] <= 0;
   });
+
+/**
+ * Whether the registration summary already shows that no machine step has room, for the graph this server installs, so
+ * a claim that could only start machines stops before reading the row's graph. A summary that shows room, or that is of
+ * another graph, decides nothing: the row is read and checked as before. A stale one only puts a start off until the
+ * next registration rewrites it.
+ */
+const summaryShowsNoMachineRoom = async (
+  ctx: Pick<Mutation, "runQuery">,
+  { definition, component }: { readonly definition: { readonly name: string; readonly graph: WorkflowGraph }; readonly component: LauncherComponent },
+): Promise<boolean> => {
+  const maybeSummary = Option.fromNullOr(await ctx.runQuery(component.workflows.registrationSummary, { workflow: definition.name }));
+  if (Option.isNone(maybeSummary) || maybeSummary.value.graphHash !== graphHashOf(definition.graph)) return false;
+  return hasNoMachineRoom({ graph: definition.graph, budgets: maybeSummary.value.budgets });
+};
 
 /** An installed workflow's component. A reference answers every name it is asked for, so there is nothing in it to check. */
 const isLauncherComponent = (value: unknown): value is LauncherComponent => Predicate.isNotNullish(value);
@@ -325,6 +341,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     const maybeInstalled = Option.all({ definition: Option.fromUndefinedOr(installed.get(workflow)), component: componentOf(workflow) });
     if (Option.isNone(maybeInstalled)) return Option.none();
     const { definition, component } = maybeInstalled.value;
+    if (startsOnly && (await summaryShowsNoMachineRoom(ctx, { definition, component }))) return Option.none();
     const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }));
     if (Option.isNone(maybeRegistered) || (startsOnly && hasNoMachineRoom(maybeRegistered.value))) return Option.none();
     const { resources } = input;

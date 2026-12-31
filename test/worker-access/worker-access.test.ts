@@ -208,10 +208,15 @@ describe("the models of a worker's own machine", () => {
       });
     });
 
-    test("count only with the version of the package that is registered", async () => {
-      for (const packageVersions of [{}, { review: "" }, { review: "0.9.0" }]) {
+    test("are passed on only with a version, which the workflow functions check against the registration", async () => {
+      for (const packageVersions of [{}, { review: "" }]) {
         expect((await reported(managed, { ...reporting, packageVersions })).asked).toEqual(Option.none());
       }
+      // Checking it here would read the workflow's row and graph: `reportModels` keeps no report for a version not
+      // registered, by its registration summary (test/workflows/model-report-reads.test.ts).
+      expect((await reported(managed, { ...reporting, packageVersions: { review: "0.9.0" } })).asked).toEqual(
+        Option.some({ worker: "d1", modelReports: [{ ...report, version: "0.9.0", offers: [offer("review", "opus")] }] }),
+      );
     });
 
     test("are refused for a compute worker, a workflow the token doesn't name, and an organization that keeps none", async () => {

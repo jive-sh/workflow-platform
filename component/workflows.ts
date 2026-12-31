@@ -2,14 +2,16 @@ import { ConvexError, v } from "convex/values";
 import { Option, Schema, Struct } from "effect";
 import { budgetsValidator, graphValidator, reviewValidator, workforceHooksValidator, workflowPackageValidator } from "../src/graph";
 import { internal } from "./_generated/api";
-import { internalMutation, mutation, query } from "./_generated/server";
+import { type DatabaseReader, internalMutation, mutation, query } from "./_generated/server";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
 import { runLimitsOf } from "./admission";
 import { optionalField } from "../src/optional-field";
+import type { RegistrationSummary } from "../src/registration-summary";
 import { readWorkflowPlaceTotals } from "./placeCounts";
+import { maybeRegistrationSummary } from "../src/workflows/component-validators";
 import { everyRow } from "../src/rows";
-import { findWorkflow } from "./store";
+import { findRegistrationSummary, findWorkflow, registrationSummaryOf, writeWorkflowRow } from "./store";
 
 /** The limits as `counts` answers them: null where there is none. */
 const encodeRunLimits = Schema.encodeSync(
@@ -54,7 +56,7 @@ export const setPaused = mutation({
     const maybeRow = await findWorkflow(ctx.db, workflow);
     if (Option.isNone(maybeRow) || Option.contains(Option.fromUndefinedOr(maybeRow.value.paused), true) === paused) return;
     const row = maybeRow.value;
-    await ctx.db.replace(row._id, { ...Struct.omit(row, ["paused"]), ...(paused ? { paused } : {}) });
+    await writeWorkflowRow(ctx.db, { kind: "replace", row: { ...Struct.omit(row, ["paused"]), ...(paused ? { paused } : {}) } });
     if (!paused) await ctx.scheduler.runAfter(0, internal.workflows.advance, { workflow });
   },
 });
@@ -88,6 +90,15 @@ export const setRunLimit = mutation({
   },
 });
 
+/** What `get` answers of a workflow: none if not registered. */
+export const readRegistered = async (db: DatabaseReader, name: string) =>
+  Option.map(await findWorkflow(db, name), (workflow) => ({
+    graph: workflow.graph,
+    version: workflow.version,
+    budgets: workflow.budgets,
+    ...optionalField("package", Option.fromUndefinedOr(workflow.package)),
+  }));
+
 /**
  * The graph a workflow runs now, with its `version` (the one every new step run records), its budgets and the package
  * its registration said it comes from (absent when it named none); null if not registered.
@@ -99,15 +110,32 @@ export const get = query({
     v.object({ graph: graphValidator, version: v.string(), budgets: budgetsValidator, package: v.optional(workflowPackageValidator) }),
   ),
   handler: async (ctx, args) => {
-    const maybeWorkflow = await findWorkflow(ctx.db, args.workflow);
-    if (Option.isNone(maybeWorkflow)) return;
-    const workflow = maybeWorkflow.value;
-    return {
-      graph: workflow.graph,
-      version: workflow.version,
-      budgets: workflow.budgets,
-      ...optionalField("package", Option.fromUndefinedOr(workflow.package)),
-    };
+    const maybeRegistered = await readRegistered(ctx.db, args.workflow);
+    if (Option.isNone(maybeRegistered)) return;
+    return maybeRegistered.value;
+  },
+});
+
+/**
+ * A workflow's registration without its graph (`RegistrationSummary`), for a caller that only decides whether to ask
+ * anything of it: its copy, or what its row says where no copy was written yet. None if not registered.
+ */
+export const readRegistrationSummary = async (db: DatabaseReader, name: string): Promise<Option.Option<RegistrationSummary>> => {
+  const maybeSummary = await findRegistrationSummary(db, name);
+  if (Option.isSome(maybeSummary)) return Option.some(Struct.omit(maybeSummary.value, ["_id", "_creationTime", "name"]));
+  const maybeWorkflow = await findWorkflow(db, name);
+  if (Option.isNone(maybeWorkflow)) return Option.none();
+  return Option.some(registrationSummaryOf(maybeWorkflow.value));
+};
+
+/** `readRegistrationSummary`, for the organization's code; null if not registered. */
+export const registrationSummary = query({
+  args: { workflow: v.string() },
+  returns: maybeRegistrationSummary,
+  handler: async (ctx, args) => {
+    const maybeSummary = await readRegistrationSummary(ctx.db, args.workflow);
+    if (Option.isNone(maybeSummary)) return;
+    return maybeSummary.value;
   },
 });
 

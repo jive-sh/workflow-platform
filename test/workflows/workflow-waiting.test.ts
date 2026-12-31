@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { couldHandOut } from "../../src/workflows/waiting";
-import { SERVER, start, type Server } from "./workflow-server";
+import { Option } from "effect";
+import type { WorkflowGraph } from "../../src/graph";
+import { graphHashOf } from "../../src/registration-summary";
+import { couldHandOut, findWaitedStep } from "../../src/workflows/waiting";
+import { graphOf, SERVER, start, type Server, tally } from "./workflow-server";
 
 /**
  * What a long-lived worker watches between takes (`workflowFunctions`' `waiting`): of the steps it serves, those that
@@ -9,6 +12,12 @@ import { SERVER, start, type Server } from "./workflow-server";
 const WRITE = { workflow: "review", step: "write" };
 const COUNT = { workflow: "tally", step: "count" };
 const free = { paused: false, heads: ["f1"], running: 0, limit: 1 };
+
+/** What the app says of `steps` from the graph it installs, beside the steps it names (`readTakeableSteps`). */
+const installedOf = (graph: WorkflowGraph, steps: ReadonlyArray<string>) => ({
+  graphHash: graphHashOf(graph),
+  steps: steps.flatMap((step) => Option.toArray(Option.map(findWaitedStep(graph, step), ({ budget, places }) => ({ step, budget, places: [...places] })))),
+});
 
 const waiting = async (stepStates: Server["stepStates"], steps: ReadonlyArray<object>) => {
   const started = await start({ ...SERVER, stepStates });
@@ -43,15 +52,16 @@ describe("a step a waiting worker serves", () => {
   });
 
   test("is asked of its workflow's component once, together with the other steps named of that workflow", async () => {
-    const started = await start({ ...SERVER, stepStates: { "review/write": free, "review/check": free } });
+    const server = { ...SERVER, stepStates: { "review/write": free, "review/check": free } };
+    const started = await start(server);
     const answer = await started.read("waiting", { steps: [WRITE, COUNT, { workflow: "review", step: "check" }] });
     expect(answer).toEqual([
       { workflow: "review", step: "write", heads: ["f1"] },
       { workflow: "review", step: "check", heads: ["f1"] },
     ]);
     expect(started.asked("takeableSteps")).toEqual([
-      { workflow: "review", steps: ["write", "check"] },
-      { workflow: "tally", steps: ["count"] },
+      { workflow: "review", steps: ["write", "check"], installed: installedOf(graphOf(server), ["write", "check"]) },
+      { workflow: "tally", steps: ["count"], installed: installedOf(tally.graph, ["count"]) },
     ]);
   });
 

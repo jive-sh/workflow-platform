@@ -113,8 +113,8 @@ export interface IWorkflowPlatformClient<Completion extends Option.Option<TaskWi
    * Each workflow's budget limits, so a worker asks `takeNext` only for steps a budget can admit. Every component call in
    * a take costs tens of milliseconds, and a take makes one per workflow it is given, so asking for all 30 of a
    * workforce's workflows held each take near a second while nothing could run (2026-11-29). The workforce's `budgets`
-   * query reads only the workflow rows, which change only when a workflow registers or its budgets are set, so Convex
-   * answers it from its cache. None when the workforce has no `budgets` function: the worker then asks for every step.
+   * query reads only each workflow's registration summary, never its graph. None when the workforce has no `budgets`
+   * function: the worker then asks for every step.
    */
   budgets(): Effect.fn.Return<Option.Option<WorkflowBudgets>, PlatformCallFailed>;
   /** The next task for one of the steps a worker offers; none when nothing waits that it may take. */

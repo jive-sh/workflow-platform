@@ -24,6 +24,7 @@ import {
   type WorkflowGraph,
 } from "../../src";
 import { findComponentFunction } from "../../src/compute/component-function";
+import { hashOf } from "../../src/registration-summary";
 import { couldHandOut } from "../../src/workflows/waiting";
 import { jsonNull } from "../nulls";
 import { PROVIDERS } from "./providers";
@@ -243,6 +244,18 @@ const CallArguments = Schema.Record(Schema.String, Schema.Unknown);
 const nothing = () => Promise.resolve({});
 const answering = (answer: (args: Arguments) => unknown) => (_ctx: unknown, args: Arguments) => answer(args);
 
+const Registered = Schema.Struct({ graph: Schema.Unknown, budgets: Schema.Unknown, package: Schema.optionalKey(Schema.Unknown) });
+/**
+ * What a component's `registrationSummary` says of what it is registered as: its graph's hash, its budgets and package, and
+ * never paused, as no registration here pauses it; null for a workflow not registered.
+ */
+const summaryOf = (registered: unknown) => {
+  const maybeRegistered = Schema.decodeUnknownOption(Registered)(registered);
+  if (Option.isNone(maybeRegistered)) return NULL;
+  const { graph, budgets, ...rest } = maybeRegistered.value;
+  return { graphHash: hashOf(graph), budgets, paused: false, ...rest };
+};
+
 /** Of the steps asked of a workflow, those whose `stepStates` say could hand out a task, as a component's `takeableSteps` answers. */
 const takeableOf = (server: Server, { workflow, steps }: Arguments) =>
   Schema.decodeUnknownSync(Schema.Array(Schema.String))(steps).flatMap((step) => {
@@ -421,6 +434,7 @@ export const start = async (server: Server) => {
       [`./${name}/workflows.ts`]: () =>
         Promise.resolve({
           get: queryGeneric(answering(registered)),
+          registrationSummary: queryGeneric(answering(() => summaryOf(registered()))),
           register: mutationGeneric(
             recording("register", (args) => {
               const maybeProblem = Option.flatMap(Schema.decodeUnknownOption(Registering)(args), ({ graph }) => Record.get(server.invalid, graph.name));

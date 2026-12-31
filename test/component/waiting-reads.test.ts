@@ -2,7 +2,8 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { convexTest } from "convex-test";
 import { Option } from "effect";
 import { lineIdOf, type WorkflowGraph } from "../../src/graph";
-import { couldHandOut } from "../../src/workflows/waiting";
+import { graphHashOf } from "../../src/registration-summary";
+import { couldHandOut, findWaitedStep } from "../../src/workflows/waiting";
 import { api, internal } from "../../component/_generated/api";
 import type { DatabaseReader } from "../../component/_generated/server";
 import schema from "../../component/schema";
@@ -116,19 +117,31 @@ const recordRanges = <Db extends DatabaseReader>(db: Db, ranges: Array<RangeRead
   });
 };
 
-/** One run of what the machine watches: its answer, and the ranges it read, kept here rather than passed out of the run. */
-const watch = async (backend: Backend) => {
+/**
+ * What the app says of the served steps from the graph it installs (`readTakeableSteps`): the graph's hash, and each
+ * step's budget and queues. `another` stands for an app running another graph than the one registered.
+ */
+const installedOf = (input: { readonly another: boolean }) => ({
+  graphHash: input.another ? "another graph" : graphHashOf(graph),
+  steps: STEPS.flatMap((step) => Option.toArray(Option.map(findWaitedStep(graph, step), ({ budget, places }) => ({ step, budget, places: [...places] })))),
+});
+type Installed = ReturnType<typeof installedOf>;
+
+/**
+ * One run of what the machine watches: its answer, and the ranges it read, kept here rather than passed out of the run.
+ * With `maybeInstalled`, as the organization's `waiting` asks it; without, as a caller that says nothing of its graph.
+ */
+const watch = async (backend: Backend, maybeInstalled: Option.Option<Installed> = Option.none()) => {
   const ranges: Array<RangeRead> = [];
-  const answer = await backend.run(async ({ db }) =>
-    Option.getOrElse(await findTakeableSteps(recordRanges(db, ranges), { workflow: WORKFLOW, steps: STEPS }), () => []),
-  );
+  const asked = { workflow: WORKFLOW, steps: STEPS, ...Option.match(maybeInstalled, { onNone: () => ({}), onSome: (installed) => ({ installed }) }) };
+  const answer = await backend.run(async ({ db }) => Option.getOrElse(await findTakeableSteps(recordRanges(db, ranges), asked), () => []));
   return { answer, ranges };
 };
 
 /** How many ranges, and how many documents, a run read in each table. */
 const readsOf = (ranges: ReadonlyArray<RangeRead>) =>
   Object.fromEntries(
-    ["workflows", "flows", "stepRuns"].map((table) => {
+    ["workflows", "registrationSummaries", "flows", "stepRuns"].map((table) => {
       const inTable = ranges.filter((range) => range.table === table);
       return [table, { ranges: inTable.length, documents: inTable.reduce((sum, range) => sum + range.documents, 0) }];
     }),
@@ -139,6 +152,7 @@ const snapshot = (backend: Backend) =>
   backend.run(async ({ db }) => {
     const rows = [
       ...(await db.query("workflows").withIndex("by_creation_time").take(SNAPSHOT_ROWS)).map((row) => ({ table: "workflows", row })),
+      ...(await db.query("registrationSummaries").withIndex("by_creation_time").take(SNAPSHOT_ROWS)).map((row) => ({ table: "registrationSummaries", row })),
       ...(await db.query("flows").withIndex("by_creation_time").take(SNAPSHOT_ROWS)).map((row) => ({ table: "flows", row })),
       ...(await db.query("stepRuns").withIndex("by_creation_time").take(SNAPSHOT_ROWS)).map((row) => ({ table: "stepRuns", row })),
     ];
@@ -181,8 +195,8 @@ const lies = (range: RangeRead, version: { readonly table: string; readonly row:
 };
 
 /** Whether Convex runs the watched query again after `write`: whether it changes a row in a range the last run read. */
-const runsAgainAfter = async (backend: Backend, write: () => Promise<unknown>): Promise<boolean> => {
-  const { ranges } = await watch(backend);
+const runsAgainAfter = async (backend: Backend, write: () => Promise<unknown>, maybeInstalled: Option.Option<Installed> = Option.none()): Promise<boolean> => {
+  const { ranges } = await watch(backend, maybeInstalled);
   const before = await snapshot(backend);
   await write();
   const after = await snapshot(backend);
@@ -198,8 +212,10 @@ const askedOneByOne = async (backend: Backend) => {
   }
   return takeable;
 };
-const askedTogether = async (backend: Backend) =>
-  Option.getOrElse(Option.fromNullOr(await backend.query(api.worker.takeableSteps, { workflow: WORKFLOW, steps: STEPS })), () => []);
+const askedTogether = async (backend: Backend, maybeInstalled: Option.Option<Installed> = Option.none()) => {
+  const asked = { workflow: WORKFLOW, steps: STEPS, ...Option.match(maybeInstalled, { onNone: () => ({}), onSome: (installed) => ({ installed }) }) };
+  return Option.getOrElse(Option.fromNullOr(await backend.query(api.worker.takeableSteps, asked)), () => []);
+};
 
 const stepsOf = (answer: ReadonlyArray<{ readonly step: string }>) => answer.map(({ step }) => step);
 
@@ -271,6 +287,12 @@ const wakes: ReadonlyArray<Wake> = [
 describe("what a signed-in person's machine watches between takes", () => {
   test("answers what the steps' own states say one by one, through arrivals, takes, a full budget, a pause and completions", async () => {
     const { backend, generation } = await registered();
+    const maybeInstalled = Option.some(installedOf({ another: false }));
+    const ask = async () => ({
+      together: await askedTogether(backend),
+      fromSummary: await askedTogether(backend, maybeInstalled),
+      oneByOne: await askedOneByOne(backend),
+    });
     const states: Array<() => Promise<unknown>> = [
       () => backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } }),
       () => backend.mutation(internal.events.timerTurn, { workflow: WORKFLOW, event: "requeue", generation }),
@@ -282,12 +304,12 @@ describe("what a signed-in person's machine watches between takes", () => {
       () => backend.mutation(api.workflows.setBudgets, { workflow: WORKFLOW, budgets: { agents: 0, cpu: 2 } }),
       () => backend.mutation(api.worker.take, takeOf("requeueDue")),
     ];
-    const answers = [{ together: await askedTogether(backend), oneByOne: await askedOneByOne(backend) }];
+    const answers = [await ask()];
     for (const change of states) {
       await change();
-      answers.push({ together: await askedTogether(backend), oneByOne: await askedOneByOne(backend) });
+      answers.push(await ask());
     }
-    for (const { together, oneByOne } of answers) expect(together).toEqual(oneByOne);
+    for (const { together, fromSummary, oneByOne } of answers) expect({ together, fromSummary }).toEqual({ together: oneByOne, fromSummary: oneByOne });
     const shown = answers.map(({ together }) => stepsOf(together).join(" "));
     expect(shown).toEqual(["", "classify", "classify requeueDue", "", "", "", "", "", "classify requeueDue", ""]);
   });
@@ -305,18 +327,21 @@ describe("what a signed-in person's machine watches between takes", () => {
     // Each step has one line into it and may have an interrupted task: two empty ranges, and no running runs read.
     expect(readsOf((await watch(backend)).ranges)).toEqual({
       workflows: { ranges: 1, documents: 1 },
+      registrationSummaries: { ranges: 0, documents: 0 },
       flows: { ranges: 6, documents: 0 },
       stepRuns: { ranges: 0, documents: 0 },
     });
     await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } });
     expect(readsOf((await watch(backend)).ranges)).toEqual({
       workflows: { ranges: 1, documents: 1 },
+      registrationSummaries: { ranges: 0, documents: 0 },
       flows: { ranges: 6, documents: 1 },
       stepRuns: { ranges: 1, documents: 0 },
     });
     await backend.mutation(api.workflows.setPaused, { workflow: WORKFLOW, paused: true });
     expect(readsOf((await watch(backend)).ranges)).toEqual({
       workflows: { ranges: 1, documents: 1 },
+      registrationSummaries: { ranges: 0, documents: 0 },
       flows: { ranges: 0, documents: 0 },
       stepRuns: { ranges: 0, documents: 0 },
     });
@@ -324,6 +349,7 @@ describe("what a signed-in person's machine watches between takes", () => {
     await backend.mutation(api.workflows.setBudgets, { workflow: WORKFLOW, budgets: { agents: 0, cpu: 0 } });
     expect(readsOf((await watch(backend)).ranges)).toEqual({
       workflows: { ranges: 1, documents: 1 },
+      registrationSummaries: { ranges: 0, documents: 0 },
       flows: { ranges: 0, documents: 0 },
       stepRuns: { ranges: 0, documents: 0 },
     });
@@ -364,5 +390,74 @@ describe("what a signed-in person's machine watches between takes", () => {
     expect(stepsOf(await askedTogether(backend))).not.toContain(shows);
     expect(await runsAgainAfter(backend, () => write(backend))).toBe(true);
     expect(stepsOf(await askedTogether(backend))).toContain(shows);
+  });
+
+  test.each(wakes)("wakes a machine that asks from the installed graph at once when $name", async ({ prepare, write, shows }) => {
+    const { backend } = await registered();
+    const maybeInstalled = Option.some(installedOf({ another: false }));
+    await prepare(backend);
+    expect(stepsOf(await askedTogether(backend, maybeInstalled))).not.toContain(shows);
+    expect(await runsAgainAfter(backend, () => write(backend), maybeInstalled)).toBe(true);
+    expect(stepsOf(await askedTogether(backend, maybeInstalled))).toContain(shows);
+  });
+
+  test("reads the registration summary, not the row, while the app runs the graph registered, and the row when it runs another", async () => {
+    const { backend } = await registered();
+    await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } });
+    const fromSummary = await watch(backend, Option.some(installedOf({ another: false })));
+    expect(readsOf(fromSummary.ranges)).toEqual({
+      workflows: { ranges: 0, documents: 0 },
+      registrationSummaries: { ranges: 1, documents: 1 },
+      flows: { ranges: 6, documents: 1 },
+      stepRuns: { ranges: 1, documents: 0 },
+    });
+    const ofAnother = await watch(backend, Option.some(installedOf({ another: true })));
+    expect(readsOf(ofAnother.ranges)).toEqual({
+      workflows: { ranges: 1, documents: 1 },
+      registrationSummaries: { ranges: 1, documents: 1 },
+      flows: { ranges: 6, documents: 1 },
+      stepRuns: { ranges: 1, documents: 0 },
+    });
+    const fromRow = await watch(backend);
+    expect({ fromSummary: fromSummary.answer, ofAnother: ofAnother.answer }).toEqual({ fromSummary: fromRow.answer, ofAnother: fromRow.answer });
+    expect(stepsOf(fromRow.answer)).toEqual(["classify"]);
+  });
+
+  test(`asked from the installed graph, runs again ${2 * TURNS_A_DAY} times an idle day, never for a write to the row alone, reading under 1 MB`, async () => {
+    const { backend, generation } = await registered();
+    const maybeInstalled = Option.some(installedOf({ another: false }));
+    // Each pass records a new time, so each one changes the row.
+    let passes = 0;
+    const retentionPass = () => {
+      passes += 1;
+      return backend.mutation(internal.retention.recordPass, { workflow: WORKFLOW, at: START + passes, runs: 0, turnTasks: 0, scheduleNext: false });
+    };
+    const writes: ReadonlyArray<{ readonly name: string; readonly write: () => Promise<unknown> }> = [
+      { name: "a timer turn arrives", write: () => backend.mutation(internal.events.timerTurn, { workflow: WORKFLOW, event: "requeue", generation }) },
+      { name: "the laptop takes it", write: () => backend.mutation(api.worker.take, takeOf("requeueDue")) },
+      {
+        name: "its lease is renewed",
+        write: async () => backend.mutation(api.worker.heartbeat, { run: (await runningRun(backend)).run, leaseMs: 60_000 }),
+      },
+      {
+        name: "its run completes",
+        write: async () => backend.mutation(api.worker.complete, { workflow: WORKFLOW, run: (await runningRun(backend)).run, endState: "checked" }),
+      },
+      { name: "a retention pass is recorded on the row", write: retentionPass },
+    ];
+    const reruns: Array<string> = [];
+    for (const turn of [1, 2, 3]) {
+      setSystemTime(new Date(START + turn * TURN_EVERY_MS));
+      for (const { name, write } of writes) if (await runsAgainAfter(backend, write, maybeInstalled)) reruns.push(`${turn}: ${name}`);
+    }
+    expect(reruns).toEqual([1, 2, 3].flatMap((turn) => [`${turn}: a timer turn arrives`, `${turn}: the laptop takes it`]));
+    // The same write to the row runs a watcher that reads the row again: what reading the summary saves.
+    expect(await runsAgainAfter(backend, retentionPass)).toBe(true);
+    // Each run reads the summary and, at most, the one flow at the head of the timer's queue; every other range is empty.
+    const { summaryBytes, flowBytes } = await backend.run(async ({ db }) => ({
+      summaryBytes: JSON.stringify(await found(db.query("registrationSummaries").withIndex("by_creation_time").first())).length,
+      flowBytes: JSON.stringify(await found(db.query("flows").withIndex("by_creation_time").first())).length,
+    }));
+    expect(2 * TURNS_A_DAY * (summaryBytes + flowBytes)).toBeLessThan(1_000_000);
   });
 });

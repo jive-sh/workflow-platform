@@ -714,7 +714,18 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       takeableSteps: FunctionReference<
         "query",
         "internal",
-        { steps: Array<string>; workflow: string },
+        {
+          installed?: {
+            graphHash: string;
+            steps: Array<{
+              budget: "agents" | "cpu";
+              places: Array<string>;
+              step: string;
+            }>;
+          };
+          steps: Array<string>;
+          workflow: string;
+        },
         null | Array<{ heads: Array<string>; step: string }>,
         Name
       >;
@@ -948,6 +959,18 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           paused?: boolean;
         },
         null,
+        Name
+      >;
+      registrationSummary: FunctionReference<
+        "query",
+        "internal",
+        { workflow: string },
+        null | {
+          budgets: { agents: number; cpu: number };
+          graphHash: string;
+          package?: { name: string; repository?: string; version: string };
+          paused: boolean;
+        },
         Name
       >;
       remove: FunctionReference<

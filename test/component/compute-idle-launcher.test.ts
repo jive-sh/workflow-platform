@@ -6,6 +6,7 @@ import { Option, Schema } from "effect";
 import { connectorOf, workflowOf } from "../components";
 import { activateComputeScheduler, computeLauncherFunctions, computeLauncherTables, type KeepWarm, TaskSchema, Workflow } from "../../src";
 import type { Requirement } from "../../src/compute/bindings";
+import { graphHashOf } from "../../src/registration-summary";
 import { providerMachineValidator } from "../../src/compute/machine";
 import schema from "../../component/schema";
 import { found, nth } from "../present";
@@ -207,7 +208,7 @@ const fixture = async () => {
       const taken = await found(t.mutation(component(workflow).worker.take, { worker: `compute:${worker}`, steps, leaseMs: MINUTE }));
       await t.mutation(component(workflow).worker.complete, { run: taken.run, workflow, endState: "done" });
     },
-    registration: (workflow: string) => t.query(component(workflow).workflows.get, { workflow }),
+    registrationSummary: (workflow: string) => t.query(component(workflow).workflows.registrationSummary, { workflow }),
     launches: async () => {
       const jobs = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(8192));
       return jobs.filter(({ name }) => name === "launcher:launch");
@@ -226,21 +227,24 @@ const minutesUntil = async (f: Fixture, done: () => boolean, most: number) => {
 };
 
 describe("an idle server", () => {
-  test("claims over a day only the workflow kept warm, once every five minutes, each claim reading only its registration", async () => {
+  test("claims over a day only the workflow kept warm, once every five minutes, each claim reading only its registration summary", async () => {
     const f = await fixture();
     for (let minute = 0; minute < DAY / MINUTE; minute++) await f.minute();
     // Before, every wake claimed `reports` and `kept`: 2,880 claims a day, each reading the bindings, the permissions,
-    // up to 64 ended launches and the workflow twice. Now `kept`'s budget of 0 ends each of its claims at its registration.
+    // up to 64 ended launches and the workflow twice. Now `kept`'s budget of 0 ends each of its claims at its registration
+    // summary, before its graph is read: the summary is of the graph this server installs.
     expect(f.counts.claims.filter((name) => name === "kept")).toHaveLength(DAY / (5 * MINUTE));
     expect(f.counts.claims.filter((name) => name !== "kept")).toEqual([]);
     expect({ requirements: f.counts.requirements, capabilities: f.counts.capabilities }).toEqual({ requirements: 0, capabilities: 0 });
     expect(await f.launches()).toHaveLength(DAY / (5 * MINUTE));
     expect({ created: f.created, launches: await f.rows() }).toEqual({ created: [], launches: [] });
-    // What the day read: the wake's own schedule row on every wake, and `kept`'s registration on each of its claims. Every
-    // other read (the live launches, the machine steps' queues) is an index range that finds nothing.
+    // What the day read: the wake's own schedule row on every wake, and `kept`'s registration summary on each of its
+    // claims. Every other read (the live launches, the machine steps' queues) is an index range that finds nothing.
     const scheduleBytes = JSON.stringify(await f.schedule()).length;
-    const registrationBytes = JSON.stringify(await found(f.registration("kept"))).length;
-    expect((DAY / MINUTE) * scheduleBytes + (DAY / (5 * MINUTE)) * registrationBytes).toBeLessThan(1_000_000);
+    const summary = await found(f.registrationSummary("kept"));
+    expect(summary.graphHash).toBe(graphHashOf(kept.graph));
+    const summaryBytes = JSON.stringify(summary).length;
+    expect((DAY / MINUTE) * scheduleBytes + (DAY / (5 * MINUTE)) * summaryBytes).toBeLessThan(1_000_000);
   }, 300_000);
 
   test("never claims a workflow with no step on a machine, nor one whose machines aren't bound, even with a task waiting", async () => {

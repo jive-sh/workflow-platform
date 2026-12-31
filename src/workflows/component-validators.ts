@@ -21,11 +21,15 @@ import {
 } from "../graph";
 import { affinityBranchValidator } from "../affinity-branch";
 import { modelChoiceValidator } from "../model-selection";
+import { registrationSummaryValidator } from "../registration-summary";
 import { componentDeliverResourceEventResultValidator } from "../resource-events";
 
 /** What host view, overview, resource-use, and model modules ask a workflow's component and are answered, as JSON. */
 
 export const nullValue = v.null();
+
+/** A workflow's registration without its graph (`workflows.registrationSummary`), or null for one not registered. */
+export const maybeRegistrationSummary = v.union(v.null(), registrationSummaryValidator);
 
 export const workflowGetResult = v.union(
   v.null(),
@@ -294,8 +298,21 @@ export const workerRunAnswer = runAnswerValidator;
 export const oldestTakeableArgs = v.object({ steps: v.array(v.object({ workflow: v.string(), step: v.string(), drainOnly: v.optional(v.boolean()) })) });
 /** When the oldest task the steps may take entered its queue, or null for none. */
 export const oldestTakeableResult = v.union(v.null(), v.number());
-/** Steps of one workflow a signed-in person's machine watches (`worker.takeableSteps`). */
-export const takeableStepsArgs = v.object({ workflow: v.string(), steps: v.array(v.string()) });
+/**
+ * Steps of one workflow a signed-in person's machine watches (`worker.takeableSteps`), and what the app's installed graph
+ * says of them: its hash, and each step's budget and the places of its queues, leaving out a step it lacks or that runs no
+ * budget. The component goes by `installed` only while the graph registered has that hash, and otherwise by its row.
+ */
+export const takeableStepsArgs = v.object({
+  workflow: v.string(),
+  steps: v.array(v.string()),
+  installed: v.optional(
+    v.object({
+      graphHash: v.string(),
+      steps: v.array(v.object({ step: v.string(), budget: v.union(v.literal("agents"), v.literal("cpu")), places: v.array(v.string()) })),
+    }),
+  ),
+});
 /** Those of them that could hand out a task now, each with the flows at the head of its queues; null for a workflow not registered. */
 export const takeableStepsResult = v.union(v.null(), v.array(v.object({ step: v.string(), heads: v.array(v.string()) })));
 

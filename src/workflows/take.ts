@@ -3,8 +3,9 @@ import { compareValues, v, type ObjectType } from "convex/values";
 import { Array as Arr, Equal, Option, Order, Record } from "effect";
 import { gitMirrorRefusalOf } from "../compute/git-mirrors";
 import { computeTakeAllowed } from "../compute/tables";
-import { isModelAlternative, generativeResourceNames, type WorkflowGraph } from "../graph";
+import { isModelAlternative, generativeResourceNames, type WorkflowGraph, type WorkflowPackage } from "../graph";
 import { isTrue } from "../optional-field";
+import { graphHashOf } from "../registration-summary";
 import type { WorkflowComponentApi } from "./component-api";
 import { findGroup, resourcesOfStep } from "./declarations";
 import type { Installation, WorkflowModel } from "./installation";
@@ -70,6 +71,44 @@ interface Candidate {
   readonly steps: ReadonlyArray<Eligible>;
 }
 
+/** What `reportReader` reads of a workflow's registration to decide whether a report is kept for it. */
+interface RegisteredForReports {
+  readonly maybePackage: Option.Option<WorkflowPackage>;
+  /** Whether the workflow is registered with the graph this app has installed. */
+  readonly runsInstalledGraph: boolean;
+  /** The graph it is registered with, for a worker of an older version that may finish it; read only then. */
+  readonly readGraph: () => Promise<WorkflowGraph>;
+}
+/** How `reportReader` reads a workflow's registration: none for a workflow that isn't registered. */
+type ReadRegistration = (ctx: Context, workflow: InstalledWorkflow) => Promise<Option.Option<RegisteredForReports>>;
+
+/** A take's: the workflow's row, which the take itself goes by. */
+const readRegisteredRow: ReadRegistration = async (ctx, { component, definition }) =>
+  Option.map(Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: definition.name })), (registered) => ({
+    maybePackage: Option.fromUndefinedOr(registered.package),
+    runsInstalledGraph: compareValues(registered.graph, definition.graph) === 0,
+    readGraph: () => Promise.resolve(registered.graph),
+  }));
+
+/**
+ * A waiting worker's renewal (`modelReporter`): the registration's summary, which leaves out the graph, compared with the
+ * installed one by its hash. The graph is read only for a worker of an older version. A report kept on a stale summary
+ * gives no work: `take` reads the row.
+ */
+const readRegistrationSummary: ReadRegistration = async (ctx, { component, definition }) => {
+  const maybeSummary = Option.fromNullOr(await ctx.runQuery(component.workflows.registrationSummary, { workflow: definition.name }));
+  if (Option.isNone(maybeSummary)) return Option.none();
+  return Option.some({
+    maybePackage: Option.fromUndefinedOr(maybeSummary.value.package),
+    runsInstalledGraph: maybeSummary.value.graphHash === graphHashOf(definition.graph),
+    readGraph: async () =>
+      Option.getOrThrowWith(
+        Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: definition.name })),
+        () => new Error(`workflow ${definition.name} has a registration summary and no row`),
+      ).graph,
+  });
+};
+
 const isComputeDevice = (device: string): boolean => device.startsWith("compute:");
 const choiceOf = ({ maybeModel }: Eligible) => Option.flatMap(maybeModel, ({ maybeChoice }) => maybeChoice);
 
@@ -79,7 +118,7 @@ const choiceOf = ({ maybeModel }: Eligible) => Option.flatMap(maybeModel, ({ may
  * a waiting worker's renewal (`modelReporter`).
  */
 const reportReader =
-  ({ installed, declarations, models }: Installation) =>
+  ({ installed, declarations, models }: Installation, readRegistration: ReadRegistration) =>
   async (ctx: Context, args: ReportRequest): Promise<Reported> => {
     const reports = new Map<string, ModelReport>();
     const draining = new Map<string, WorkflowGraph>();
@@ -95,12 +134,13 @@ const reportReader =
     for (const { workflow, account, device, version, offers } of incoming) {
       if (device !== args.worker || isComputeDevice(device)) continue;
       if (Option.isSome(maybeRefresh) ? maybeRefresh.value.workflow !== workflow : !args.requested.has(workflow)) continue;
-      const { component, definition } = installed(workflow);
+      const workflowInstalled = installed(workflow);
+      const { component, definition } = workflowInstalled;
       const grants = declarations.workerResources(workflow);
-      const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }));
+      const maybeRegistered = await readRegistration(ctx, workflowInstalled);
       const maybeKnown = Option.filter(Option.all({ source: findPackage(definition), registered: maybeRegistered }), ({ source, registered }) =>
         Option.exists(
-          Option.fromUndefinedOr(registered.package),
+          registered.maybePackage,
           (one) =>
             one.version === version &&
             one.name === source.name &&
@@ -108,20 +148,18 @@ const reportReader =
         ),
       );
       if (grants.length === 0 || Option.isNone(maybeKnown)) continue;
-      const {
-        source,
-        registered: { graph },
-      } = maybeKnown.value;
+      const { source, registered } = maybeKnown.value;
       // While registration is held, a matching old worker can finish its resource-free graph.
       // It receives none of the incoming package's model grants, even when step names coincide.
       if (source.version !== version) {
+        const graph = await registered.readGraph();
         const isFree =
           Option.isNone(Option.fromUndefinedOr(graph.modelGroups)) &&
           Option.getOrElse(Option.map(Option.fromUndefinedOr(graph.resources), Record.isEmptyReadonlyRecord), () => true);
         if (isFree && Object.keys(declarations.resourcesOf(workflow)).every((name) => grants.includes(name))) draining.set(workflow, graph);
         continue;
       }
-      if (compareValues(graph, definition.graph) !== 0) continue;
+      if (!registered.runsInstalledGraph) continue;
       const report = { workflow, account, device, version, offers: mayOffer ? permittedOffers(definition.graph, grants, offers) : [] };
       reports.set(workflow, report);
       if (!mayOffer) continue;
@@ -160,7 +198,7 @@ const reportReader =
  * take would keep it: only for a managed machine with model groups, and only where it runs the registered version.
  */
 export const modelReporter = (installation: Installation) => {
-  const readReports = reportReader(installation);
+  const readReports = reportReader(installation, readRegistrationSummary);
   return async (ctx: Context, { worker, modelReports }: Reporting): Promise<void> => {
     await readReports(ctx, { worker, managed: true, modelGroups: true, modelReports, requested: new Set(modelReports.map(({ workflow }) => workflow)) });
   };
@@ -169,7 +207,7 @@ export const modelReporter = (installation: Installation) => {
 /** Gives a worker the task that has waited longest in front of any of its steps (`workflowFunctions`' `take`). */
 export const taskTaker = (installation: Installation) => {
   const { organization, installed, declarations, resources, models } = installation;
-  const readReports = reportReader(installation);
+  const readReports = reportReader(installation, readRegisteredRow);
   /** A task may have waited across a deploy or rebind. A machine's launch is checked again before any queue or model claim. */
   const mayComputeTake = async (ctx: Context, { worker, steps }: Taking): Promise<boolean> => {
     const maybeName = Option.filter(

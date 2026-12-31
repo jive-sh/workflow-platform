@@ -1,6 +1,8 @@
 import type { GenericQueryCtx } from "convex/server";
 import { type Infer, v } from "convex/values";
 import { Array as Arr, Option } from "effect";
+import { type Budgets, budgetOfStepKind, inputPlacesOf, type WorkflowGraph } from "../graph";
+import { graphHashOf } from "../registration-summary";
 import type { InstalledWorkflow } from "./installed";
 import type { WorkflowModel } from "./installation";
 
@@ -27,11 +29,28 @@ export interface StepState {
  */
 export const couldHandOut = (state: StepState): boolean => !state.paused && state.heads.length > 0 && state.running < state.limit;
 
+/** A step as the wait reads it: the budget its runs count against, and the places of its queues. */
+export interface WaitedStep {
+  readonly budget: keyof Budgets;
+  readonly places: ReadonlyArray<string>;
+}
+
+/** A step of `graph` as the wait reads it; none for a step the graph doesn't have or that runs no budget (a sub-workflow step). Pure. */
+export const findWaitedStep = (graph: WorkflowGraph, step: string): Option.Option<WaitedStep> =>
+  Option.flatMap(
+    Arr.findFirst(graph.steps, (one) => one.id === step),
+    ({ kind }) => {
+      const budget = budgetOfStepKind(kind);
+      return budget === "none" ? Option.none() : Option.some({ budget, places: inputPlacesOf(graph, step) });
+    },
+  );
+
 /**
  * The steps of `steps` that could hand out a task now, in the order asked, each with the flows at the head of its queues.
- * Each workflow named is asked once, for all of its steps, through its component (`worker.takeableSteps`), which reads its
- * row once and only what could change the answer. A step of a workflow not installed here, or not registered, is left
- * out: `take` gives nothing for it either. As a live query it changes only when one of those reads does.
+ * Each workflow named is asked once, for all of its steps, through its component (`worker.takeableSteps`), with what its
+ * installed graph says of them. The component reads its registration summary instead of its row while that is the graph
+ * registered, and otherwise only what could change the answer. A step of a workflow not installed here, or not registered,
+ * is left out: `take` gives nothing for it either. As a live query it changes only when one of those reads does.
  */
 export const readTakeableSteps = async (
   ctx: Pick<GenericQueryCtx<WorkflowModel>, "runQuery">,
@@ -43,7 +62,14 @@ export const readTakeableSteps = async (
     const maybeInstalled = Arr.findFirst(list, ({ definition }) => definition.name === workflow);
     if (Option.isNone(maybeInstalled)) continue;
     const named = steps.filter((one) => one.workflow === workflow).map(({ step }) => step);
-    const maybeTakeable = Option.fromNullOr(await ctx.runQuery(maybeInstalled.value.component.worker.takeableSteps, { workflow, steps: named }));
+    const { component, definition } = maybeInstalled.value;
+    const installed = {
+      graphHash: graphHashOf(definition.graph),
+      steps: named.flatMap((step) =>
+        Option.toArray(Option.map(findWaitedStep(definition.graph, step), ({ budget, places }) => ({ step, budget, places: [...places] }))),
+      ),
+    };
+    const maybeTakeable = Option.fromNullOr(await ctx.runQuery(component.worker.takeableSteps, { workflow, steps: named, installed }));
     const takeable = Option.getOrElse(maybeTakeable, () => []);
     headsByWorkflow.set(workflow, new Map(takeable.map(({ step, heads }) => [step, heads])));
   }

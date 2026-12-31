@@ -728,15 +728,18 @@ export type StepMeasurements = Infer<typeof stepMeasurementsValidator>;
 export const errorKept = (error: string): string =>
   error.length <= 8000 ? error : `${error.slice(0, 5000)}\n… ${error.length - 8000} characters of the error left out …\n${error.slice(-3000)}`;
 
-/** A short fingerprint of a graph, recorded on every step run so a record says which version of its workflow ran. */
-export const versionOf = (graph: WorkflowGraph): string => {
+/** The 32-bit FNV-1a hash of a text's characters, in eight hexadecimal digits. */
+export const fnv1aHexOf = (text: string): string => {
   let hash = 0x811c9dc5;
-  for (const character of JSON.stringify(graph)) {
+  for (const character of text) {
     hash ^= character.charCodeAt(0);
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash.toString(16).padStart(8, "0");
 };
+
+/** A short fingerprint of a graph, recorded on every step run so a record says which version of its workflow ran. */
+export const versionOf = (graph: WorkflowGraph): string => fnv1aHexOf(JSON.stringify(graph));
 
 /**
  * One place of a workflow's diagram, as the renderer names it: a line by its id, a step by its id, an end state by its

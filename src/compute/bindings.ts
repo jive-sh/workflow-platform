@@ -6,6 +6,7 @@ import { computeResourcesOf, generativeResourceNames, isModelAlternative, warmKe
 import { declaredResource, modelGroupOf, permits, resourcesOf } from "../graph-reads";
 import { optionalField } from "../optional-field";
 import type * as Wire from "./component-validators";
+import type { maybeRegistrationSummary } from "../workflows/component-validators";
 import { PLATFORM_MACHINE_FIELDS, type createdMachineValidator, type providerMachineValidator } from "./machine";
 
 type BoundRequest = {
@@ -85,7 +86,10 @@ export type Capacity = Infer<typeof Wire.capacity>;
 
 // The published library is rooted at src. Its component fixture checks these references against codegen.
 export interface LauncherComponent {
-  workflows: { get: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.maybeRegistration>> };
+  workflows: {
+    get: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.maybeRegistration>>;
+    registrationSummary: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof maybeRegistrationSummary>>;
+  };
   worker: {
     machineDemand: FunctionReference<"mutation", "internal", Infer<typeof Wire.demand>, { start: string[]; drain: string[]; more: boolean }>;
     hasMachineWork: FunctionReference<"query", "internal", Infer<typeof Wire.machineWorkFor>, boolean>;

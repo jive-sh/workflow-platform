@@ -1,5 +1,6 @@
 import { Array as Arr, Context, Effect, Option, pipe, Schema, Struct } from "effect";
-import { type FunctionHandle, makeFunctionReference } from "convex/server";
+import { type FunctionHandle, makeFunctionReference, type WithoutSystemFields } from "convex/server";
+import { compareValues } from "convex/values";
 import {
   type Budgets,
   errorKept,
@@ -21,7 +22,8 @@ import {
 import type { AffinityBranch } from "../src/affinity-branch";
 import { MACHINE_BATCH } from "../src/compute/machine";
 import type { SelectedModel } from "../src/model-selection";
-import { optionalField } from "../src/optional-field";
+import { isTrue, optionalField } from "../src/optional-field";
+import { graphHashOf, type RegistrationSummary } from "../src/registration-summary";
 import { internal } from "./_generated/api";
 import { decide, deleteReview, type Review } from "./review";
 import { notesOfTask } from "./notes";
@@ -38,7 +40,7 @@ import {
 /** How often a registered workflow's retention pass runs (`retention.ts`). */
 export const PRUNE_EVERY_MS = 24 * 60 * 60 * 1000;
 import type { Doc, Id, TableNames } from "./_generated/dataModel";
-import type { DatabaseReader, MutationCtx } from "./_generated/server";
+import type { DatabaseReader, DatabaseWriter, MutationCtx } from "./_generated/server";
 
 export type WorkflowRow = Doc<"workflows">;
 export type TaskRow = Doc<"tasks">;
@@ -290,6 +292,73 @@ export const findWorkflow = async (db: DatabaseReader, name: string): Promise<Op
       .unique(),
   );
 
+/** The fields of a workflow's row that are changed on their own: its budgets, its timers' generation, a retention pass. */
+export type WorkflowRowChange = Pick<WorkflowRow, "budgets"> | Pick<WorkflowRow, "timerGeneration" | "pruning"> | Pick<WorkflowRow, "lastPruned" | "pruning">;
+
+/**
+ * A write to a workflow's row: a new one, one replaced whole, some of its fields changed over whatever the row holds now
+ * (so a caller holding an older copy of the row undoes nothing written since), or one deleted.
+ */
+export type WorkflowRowWrite =
+  | { readonly kind: "insert"; readonly row: WithoutSystemFields<WorkflowRow> }
+  | { readonly kind: "replace"; readonly row: WorkflowRow }
+  | { readonly kind: "patch"; readonly id: Id<"workflows">; readonly changes: WorkflowRowChange }
+  | { readonly kind: "delete"; readonly row: WorkflowRow };
+
+/** The copy of a workflow's registration (`registrationSummaries`), once one was written. */
+export const findRegistrationSummary = async (db: DatabaseReader, name: string) =>
+  Option.fromNullOr(
+    await db
+      .query("registrationSummaries")
+      .withIndex("by_name", (q) => q.eq("name", name))
+      .unique(),
+  );
+
+/** What a workflow's row says of its registration, as its copy keeps it. */
+export const registrationSummaryOf = (row: WithoutSystemFields<WorkflowRow>): RegistrationSummary => ({
+  graphHash: graphHashOf(row.graph),
+  budgets: row.budgets,
+  paused: isTrue(Option.fromUndefinedOr(row.paused)),
+  ...optionalField("package", Option.fromUndefinedOr(row.package)),
+});
+
+/**
+ * THE ONE WRITER OF A WORKFLOW'S ROW. Every insert, replacement and deletion of a `workflows` row goes through here, and
+ * writes the row's copy (`registrationSummaries`) in the same transaction, so the two never disagree once it commits. The copy is
+ * written only when it differs: a write that changes nothing it holds (a timer's generation, a retention pass) writes no
+ * copy, so a query that reads the copy doesn't run again for it. Nothing else in the component writes either table
+ * (test/component/registration-copy.test.ts reads the component's source to hold it to that).
+ */
+export const writeWorkflowRow = async (db: DatabaseWriter, write: WorkflowRowWrite): Promise<Id<"workflows">> => {
+  if (write.kind === "delete") {
+    const maybeCopy = await findRegistrationSummary(db, write.row.name);
+    await db.delete(write.row._id);
+    if (Option.isSome(maybeCopy)) await db.delete(maybeCopy.value._id);
+    return write.row._id;
+  }
+  const written = await writtenWorkflowRow(db, write);
+  const copy = { name: written.row.name, ...registrationSummaryOf(written.row) };
+  const maybeCopy = await findRegistrationSummary(db, copy.name);
+  if (Option.isNone(maybeCopy)) await db.insert("registrationSummaries", copy);
+  else if (compareValues(Struct.omit(maybeCopy.value, ["_id", "_creationTime"]), copy) !== 0) await db.replace(maybeCopy.value._id, copy);
+  return written.id;
+};
+
+/** Writes a row that stays, and answers it as it is stored now: a changed one read back, since the caller's copy of it may be older. */
+const writtenWorkflowRow = async (
+  db: DatabaseWriter,
+  write: Exclude<WorkflowRowWrite, { readonly kind: "delete" }>,
+): Promise<{ readonly id: Id<"workflows">; readonly row: WithoutSystemFields<WorkflowRow> }> => {
+  if (write.kind === "insert") return { id: await db.insert("workflows", write.row), row: write.row };
+  if (write.kind === "replace") {
+    await db.replace(write.row._id, write.row);
+    return { id: write.row._id, row: write.row };
+  }
+  await db.patch(write.id, write.changes);
+  const row = Option.getOrThrowWith(Option.fromNullOr(await db.get(write.id)), () => new Error(`workflow row ${write.id} is gone`));
+  return { id: write.id, row };
+};
+
 /** What a read of one document finds. */
 const found = <Row>(read: () => Promise<Row>) => Effect.map(Effect.promise(read), (row) => Option.fromNullOr(row));
 
@@ -375,15 +444,18 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     readonly maybePackage: Option.Option<WorkflowPackage>;
   }) {
     const id = yield* Effect.promise(() =>
-      this.ctx.db.insert("workflows", {
-        name: input.graph.name,
-        ...optionalField("review", input.maybeReview),
-        graph: input.graph,
-        budgets: input.graph.budgets,
-        timerGeneration: 0,
-        version: versionOf(input.graph),
-        ...optionalField("hooks", input.maybeHooks),
-        ...optionalField("package", input.maybePackage),
+      writeWorkflowRow(this.ctx.db, {
+        kind: "insert",
+        row: {
+          name: input.graph.name,
+          ...optionalField("review", input.maybeReview),
+          graph: input.graph,
+          budgets: input.graph.budgets,
+          timerGeneration: 0,
+          version: versionOf(input.graph),
+          ...optionalField("hooks", input.maybeHooks),
+          ...optionalField("package", input.maybePackage),
+        },
       }),
     );
     yield* Effect.promise(() => markPlaceCountsInitialized(this.ctx.db, input.graph.name));
@@ -409,28 +481,28 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       ...optionalField("hooks", input.maybeHooks),
       ...optionalField("package", input.maybePackage),
     };
-    yield* Effect.promise(() => this.ctx.db.replace(input.workflow._id, replaced));
+    yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "replace", row: replaced }));
     yield* Effect.promise(() => initializePlaceCounts(this.ctx.db, replaced));
     this.workflowCache.set(replaced.name, Option.some(replaced));
     return replaced;
   }
 
   *setBudgets(input: { readonly workflow: WorkflowRow; readonly budgets: Budgets }) {
-    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { budgets: input.budgets }));
+    yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "patch", id: input.workflow._id, changes: { budgets: input.budgets } }));
     this.workflowCache.set(input.workflow.name, Option.some({ ...input.workflow, budgets: input.budgets }));
   }
 
   *setRunLimit(input: { readonly workflow: WorkflowRow; readonly maybeLimit: Option.Option<number> }) {
     const kept = Struct.omit(input.workflow, ["runLimit"]);
     const updated: WorkflowRow = { ...kept, ...optionalField("runLimit", input.maybeLimit) };
-    yield* Effect.promise(() => this.ctx.db.replace(input.workflow._id, updated));
+    yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "replace", row: updated }));
     this.workflowCache.set(input.workflow.name, Option.some(updated));
   }
 
   *setPaused(input: { readonly workflow: WorkflowRow; readonly paused: boolean }) {
     const kept = Struct.omit(input.workflow, ["paused"]);
     const updated: WorkflowRow = { ...kept, ...(input.paused ? { paused: true } : {}) };
-    yield* Effect.promise(() => this.ctx.db.replace(input.workflow._id, updated));
+    yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "replace", row: updated }));
     this.workflowCache.set(input.workflow.name, Option.some(updated));
   }
 
@@ -447,7 +519,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     const pruning = yield* Effect.promise(() =>
       this.ctx.scheduler.runAfter(PRUNE_EVERY_MS, internal.retention.scheduledPass, { workflow: input.workflow.name }),
     );
-    yield* Effect.promise(() => this.ctx.db.patch(input.workflow._id, { timerGeneration, pruning }));
+    yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "patch", id: input.workflow._id, changes: { timerGeneration, pruning } }));
     this.workflowCache.set(input.workflow.name, Option.some({ ...input.workflow, timerGeneration, pruning }));
   }
 
@@ -1256,6 +1328,6 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       if (deliveries.length === 0) break;
       for (const row of deliveries) yield* Effect.promise(() => this.ctx.db.delete(row._id));
     }
-    yield* Effect.promise(() => this.ctx.db.delete(workflow._id));
+    yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "delete", row: workflow }));
   }
 }

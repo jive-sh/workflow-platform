@@ -358,6 +358,16 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   `(workflow, account, device)` via `by_workflow_account_device` so concurrent multi-device polling on the same account
   never contends on a single row and `workflowFunctions`' `take` skips rewriting unchanged rows until half of their
   3-minute TTL has elapsed, keeping idle worker polls read-only.
+- **Registration summaries:** each workflow's component keeps a summary of its registration beside its row
+  (`registrationSummaries`: the graph's hash, the budgets, the pause and the package). Only `writeWorkflowRow` writes
+  either, together, in one transaction, and `workflows.registrationSummary` answers it. The callers that only decide
+  whether to ask anything of a workflow read it instead of the row and its graph: the workers' `budgets`, a waiting
+  machine's `reportModels` and `waiting`, and the launcher's claim of a workflow whose machine steps have no room.
+  - A workflow registered by an earlier version has no summary until its row is next written; until then it is
+    answered from its row. Every deploy registers every workflow, which writes it.
+  - `take` and the launcher's claims read the row itself. So a summary an earlier version left stale after a rollback
+    (a pause or a budget set while it ran) can only make a machine ask in vain, or wait, between the push and the
+    deploy's registration, which rewrites it. It never hands out work a pause or a budget of 0 forbids.
 - **Reads that go on past their usual size (5.6.1):** these no longer act as if the rows past a limit were not there.
   - A step that starts a sub-workflow task for each item of a list goes on once all of them have ended, up to the 8,192
     items Convex holds in one list.
@@ -681,8 +691,8 @@ mutation schedules the next wake and, in the same transaction, a `computeLaunche
   minutes after that, or about eleven when the wake that would have checked runs late.
 
 A wake with nothing to claim schedules no turn, and costs only index reads that find nothing (`worker.hasMachineWork`
-in the workflow's component). A claim of a workflow with no machine starting or running stops at its registration when
-no machine step has room in its budget. If the wake can't decide, its turn claims every workflow, as `launch` with no
+in the workflow's component). A claim of a workflow with no machine starting or running stops at its registration summary,
+before its graph is read, when no machine step has room in its budget. If the wake can't decide, its turn claims every workflow, as `launch` with no
 arguments does. A stale generation cannot schedule another turn. Empty queues and failed turns leave the next wake in
 place, and the next wake, a minute later, claims again. Remove the app's previous cron for `computeLauncher:launch` when
 switching to this scheduler.
@@ -1245,8 +1255,11 @@ circular dependency on `jive-abstract-organization`:
     `[{ workflow, step, heads }]`. A step qualifies when its workflow isn't paused, a task waits at it, and its budget
     has room. The answer holds no task's fields, files or notes.
   - It asks each workflow's component once for all the steps named of it (`worker.takeableSteps`), so every read is
-    indexed and bounded and the workflow's row is read once per run. Convex re-runs it only when one of those reads
-    changes, and it reads only what could change the answer (6.12.2). A paused workflow, or a step whose budget is 0,
+    indexed and bounded. With them it sends what its installed graph says of them (the graph's hash, each step's budget
+    and queues), so while that is the graph registered the component reads the workflow's registration summary instead
+    of its row and graph, and a write to the row that changes neither pause nor budgets (a timer's generation, a
+    retention pass) doesn't run it again; otherwise it reads the row once per run. Convex re-runs it only when one of
+    those reads changes, and it reads only what could change the answer (6.12.2). A paused workflow, or a step whose budget is 0,
     has none of its queues read. A budget's running runs are read only while a task waits at one of its steps. So a
     task arriving, a run freeing a budget a task waits on, a resume or a raised budget runs it again at once. A run
     ending while no task waits, a lease renewed, a skipped timer turn or a model report renewed doesn't. Before 6.12.2
@@ -1261,7 +1274,9 @@ circular dependency on `jive-abstract-organization`:
     launch), and an organization without `workflows.maybeWaiting`.
   - While it waits, the machine keeps its model offers in the activity view with `reportModels({ sessionToken,
     packageVersions, modelOffers })`. This is the same report `take` carries, admitted the same way, and it answers
-    `{ renewInMs }`: two minutes, which keeps the three-minute report from expiring.
+    `{ renewInMs }`: two minutes, which keeps the three-minute report from expiring. A renewal reads the workflow's
+    registration summary, never its row and graph: it keeps the report only where the package version reported is the
+    one registered and the summary's graph hash is the installed graph's. `take` still checks both on the row.
   - Upgrading from 6.8: `WorkflowReferences.maybeWaiting` and `maybeReportModels` are required, so an organization
     that offers neither sets both to `Option.none()`. Its machines then keep asking `take` on their own timer.
 - **Retracting feedback (5.4.0):** `workerHttp`'s `retractFeedback` serves `POST /worker/feedback/retract` with

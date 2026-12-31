@@ -16,6 +16,7 @@ export interface WorkflowComponentApi {
   readonly workflows: {
     readonly get: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.workflowGetResult>>;
     readonly counts: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.workflowCountsResult>>;
+    readonly registrationSummary: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.maybeRegistrationSummary>>;
     readonly register: FunctionReference<"mutation", "internal", Infer<typeof Wire.workflowRegisterArgs>, NullValue>;
     readonly remove: FunctionReference<"mutation", "internal", { workflow: string }, NullValue>;
     readonly setPaused: FunctionReference<"mutation", "internal", { workflow: string; paused: boolean }, NullValue>;

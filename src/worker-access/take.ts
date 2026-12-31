@@ -42,6 +42,12 @@ interface Admitting {
   readonly versions: Readonly<Record<string, string>>;
   readonly mayOffer: boolean;
   readonly maybeRefresh: Option.Option<Infer<typeof modelReportOnly>>;
+  /**
+   * Whether a workflow is admitted only where the version reported is the one registered, read from its row. A renewal
+   * leaves it to the workflow functions' `reportModels`, which keeps a report only for the registered version and reads
+   * it from the registration's summary, so the graph is never read for it.
+   */
+  readonly checksRegisteredVersion: boolean;
 }
 
 /** A task a worker took, as the workflow's component gives it out. */
@@ -79,7 +85,7 @@ const admission = (input: AdmissionInput) => {
       const maybeReported = Option.filter(Record.get(versions, workflow), (version) => version !== "");
       if (Option.isNone(maybeReported)) continue;
       const version = maybeReported.value;
-      if (!Option.contains(findRegisteredVersion(await ctx.runQuery(workflows.workflow, { workflow })), version)) continue;
+      if (args.checksRegisteredVersion && !Option.contains(findRegisteredVersion(await ctx.runQuery(workflows.workflow, { workflow })), version)) continue;
       admitted.add(workflow);
       if (grants.length === 0 || isComputeWorker(who)) continue;
       const maybeAccount = who.maybeAccount;
@@ -115,6 +121,7 @@ export const modelReportKeeper = (input: AdmissionInput) => {
       versions: args.packageVersions,
       mayOffer: true,
       maybeRefresh: Option.none(),
+      checksRegisteredVersion: false,
     });
     if (reports.length > 0) await ctx.runMutation(reportModels, { worker: who.device, modelReports: reports });
     return { renewInMs: MODEL_REPORT_RENEW_EVERY_MS };
@@ -148,6 +155,7 @@ export const taskFinder = (input: AdmissionInput & Pick<WorkerAccessInput, "mayb
       versions: Option.getOrElse(Option.fromUndefinedOr(args.packageVersions), () => ({})),
       mayOffer: isTrue(Option.fromUndefinedOr(args.modelGroups)),
       maybeRefresh,
+      checksRegisteredVersion: true,
     });
     if (admitted.size === 0 || (Option.isSome(maybeRefresh) && reports.length !== 1)) return Option.none();
     const maybeAnswer = Option.fromNullishOr(

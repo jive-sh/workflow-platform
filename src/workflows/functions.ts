@@ -634,9 +634,8 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
     }),
     /**
      * Each installed workflow's budget limits, or null for one not registered, so a worker asks `take` only for steps a
-     * budget can admit (`WorkerFunctions.budgets`). It reads only the workflow rows, which change only on registration
-     * and `setBudgets`, so Convex answers it from its cache; `installedWorkflows` reads the task counts too, which every
-     * timer tick changes.
+     * budget can admit (`WorkerFunctions.budgets`). It reads each workflow's registration summary, never its graph; the
+     * worker's `take` still checks the budgets on the workflow's row.
      */
     budgets: internalQuery({
       args: {},
@@ -646,7 +645,7 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
           component,
           definition: { name },
         } of list) {
-          const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow: name }));
+          const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.registrationSummary, { workflow: name }));
           rows.push({ workflow: name, ...encodeBudgets({ budgets: Option.map(maybeRegistered, ({ budgets }) => budgets) }) });
         }
         return rows;
