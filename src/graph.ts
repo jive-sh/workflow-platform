@@ -1,5 +1,6 @@
 import { affinityBranchProblems, affinityBranchValidator } from "./affinity-branch";
 import { runsBundledWorker } from "./compute/command";
+import { gitMirrorMountOf, gitMirrorRepositoriesOf } from "./compute/git-mirrors";
 import { machineValidator } from "./compute/machine";
 import { AgentRunner } from "./definition/agent-runner";
 import { allows, declaredResource, isDecision, modelGroupOf, resourcesOf, servicesOf } from "./graph-reads";
@@ -580,6 +581,13 @@ export const problemsOf = (graph: WorkflowGraph): ReadonlyArray<string> => {
       }
       if (!path.startsWith("/") || paths.has(path)) problems.push(`step ${step.id} needs a distinct absolute mount path for ${filesystem}`);
       paths.add(path);
+    }
+    const maybeGitMirrors = Option.fromUndefinedOr(machine.gitMirrors);
+    if (Option.isSome(maybeGitMirrors)) {
+      if (Option.isNone(gitMirrorMountOf(machine)))
+        problems.push(`step ${step.id} keeps its git mirrors on ${maybeGitMirrors.value}, which its machine does not mount`);
+      if (gitMirrorRepositoriesOf(graph, step).length === 0)
+        problems.push(`step ${step.id} keeps git mirrors, so it needs read access to a git-host repository resource`);
     }
   }
   for (const { resource, steps } of workers) {

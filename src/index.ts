@@ -28,6 +28,7 @@ export * from "./activity-graph";
 export * from "./definition/outside-service";
 export * from "./compute/machine";
 export * from "./compute/command";
+export * from "./compute/git-mirrors";
 export * from "./compute/worker-report";
 export * from "./compute/instance";
 export * from "./compute/tables";

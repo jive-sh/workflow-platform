@@ -7,7 +7,7 @@ import type { StepOutcome, StepReport } from "./outcome";
 import type { Tasks } from "./tasks";
 import type { SelectedModel } from "../model-selection";
 
-/** A clean disposable per-task git worktree checked out from a shared bare mirror volume. */
+/** A task's own clean checkout of a commit, made on the machine's own disk from a shared bare mirror on a volume. */
 export interface GitWorkspaceCheckout {
   readonly repo: string;
   readonly branch: string;
@@ -15,7 +15,7 @@ export interface GitWorkspaceCheckout {
   readonly affinityKey: string;
   /** Exact fetched commit SHA checked out in detached HEAD mode. */
   readonly commit: string;
-  /** Absolute path to the disposable per-task working tree. */
+  /** Absolute path to the task's own working tree (named for 5.7.0's worktrees), deleted when its run ends. */
   readonly worktreePath: string;
   /** Absolute path to the backing shared bare git mirror on the persistent volume. */
   readonly mirrorPath: string;
@@ -39,7 +39,7 @@ export interface StepInput<Fields> {
   readonly resources: Readonly<Record<string, BoundResource>>;
   /** Effective git repository and branch affinity for this step run, if declared on the task or step. */
   readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
-  /** Prepared disposable git worktree for `maybeAffinityBranch` when the worker has a persistent mirror volume configured. */
+  /** The run's own checkout of `maybeAffinityBranch`, when the worker keeps git mirrors (`maybeGitWorkspace`). */
   readonly maybeGitCheckout: Option.Option<GitWorkspaceCheckout>;
 }
 

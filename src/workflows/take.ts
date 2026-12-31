@@ -1,6 +1,7 @@
 import type { FunctionReturnType, GenericMutationCtx } from "convex/server";
 import { compareValues, v, type ObjectType } from "convex/values";
 import { Array as Arr, Equal, Option, Order, Record } from "effect";
+import { gitMirrorRefusalOf } from "../compute/git-mirrors";
 import { computeTakeAllowed } from "../compute/tables";
 import { isModelAlternative, generativeResourceNames, type WorkflowGraph } from "../graph";
 import { isTrue } from "../optional-field";
@@ -299,7 +300,11 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
     return Arr.head(Arr.sortWith(candidates, ({ enteredAt }) => enteredAt, Order.Number));
   };
 
-  /** Reserves the model a taken run uses, and says what each of its step's resources is bound to. */
+  /**
+   * Reserves the model a taken run uses, and says what each of its step's resources is bound to. A run whose step keeps
+   * git mirrors and whose `affinityBranch` names a repository its step's bindings don't reach fails here with why, in
+   * the same transaction, and the worker is given nothing: the worker checks again, but a changed worker would not.
+   */
   const claim = async (
     ctx: Context,
     taken: Taken,
@@ -308,7 +313,8 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
     workflowRequirements: ReadonlyMap<string, ReadonlyArray<ResourceRequirement>>,
   ) => {
     const { run, step } = taken;
-    const stepNames: ReadonlyArray<string> = Option.getOrElse(Option.map(declarations.findStep(taken.workflow, step), resourcesOfStep), () => []);
+    const maybeGraphStep = declarations.findStep(taken.workflow, step);
+    const stepNames: ReadonlyArray<string> = Option.getOrElse(Option.map(maybeGraphStep, resourcesOfStep), () => []);
     const local = declarations.workerResources(taken.workflow);
     const maybeCached = Option.fromUndefinedOr(workflowRequirements.get(taken.workflow));
     const maybeBound: Option.Option<ResourceBindings> =
@@ -323,6 +329,18 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
               ),
             )
           : await resources.findBoundOfStep(ctx, taken);
+    const maybeRefusal = Option.flatMap(maybeGraphStep, (graphStep) =>
+      gitMirrorRefusalOf({
+        graph: workflow.definition.graph,
+        step: graphStep,
+        maybeAffinityBranch: Option.fromUndefinedOr(taken.affinityBranch),
+        bindings: Option.getOrElse(maybeBound, () => ({})),
+      }),
+    );
+    if (Option.isSome(maybeRefusal)) {
+      await ctx.runMutation(workflow.component.worker.fail, { run, error: maybeRefusal.value });
+      return Option.none();
+    }
     const maybeAdditional = models.findAdditionalModels(taken.workflow, step, Option.fromUndefinedOr(reports.get(taken.workflow)));
     const maybeSelected = Arr.findFirst(steps, ({ offered }) => offered.step === step);
     const maybeModel = Option.flatMap(maybeSelected, (one) => one.maybeModel);
@@ -356,11 +374,11 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
       ...maybeAdditional.value,
       [choice.resource]: model.binding,
     }));
-    return {
+    return Option.some({
       ...taken,
       ...Record.getSomes({ resources: Option.orElse(maybeWithChoice, () => maybeBound) }),
       ...Record.getSomes({ modelResource: Option.map(maybeModel, ({ resource }) => resource) }),
-    };
+    });
   };
 
   return async (ctx: Context, args: Taking) => {
@@ -386,6 +404,6 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
       }),
     );
     if (Option.isNone(maybeTaken) || reported.draining.has(maybeTaken.value.workflow)) return maybeTaken;
-    return Option.some(await claim(ctx, maybeTaken.value, oldest, reported, workflowRequirements));
+    return await claim(ctx, maybeTaken.value, oldest, reported, workflowRequirements);
   };
 };

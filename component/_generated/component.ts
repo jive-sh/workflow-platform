@@ -787,6 +787,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                   path: string;
                   readOnly?: boolean;
                 }>;
+                gitMirrors?: string;
                 image: string;
                 memoryGib: number;
                 module?: string;
@@ -879,6 +880,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                   path: string;
                   readOnly?: boolean;
                 }>;
+                gitMirrors?: string;
                 image: string;
                 memoryGib: number;
                 module?: string;

@@ -499,6 +499,8 @@ export const reports = Workflow.make({
 
 List one worker resource with `run` permission in the step's access and include each mounted filesystem
 with `mount` permission. Use `filesystems: []` for no mounts. Omitting `readOnly` or setting it to `false` permits writes.
+A mount can hold the step's bare git mirrors (`gitMirrors`, 6.8.0): see
+[Repository affinity and git mirrors](#repository-affinity-and-git-mirrors-570-680).
 The network can be `none`, `internet`, or `addresses` with an address list and optional ports. The worker needs
 access to the organization's Convex and HTTP endpoints. A command that installs packages also needs registry access.
 `machineCommand(packages)` builds a Bun install command for the workflow package's own versioned packages; the machine
@@ -789,49 +791,141 @@ Drain them in the deployment that owns the pool before switching.
    Before removing a workflow component, require zero active runs and zero starting or running rows for it.
    A missing component cannot prove quiescence.
 
-## Repository affinity and bare-mirror worktrees (5.7.0)
+## Repository affinity and git mirrors (5.7.0, 6.8.0)
 
-Steps and tasks operating on a shared Git repository can declare an optional `affinityBranch` (`{ repo: string; branch: string }`) rather than an opaque affinity key or versioned snapshot directory.
+A step that works on a git repository names the branch it starts from with `affinityBranch` (`{ repo, branch }`). Its
+machine can keep a bare mirror of that repository on a volume, so a task fetches only the commits that are new since the
+last task, instead of cloning the whole repository, and gets its own clean checkout of the branch's newest commit.
 
-### Declaring `affinityBranch` on steps or tasks
+### On a machine the launcher starts (6.8.0)
 
-Set `maybeAffinityBranch` on any runnable step, or pass `affinityBranch` when creating a task (`tasks.create` / `workflows.createTask`). A task-level `affinityBranch` overrides the step's static declaration; when omitted, the step's declaration applies. Invalid repository segments, path traversal (`..`), leading dashes, or unsafe git ref names are refused at workflow registration and task creation time.
+Name the mount that holds the mirrors in `gitMirrors`, and list the repository as a resource the step reads:
 
 ```ts
-import { Option } from "effect";
-import { formatAffinityKey, toWorkpoolTaskSpec, Workflow, WORKPOOL_TASK_SPEC_DEFAULTS } from "@jive-sh/workflow-platform";
-
-const buildStep = step.code({
-  ...Workflow.STEP_DEFAULTS,
-  maybeAffinityBranch: Option.some({ repo: "open-empires/aoe2-in-browser", branch: "main" }),
-  endStates: ["done"],
-  *run(input) {
-    const checkout = Option.getOrThrow(input.maybeGitCheckout);
-    // checkout.worktreePath is a clean detached git worktree at checkout.commit
-    return Workflow.outcome("done");
-  },
-});
-
-// Deterministic workpool routing key (`<repo>#<branch>`, <= 128 ASCII chars):
-const key = formatAffinityKey({ repo: "open-empires/aoe2-in-browser", branch: "main" });
-// => "open-empires/aoe2-in-browser#main"
-
-const workpoolSpec = toWorkpoolTaskSpec({
-  ...WORKPOOL_TASK_SPEC_DEFAULTS,
-  pool: "aoe2",
-  taskId: "task-1",
-  workflow: "aoe2-decomp",
-  step: "build",
-  flowId: "flow-1",
-  maybeAffinityBranch: Option.some({ repo: "open-empires/aoe2-in-browser", branch: "main" }),
-});
+resources: {
+  machines: { provider: "compute", type: "worker", permissions: ["run"] },
+  mirrors: { provider: "compute", type: "filesystem", permissions: ["mount"] },
+  source: { provider: "git-host", type: "repository", permissions: ["read"] },
+},
+steps: (step) => ({
+  build: step.code({
+    ...Workflow.STEP_DEFAULTS,
+    maybeAffinityBranch: Option.some({ repo: "jive-sh/workflow-platform", branch: "main" }),
+    access: { ...Workflow.NO_ACCESS, resources: ["machines", "mirrors", "source"] },
+    maybeMachine: Option.some({
+      image: "oven/bun:1.4.4", module: "build-workflow/workflows",
+      command: machineCommand([`${manifest.name}@${manifest.version}`]),
+      cpus: 2, memoryGib: 4, network: { kind: "internet" }, timeoutSeconds: 1800,
+      filesystems: [{ filesystem: "mirrors", path: "/mnt/mirrors" }],
+      gitMirrors: "mirrors",
+    }),
+    endStates: ["done"],
+    *run(input) {
+      const checkout = Option.getOrThrow(input.maybeGitCheckout);
+      // checkout.worktreePath is this task's own clean checkout of checkout.commit
+      return Workflow.outcome("done");
+    },
+  }),
+}),
 ```
 
-When dispatching through `jive-resource-provider-workpool`, `affinityKey` (`<repo>#<branch>`) is matched as a soft preference via O(1) indexed `workpoolWarmKeys` lookups against each worker's bounded `warmKeys` (`<= 32` keys), falling back immediately to any eligible idle worker when no warm worker is free.
+The organization binds `mirrors` to a share and `source` to the repository, as it binds any resource. Then each task of
+the step:
 
-### Bare mirror layout, serialized refresh, and disposable worktree lifecycle
+1. **Is handed out only for a repository bound to its step.** The organization's server checks, when it hands the task
+   out, that the task's repository (the task's own `affinityBranch`, or else the step's) is the one bound to a git-host
+   repository resource the step lists, ignoring case. When it isn't, the run fails with why, for example `step build
+   may fetch only a repository bound to source; acme/other is bound to none of them`, and the task follows its step's
+   retry rules. The worker checks again before it fetches.
+2. **Learns where the repository is from its connector.** The worker calls the bound resource's `repositories.get` as
+   the run, and fetches from the `url` it answers. The platform names no git host itself. This release fetches only a
+   public repository: a run whose repository is private fails with why. Reading a private one needs a short-lived token
+   from the connector, which comes in a later release.
+3. **Brings the mirror up to the branch.** It makes `/mnt/mirrors/<repo>.git` with `git clone --bare` the first time,
+   and runs `git fetch` of the branch every time after. Fetching only adds objects and moves the branch's ref, so tasks
+   already running are not disturbed.
+4. **Gets a checkout of its own.** The checkout is a `git clone --shared` of the mirror on the machine's own disk (the
+   system's temporary directory), at the exact commit fetched. It borrows the mirror's objects and writes nothing to the
+   volume. Its `origin` is the repository, never the mirror. It is deleted when the run ends, however it ends.
 
-Configure `createGitMirrorWorkspace` and pass it as `maybeGitWorkspace` on `WorkerOptions` (or call `withCheckout` / `acquireCheckout` directly):
+A machine without `gitMirrors`, and a step or task without a branch, work as before 6.8.0. A `gitMirrors` that names no
+mount of the same machine, or a step with `gitMirrors` that lists no git-host repository it may read, is refused when
+the workflow is registered. `gitMirrors` is left out of the graph when it isn't set, so existing workflows keep their
+graph and version, and the launcher never sends it to the connector.
+
+The machine's image needs `git` and `flock` (util-linux on Debian and Ubuntu, busybox on Alpine). A run on an image
+without them fails, saying which is missing. git is never given the worker's `JIVE_` variables, its session token
+among them, so nothing of the session reaches git, the volume or the checkout.
+
+### Several machines on one volume
+
+Every write to a mirror (the first clone, a fetch, replacing a damaged mirror) holds an exclusive `flock` on
+`<repo>.git.lock` beside it, for the whole write. Checkouts write nothing, so they take no lock.
+
+- **A write waits at most 5 minutes for the lock** (`maybeLockTimeoutMs`). After that, its run fails, saying that another
+  writer held the lock, and its task is tried again. A transfer that stays under 1,000 bytes a second for 60 seconds is
+  abandoned (`http.lowSpeedLimit`, `http.lowSpeedTime`), so a stalled fetch can't hold the lock for long.
+- **A writer that dies releases the lock.** On one machine, the lock ends with the process. On an NFS share, Linux takes
+  `flock` as a byte-range lock on the whole file ([flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html)), and
+  the server releases a dead client's locks once its lease expires
+  ([RFC 8881 §8.4.1](https://www.rfc-editor.org/rfc/rfc8881#section-8.4.1)). The next writer removes any lock file git
+  itself left in the mirror (`packed-refs.lock`, `refs/…/<branch>.lock`).
+- **Not yet proved on a DigitalOcean share.** CI proves the lock between processes on one disk. That it excludes two
+  droplets on one share, and that the share releases the lock of a droplet killed while it writes, rest on those
+  specifications until the live run on a droplet confirms them
+  ([issue 60](https://github.com/jive-sh/workflow-platform/issues/60)).
+- **5.7.0's checkouts were `git worktree`s of the mirror.** A worktree's record lives in the mirror, and `git worktree
+  prune` on one machine deleted the records of checkouts on another machine's disk. 6.8.0 makes none. A mirror made by
+  5.7.0 keeps working; its old records are unused.
+
+### A read-only mount
+
+Mount the volume with `readOnly: true` and nothing on it is written: no clone, no fetch, no lock. The worker reads where
+the branch is from the repository (`git ls-remote`) and checks the task out from the mirror when the mirror holds that
+commit. Otherwise the run fails, saying which, and what makes the mirror current:
+
+- `the volume holds no mirror of <repo> …`: no machine has made one yet. Let a step whose machine mounts the volume
+  read-write run first, or mount it read-write here.
+- `the mirror is older than <branch>: it holds <branch> at <commit>, and <branch> is at <commit>. …`: the branch moved
+  since a read-write machine last fetched it. The task is tried again, and passes once one has.
+
+### What fills the volume, and how to keep it
+
+A mirror never collects garbage (`gc.auto=0`, `maintenance.auto=false`): git warns that a `--shared` clone "will become
+corrupt" if its source loses objects it borrows ([git-clone](https://git-scm.com/docs/git-clone)). So the volume only
+grows:
+
+- **every object ever fetched**, the history of every branch that tasks named, objects of commits force-pushed away
+  included;
+- **one pack or a set of loose objects per fetch**, so many small fetches leave many small files, which a `git gc`
+  would combine;
+- **a staging directory `<repo>.git.init-<id>`** for each first clone a machine was killed in the middle of, and an
+  empty `<repo>.git.lock` per mirror.
+
+**To see how full it is,** run `df -h /mnt/mirrors` on a machine that mounts it, which shows the share's size and what is
+used. `git -C /mnt/mirrors/<repo>.git count-objects -vH` shows one mirror's size and how many loose objects it holds. A
+DigitalOcean share is at least 50 GiB, and the platform never resizes one.
+
+**To compact or reset a mirror safely,** stop everything that borrows from it first: a task's checkout reads the
+mirror's objects while its run lasts, and removing them breaks it.
+
+1. Pause every workflow whose steps mount the volume, and wait until none of their runs is running.
+2. On a machine that mounts the volume read-write, take the mirror's lock for the change, for example
+   `flock -x /mnt/mirrors/<repo>.git.lock git -C /mnt/mirrors/<repo>.git gc` to compact it, or
+   `flock -x /mnt/mirrors/<repo>.git.lock rm -rf /mnt/mirrors/<repo>.git` to remove it. The next task makes it again
+   from the repository.
+3. Delete any `<repo>.git.init-<id>` directory left beside it, and resume the workflows.
+
+What the volume costs: a DigitalOcean Standard share costs $0.15 per GiB per month, billed by its size, with a 50 GiB
+minimum, so $7.50 a month ([NFS pricing](https://docs.digitalocean.com/products/nfs/details/pricing/)). Uninstalling a
+workflow removes its machines, not the share: the share keeps its mirrors and its cost until an owner removes it
+(`removeFilesystem`).
+
+### On a worker you run yourself (5.7.0)
+
+A worker on your own machine keeps mirrors when you give it a workspace as `maybeGitWorkspace`. Its runs fetch from the
+address `resolveRemoteUrl` gives for a repository's name; a step whose machine names `gitMirrors` fetches only from its
+bound repository, as above:
 
 ```ts
 import { Option } from "effect";
@@ -840,23 +934,22 @@ import { createGitMirrorWorkspace, GIT_MIRROR_WORKSPACE_DEFAULTS, WORKER_DEFAULT
 const gitWorkspace = createGitMirrorWorkspace({
   ...GIT_MIRROR_WORKSPACE_DEFAULTS,
   mirrorsRoot: "/mnt/repos",
-  worktreesRoot: "/var/jive/runs",
+  worktreesRoot: "/var/jive/runs", // where each task's own checkout is made
   resolveRemoteUrl: (repo) => `git@github.com:${repo}.git`,
 });
 
-yield* workOnce({
-  ...WORKER_DEFAULTS,
-  worker: "warm-vm-1",
-  workflows: [workflow],
-  leaseMs: 120_000,
-  maybeGitWorkspace: Option.some(gitWorkspace),
-});
+yield* workOnce({ ...WORKER_DEFAULTS, worker: "warm-vm-1", workflows: [workflow], leaseMs: 120_000, maybeGitWorkspace: Option.some(gitWorkspace) });
 ```
 
-- **Bare mirror layout:** Each repository lives once on the persistent volume at `<mirrorsRoot>/<repo>.git` (for example, `/mnt/repos/open-empires/aoe2-in-browser.git`). Initial clones write into a unique sibling staging directory and atomically rename on success. Existing auth and SSH settings (including `GIT_SSH_COMMAND` for `jive org jive-sh ssh`) are preserved; `protocol.ext.allow=never` and `--` argument separators prevent option and protocol injection.
-- **Serialized refresh:** All mirror-mutating git operations (`clone`, `fetch`, `worktree add/remove/prune`) are serialized per canonical mirror path using an in-process Effect `Semaphore(1)` plus a cross-process atomic lockfile (`<mirrorPath>.lock`) with stale-lock reclamation. Refresh runs `git fetch --no-tags -- <remoteUrl> +refs/heads/<branch>:refs/remotes/origin/<branch>`, picking up new commits incrementally without disrupting concurrent readers. If a mirror fails integrity verification (`rev-parse --is-bare-repository` or `fsck --quick`), it is evicted and re-cloned cleanly once.
-- **Disposable per-task worktrees:** Each task receives an isolated detached worktree (`git worktree add --detach -- <worktreePath> <commit>`) under `<worktreesRoot>` pinned to the exact fetched commit SHA. Parallel tasks on the same branch never collide and never mutate the shared bare mirror. Cleanup runs unconditionally inside `Effect.acquireRelease` finalizers (on success, step error, defect, lease loss, or interruption), removing the worktree directory and pruning worktree metadata.
-- **Lazy `warmKeys` reporting:** `gitWorkspace.warmKeys()` maintains the bounded LRU set (max 32 keys), and `gitWorkspace.consumeWarmKeysUpdate()` returns `Option.some(keys)` only when membership changes so workers piggyback updates on `workpool.task.complete` or slow heartbeats with zero fan-out writes.
+A task's `affinityBranch` (`tasks.create` / `workflows.createTask`) replaces its step's. Invalid repository segments,
+path traversal (`..`), leading dashes and unsafe git ref names are refused when the workflow is registered and when the
+task is created. `formatAffinityKey` turns a branch into the plain key `<repo>#<branch>` (at most 128 ASCII characters),
+which a workpool can match against the keys its machines hold warm (`warmKeys()`, `consumeWarmKeysUpdate()`, at most 32
+a machine). Choosing a machine by what it holds is [issue 42](https://github.com/jive-sh/workflow-platform/issues/42).
+
+6.8.0 changes `GitMirrorWorkspaceOptions`: `maybeStaleLockMs` is gone, since no lock is taken over by its age;
+`maybeReadOnly` and `maybeMirrorLocks` are new, and `GIT_MIRROR_WORKSPACE_DEFAULTS` sets both. `acquireCheckoutFrom` takes the
+remote address directly.
 
 ## A step's resources (1.12.0)
 

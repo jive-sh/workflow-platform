@@ -1,6 +1,6 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { Array as Arr, Data, Duration, Effect, Option, pipe, Predicate, Record, Schema, Semaphore } from "effect";
+import { Array as Arr, Data, Effect, Option, pipe, Record, Semaphore } from "effect";
 import {
   affinityBranchProblems,
   formatAffinityKey,
@@ -11,6 +11,7 @@ import {
   type AffinityBranch,
 } from "../src/affinity-branch";
 import type { GitWorkspaceCheckout } from "../src/definition/step";
+import { flockMirrorLocks, type IMirrorLocks } from "./mirror-lock";
 
 /** Outcome of a single git subprocess invocation. */
 export interface GitCommandResult {
@@ -40,24 +41,32 @@ export class GitWorkspaceError extends Data.TaggedError("GitWorkspaceError")<{
   }
 }
 
-/** Configuration for a worker's persistent bare-mirror volume and disposable per-task worktree root, after `...GIT_MIRROR_WORKSPACE_DEFAULTS`. */
+/** Configuration for a worker's bare-mirror volume and its per-task checkouts, after `...GIT_MIRROR_WORKSPACE_DEFAULTS`. */
 export interface GitMirrorWorkspaceOptions {
-  /** Persistent volume root where shared bare git mirrors live (`<mirrorsRoot>/<repo>.git`). */
+  /** Root of the volume where the shared bare mirrors live (`<mirrorsRoot>/<repo>.git`), which several machines may mount. */
   readonly mirrorsRoot: string;
-  /** Writable scratch root where disposable per-task worktrees are checked out and deleted on exit. */
+  /**
+   * A root on the machine's own disk where each task's checkout is made, and deleted when the task's run ends. Its name is
+   * from 5.7.0, when checkouts were worktrees of the mirror.
+   */
   readonly worktreesRoot: string;
-  /** Resolves a logical repo identifier (e.g. `open-empires/aoe2-in-browser`) to a git remote URL or local mirror path. */
+  /** Resolves a logical repo identifier (e.g. `open-empires/aoe2-in-browser`) to a git remote URL, for `acquireCheckout`. */
   readonly resolveRemoteUrl: (repo: string) => string;
-  /** Optional extra environment variables merged over `process.env` (never strips `GIT_SSH_COMMAND` or signing config). */
+  /** Extra environment variables for git, merged over `process.env` without its `JIVE_` variables. */
   readonly maybeEnv: Option.Option<Readonly<Record<string, string>>>;
   /** Maximum warm affinity keys tracked per worker (capped at `MAX_WARM_KEYS` = 32). */
   readonly maybeMaxWarmKeys: Option.Option<number>;
-  /** Maximum time to wait for a cross-process mirror lock before failing (default 60_000 ms). */
+  /** How long a write waits for its mirror's lock before the run fails with why (default 300_000 ms). */
   readonly maybeLockTimeoutMs: Option.Option<number>;
-  /** Age after which an orphaned cross-process lockfile is treated as stale and reclaimed (default 300_000 ms). */
-  readonly maybeStaleLockMs: Option.Option<number>;
+  /**
+   * Whether the volume is mounted read-only (default false). Nothing on it is then written: a task is checked out from
+   * what its mirror holds, and a mirror that is missing or older than its branch fails the run with which.
+   */
+  readonly maybeReadOnly: Option.Option<boolean>;
   /** Optional git command runner override for fault-injection tests. */
   readonly maybeGitRunner: Option.Option<IGitRunner>;
+  /** Optional mirror lock override for tests; with none, the machine's `flock`. */
+  readonly maybeMirrorLocks: Option.Option<IMirrorLocks>;
 }
 
 /** Default optional settings for `createGitMirrorWorkspace`. */
@@ -65,21 +74,25 @@ export const GIT_MIRROR_WORKSPACE_DEFAULTS = {
   maybeEnv: Option.none<Readonly<Record<string, string>>>(),
   maybeMaxWarmKeys: Option.none<number>(),
   maybeLockTimeoutMs: Option.none<number>(),
-  maybeStaleLockMs: Option.none<number>(),
+  maybeReadOnly: Option.none<boolean>(),
   maybeGitRunner: Option.none<IGitRunner>(),
+  maybeMirrorLocks: Option.none<IMirrorLocks>(),
 } as const;
 
-const DEFAULT_LOCK_TIMEOUT_MS = 60_000;
-const DEFAULT_STALE_LOCK_MS = 300_000;
-const LOCK_POLL_INTERVAL_MS = 25;
+const DEFAULT_LOCK_TIMEOUT_MS = 300_000;
 
-const LockPayload = Schema.fromJsonString(Schema.Struct({ pid: Schema.Number, createdAt: Schema.Number }));
+/**
+ * Options for every git call that talks to a remote: no `ext::` transport, and a transfer that stays under 1,000 bytes a
+ * second for 60 seconds is abandoned, so a stalled fetch can't hold a mirror's lock for long.
+ */
+const REMOTE_SAFETY = ["-c", "protocol.ext.allow=never", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"] as const;
 
-const isFsErrorWithCode = (error: unknown, code: string): boolean => Predicate.isObject(error) && "code" in error && error["code"] === code;
+/** Variables the platform gives its own processes, such as the run's session token: git never needs them. */
+const isPlatformVariable = (name: string): boolean => name.startsWith("JIVE_");
 
-/** Builds a clean process environment preserving existing auth/SSH settings such as `GIT_SSH_COMMAND`. */
+/** The process environment for git, without the platform's own variables, keeping auth settings such as `GIT_SSH_COMMAND`. */
 const mergedGitEnv = (maybeExtra: Option.Option<Readonly<Record<string, string>>>): Readonly<Record<string, string>> => ({
-  ...Record.getSomes(Record.map(process.env, Option.fromUndefinedOr)),
+  ...Record.filter(Record.getSomes(Record.map(process.env, Option.fromUndefinedOr)), (_value, name) => !isPlatformVariable(name)),
   GIT_TERMINAL_PROMPT: "0",
   ...Option.getOrElse(maybeExtra, () => ({})),
 });
@@ -87,6 +100,10 @@ const mergedGitEnv = (maybeExtra: Option.Option<Readonly<Record<string, string>>
 /** Default git runner backed by async `Bun.spawn` so concurrent work never blocks the event loop. */
 export const bunGitRunner: IGitRunner = {
   *run(input) {
+    const operation = `git ${Option.getOrElse(Arr.head(input.args), () => "")}`.trim();
+    if (Option.isNone(Option.fromNullOr(Bun.which("git")))) {
+      return yield* Effect.fail(new GitWorkspaceError({ operation, repo: "", branch: "", cause: "git is not on this machine's image" }));
+    }
     return yield* Effect.tryPromise({
       try: async () => {
         const proc = Bun.spawn(["git", ...input.args], {
@@ -98,13 +115,7 @@ export const bunGitRunner: IGitRunner = {
         const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
         return { exitCode, stdout, stderr };
       },
-      catch: (cause) =>
-        new GitWorkspaceError({
-          operation: `git ${Option.getOrElse(Arr.head(input.args), () => "")}`.trim(),
-          repo: "",
-          branch: "",
-          cause: String(cause),
-        }),
+      catch: (cause) => new GitWorkspaceError({ operation, repo: "", branch: "", cause: String(cause) }),
     });
   },
 };
@@ -126,8 +137,8 @@ export const mirrorPathOf = (mirrorsRoot: string, repo: string): string => {
   return candidate;
 };
 
-const worktreePathOf = (worktreesRoot: string, taskId: string): string => {
-  const root = resolve(worktreesRoot);
+const checkoutPathOf = (checkoutsRoot: string, taskId: string): string => {
+  const root = resolve(checkoutsRoot);
   const sanitized = taskId
     .replace(/[^A-Za-z0-9._-]/g, "_")
     .replace(/^\.+/, "")
@@ -137,7 +148,7 @@ const worktreePathOf = (worktreesRoot: string, taskId: string): string => {
   const candidate = resolve(join(root, `${prefix}-${unique}`));
   const rootPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
   if (!candidate.startsWith(rootPrefix)) {
-    throw new Error(`Worktree path "${candidate}" escapes worktreesRoot "${root}"`);
+    throw new Error(`Checkout path "${candidate}" escapes worktreesRoot "${root}"`);
   }
   return candidate;
 };
@@ -157,50 +168,62 @@ const validateRemoteUrl = (remoteUrl: string, affinityBranch: AffinityBranch): E
   return Effect.succeed(trimmed);
 };
 
-const readLockPayload = (lockPath: string): Option.Option<{ readonly pid: number; readonly createdAt: number }> => {
-  try {
-    const raw = readFileSync(lockPath, "utf8");
-    return Schema.decodeUnknownOption(LockPayload)(raw);
-  } catch {
-    return Option.none();
-  }
+/**
+ * git's own lock files that a writer which died left in a mirror (`packed-refs.lock`, `refs/…/<branch>.lock`): they would
+ * make every later fetch fail. Only the holder of the mirror's lock may remove them, since only it can know no other
+ * writer runs.
+ */
+const removeLeftGitLocks = (mirrorPath: string): void => {
+  const top = readdirSync(mirrorPath)
+    .filter((name) => name.endsWith(".lock"))
+    .map((name) => join(mirrorPath, name));
+  const refs = join(mirrorPath, "refs");
+  const nested = existsSync(refs)
+    ? readdirSync(refs, { recursive: true, encoding: "utf8" })
+        .filter((name) => name.endsWith(".lock"))
+        .map((name) => join(refs, name))
+    : [];
+  for (const path of [...top, ...nested]) rmSync(path, { force: true });
 };
 
 /**
- * Manages shared bare git mirrors on a persistent volume and disposable per-task `git worktree` checkouts.
+ * Manages shared bare git mirrors on a volume that several machines may mount, and a disposable checkout per task on the
+ * machine's own disk.
  *
  * Concurrency and crash-safety invariants:
- * - Mirror clone, `git fetch`, `git worktree add`, `git worktree remove`, and `git worktree prune` are serialized
- *   per repository mirror via both an in-process Effect `Semaphore(1)` and a cross-process atomic lockfile.
- * - Initial bare clones write into a unique staging directory and atomically rename on success so partial clones
- *   are never visible to concurrent tasks.
- * - Every task gets a clean detached worktree (`git worktree add --detach`) pinned to the exact fetched commit SHA,
- *   so parallel tasks on the same branch never collide and never mutate the shared bare mirror.
- * - Worktree cleanup runs unconditionally in `Effect.acquireRelease` finalizers (success, error, lease loss, or
- *   interruption), with `rmSync` + `worktree prune` fallback so no directory or admin entry leaks.
+ * - Only mirror writes (the first clone, `git fetch`, removing a damaged mirror) change the volume. Each holds the mirror's
+ *   lock for its whole length: an in-process `Semaphore(1)`, then an exclusive `flock` on `<mirrorPath>.lock`
+ *   (`IMirrorLocks`), which works across machines on NFS. A write that waits longer than `maybeLockTimeoutMs` fails.
+ * - A first clone writes into a unique staging directory and is renamed into place, so a partial clone is never seen.
+ * - The mirror never collects garbage (`gc.auto=0`, `maintenance.auto=false`): a checkout borrows its objects.
+ * - A checkout is `git clone --shared --no-checkout` of the mirror, then a detached checkout of the exact commit. It writes
+ *   nothing to the mirror, so it needs no lock and works on a read-only mount, and its `origin` is the repository, never
+ *   the mirror. It is deleted in an `Effect.acquireRelease` finalizer on every exit path.
  */
 export class GitMirrorWorkspace {
   private readonly mirrorsRoot: string;
-  private readonly worktreesRoot: string;
+  private readonly checkoutsRoot: string;
   private readonly resolveRemoteUrl: (repo: string) => string;
   private readonly env: Readonly<Record<string, string>>;
   private readonly maxWarmKeys: number;
   private readonly lockTimeoutMs: number;
-  private readonly staleLockMs: number;
+  private readonly readOnly: boolean;
   private readonly gitRunner: IGitRunner;
+  private readonly mirrorLocks: IMirrorLocks;
   private readonly mirrorSemaphores = new Map<string, Semaphore.Semaphore>();
   private currentWarmKeys: ReadonlyArray<string> = [];
   private warmKeysDirty = false;
 
   constructor(options: GitMirrorWorkspaceOptions) {
     this.mirrorsRoot = resolve(options.mirrorsRoot);
-    this.worktreesRoot = resolve(options.worktreesRoot);
+    this.checkoutsRoot = resolve(options.worktreesRoot);
     this.resolveRemoteUrl = options.resolveRemoteUrl;
     this.env = mergedGitEnv(options.maybeEnv);
     this.maxWarmKeys = Math.max(1, Math.min(MAX_WARM_KEYS, Math.floor(Option.getOrElse(options.maybeMaxWarmKeys, () => MAX_WARM_KEYS))));
     this.lockTimeoutMs = Option.getOrElse(options.maybeLockTimeoutMs, () => DEFAULT_LOCK_TIMEOUT_MS);
-    this.staleLockMs = Option.getOrElse(options.maybeStaleLockMs, () => DEFAULT_STALE_LOCK_MS);
+    this.readOnly = Option.getOrElse(options.maybeReadOnly, () => false);
     this.gitRunner = Option.getOrElse(options.maybeGitRunner, () => bunGitRunner);
+    this.mirrorLocks = Option.getOrElse(options.maybeMirrorLocks, () => flockMirrorLocks);
   }
 
   /** Current bounded LRU list of warmed `<repo>#<branch>` affinity keys on this worker (at most 32). */
@@ -227,6 +250,12 @@ export class GitMirrorWorkspace {
     return result.removed;
   }
 
+  private markWarm(affinityBranch: AffinityBranch): void {
+    const updated = touchWarmKey(this.currentWarmKeys, formatAffinityKey(affinityBranch), this.maxWarmKeys);
+    this.currentWarmKeys = updated.keys;
+    if (updated.membershipChanged) this.warmKeysDirty = true;
+  }
+
   private semaphoreFor(mirrorPath: string): Semaphore.Semaphore {
     const maybeExisting = Option.fromUndefinedOr(this.mirrorSemaphores.get(mirrorPath));
     if (Option.isSome(maybeExisting)) return maybeExisting.value;
@@ -235,82 +264,23 @@ export class GitMirrorWorkspace {
     return created;
   }
 
-  /** Acquires a cross-process atomic lockfile beside `mirrorPath` with stale-lock reclamation. */
-  private withFileLock<A, E, R>(
-    mirrorPath: string,
-    affinityBranch: AffinityBranch,
-    effect: Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E | GitWorkspaceError, R> {
-    const lockPath = `${mirrorPath}.lock`;
-    const lockTimeoutMs = this.lockTimeoutMs;
-    const staleLockMs = this.staleLockMs;
-
-    const acquire = Effect.gen(function* () {
-      mkdirSync(dirname(lockPath), { recursive: true });
-      const deadline = Date.now() + lockTimeoutMs;
-      while (true) {
-        try {
-          const fd = openSync(lockPath, "wx");
-          try {
-            writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), "utf8");
-          } finally {
-            closeSync(fd);
-          }
-          return lockPath;
-        } catch (error) {
-          if (!isFsErrorWithCode(error, "EEXIST")) {
-            return yield* Effect.fail(
-              new GitWorkspaceError({
-                operation: "lock",
-                repo: affinityBranch.repo,
-                branch: affinityBranch.branch,
-                cause: String(error),
-              }),
-            );
-          }
-          const maybePayload = readLockPayload(lockPath);
-          if (Option.exists(maybePayload, (payload) => Date.now() - payload.createdAt > staleLockMs)) {
-            try {
-              unlinkSync(lockPath);
-              continue;
-            } catch {
-              // Another process reclaimed or removed it concurrently.
-            }
-          }
-          if (Date.now() >= deadline) {
-            return yield* Effect.fail(
-              new GitWorkspaceError({
-                operation: "lock",
-                repo: affinityBranch.repo,
-                branch: affinityBranch.branch,
-                cause: `timed out after ${lockTimeoutMs}ms waiting for mirror lock ${lockPath}`,
-              }),
-            );
-          }
-          yield* Effect.sleep(Duration.millis(LOCK_POLL_INTERVAL_MS));
-        }
-      }
-    });
-
-    const release = (acquiredPath: string) =>
-      Effect.sync(() => {
-        try {
-          unlinkSync(acquiredPath);
-        } catch {
-          // Lock already removed.
-        }
-      });
-
-    return Effect.scoped(Effect.andThen(Effect.acquireRelease(acquire, release), effect));
-  }
-
-  /** Serializes operations on a single bare mirror across both fibers in this process and sibling processes. */
+  /** Runs one mirror write with the mirror's lock held: this process's semaphore, then the lock every machine shares. */
   private withMirrorLock<A, E, R>(
     mirrorPath: string,
     affinityBranch: AffinityBranch,
     effect: Effect.Effect<A, E, R>,
   ): Effect.Effect<A, E | GitWorkspaceError, R> {
-    return this.semaphoreFor(mirrorPath).withPermit(this.withFileLock(mirrorPath, affinityBranch, effect));
+    const locks = this.mirrorLocks;
+    const lockPath = `${mirrorPath}.lock`;
+    const timeoutMs = this.lockTimeoutMs;
+    const held = pipe(
+      Effect.sync(() => {
+        mkdirSync(dirname(lockPath), { recursive: true });
+      }),
+      Effect.andThen(Effect.gen(() => locks.hold({ lockPath, timeoutMs }))),
+      Effect.mapError((error) => new GitWorkspaceError({ operation: "lock", repo: affinityBranch.repo, branch: affinityBranch.branch, cause: error.message })),
+    );
+    return this.semaphoreFor(mirrorPath).withPermit(Effect.scoped(Effect.andThen(held, effect)));
   }
 
   private runGit(
@@ -335,32 +305,51 @@ export class GitMirrorWorkspace {
     );
   }
 
+  /** A git command in the mirror. Its files may belong to another user of the volume, which git trusts only when told. */
+  private runMirrorGit(operation: string, affinityBranch: AffinityBranch, mirrorPath: string, args: ReadonlyArray<string>) {
+    return this.runGit(operation, affinityBranch, ["-c", `safe.directory=${mirrorPath}`, "-C", mirrorPath, ...args]);
+  }
+
+  private failed(operation: string, affinityBranch: AffinityBranch, result: GitCommandResult, fallback: string): GitWorkspaceError {
+    return new GitWorkspaceError({
+      operation,
+      repo: affinityBranch.repo,
+      branch: affinityBranch.branch,
+      cause: result.stderr.trim() || fallback,
+    });
+  }
+
+  /** Whether `mirrorPath` holds a bare repository. */
+  private isMirror(mirrorPath: string, affinityBranch: AffinityBranch): Effect.Effect<boolean, GitWorkspaceError> {
+    if (!existsSync(mirrorPath)) return Effect.succeed(false);
+    return Effect.map(
+      this.runMirrorGit("verify-mirror", affinityBranch, mirrorPath, ["rev-parse", "--is-bare-repository"]),
+      (verified) => verified.exitCode === 0 && verified.stdout.trim() === "true",
+    );
+  }
+
+  /** Turns off garbage collection in a mirror, whose objects every checkout borrows. */
+  private keepEveryObject(mirrorPath: string, affinityBranch: AffinityBranch): Effect.Effect<void, GitWorkspaceError> {
+    return Effect.gen({ self: this }, function* () {
+      for (const [key, value] of [
+        ["gc.auto", "0"],
+        ["maintenance.auto", "false"],
+      ] as const) {
+        const configured = yield* this.runMirrorGit("config", affinityBranch, mirrorPath, ["config", key, value]);
+        if (configured.exitCode !== 0) return yield* Effect.fail(this.failed("config", affinityBranch, configured, `git config ${key} failed`));
+      }
+    });
+  }
+
   private cloneMirrorAtomic(mirrorPath: string, remoteUrl: string, affinityBranch: AffinityBranch): Effect.Effect<void, GitWorkspaceError> {
     return Effect.gen({ self: this }, function* () {
       mkdirSync(dirname(mirrorPath), { recursive: true });
       const stagingPath = `${mirrorPath}.init-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
       yield* pipe(
         Effect.gen({ self: this }, function* () {
-          const cloned = yield* this.runGit("clone", affinityBranch, [
-            "-c",
-            "protocol.ext.allow=never",
-            "clone",
-            "--bare",
-            "--no-tags",
-            "--",
-            remoteUrl,
-            stagingPath,
-          ]);
-          if (cloned.exitCode !== 0) {
-            return yield* Effect.fail(
-              new GitWorkspaceError({
-                operation: "clone",
-                repo: affinityBranch.repo,
-                branch: affinityBranch.branch,
-                cause: cloned.stderr.trim() || `git clone exited with code ${cloned.exitCode}`,
-              }),
-            );
-          }
+          const cloned = yield* this.runGit("clone", affinityBranch, [...REMOTE_SAFETY, "clone", "--bare", "--no-tags", "--", remoteUrl, stagingPath]);
+          if (cloned.exitCode !== 0) return yield* Effect.fail(this.failed("clone", affinityBranch, cloned, `git clone exited with code ${cloned.exitCode}`));
+          yield* this.keepEveryObject(stagingPath, affinityBranch);
           if (existsSync(mirrorPath)) {
             rmSync(mirrorPath, { recursive: true, force: true });
           }
@@ -375,94 +364,130 @@ export class GitMirrorWorkspace {
     });
   }
 
+  /** With the mirror's lock held: makes or repairs the mirror, fetches the branch, and answers its tip. */
   private ensureAndRefreshMirrorLocked(mirrorPath: string, remoteUrl: string, affinityBranch: AffinityBranch): Effect.Effect<string, GitWorkspaceError> {
     const branch = affinityBranch.branch;
     const remoteRef = `refs/remotes/origin/${branch}`;
     const refspec = `+refs/heads/${branch}:${remoteRef}`;
+    const fetch = () => this.runMirrorGit("fetch", affinityBranch, mirrorPath, [...REMOTE_SAFETY, "fetch", "--no-tags", "--", remoteUrl, refspec]);
 
     return Effect.gen({ self: this }, function* () {
-      let needsClone = !existsSync(mirrorPath);
-      if (!needsClone) {
-        const verified = yield* this.runGit("verify-mirror", affinityBranch, ["-C", mirrorPath, "rev-parse", "--is-bare-repository"]);
-        if (verified.exitCode !== 0 || verified.stdout.trim() !== "true") {
-          rmSync(mirrorPath, { recursive: true, force: true });
-          this.evictRepoKeys(affinityBranch.repo);
-          needsClone = true;
-        }
+      if (existsSync(mirrorPath)) removeLeftGitLocks(mirrorPath);
+      if (existsSync(mirrorPath) && !(yield* this.isMirror(mirrorPath, affinityBranch))) {
+        rmSync(mirrorPath, { recursive: true, force: true });
+        this.evictRepoKeys(affinityBranch.repo);
       }
+      if (existsSync(mirrorPath)) yield* this.keepEveryObject(mirrorPath, affinityBranch);
+      else yield* this.cloneMirrorAtomic(mirrorPath, remoteUrl, affinityBranch);
 
-      if (needsClone) {
-        yield* this.cloneMirrorAtomic(mirrorPath, remoteUrl, affinityBranch);
-      }
-
-      let fetched = yield* this.runGit("fetch", affinityBranch, [
-        "-C",
-        mirrorPath,
-        "-c",
-        "protocol.ext.allow=never",
-        "fetch",
-        "--no-tags",
-        "--",
-        remoteUrl,
-        refspec,
-      ]);
-
+      let fetched = yield* fetch();
       if (fetched.exitCode !== 0) {
         // Distinguish local bare-mirror corruption from transient remote/branch errors; recover corrupted mirrors once.
-        const health = yield* this.runGit("fsck", affinityBranch, ["-C", mirrorPath, "fsck", "--quick"]);
+        const health = yield* this.runMirrorGit("fsck", affinityBranch, mirrorPath, ["fsck", "--connectivity-only"]);
         if (health.exitCode !== 0) {
           rmSync(mirrorPath, { recursive: true, force: true });
           this.evictRepoKeys(affinityBranch.repo);
           yield* this.cloneMirrorAtomic(mirrorPath, remoteUrl, affinityBranch);
-          fetched = yield* this.runGit("fetch", affinityBranch, [
-            "-C",
-            mirrorPath,
-            "-c",
-            "protocol.ext.allow=never",
-            "fetch",
-            "--no-tags",
-            "--",
-            remoteUrl,
-            refspec,
-          ]);
+          fetched = yield* fetch();
         }
       }
+      if (fetched.exitCode !== 0) return yield* Effect.fail(this.failed("fetch", affinityBranch, fetched, `git fetch exited with code ${fetched.exitCode}`));
 
-      if (fetched.exitCode !== 0) {
-        return yield* Effect.fail(
-          new GitWorkspaceError({
-            operation: "fetch",
-            repo: affinityBranch.repo,
-            branch,
-            cause: fetched.stderr.trim() || `git fetch exited with code ${fetched.exitCode}`,
-          }),
-        );
-      }
-
-      const resolved = yield* this.runGit("rev-parse", affinityBranch, ["-C", mirrorPath, "rev-parse", "--verify", `${remoteRef}^{commit}`]);
+      const resolved = yield* this.runMirrorGit("rev-parse", affinityBranch, mirrorPath, ["rev-parse", "--verify", `${remoteRef}^{commit}`]);
       if (resolved.exitCode !== 0 || resolved.stdout.trim().length === 0) {
-        return yield* Effect.fail(
-          new GitWorkspaceError({
-            operation: "rev-parse",
-            repo: affinityBranch.repo,
-            branch,
-            cause: resolved.stderr.trim() || `could not resolve commit for ${remoteRef}`,
-          }),
-        );
+        return yield* Effect.fail(this.failed("rev-parse", affinityBranch, resolved, `could not resolve commit for ${remoteRef}`));
       }
-
-      const affinityKey = formatAffinityKey(affinityBranch);
-      const updated = touchWarmKey(this.currentWarmKeys, affinityKey, this.maxWarmKeys);
-      this.currentWarmKeys = updated.keys;
-      if (updated.membershipChanged) this.warmKeysDirty = true;
-
+      this.markWarm(affinityBranch);
       return resolved.stdout.trim();
     });
   }
 
   /**
-   * Serialized mirror refresh for `affinityBranch` without creating a worktree.
-   * Returns the resolved branch tip commit SHA and canonical bare mirror path.
+   * On a read-only mount: the branch's tip, when the mirror holds it. Writes nothing. A mirror that is missing, or older
+   * than the branch, fails with which and what makes it current.
+   */
+  private findReadOnlyCommit(mirrorPath: string, remoteUrl: string, affinityBranch: AffinityBranch): Effect.Effect<string, GitWorkspaceError> {
+    const { repo, branch } = affinityBranch;
+    const refusal = (cause: string) => new GitWorkspaceError({ operation: "read-only mirror", repo, branch, cause });
+    return Effect.gen({ self: this }, function* () {
+      if (!(yield* this.isMirror(mirrorPath, affinityBranch))) {
+        return yield* Effect.fail(
+          refusal(
+            `the volume holds no mirror of ${repo} at ${mirrorPath}, and this machine mounts it read-only, so it cannot make one. ` +
+              "A step whose machine mounts the volume read-write makes the mirror when its task starts: run one first, or mount the volume read-write here",
+          ),
+        );
+      }
+      const listed = yield* this.runGit("ls-remote", affinityBranch, [...REMOTE_SAFETY, "ls-remote", "--", remoteUrl, `refs/heads/${branch}`]);
+      if (listed.exitCode !== 0)
+        return yield* Effect.fail(this.failed("ls-remote", affinityBranch, listed, `could not read where ${branch} is in ${remoteUrl}`));
+      const maybeTip = Arr.head(
+        listed.stdout
+          .trim()
+          .split(/\s+/)
+          .filter((word) => word.length > 0),
+      );
+      if (Option.isNone(maybeTip)) return yield* Effect.fail(refusal(`${repo} has no branch ${branch}`));
+      const tip = maybeTip.value;
+      const held = yield* this.runMirrorGit("cat-file", affinityBranch, mirrorPath, ["cat-file", "-e", `${tip}^{commit}`]);
+      if (held.exitCode !== 0) {
+        const mirrored = yield* this.runMirrorGit("rev-parse", affinityBranch, mirrorPath, ["rev-parse", "--verify", `refs/remotes/origin/${branch}^{commit}`]);
+        const holds = mirrored.exitCode === 0 ? `${branch} at ${mirrored.stdout.trim()}` : `no copy of ${branch}`;
+        return yield* Effect.fail(
+          refusal(
+            `the mirror is older than ${branch}: it holds ${holds}, and ${branch} is at ${tip}. This machine mounts the volume read-only, so it cannot update it. ` +
+              "A step whose machine mounts the volume read-write fetches the branch when its task starts; once one has, this run's task can be tried again",
+          ),
+        );
+      }
+      this.markWarm(affinityBranch);
+      return tip;
+    });
+  }
+
+  /** The commit a task of `affinityBranch` is checked out at: fetched under the mirror's lock, or, read-only, found. */
+  private findCommit(mirrorPath: string, remoteUrl: string, affinityBranch: AffinityBranch): Effect.Effect<string, GitWorkspaceError> {
+    return this.readOnly
+      ? this.findReadOnlyCommit(mirrorPath, remoteUrl, affinityBranch)
+      : this.withMirrorLock(mirrorPath, affinityBranch, this.ensureAndRefreshMirrorLocked(mirrorPath, remoteUrl, affinityBranch));
+  }
+
+  /** Makes a task's own checkout at `commit`, borrowing the mirror's objects; leaves nothing behind when a step fails. */
+  private makeCheckout(input: {
+    readonly mirrorPath: string;
+    readonly checkoutPath: string;
+    readonly remoteUrl: string;
+    readonly commit: string;
+    readonly affinityBranch: AffinityBranch;
+  }): Effect.Effect<void, GitWorkspaceError> {
+    const { mirrorPath, checkoutPath, remoteUrl, commit, affinityBranch } = input;
+    const maybeInCheckout = Option.some(checkoutPath);
+    const steps: ReadonlyArray<{ readonly operation: string; readonly args: ReadonlyArray<string>; readonly maybeCwd: Option.Option<string> }> = [
+      {
+        operation: "clone-shared",
+        args: ["-c", `safe.directory=${mirrorPath}`, "clone", "--shared", "--no-checkout", "--quiet", "--", mirrorPath, checkoutPath],
+        maybeCwd: Option.none(),
+      },
+      // The checkout's origin is the repository, so nothing a step does reaches the mirror.
+      { operation: "set-origin", args: ["remote", "set-url", "origin", remoteUrl], maybeCwd: maybeInCheckout },
+      { operation: "checkout", args: ["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", commit], maybeCwd: maybeInCheckout },
+    ];
+    return pipe(
+      Effect.gen({ self: this }, function* () {
+        mkdirSync(this.checkoutsRoot, { recursive: true });
+        for (const step of steps) {
+          const result = yield* this.runGit(step.operation, affinityBranch, step.args, step.maybeCwd);
+          if (result.exitCode !== 0)
+            return yield* Effect.fail(this.failed(step.operation, affinityBranch, result, `git ${step.operation} exited with code ${result.exitCode}`));
+        }
+      }),
+      Effect.onError(() => Effect.sync(() => rmSync(checkoutPath, { recursive: true, force: true }))),
+    );
+  }
+
+  /**
+   * The branch tip for `affinityBranch` without making a checkout: fetched into the mirror under its lock, or, on a
+   * read-only mount, found there. Returns the commit SHA and canonical bare mirror path.
    */
   *refreshBranch(
     affinityBranch: AffinityBranch,
@@ -480,16 +505,16 @@ export class GitMirrorWorkspace {
     }
     const remoteUrl = yield* validateRemoteUrl(this.resolveRemoteUrl(affinityBranch.repo), affinityBranch);
     const mirrorPath = mirrorPathOf(this.mirrorsRoot, affinityBranch.repo);
-    const commit = yield* this.withMirrorLock(mirrorPath, affinityBranch, this.ensureAndRefreshMirrorLocked(mirrorPath, remoteUrl, affinityBranch));
+    const commit = yield* this.findCommit(mirrorPath, remoteUrl, affinityBranch);
     return { commit, mirrorPath, affinityKey: formatAffinityKey(affinityBranch) };
   }
 
   /**
-   * Scoped resource that refreshes the shared bare mirror for `affinityBranch`, checks out a clean disposable
-   * per-task `git worktree --detach` at the fetched branch tip, and unconditionally removes & prunes the worktree
-   * when the scope closes (on success, error, defect, lease loss, or shutdown).
+   * Scoped resource: the mirror brought up to `affinityBranch`'s tip (or, read-only, found holding it), and a clean
+   * checkout of that commit for this task alone, from `remoteUrl`. The checkout is deleted when the scope closes (on
+   * success, error, defect, lease loss, or shutdown).
    */
-  acquireCheckout(input: { readonly taskId: string; readonly affinityBranch: AffinityBranch }) {
+  acquireCheckoutFrom(input: { readonly taskId: string; readonly affinityBranch: AffinityBranch; readonly remoteUrl: string }) {
     const { taskId, affinityBranch } = input;
 
     const acquire = Effect.gen({ self: this }, function* () {
@@ -504,73 +529,40 @@ export class GitMirrorWorkspace {
           }),
         );
       }
-      const remoteUrl = yield* validateRemoteUrl(this.resolveRemoteUrl(affinityBranch.repo), affinityBranch);
+      const remoteUrl = yield* validateRemoteUrl(input.remoteUrl, affinityBranch);
       const mirrorPath = mirrorPathOf(this.mirrorsRoot, affinityBranch.repo);
-      const worktreePath = worktreePathOf(this.worktreesRoot, taskId);
-      const affinityKey = formatAffinityKey(affinityBranch);
-
-      return yield* this.withMirrorLock(
+      const checkoutPath = checkoutPathOf(this.checkoutsRoot, taskId);
+      const commit = yield* this.findCommit(mirrorPath, remoteUrl, affinityBranch);
+      yield* this.makeCheckout({ mirrorPath, checkoutPath, remoteUrl, commit, affinityBranch });
+      return {
+        repo: affinityBranch.repo,
+        branch: affinityBranch.branch,
+        affinityKey: formatAffinityKey(affinityBranch),
+        commit,
+        worktreePath: checkoutPath,
         mirrorPath,
-        affinityBranch,
-        Effect.gen({ self: this }, function* () {
-          const commit = yield* this.ensureAndRefreshMirrorLocked(mirrorPath, remoteUrl, affinityBranch);
-          mkdirSync(this.worktreesRoot, { recursive: true });
-          const added = yield* this.runGit("worktree-add", affinityBranch, ["-C", mirrorPath, "worktree", "add", "--detach", "--", worktreePath, commit]);
-          if (added.exitCode !== 0) {
-            // Clean up any partial directory or worktree admin state on acquisition failure so nothing leaks.
-            rmSync(worktreePath, { recursive: true, force: true });
-            yield* Effect.ignore(this.runGit("worktree-prune", affinityBranch, ["-C", mirrorPath, "worktree", "prune"]));
-            return yield* Effect.fail(
-              new GitWorkspaceError({
-                operation: "worktree-add",
-                repo: affinityBranch.repo,
-                branch: affinityBranch.branch,
-                cause: added.stderr.trim() || `git worktree add exited with code ${added.exitCode}`,
-              }),
-            );
-          }
-          return {
-            repo: affinityBranch.repo,
-            branch: affinityBranch.branch,
-            affinityKey,
-            commit,
-            worktreePath,
-            mirrorPath,
-          } satisfies GitWorkspaceCheckout;
-        }),
-      );
+      } satisfies GitWorkspaceCheckout;
     });
 
     const release = (checkout: GitWorkspaceCheckout) =>
-      pipe(
-        this.withMirrorLock(
-          checkout.mirrorPath,
-          affinityBranch,
-          Effect.gen({ self: this }, function* () {
-            yield* Effect.ignore(
-              this.runGit("worktree-remove", affinityBranch, ["-C", checkout.mirrorPath, "worktree", "remove", "--force", "--", checkout.worktreePath]),
-            );
-            rmSync(checkout.worktreePath, { recursive: true, force: true });
-            yield* Effect.ignore(this.runGit("worktree-prune", affinityBranch, ["-C", checkout.mirrorPath, "worktree", "prune"]));
-          }),
-        ),
-        Effect.catchCause((cause) =>
-          pipe(
-            Effect.sync(() => {
-              // Always remove the worktree directory even if acquiring the mirror lock failed during shutdown.
-              rmSync(checkout.worktreePath, { recursive: true, force: true });
-            }),
-            Effect.andThen(Effect.logWarning(`worktree cleanup warning for ${checkout.worktreePath}: ${String(cause)}`)),
-          ),
-        ),
-      );
+      Effect.sync(() => {
+        rmSync(checkout.worktreePath, { recursive: true, force: true });
+      });
 
     return Effect.acquireRelease(acquire, release);
   }
 
+  /** `acquireCheckoutFrom` with the remote `resolveRemoteUrl` names for the repository. */
+  acquireCheckout(input: { readonly taskId: string; readonly affinityBranch: AffinityBranch }) {
+    return pipe(
+      Effect.sync(() => this.resolveRemoteUrl(input.affinityBranch.repo)),
+      Effect.flatMap((remoteUrl) => this.acquireCheckoutFrom({ ...input, remoteUrl })),
+    );
+  }
+
   /**
-   * Runs `use` with a clean disposable per-task `git worktree` checked out at the latest fetched tip of `affinityBranch`,
-   * guaranteeing worktree teardown and pruning when `use` exits on any path.
+   * Runs `use` with a clean disposable per-task checkout at the latest fetched tip of `affinityBranch`, guaranteeing the
+   * checkout is deleted when `use` exits on any path.
    */
   withCheckout<A, E, R>(
     input: { readonly taskId: string; readonly affinityBranch: AffinityBranch },
@@ -580,5 +572,5 @@ export class GitMirrorWorkspace {
   }
 }
 
-/** Creates a `GitMirrorWorkspace` backed by a persistent bare-mirror volume and disposable worktree scratch root. */
+/** Creates a `GitMirrorWorkspace` backed by a bare-mirror volume and a checkout root on the machine's own disk. */
 export const createGitMirrorWorkspace = (options: GitMirrorWorkspaceOptions): GitMirrorWorkspace => new GitMirrorWorkspace(options);

@@ -23,6 +23,7 @@ import {
 } from "./platform-client";
 import { type RunHeartbeats, startThreadedHeartbeats } from "./heartbeats";
 import type { GitMirrorWorkspace } from "./git-workspace";
+import { gitCheckoutOf } from "./git-mirror-run";
 import { StepMeter } from "./step-meter";
 import { RunWorkflowComments } from "./run-comments";
 import { RunResources } from "./run-resources";
@@ -57,8 +58,9 @@ export interface WorkerOptions<Workflows extends ReadonlyArray<AnyWorkflow> = Re
    */
   readonly maybeFileStoreOf: Option.Option<(taken: TakenStep) => IFileStore>;
   /**
-   * Optional persistent bare-mirror volume manager; when present and a task or step declares an `affinityBranch`, the
-   * worker refreshes the repository mirror, checks out a disposable per-task worktree, and cleans it up on every exit path.
+   * Optional bare-mirror volume manager; when present and a task or step declares an `affinityBranch`, the worker brings
+   * the repository's mirror up to the branch, makes the run its own checkout, and deletes it on every exit path. A step
+   * whose machine keeps git mirrors (`gitMirrors`) fetches only a repository bound to one of its repository resources.
    */
   readonly maybeGitWorkspace: Option.Option<GitMirrorWorkspace>;
   /**
@@ -351,7 +353,8 @@ const runOnce = function* <Services>(input: {
         const fields = yield* pipe(Schema.decodeUnknownEffect(workflow.task.fields)(taken.task.fields), Effect.flatMap(objectOf));
         const maybeGitCheckout = yield* Option.match(Option.all({ workspace: maybeGitWorkspace, affinityBranch: maybeAffinityBranch }), {
           onNone: () => Effect.succeed(Option.none<GitWorkspaceCheckout>()),
-          onSome: ({ workspace, affinityBranch }) => Effect.map(workspace.acquireCheckout({ taskId: taken.task.id, affinityBranch }), Option.some),
+          onSome: ({ workspace, affinityBranch }) =>
+            Effect.map(gitCheckoutOf({ workspace, affinityBranch, taken, graph: workflow.graph, graphStep, maybeResourceCalls }), Option.some),
         });
         const outcome = yield* pipe(
           Effect.gen(() =>

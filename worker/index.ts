@@ -3,7 +3,9 @@ export {
   ComputeWorkerEnvironment,
   ComputeWorkerMisconfigured,
   WarmMachineEnvironment,
+  COMPUTE_CHECKOUTS_ROOT,
   computeStepsOf,
+  gitWorkspaceOf,
   organizationWorkerPlatform,
   findWorkflow,
   organizationMachineLaunch,
@@ -25,6 +27,8 @@ export {
   type GitMirrorWorkspaceOptions,
   type IGitRunner,
 } from "./git-workspace";
+export { gitCheckoutOf } from "./git-mirror-run";
+export { flockMirrorLocks, type IMirrorLocks, MirrorLockError } from "./mirror-lock";
 export {
   ConvexWorkflowPlatformClient,
   type HeartbeatTarget,

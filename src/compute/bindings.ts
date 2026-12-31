@@ -6,7 +6,7 @@ import { computeResourcesOf, generativeResourceNames, isModelAlternative, warmKe
 import { declaredResource, modelGroupOf, permits, resourcesOf } from "../graph-reads";
 import { optionalField } from "../optional-field";
 import type * as Wire from "./component-validators";
-import type { createdMachineValidator, providerMachineValidator } from "./machine";
+import { PLATFORM_MACHINE_FIELDS, type createdMachineValidator, type providerMachineValidator } from "./machine";
 
 type BoundRequest = {
   connection: string;
@@ -176,7 +176,7 @@ export async function boundMachines(input: {
       const maybeMachine = Option.flatMap(maybeStep, (one) => Option.fromUndefinedOr(one.machine));
       if (Option.isNone(maybeStep) || Option.isNone(maybeMachine)) continue;
       const step = maybeStep.value;
-      const spec = Struct.omit(maybeMachine.value, ["module", "most"]);
+      const spec = Struct.omit(maybeMachine.value, PLATFORM_MACHINE_FIELDS);
       maybeMost = Option.orElse(Option.fromUndefinedOr(maybeMachine.value.most), () => maybeMost);
       const maybeModule = Option.filter(
         Option.orElse(Option.fromUndefinedOr(maybeMachine.value.module), () => maybePackageModule),

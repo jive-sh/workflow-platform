@@ -22,7 +22,15 @@ export const machineValidator = v.object({
   ...providerMachineValidator.fields,
   module: v.optional(v.string()),
   most: v.optional(v.number()),
+  /**
+   * The filesystem resource, one of `filesystems`, that holds the step's bare git mirrors (6.8.0). The platform's own field,
+   * like `module` and `most`: the connector never sees it.
+   */
+  gitMirrors: v.optional(v.string()),
 });
+
+/** The fields of a machine that only the platform reads, left out of what a connector is asked to create. */
+export const PLATFORM_MACHINE_FIELDS = ["module", "most", "gitMirrors"] as const;
 
 /** A workflow names declared filesystem resources here. The provider receives the bound IDs. */
 export type MachineSpec = Immutable<Infer<typeof machineValidator>>;

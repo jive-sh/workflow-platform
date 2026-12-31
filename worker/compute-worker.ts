@@ -8,15 +8,19 @@
  * sends each run's `Resources` calls to the organization's `resourceCall`, which passes them to the connector the
  * resource is bound to. What the machine itself holds (a toolchain on its image) is the step's to use directly.
  */
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ConvexClient, ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Cause, Clock, Data, Duration, Effect, Option, pipe, Predicate, Record, Schema } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { FileStore, FileStoreError, type IFileStore } from "../src/definition/file-store";
 import type { AnyWorkflow } from "../src/definition/workflow";
+import { gitMirrorMountOf } from "../src/compute/git-mirrors";
 import { WARM_RETAKE_AFTER_MS } from "../src/compute/machine";
 import { PLATFORM_VERSION } from "../src/platform-version";
 import { computeResourcesOf, warmKeepingOf } from "../src/graph";
+import { createGitMirrorWorkspace, GIT_MIRROR_WORKSPACE_DEFAULTS, type GitMirrorWorkspace } from "./git-workspace";
 import { ConvexWorkflowPlatformClient, PlatformCallFailed, type TakenStep, WorkflowPlatformClient } from "./platform-client";
 import { SessionDeadline, startSessionWatchdog } from "./session-watchdog";
 import { type IMachineLaunch, isSameAnswer, logRun, MachineLaunch, type MachineSession, WaitingAnswer, workWhileWarm } from "./warm-machine";
@@ -86,6 +90,32 @@ export const computeStepsOf = (input: { readonly workflow: AnyWorkflow; readonly
   const isTaken = Option.match(input.maybeStep, { onNone: () => (step: string) => !namesMachine(step), onSome: (own) => (step: string) => step === own });
   return steps.filter(isTaken).map((step) => ({ workflow: name, step }));
 };
+
+/** Where a compute machine makes each task's checkout: its own disk, never a mounted volume. */
+export const COMPUTE_CHECKOUTS_ROOT = join(tmpdir(), "jive-checkouts");
+
+/**
+ * The git mirror workspace of a machine started for one step whose machine keeps git mirrors (`gitMirrors`), on that
+ * mount's path and read-only when the mount is; none for any other machine, which works as before 6.8.0. Its runs fetch
+ * only a repository bound to their step, from where its git-host connector says it is (`gitCheckoutOf`), never by name.
+ */
+export const gitWorkspaceOf = (input: { readonly workflow: AnyWorkflow; readonly maybeStep: Option.Option<string> }): Option.Option<GitMirrorWorkspace> =>
+  pipe(
+    Option.flatMap(input.maybeStep, (step) => Record.get(input.workflow.runnableSteps, step)),
+    Option.flatMap((step) => step.maybeMachine),
+    Option.flatMap(gitMirrorMountOf),
+    Option.map((mount) =>
+      createGitMirrorWorkspace({
+        ...GIT_MIRROR_WORKSPACE_DEFAULTS,
+        mirrorsRoot: mount.path,
+        worktreesRoot: COMPUTE_CHECKOUTS_ROOT,
+        maybeReadOnly: Option.some(mount.readOnly),
+        resolveRemoteUrl: (repo) => {
+          throw new Error(`a compute worker fetches ${repo} only through its step's bound git-host repository resource, never by name`);
+        },
+      }),
+    ),
+  );
 
 const Receipt = Schema.Struct({ name: Schema.String, ref: Schema.String });
 
@@ -266,6 +296,7 @@ export const runComputeWorker = function* (input: {
     );
 
   const http = yield* HttpClient.HttpClient;
+  const maybeGitWorkspace = gitWorkspaceOf({ workflow, maybeStep: env.JIVE_COMPUTE_STEP });
   /** What the worker loop does with a session's token: every run's files go through the organization's routes with it. */
   const optionsWith = (token: string) => ({
     ...WORKER_DEFAULTS,
@@ -274,6 +305,7 @@ export const runComputeWorker = function* (input: {
     maybeSteps: Option.some(steps),
     leaseMs: LEASE_MS,
     maybeFileStoreOf: Option.some((taken: TakenStep) => new WorkerRouteFileStore(http, env.JIVE_ORGANIZATION_SITE_URL, token, taken.run)),
+    maybeGitWorkspace,
   });
   const maybeKeeping = warmKeepingOf(workflow.graph);
   const runs = yield* pipe(
