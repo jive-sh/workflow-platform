@@ -593,7 +593,10 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       args: { workflow: v.string(), place: placeRefValidator, paginationOpts: paginationOptsValidator },
       handler: (ctx, args) => ctx.runQuery(installed(args.workflow).component.places.tasksAt, args),
     }),
-    /** One step's runs, spend, end states and per-task time over the newest 10,000 runs that started in `[since, until)`. */
+    /**
+     * One step's runs, spend, end states and per-task time over the runs that started in `[since, until)`: the newest,
+     * up to 10,000 and 8 MiB of them, with `countedSince` only when it left older ones out.
+     */
     stepStats: internalQuery({
       args: { workflow: v.string(), step: v.string(), since: v.number(), until: v.optional(v.number()) },
       handler: (ctx, args) => ctx.runQuery(installed(args.workflow).component.steps.stepStats, args),

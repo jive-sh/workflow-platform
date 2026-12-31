@@ -78,6 +78,7 @@ export const stepStatsResult = v.object({
   agents: v.array(v.object({ agent: v.string(), runs: v.number() })),
   tasks: v.number(),
   perTask: v.object({ wallSeconds: spreadValidator, cpuSeconds: spreadValidator, tokens: spreadValidator }),
+  countedSince: v.optional(v.number()),
 });
 
 export const stepRunsArgs = v.object({ workflow: v.string(), step: v.string(), since: v.optional(v.number()), paginationOpts: paginationOptsValidator });

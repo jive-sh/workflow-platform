@@ -342,10 +342,124 @@ const countOf = (counts: ReadonlyMap<string, number>, key: string): number => Op
 const tokensOf = (run: Doc<"stepRuns">) => run.spend.fresh + run.spend.cacheWrite + run.spend.cacheRead + run.spend.output;
 
 /**
+ * The size a read of `stepStats` assumes for each run until it has read a larger one. This library's worker sends a run
+ * of a few KB, about 25 KB with the 20,000-byte note it may add, so 64 KB covers that with room to spare.
+ */
+const ASSUMED_RUN_BYTES = 64 * 1024;
+
+/** The bytes of runs `stepStats` counts: half of the 16 MiB Convex lets a transaction read, as `activityRuntime` counts. */
+const STEP_STATS_MOST_BYTES = 8 * 1024 * 1024;
+
+/** The bytes `stepStats` reads at most, the runs read past `STEP_STATS_MOST_BYTES` included: 1 MiB is left for its caller. */
+const STEP_STATS_MOST_READ_BYTES = 15 * 1024 * 1024;
+
+/**
+ * Where a newest-first read of a step's runs goes on: from the runs that started at `startedAt`, all of them; or, with
+ * `maybeCreationTime`, those of that moment made before it, then the runs that started before.
+ */
+interface RunPosition {
+  readonly startedAt: number;
+  readonly maybeCreationTime: Option.Option<number>;
+}
+
+/**
+ * A step's runs that started in `[since, until)`, oldest first: every one, or the newest that come to no more than
+ * `defaultRetention.keepAtLeastRuns` runs and `STEP_STATS_MOST_BYTES`, with `maybeCountedSince`, from when every run
+ * is among them. Runs that started at the same moment are all kept or all left out, so the runs kept are exactly those
+ * that started in `[countedSince, until)`; a run starts at a whole millisecond (`Date.now()` in the store), so that is
+ * one millisecond after the newest run left out started.
+ *
+ * It reads newest first, as many runs at a time as fit in what is left of `STEP_STATS_MOST_READ_BYTES` at
+ * `ASSUMED_RUN_BYTES` each, or at four times the largest run read so far once that is more. A step of 100 runs takes one
+ * read, and 10,000 small runs about 50. Each read is one index range: it reads again the runs of the moment the last
+ * read ended in, as one more run that started then may be unread. Only a read whose runs all started at one moment,
+ * as a sub-workflow step's can, goes on after its last run, by two ranges.
+ *
+ * A run can be larger than that. Worker access lets one hold about 430 KB (src/worker-access/limits.ts): a 20,000-byte
+ * note, 200,000 bytes of measurements, and skipped writes that keep the names of the other tasks as the worker sent
+ * them, up to the 200,000 bytes all its writes to other tasks may take; a failed run holds an error and an outside
+ * failure of 20,000 bytes each instead of the note. The organization's own `complete` and `fail`, called by its code or
+ * with its deploy key, check no size, so there a run can hold up to Convex's 1 MiB. So the read still fails when, going
+ * back in time, the runs of one read together pass what is left of Convex's 16 MiB: about forty runs of the worker's
+ * largest, or sixteen of 1 MiB, right after runs of 16 KB or less. A run that large takes a step that writes hundreds
+ * of files, or names tasks that don't exist with very long names, and a stretch of them older than small ones is rarer
+ * still, so the read is sized for the runs steps make; bounding a run's size where it is written would make it safe
+ * outright.
+ *
+ * A query that iterates or paginates can't be used: the audit refuses the first, and the second, in a query a page
+ * follows live, reads its whole first range again on every change, past any byte bound.
+ */
+const newestRunsThatFit = async (
+  ctx: QueryCtx,
+  input: { readonly workflow: string; readonly step: string; readonly since: number; readonly until: number },
+): Promise<{ readonly runs: ReadonlyArray<Doc<"stepRuns">>; readonly maybeCountedSince: Option.Option<number> }> => {
+  const { workflow, step, since, until } = input;
+  const startedBefore = (before: number, most: number) =>
+    ctx.db
+      .query("stepRuns")
+      .withIndex("by_workflow_step_started", (q) => q.eq("workflow", workflow).eq("step", step).gte("startedAt", since).lt("startedAt", before))
+      .order("desc")
+      .take(most);
+  /** Up to `most` runs, newest first, from `position`. */
+  const runsFrom = (position: RunPosition, most: number) =>
+    Option.match(position.maybeCreationTime, {
+      onNone: () =>
+        ctx.db
+          .query("stepRuns")
+          .withIndex("by_workflow_step_started", (q) =>
+            q.eq("workflow", workflow).eq("step", step).gte("startedAt", since).lte("startedAt", position.startedAt),
+          )
+          .order("desc")
+          .take(most),
+      onSome: async (creationTime) => {
+        const sameMoment = await ctx.db
+          .query("stepRuns")
+          .withIndex("by_workflow_step_started", (q) =>
+            q.eq("workflow", workflow).eq("step", step).eq("startedAt", position.startedAt).lt("_creationTime", creationTime),
+          )
+          .order("desc")
+          .take(most);
+        return sameMoment.length === most ? sameMoment : [...sameMoment, ...(await startedBefore(position.startedAt, most - sameMoment.length))];
+      },
+    });
+  const newestFirst: Array<Doc<"stepRuns">> = [];
+  let bytes = 0;
+  let largest = 0;
+  let maybePosition = Option.none<RunPosition>();
+  while (true) {
+    // One more than are counted, to see whether there are more. Counting stops at 8 MiB, and no run is over 1 MiB, so
+    // what is left of 15 MiB holds at least one run at four times the largest: `most` is at least 1.
+    const perRun = Math.max(ASSUMED_RUN_BYTES, 4 * largest);
+    const most = Math.min(defaultRetention.keepAtLeastRuns - newestFirst.length + 1, Math.floor((STEP_STATS_MOST_READ_BYTES - bytes) / perRun));
+    const runs = await Option.match(maybePosition, { onNone: () => startedBefore(until, most), onSome: (position) => runsFrom(position, most) });
+    for (const run of runs) {
+      const size = getDocumentSize(run);
+      bytes += size;
+      largest = Math.max(largest, size);
+      if (newestFirst.length === defaultRetention.keepAtLeastRuns || bytes > STEP_STATS_MOST_BYTES) {
+        const kept = newestFirst.filter((each) => each.startedAt > run.startedAt);
+        return { runs: kept.toReversed(), maybeCountedSince: Option.some(run.startedAt + 1) };
+      }
+      newestFirst.push(run);
+    }
+    const maybeLast = Arr.last(runs);
+    if (runs.length < most || Option.isNone(maybeLast)) return { runs: newestFirst.toReversed(), maybeCountedSince: Option.none() };
+    const last = maybeLast.value;
+    // The runs of the last one's moment come last, newest first; the next read gives them again, with any left unread.
+    const ofItsMoment = runs.filter((run) => run.startedAt === last.startedAt).length;
+    const isOneMoment = ofItsMoment === runs.length;
+    if (!isOneMoment) newestFirst.splice(newestFirst.length - ofItsMoment);
+    maybePosition = Option.some({ startedAt: last.startedAt, maybeCreationTime: isOneMoment ? Option.some(last._creationTime) : Option.none() });
+  }
+};
+
+/**
  * One step's figures over the runs that started in `[since, until)`: how many runs, how they ended, what they spent,
  * and, per task (a task's runs added up, retries included), the spread of wall time, CPU and tokens over the tasks
- * whose runs have all finished. Of more runs than a step keeps by default, 10,000, it covers the newest: `calls` is
- * then 10,000, and narrower ranges cover the runs before them.
+ * whose runs have all finished. It counts the newest runs, up to 10,000 (as many as a step keeps by default) and 8 MiB
+ * of them. When the range holds more, the answer has `countedSince`: it covers exactly the runs that started in
+ * `[countedSince, until)`, and asking with `until: countedSince` gives the ones before. An answer that counts every run
+ * has no `countedSince`, and is what it was before 6.7.0.
  */
 export const stepStats = query({
   args: { workflow: v.string(), step: v.string(), since: v.number(), until: v.optional(v.number()) },
@@ -371,15 +485,12 @@ export const stepStats = query({
     agents: v.array(v.object({ agent: v.string(), runs: v.number() })),
     tasks: v.number(),
     perTask: v.object({ wallSeconds: spreadValidator, cpuSeconds: spreadValidator, tokens: spreadValidator }),
+    /** Present only when runs in the range were left out: the figures cover the runs that started from then on. */
+    countedSince: v.optional(v.number()),
   }),
   handler: async (ctx, args) => {
     const until = Option.getOrElse(Option.fromUndefinedOr(args.until), () => Number.MAX_SAFE_INTEGER);
-    const newestFirst = await ctx.db
-      .query("stepRuns")
-      .withIndex("by_workflow_step_started", (q) => q.eq("workflow", args.workflow).eq("step", args.step).gte("startedAt", args.since).lt("startedAt", until))
-      .order("desc")
-      .take(defaultRetention.keepAtLeastRuns);
-    const runs = newestFirst.toReversed();
+    const { runs, maybeCountedSince } = await newestRunsThatFit(ctx, { workflow: args.workflow, step: args.step, since: args.since, until });
     const count = (what: (run: Doc<"stepRuns">) => Option.Option<string>) => {
       const counts = new Map<string, number>();
       for (const key of Arr.getSomes(runs.map(what))) counts.set(key, countOf(counts, key) + 1);
@@ -419,6 +530,7 @@ export const stepStats = query({
         cpuSeconds: spreadOf(perTask((run) => run.used.ownCpuSeconds + run.used.childCpuSeconds)),
         tokens: spreadOf(perTask(tokensOf)),
       },
+      ...optionalField("countedSince", maybeCountedSince),
     };
   },
 });

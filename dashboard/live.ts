@@ -7,10 +7,10 @@ import { modelGroupOf } from "../src/graph-reads";
 import type { Immutable } from "../src/immutable";
 import type { ActivityData, ActivitySelection } from "./activity";
 import { differenceWords } from "./compare";
-import { figuresOf, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksOnLine, tokensOf, type WorkflowCounts } from "./figures";
+import { countedSinceOf, figuresOf, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksOnLine, tokensOf, type WorkflowCounts } from "./figures";
 import { escape, linePanel, type PlaceTasks, type StepRuns, stepPanel } from "./panel";
 import type * as Wire from "./query-validators";
-import { accessWords, dollars, workflowWords } from "./words";
+import { accessWords, dollars, duration, workflowWords } from "./words";
 
 type Query<Args extends DefaultFunctionArgs, Result> = FunctionReference<"query", "public", Args, Result>;
 
@@ -281,6 +281,8 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
   const spends = spendsTokens(step, reader.children);
   const spend = stats.spend;
   const runs = yield* Effect.result(runsOf(options, reader, step, maybeInner));
+  const now = Date.now();
+  const maybeCountedSince = countedSinceOf(stats);
   return stepPanel({
     name,
     place: placeTasks(options, Option.match(maybeCount, { onNone: () => page.page.length, onSome: ({ tasks }) => tasks }), page.page),
@@ -289,10 +291,18 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
       maybeTokens: spends ? Option.some({ input: spend.fresh + spend.cacheWrite + spend.cacheRead, output: spend.output }) : Option.none(),
       timePerTaskMs: { median: stats.perTask.wallSeconds.median * 1000, p90: stats.perTask.wallSeconds.p90 * 1000 },
       endStates: stats.endStates.map((end) => ({ end: end.endState, runs: end.runs })),
-      over: "all runs so far",
-      notes: [...notes, ...(spends ? [`Cost: ${dollars(spend.costUsd)}.`] : []), "Time per task counts the tasks whose runs here have all finished."],
+      over: Option.match(maybeCountedSince, {
+        onNone: () => "all runs so far",
+        onSome: (countedSince) => `runs that started in the last ${duration(now - countedSince)}`,
+      }),
+      notes: [
+        ...(Option.isSome(maybeCountedSince) ? ["This step has more runs than one read can count, so older runs are left out of these stats."] : []),
+        ...notes,
+        ...(spends ? [`Cost: ${dollars(spend.costUsd)}.`] : []),
+        "Time per task counts the tasks whose runs here have all finished.",
+      ],
     }),
-    now: Date.now(),
+    now,
     extra,
     maybeRuns: Option.some(Result.isSuccess(runs) ? runs.success : { runs: [], from: `Could not read the runs: ${runs.failure}` }),
   });

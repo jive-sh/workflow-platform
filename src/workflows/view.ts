@@ -154,7 +154,10 @@ export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
         return ctx.runQuery(componentOf(args.workflow).places.tasksAt, Struct.omit(args, ["sessionToken"]));
       },
     }),
-    /** One step's runs, spend, end states and per-task time over the runs that started in `[since, until)`. */
+    /**
+     * One step's runs, spend, end states and per-task time over the runs that started in `[since, until)`: the newest,
+     * up to 10,000 and 8 MiB of them, with `countedSince` only when it left older ones out.
+     */
     stepStats: query({
       args: { workflow: v.string(), step: v.string(), since: v.number(), until: v.optional(v.number()), sessionToken: v.string() },
       handler: async (ctx, args) => {

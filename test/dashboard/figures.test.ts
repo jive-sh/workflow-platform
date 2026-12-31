@@ -120,6 +120,18 @@ describe("the figures of each metric", () => {
     const idle = new Map([...base.stats].map(([step]) => [step, stats({ tokens: 0, costUsd: 0, wallSeconds: 0, median: 0 })]));
     expect(figuresOf({ ...base, metric: "tokens", stats: idle }).pie).toContain("No agent step has spent tokens yet.");
   });
+
+  test("under the pie, in words, the steps whose figures count only their newest runs, and nothing when every step counts all", () => {
+    const cut = new Map(base.stats);
+    cut.set("decompile", { ...stats({ tokens: 1_600_000, costUsd: 2.5, wallSeconds: 3600, median: 120 }), countedSince: 1_000 });
+    const note = "Only the newest runs are counted for Decompile: it has more runs than one read can count, so older ones are left out.";
+    for (const metric of ["time", "tokens", "cost"] as const) {
+      expect(figuresOf({ ...base, metric, stats: cut }).pie).toContain(`<p class="jive-note">${note}</p>`);
+      expect(figuresOf({ ...base, metric }).pie).not.toContain("jive-note");
+    }
+    // The tasks in each step now are counted, not read from runs.
+    expect(figuresOf({ ...base, metric: "tasks", stats: cut }).pie).not.toContain("jive-note");
+  });
 });
 
 describe("how long a queue has waited", () => {

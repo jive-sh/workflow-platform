@@ -206,6 +206,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           agents: Array<{ agent: string; runs: number }>;
           calls: number;
+          countedSince?: number;
           cpuSeconds: { child: number; own: number };
           endStates: Array<{ endState: string; runs: number }>;
           failed: number;

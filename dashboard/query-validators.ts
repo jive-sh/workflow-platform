@@ -58,6 +58,8 @@ export const stepStats = v.object({
   spend,
   wallSeconds: v.number(),
   perTask: v.object({ wallSeconds: v.object({ median: v.number(), p90: v.number() }) }),
+  /** Present only when the step had more runs than one read counts: the figures cover the runs that started from then on. */
+  countedSince: v.optional(v.number()),
 });
 
 /** A workflow as it is registered, and a task's fields: null where there is none by that name. */

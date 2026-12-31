@@ -110,6 +110,17 @@ const counts = (tasks: number) => ({
   ends: [],
 });
 
+/** What the workforce answers each query with. */
+const answerOf = async (ref: WorkforceQueries[keyof WorkforceQueries]): Promise<unknown> => {
+  if (ref === queries.tasksAt) return page;
+  if (ref === queries.stepStats) return stats;
+  if (ref === queries.stepRuns) return { ...page, page: [unfinished, run] };
+  if (ref === queries.task) return { fields: { title: "Finished" } };
+  if (ref === queries.workflow) return { graph, version: "1" };
+  if (ref === queries.counts) return counts(2);
+  throw new Error("Unexpected query");
+};
+
 const liveInspection = (definition = graph) => {
   const client = new ConvexClient("https://test.convex.cloud", { disabled: true });
   const stop = mock(() => {});
@@ -118,15 +129,7 @@ const liveInspection = (definition = graph) => {
     throw new Error("the page asked its subscription");
   };
   const updates = spyOn(client, "onUpdate").mockReturnValue(Object.assign(stop, { unsubscribe: stop, getCurrentValue: unasked, getQueryLogs: unasked }));
-  const read = mock(async (ref: WorkforceQueries[keyof WorkforceQueries]): Promise<unknown> => {
-    if (ref === queries.tasksAt) return page;
-    if (ref === queries.stepStats) return stats;
-    if (ref === queries.stepRuns) return { ...page, page: [unfinished, run] };
-    if (ref === queries.task) return { fields: { title: "Finished" } };
-    if (ref === queries.workflow) return { graph, version: "1" };
-    if (ref === queries.counts) return counts(2);
-    throw new Error("Unexpected query");
-  });
+  const read = mock(answerOf);
   Object.assign(client, { query: read });
   const elements = elementsOf();
   const inspection = mountWorkflowInspection({
@@ -191,6 +194,25 @@ test("selections before counts, live refresh, all-time stats, transcripts, close
   view.pie.dispatchEvent(new Event("click"));
   await Bun.sleep(0);
   expect(view.panel.innerHTML).toContain("Step: Review work");
+  expect(view.panel.innerHTML).not.toContain("left out");
+  expect(view.pie.innerHTML).not.toContain("left out");
+  view.destroy();
+});
+
+test("a step with more runs than one read counts says, in words, that its stats cover only its newest runs", async () => {
+  const view = liveInspection();
+  const countedSince = Date.now() - 2 * 86_400_000;
+  view.read.mockImplementation((ref) => (ref === queries.stepStats ? Promise.resolve({ ...stats, countedSince }) : answerOf(ref)));
+  view.update(counts(1));
+  view.select(step);
+  await Bun.sleep(0);
+  expect(view.panel.innerHTML).toContain("Stats, runs that started in the last 2 days");
+  expect(view.panel.innerHTML).toContain("This step has more runs than one read can count, so older runs are left out of these stats.");
+  view.picker.value = "time";
+  view.picker.dispatchEvent(new Event("change"));
+  await Bun.sleep(0);
+  const note = "Only the newest runs are counted for Review work: it has more runs than one read can count, so older ones are left out.";
+  expect(view.pie.innerHTML).toContain(note);
   view.destroy();
 });
 

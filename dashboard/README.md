@@ -154,7 +154,9 @@ const diagram = mountActivity({
 ```
 
 The pie shows the current tasks in each step or the total time, tokens or cost across all runs. Choose a slice
-to inspect that step. Changes to the workforce’s counts refresh the chart and the open panel.
+to inspect that step. Changes to the workforce’s counts refresh the chart and the open panel. A step with more runs
+than one read of `stepStats` counts is shown over its newest runs: the pie names it under the chart, and its panel
+says how far back its stats go.
 
 - Select a step to see its tasks, notes, access, model priority, statistics and latest finished runs.
   A child workflow step includes the runs of its agent steps. Supply `findFileHref` to link to transcripts,

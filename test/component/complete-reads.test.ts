@@ -10,6 +10,7 @@ import schema from "../../component/schema";
 import { type GraphLine, lineIdOf, type WorkflowGraph } from "../../src/graph";
 import { MOST_NOTES, OLDER_NOTES_LEFT_OUT } from "../../component/notes";
 import { MOST_TASK_RUNS } from "../../component/tasks";
+import { MAX_FIELDS_BYTES, MAX_NOTE_BYTES, MAX_OTHERS } from "../../src/worker-access/limits";
 import { nulls } from "../nulls";
 import { found, nth } from "../present";
 import { TakenStep } from "../../worker/platform-client";
@@ -400,21 +401,128 @@ describe("tasks.get", () => {
 });
 
 describe("stepStats", () => {
+  /** A backend with Convex's limits, and at most `databaseQueries` index ranges a transaction. */
+  const readingAtMost = (databaseQueries: number): Backend => convexTest({ schema, modules, transactionLimits: { databaseQueries } });
+  /** A flow to give runs to. stepStats reads only runs, so nothing else is written, and no other read counts against a limit. */
+  const withFlow = async (backend: Backend) => ({ backend, flow: await found(backend.run(async ({ db }) => db.get(await endedTask(db, 0)))) });
+  const statsOf = (backend: Backend, until: number) => backend.query(api.steps.stepStats, { workflow: "plain", step: "check", since: 0, until });
+
+  test(
+    "of 100 small runs reads one index range",
+    async () => {
+      const { backend, flow } = await withFlow(readingAtMost(1));
+      await seed(backend, 100, (db, n) => db.insert("stepRuns", { ...runOf(flow, n), step: "check", status: "ended" }));
+      const stats = await statsOf(backend, Number.MAX_SAFE_INTEGER);
+      expect({ calls: stats.calls, maybeCountedSince: Option.fromUndefinedOr(stats.countedSince) }).toEqual({ calls: 100, maybeCountedSince: Option.none() });
+    },
+    LONG,
+  );
+
   test.each([
-    { runs: 5000, covered: 5000 },
-    { runs: 10_500, covered: 10_000 },
+    { runs: 5000, covered: 5000, maybeCountedSince: Option.none() },
+    { runs: 10_000, covered: 10_000, maybeCountedSince: Option.none() },
+    { runs: 10_500, covered: 10_000, maybeCountedSince: Option.some(START + 500) },
   ])(
-    "of $runs runs, the last 904 failed, covers the newest $covered",
-    async ({ runs, covered }) => {
-      const backend = makeBackend();
-      await backend.mutation(api.workflows.register, { graph: plain });
-      const flow = await flowOf(backend, await backend.mutation(api.tasks.create, { workflow: "plain", fields: {} }), "arrive");
+    "of $runs runs, the last 904 failed, covers the newest $covered in at most 100 index ranges, and says from when only if it left older ones out",
+    async ({ runs, covered, maybeCountedSince }) => {
+      const { backend, flow } = await withFlow(readingAtMost(100));
       await seed(backend, runs, (db, n) => db.insert("stepRuns", { ...runOf(flow, n), step: "check", status: n < runs - 904 ? "ended" : "failed" }));
       const stats = await backend.query(api.steps.stepStats, { workflow: "plain", step: "check", since: 0 });
-      expect({ calls: stats.calls, failed: stats.failed, costUsd: stats.spend.costUsd }).toEqual({ calls: covered, failed: 904, costUsd: covered });
-      // The runs before them, by a narrower range.
-      const older = await backend.query(api.steps.stepStats, { workflow: "plain", step: "check", since: 0, until: START + runs - covered });
-      expect({ calls: older.calls, failed: older.failed }).toEqual({ calls: runs - covered, failed: 0 });
+      const newest = { calls: stats.calls, failed: stats.failed, costUsd: stats.spend.costUsd, maybeCountedSince: Option.fromUndefinedOr(stats.countedSince) };
+      expect(newest).toEqual({ calls: covered, failed: 904, costUsd: covered, maybeCountedSince });
+      // The runs before them, by a range that ends where these begin.
+      const older = await statsOf(backend, START + runs - covered);
+      const before = { calls: older.calls, failed: older.failed, maybeCountedSince: Option.fromUndefinedOr(older.countedSince) };
+      expect(before).toEqual({ calls: runs - covered, failed: 0, maybeCountedSince: Option.none() });
+    },
+    LONG,
+  );
+
+  test(
+    "counts each run once where more runs started at one moment than one read takes, and where reads end inside a moment",
+    async () => {
+      const { backend, flow } = await withFlow(makeBackend());
+      // The newest 300 started together, as a sub-workflow step starts runs, more than the 240 the first read takes;
+      // the 1,000 before them started seven at a time, so reads end inside a moment.
+      await seed(backend, 1300, (db, n) =>
+        db.insert("stepRuns", { ...runOf(flow, n), startedAt: n < 1000 ? START + Math.floor(n / 7) : START + 1000, step: "check", status: "ended" }),
+      );
+      const stats = await statsOf(backend, Number.MAX_SAFE_INTEGER);
+      const answer = { calls: stats.calls, costUsd: stats.spend.costUsd, maybeCountedSince: Option.fromUndefinedOr(stats.countedSince) };
+      expect(answer).toEqual({ calls: 1300, costUsd: 1300, maybeCountedSince: Option.none() });
+    },
+    LONG,
+  );
+
+  /** Asks again with `until: countedSince` until an answer counts every run left, and gives each answer. */
+  const answersBack = async (backend: Backend) => {
+    const answers: Array<{ readonly calls: number; readonly costUsd: number; readonly maybeCountedSince: Option.Option<number> }> = [];
+    let until = Number.MAX_SAFE_INTEGER;
+    for (let reads = 0; reads < 100; reads += 1) {
+      const stats = await statsOf(backend, until);
+      const maybeCountedSince = Option.fromUndefinedOr(stats.countedSince);
+      answers.push({ calls: stats.calls, costUsd: stats.spend.costUsd, maybeCountedSince });
+      if (Option.isNone(maybeCountedSince)) break;
+      until = maybeCountedSince.value;
+    }
+    return answers;
+  };
+
+  /** A run of about 50 KB; two by two the runs started at the same moment. */
+  const largeRunOf = (flow: Doc<"flows">, n: number) => ({ ...runOf(flow, n), startedAt: START + Math.floor(n / 2), note: "x".repeat(50_000) });
+
+  test(
+    "of runs too large for one transaction counts the newest that fit, each moment's runs together, and the ranges before add up to all",
+    async () => {
+      const { backend, flow } = await withFlow(makeBackend());
+      // 400 runs, 20 MB together: more than the 16 MiB Convex lets a transaction read. Fifty a transaction, as Convex
+      // lets one write no more than 16 MiB.
+      const runs = 400;
+      for (let from = 0; from < runs; from += 50)
+        await backend.run(async ({ db }) => {
+          for (let n = from; n < from + 50; n += 1) await db.insert("stepRuns", { ...largeRunOf(flow, n), step: "check", status: "ended" });
+        });
+      const answers = await answersBack(backend);
+      // Each answer's spend is that of the runs it counts, and it counts each pair whole.
+      const counted = answers.map((answer) => ({ costUsd: answer.costUsd, isWholePairs: answer.calls % 2 === 0 }));
+      expect(counted).toEqual(answers.map((answer) => ({ costUsd: answer.calls, isWholePairs: true })));
+      const first = nth(answers, 0);
+      expect(first.calls).toBeGreaterThan(0);
+      expect(first.calls).toBeLessThan(runs);
+      // The newest left out is the pair before the ones counted, and counting starts a millisecond after it started.
+      expect(first.maybeCountedSince).toEqual(Option.some(START + (runs - first.calls) / 2));
+      expect(answers.reduce((total, answer) => total + answer.calls, 0)).toBe(runs);
+      expect(Option.isNone(nth(answers, answers.length - 1).maybeCountedSince)).toBe(true);
+    },
+    LONG,
+  );
+
+  /**
+   * A run about as large as worker access lets one be, some 415 KB: a full note, 200,000 bytes of measurements (here the
+   * names of the files it wrote), and 50 skipped writes naming tasks that don't exist, with names of 200,000 bytes together.
+   */
+  const skippedWrite = { workflow: "plain", task: "t".repeat(MAX_FIELDS_BYTES / MAX_OTHERS - 100), reason: "no such task" };
+  const largestRunOf = (flow: Doc<"flows">, n: number) => ({
+    ...runOf(flow, n),
+    note: "x".repeat(MAX_NOTE_BYTES),
+    files: Array.from({ length: MAX_FIELDS_BYTES / 125 }, (_, k) => `${k}`.padEnd(120, "f")),
+    skippedOthers: Array.from({ length: MAX_OTHERS }, () => skippedWrite),
+  });
+
+  test(
+    "of small runs with runs as large as a worker can send before them stays within Convex's limits, and the ranges before add up to all",
+    async () => {
+      const { backend, flow } = await withFlow(makeBackend());
+      // 30 of the largest started first, 12.5 MB in one transaction, then 300 small runs. The first read takes the newest
+      // 240 small runs at 64 KB each, the next the other 60 and the 30 large ones: 12.5 MB, within the 16 MiB.
+      const large = 30;
+      await backend.run(async ({ db }) => {
+        for (let n = 0; n < large; n += 1) await db.insert("stepRuns", { ...largestRunOf(flow, n), step: "check", status: "ended" });
+      });
+      await seed(backend, 300, (db, n) => db.insert("stepRuns", { ...runOf(flow, large + n), step: "check", status: "ended" }));
+      const answers = await answersBack(backend);
+      expect(Option.isSome(nth(answers, 0).maybeCountedSince)).toBe(true);
+      expect(answers.reduce((total, answer) => total + answer.calls, 0)).toBe(large + 300);
     },
     LONG,
   );

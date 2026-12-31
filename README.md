@@ -355,8 +355,8 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   - `tasks.find` answers fewer tasks than its `limit` only after looking at every one it could be. It looks at up to
     12,000 tasks of a workflow, or 12,000 at one place, and fails with `TooManyRows` past them unless it has found
     `limit` by then. At a place with more than 2,048 it needs the whole workflow to have no more than 12,000.
-  - `stepStats` covers the newest 10,000 runs that started in its range, as many as a step keeps by default. Ask for
-    narrower ranges to add up more.
+  - `stepStats` counts the newest runs that started in its range, up to 10,000 (as many as a step keeps by default)
+    and, since 6.7.0, 8 MiB of them, and says from when it counted if it left older ones out (6.7.0, below).
 - **Exact counts (5.6.2):** the tasks `workflows.counts` gives for each line, step and end state are exact, or it fails
   with `TooManyRows`. A place with 0 holds none, so a deploy can rely on it to see whether work is under way. It fails for a workflow that had more than 15,000
   flows, ended ones included, when it was first registered on 5.6: those can't be counted in one transaction. Check that
@@ -375,6 +375,19 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
     up to 4,000, each with its reactions; past that they fail with `TooManyRows`.
   - Registration revokes the stale compute grants on every connection the workflow's compute bindings name, and fails
     with `TooManyRows` for a workflow with more than 12,000 of them.
+- **Step figures that say which runs they cover (6.7.0):** `stepStats` reads a step's runs newest first and stops at
+  10,000 runs or 8 MiB of them, half of what Convex lets one transaction read, so it no longer fails for a step whose
+  runs come to more, such as one on a one-minute timer with large runs.
+  - It reads a few hundred runs at a time, sized for runs of up to 64 KB, or four times the largest it has read: a step
+    of 100 runs takes one read, and 10,000 small runs about 50. Runs much larger than that are allowed, about 430 KB
+    through worker access and up to Convex's 1 MiB through the organization's own `complete` and `fail`, so it can still
+    fail where, going back in time, some forty runs of 430 KB or sixteen of 1 MiB follow runs of 16 KB or less.
+  - When it leaves out older runs in the range, its answer has `countedSince`: the figures cover exactly the runs that
+    started in `[countedSince, until)`, and asking with `until: countedSince` gives the ones before. Runs that started
+    at the same moment are counted or left out together.
+  - An answer that counts every run has no `countedSince` and is what it was before 6.7.0.
+  - The dashboard's step panel then says its stats cover the runs that started in the last so long, and the pie names
+    the steps that count only their newest runs.
 
 ## Importing tasks into a paused workflow
 

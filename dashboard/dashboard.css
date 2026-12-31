@@ -17,6 +17,7 @@
 .jive-ends { margin: 0; padding-left: 16px; }
 
 .jive-pie-box h3 { margin: 0 0 6px; font: bold 13px Arial, sans-serif; }
+.jive-pie-box .jive-note { margin: 6px 0 0; font: 12px Arial, sans-serif; }
 .jive-slices { margin: 4px 0 0; padding: 0; list-style: none; font: 12px Arial, sans-serif; }
 .jive-slices li { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
 .jive-slices .jive-slice-value { margin-left: auto; white-space: nowrap; }

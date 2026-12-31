@@ -7,6 +7,7 @@ import type { GraphStep, WorkflowGraph } from "../src/graph";
 import type { Immutable } from "../src/immutable";
 import type * as Wire from "./query-validators";
 import { taskCountText } from "./activity-readings";
+import { escape } from "./panel";
 import { pieHtml, type PieSlice, topSlices } from "./pie";
 import { dollars, duration, tokenWords } from "./words";
 
@@ -42,6 +43,19 @@ export interface Badges {
 }
 
 export const tokensOf = (spend: StepStatsResult["spend"]): number => spend.fresh + spend.cacheWrite + spend.cacheRead + spend.output;
+
+/** When a step's figures leave its older runs out: from when they count, and none when they count every run. */
+export const countedSinceOf = (stats: StepStatsResult): Option.Option<number> => Option.fromUndefinedOr(stats.countedSince);
+
+/** Says which steps' slices count only their newest runs; nothing when every slice counts all of them. */
+const leftOutNote = (names: ReadonlyArray<string>): string =>
+  Arr.match(names, {
+    onEmpty: () => "",
+    onNonEmpty: (all) => {
+      const who = all.length === 1 ? "it has" : "they have";
+      return `<p class="jive-note">Only the newest runs are counted for ${escape(all.join(", "))}: ${who} more runs than one read can count, so older ones are left out.</p>`;
+    },
+  });
 
 /** Tokens and cost apply to agent steps, and to sub-workflow steps whose inner workflow has agent steps. */
 export const spendsTokens = (step: GraphStep, innerGraphs: ReadonlyMap<string, WorkflowGraph>): boolean =>
@@ -81,8 +95,14 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
   const queues: Record<string, string> = {};
   const ends: Record<string, string> = {};
   const slices: Array<PieSlice> = [];
+  /** The steps whose slice counts only their newest runs. */
+  const leftOut: Array<string> = [];
+  const sliceOfStats = (step: GraphStep, stats: StepStatsResult, slice: Pick<PieSlice, "value" | "words">) => {
+    slices.push({ maybeStep: Option.some(step.id), label: input.stepName(step.id), ...slice });
+    if (Option.isSome(countedSinceOf(stats))) leftOut.push(input.stepName(step.id));
+  };
   const pieOf = (title: string, wordsOf: (value: number) => string, empty: string) =>
-    pieHtml({ title, slices: topSlices({ slices, wordsOf }), dark: input.dark, empty });
+    pieHtml({ title, slices: topSlices({ slices, wordsOf }), dark: input.dark, empty }) + leftOutNote(leftOut);
   const done = (pie: string) => {
     for (const count of input.counts.steps) {
       if (Option.isNone(Option.fromUndefinedOr(count.blockedReason))) continue;
@@ -109,7 +129,7 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
       if (Option.isSome(maybeFinished)) {
         const { perTask, wallSeconds } = maybeFinished.value;
         steps[step.id] = `median ${duration(perTask.wallSeconds.median * 1000)}`;
-        slices.push({ maybeStep: Option.some(step.id), label: input.stepName(step.id), value: wallSeconds, words: duration(wallSeconds * 1000) });
+        sliceOfStats(step, maybeFinished.value, { value: wallSeconds, words: duration(wallSeconds * 1000) });
       }
       const maybeWaits = Option.fromUndefinedOr(input.waits.get(step.id));
       if (Option.isSome(maybeWaits)) queues[step.id] = `waited median ${duration(maybeWaits.value.median)}, longest ${duration(maybeWaits.value.longest)}`;
@@ -125,7 +145,7 @@ export const figuresOf = (input: FiguresInput): { readonly badges: Badges; reado
     const value = input.metric === "tokens" ? tokensOf(spend) : spend.costUsd;
     const words = input.metric === "tokens" ? tokenWords(value) : dollars(value);
     steps[step.id] = words;
-    slices.push({ maybeStep: Option.some(step.id), label: input.stepName(step.id), value, words });
+    sliceOfStats(step, maybeOwn.value, { value, words });
   }
   return input.metric === "tokens"
     ? done(pieOf("Tokens by step", tokenWords, "No agent step has spent tokens yet."))
