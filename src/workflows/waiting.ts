@@ -28,21 +28,27 @@ export interface StepState {
 export const couldHandOut = (state: StepState): boolean => !state.paused && state.heads.length > 0 && state.running < state.limit;
 
 /**
- * The steps of `steps` that could hand out a task now, in the order asked, each read through its workflow's component
- * (`worker.waiting`), whose reads are indexed and bounded. A step of a workflow not installed here, or not registered, is
- * left out: `take` gives nothing for it either. As a live query it changes only when one of those reads does.
+ * The steps of `steps` that could hand out a task now, in the order asked, each with the flows at the head of its queues.
+ * Each workflow named is asked once, for all of its steps, through its component (`worker.takeableSteps`), which reads its
+ * row once and only what could change the answer. A step of a workflow not installed here, or not registered, is left
+ * out: `take` gives nothing for it either. As a live query it changes only when one of those reads does.
  */
 export const readTakeableSteps = async (
   ctx: Pick<GenericQueryCtx<WorkflowModel>, "runQuery">,
   list: ReadonlyArray<InstalledWorkflow>,
   steps: Infer<typeof waitingArguments.steps>,
 ): Promise<Array<TakeableStep>> => {
-  const takeable: Array<TakeableStep> = [];
-  for (const { workflow, step } of steps) {
+  const headsByWorkflow = new Map<string, ReadonlyMap<string, ReadonlyArray<string>>>();
+  for (const workflow of Arr.dedupe(steps.map((one) => one.workflow))) {
     const maybeInstalled = Arr.findFirst(list, ({ definition }) => definition.name === workflow);
     if (Option.isNone(maybeInstalled)) continue;
-    const maybeState = Option.fromNullOr(await ctx.runQuery(maybeInstalled.value.component.worker.waiting, { workflow, step }));
-    if (Option.isSome(maybeState) && couldHandOut(maybeState.value)) takeable.push({ workflow, step, heads: maybeState.value.heads });
+    const named = steps.filter((one) => one.workflow === workflow).map(({ step }) => step);
+    const answer = await ctx.runQuery(maybeInstalled.value.component.worker.takeableSteps, { workflow, steps: named });
+    const takeable = Option.getOrElse(Option.fromNullOr(answer), () => []);
+    headsByWorkflow.set(workflow, new Map(takeable.map(({ step, heads }) => [step, heads])));
   }
-  return takeable;
+  return steps.flatMap(({ workflow, step }) => {
+    const maybeHeads = Option.flatMap(Option.fromUndefinedOr(headsByWorkflow.get(workflow)), (byStep) => Option.fromUndefinedOr(byStep.get(step)));
+    return Option.match(maybeHeads, { onNone: () => [], onSome: (heads) => [{ workflow, step, heads: [...heads] }] });
+  });
 };

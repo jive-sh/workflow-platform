@@ -1,0 +1,371 @@
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { convexTest } from "convex-test";
+import { Option, Predicate } from "effect";
+import { lineIdOf, type WorkflowGraph } from "../../src/graph";
+import { couldHandOut } from "../../src/workflows/waiting";
+import { api, internal } from "../../component/_generated/api";
+import type { DatabaseReader } from "../../component/_generated/server";
+import schema from "../../component/schema";
+import { findTakeableSteps } from "../../component/worker";
+import { modules } from "./modules";
+import { found } from "../present";
+
+/**
+ * What a signed-in person's machine watches between takes (`worker.takeableSteps`, behind the organization's
+ * `workers:waiting`), measured as Convex bills it: the documents one run reads, and which writes of an idle server touch a
+ * range it read, so that Convex runs it again. The workflow is shaped like skill refinement, which a laptop serves: a
+ * task line through two steps, and a 5-minute timer whose turns the laptop takes, all on one budget.
+ */
+const WORKFLOW = "refinement";
+const START = Date.parse("2026-12-31T00:00:00Z");
+const TURN_EVERY_MS = 300_000;
+const TURNS_A_DAY = 86_400_000 / TURN_EVERY_MS;
+const LAPTOP = "laptop";
+const STEPS = ["classify", "draft", "requeueDue"];
+/** More rows than any table here holds, so a snapshot sees all of them. */
+const SNAPSHOT_ROWS = 1_000;
+
+const lines = [
+  { from: { event: "feedback" }, to: { step: "classify" } },
+  { from: { step: "classify", endState: "classified" }, to: { step: "draft" } },
+  { from: { step: "draft", endState: "drafted" }, to: { end: "installed" } },
+  { from: { event: "requeue" }, to: { step: "requeueDue" } },
+  { from: { step: "requeueDue", endState: "checked" }, to: { end: "checked" } },
+] as const;
+const graph: WorkflowGraph = {
+  name: WORKFLOW,
+  events: [
+    { id: "feedback", kind: "task" },
+    { id: "requeue", kind: "timer", everyMs: TURN_EVERY_MS, fields: {} },
+  ],
+  steps: [
+    { id: "classify", kind: "code", endStates: ["classified"] },
+    { id: "draft", kind: "code", endStates: ["drafted"] },
+    { id: "requeueDue", kind: "code", endStates: ["checked"] },
+  ],
+  endStates: ["installed", "checked"],
+  lines: lines.map((line) => ({ ...line, id: lineIdOf(line) })),
+  budgets: { agents: 0, cpu: 1 },
+};
+
+afterEach(() => {
+  setSystemTime();
+});
+
+const makeBackend = () => convexTest(schema, modules);
+type Backend = ReturnType<typeof makeBackend>;
+
+/** An index field bound to one value by a read: `notBefore` is bound to no value for a flow that waits for no retry. */
+interface Bound {
+  readonly field: string;
+  readonly value: unknown;
+}
+/** One index range a run read, by the values its index fields were bound to, and how many documents it returned. */
+interface RangeRead {
+  readonly table: string;
+  readonly bounds: ReadonlyArray<Bound>;
+  readonly documents: number;
+}
+
+/**
+ * Wraps a Convex `db` reader to record each index range a query reads. Only equality bounds are recorded; a read that
+ * bounds a range any other way fails the test, since this file couldn't say which writes touch it.
+ */
+const recordRanges = <Db extends DatabaseReader>(db: Db, ranges: Array<RangeRead>): Db => {
+  const ends = new Set<string | symbol>(["first", "unique", "take", "collect"]);
+  const documentsIn = (answer: unknown): number => (Array.isArray(answer) ? answer.length : Option.isSome(Option.fromNullishOr(answer)) ? 1 : 0);
+  const wrapRange = (table: string, bounds: ReadonlyArray<Bound>, target: object): object =>
+    new Proxy(target, {
+      get(obj, prop, receiver) {
+        const value: unknown = Reflect.get(obj, prop, receiver);
+        if (typeof value !== "function" || !ends.has(prop)) return value;
+        return async (...args: ReadonlyArray<unknown>) => {
+          const answer: unknown = await value.apply(obj, args);
+          ranges.push({ table, bounds, documents: documentsIn(answer) });
+          return answer;
+        };
+      },
+    });
+  const wrapQuery = (table: string, target: object): object =>
+    new Proxy(target, {
+      get(obj, prop, receiver) {
+        const value: unknown = Reflect.get(obj, prop, receiver);
+        if (prop !== "withIndex" || typeof value !== "function") return value;
+        return (index: unknown, range: (q: object) => unknown) => {
+          const bounds: Array<Bound> = [];
+          const recorder = {
+            eq: (field: string, bound: unknown) => {
+              bounds.push({ field, value: bound });
+              return recorder;
+            },
+          };
+          range(recorder);
+          const ranged: unknown = value.apply(obj, [index, range]);
+          return typeof ranged === "object" && Predicate.isNotNullish(ranged) ? wrapRange(table, bounds, ranged) : ranged;
+        };
+      },
+    });
+  return new Proxy(db, {
+    get(obj, prop, receiver) {
+      if (prop !== "query") return Reflect.get(obj, prop, receiver);
+      return (table: Parameters<Db["query"]>[0]) => wrapQuery(String(table), obj.query(table));
+    },
+  });
+};
+
+/** One run of what the machine watches: its answer, and the ranges it read, kept here rather than passed out of the run. */
+const watch = async (backend: Backend) => {
+  const ranges: Array<RangeRead> = [];
+  const answer = await backend.run(async ({ db }) =>
+    Option.getOrElse(await findTakeableSteps(recordRanges(db, ranges), { workflow: WORKFLOW, steps: STEPS }), () => []),
+  );
+  return { answer, ranges };
+};
+
+/** How many ranges, and how many documents, a run read in each table. */
+const readsOf = (ranges: ReadonlyArray<RangeRead>) =>
+  Object.fromEntries(
+    ["workflows", "flows", "stepRuns"].map((table) => {
+      const inTable = ranges.filter((range) => range.table === table);
+      return [table, { ranges: inTable.length, documents: inTable.reduce((sum, range) => sum + range.documents, 0) }];
+    }),
+  );
+
+/** Every row of the tables the query reads, by id, with its table and contents. */
+const snapshot = (backend: Backend) =>
+  backend.run(async ({ db }) => {
+    const rows = [
+      ...(await db.query("workflows").withIndex("by_creation_time").take(SNAPSHOT_ROWS)).map((row) => ({ table: "workflows", row })),
+      ...(await db.query("flows").withIndex("by_creation_time").take(SNAPSHOT_ROWS)).map((row) => ({ table: "flows", row })),
+      ...(await db.query("stepRuns").withIndex("by_creation_time").take(SNAPSHOT_ROWS)).map((row) => ({ table: "stepRuns", row })),
+    ];
+    return rows.map(({ table, row }) => ({ table, id: String(row._id), row: { ...row }, json: JSON.stringify(row) }));
+  });
+type Snapshot = Awaited<ReturnType<typeof snapshot>>;
+
+/** Each version of each row a write inserted, deleted or changed: the version before it and the one after. */
+const changedVersions = (before: Snapshot, after: Snapshot) => {
+  const versionsOf = (rows: Snapshot, others: Snapshot) =>
+    rows.filter((row) => !others.some((other) => other.id === row.id && other.json === row.json)).map(({ table, row }) => ({ table, row }));
+  return [...versionsOf(before, after), ...versionsOf(after, before)];
+};
+
+/** A field of a stored row by its dotted path (`resumeFrom.step`), or none where the row has none. */
+const fieldOf = (row: object, path: string): Option.Option<unknown> =>
+  path
+    .split(".")
+    .reduce<Option.Option<unknown>>(
+      (maybeAt, key) =>
+        Option.flatMap(maybeAt, (at) => (typeof at === "object" && Predicate.isNotNullish(at) && key in at ? Option.fromUndefinedOr(Reflect.get(at, key)) : Option.none())),
+      Option.some(row),
+    );
+
+/**
+ * Whether a version of a row lies in a range the run read. A range is taken as covering every row its bounds match, even
+ * past the last document a `first` or `take` returned: that can only count more runs than Convex makes, never fewer.
+ */
+const lies = (range: RangeRead, version: { readonly table: string; readonly row: object }): boolean =>
+  range.table === version.table &&
+  range.bounds.every(({ field, value }) => {
+    const maybeBound = Option.fromUndefinedOr(value);
+    const maybeField = fieldOf(version.row, field);
+    return Option.isNone(maybeBound) ? Option.isNone(maybeField) : Option.isSome(maybeField) && maybeField.value === maybeBound.value;
+  });
+
+/** Whether Convex runs the watched query again after `write`: whether it changes a row in a range the last run read. */
+const runsAgainAfter = async (backend: Backend, write: () => Promise<unknown>): Promise<boolean> => {
+  const { ranges } = await watch(backend);
+  const before = await snapshot(backend);
+  await write();
+  const after = await snapshot(backend);
+  return changedVersions(before, after).some((version) => ranges.some((range) => lies(range, version)));
+};
+
+/** What the warm machines' per-step query says of the same steps, put through `couldHandOut` one by one. */
+const askedOneByOne = async (backend: Backend) => {
+  const takeable: Array<{ readonly step: string; readonly heads: ReadonlyArray<string> }> = [];
+  for (const step of STEPS) {
+    const maybeState = Option.fromNullOr(await backend.query(api.worker.waiting, { workflow: WORKFLOW, step }));
+    if (Option.isSome(maybeState) && couldHandOut(maybeState.value)) takeable.push({ step, heads: maybeState.value.heads });
+  }
+  return takeable;
+};
+const askedTogether = async (backend: Backend) =>
+  Option.getOrElse(Option.fromNullOr(await backend.query(api.worker.takeableSteps, { workflow: WORKFLOW, steps: STEPS })), () => []);
+
+const stepsOf = (answer: ReadonlyArray<{ readonly step: string }>) => answer.map(({ step }) => step);
+
+const registered = async () => {
+  setSystemTime(new Date(START));
+  const backend = makeBackend();
+  await backend.mutation(api.workflows.register, { graph });
+  const generation = await backend.run(async ({ db }) => (await found(db.query("workflows").withIndex("by_creation_time").first())).timerGeneration);
+  return { backend, generation };
+};
+const takeOf = (step: string) => ({ worker: LAPTOP, steps: [{ workflow: WORKFLOW, step }], leaseMs: 60_000 });
+
+/** The one run that is running now. */
+const runningRun = (backend: Backend) =>
+  backend.run(async ({ db }) => {
+    const run = await found(
+      db
+        .query("stepRuns")
+        .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", WORKFLOW).eq("budget", "cpu").eq("status", "running"))
+        .first(),
+    );
+    return { run: run._id };
+  });
+
+/** A change that should wake a machine at once, from a state where no step it serves shows `shows`. */
+interface Wake {
+  readonly name: string;
+  readonly prepare: (backend: Backend) => Promise<unknown>;
+  readonly write: (backend: Backend) => Promise<unknown>;
+  readonly shows: string;
+}
+const wakes: ReadonlyArray<Wake> = [
+  {
+    name: "a task arrives",
+    prepare: () => Promise.resolve(),
+    write: (backend) => backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } }),
+    shows: "classify",
+  },
+  {
+    name: "a run ends and frees the budget a task waits on",
+    prepare: async (backend) => {
+      await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } });
+      await backend.mutation(api.worker.take, takeOf("classify"));
+      await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "b" } });
+    },
+    write: async (backend) => backend.mutation(api.worker.complete, { workflow: WORKFLOW, run: (await runningRun(backend)).run, endState: "classified" }),
+    shows: "classify",
+  },
+  {
+    name: "its workflow is resumed",
+    prepare: async (backend) => {
+      await backend.mutation(api.workflows.setPaused, { workflow: WORKFLOW, paused: true });
+      await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } });
+    },
+    write: (backend) => backend.mutation(api.workflows.setPaused, { workflow: WORKFLOW, paused: false }),
+    shows: "classify",
+  },
+  {
+    name: "its budget is raised from 0",
+    prepare: async (backend) => {
+      await backend.mutation(api.workflows.setBudgets, { workflow: WORKFLOW, budgets: { agents: 0, cpu: 0 } });
+      await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } });
+    },
+    write: (backend) => backend.mutation(api.workflows.setBudgets, { workflow: WORKFLOW, budgets: { agents: 0, cpu: 1 } }),
+    shows: "classify",
+  },
+];
+
+describe("what a signed-in person's machine watches between takes", () => {
+  test("answers what the steps' own states say one by one, through arrivals, takes, a full budget, a pause and completions", async () => {
+    const { backend, generation } = await registered();
+    const states: Array<() => Promise<unknown>> = [
+      () => backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } }),
+      () => backend.mutation(internal.events.timerTurn, { workflow: WORKFLOW, event: "requeue", generation }),
+      () => backend.mutation(api.worker.take, takeOf("classify")),
+      () => backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "b" } }),
+      () => backend.mutation(api.workflows.setPaused, { workflow: WORKFLOW, paused: true }),
+      () => backend.mutation(api.workflows.setPaused, { workflow: WORKFLOW, paused: false }),
+      () => backend.mutation(api.workflows.setBudgets, { workflow: WORKFLOW, budgets: { agents: 0, cpu: 0 } }),
+      () => backend.mutation(api.workflows.setBudgets, { workflow: WORKFLOW, budgets: { agents: 0, cpu: 2 } }),
+      () => backend.mutation(api.worker.take, takeOf("requeueDue")),
+    ];
+    const answers = [{ together: await askedTogether(backend), oneByOne: await askedOneByOne(backend) }];
+    for (const change of states) {
+      await change();
+      answers.push({ together: await askedTogether(backend), oneByOne: await askedOneByOne(backend) });
+    }
+    for (const { together, oneByOne } of answers) expect(together).toEqual(oneByOne);
+    expect(answers.map(({ together }) => stepsOf(together))).toEqual([
+      [],
+      ["classify"],
+      ["classify", "requeueDue"],
+      [],
+      [],
+      [],
+      [],
+      [],
+      ["classify", "requeueDue"],
+      [],
+    ]);
+  });
+
+  test("is none for a workflow not registered, and leaves out a step the workflow doesn't have", async () => {
+    const { backend } = await registered();
+    await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } });
+    expect(Option.fromNullishOr(await backend.query(api.worker.takeableSteps, { workflow: "elsewhere", steps: STEPS }))).toEqual(Option.none());
+    expect(await backend.query(api.worker.takeableSteps, { workflow: WORKFLOW, steps: ["publish", "classify", "classify"] })).toEqual([
+      { step: "classify", heads: [expect.any(String)] },
+    ]);
+  });
+
+  test("reads the workflow's row once per run, and no queue while it is paused or its budget is 0", async () => {
+    const { backend } = await registered();
+    // Each step has one line into it and may have an interrupted task: two empty ranges, and no running runs read.
+    expect(readsOf((await watch(backend)).ranges)).toEqual({
+      workflows: { ranges: 1, documents: 1 },
+      flows: { ranges: 6, documents: 0 },
+      stepRuns: { ranges: 0, documents: 0 },
+    });
+    await backend.mutation(api.tasks.create, { workflow: WORKFLOW, fields: { item: "a" } });
+    expect(readsOf((await watch(backend)).ranges)).toEqual({
+      workflows: { ranges: 1, documents: 1 },
+      flows: { ranges: 6, documents: 1 },
+      stepRuns: { ranges: 1, documents: 0 },
+    });
+    await backend.mutation(api.workflows.setPaused, { workflow: WORKFLOW, paused: true });
+    expect(readsOf((await watch(backend)).ranges)).toEqual({
+      workflows: { ranges: 1, documents: 1 },
+      flows: { ranges: 0, documents: 0 },
+      stepRuns: { ranges: 0, documents: 0 },
+    });
+    await backend.mutation(api.workflows.setPaused, { workflow: WORKFLOW, paused: false });
+    await backend.mutation(api.workflows.setBudgets, { workflow: WORKFLOW, budgets: { agents: 0, cpu: 0 } });
+    expect(readsOf((await watch(backend)).ranges)).toEqual({
+      workflows: { ranges: 1, documents: 1 },
+      flows: { ranges: 0, documents: 0 },
+      stepRuns: { ranges: 0, documents: 0 },
+    });
+  });
+
+  test(`runs again ${2 * TURNS_A_DAY} times a day on an idle server: each timer turn's arrival and take, and nothing else`, async () => {
+    const { backend, generation } = await registered();
+    const writes: ReadonlyArray<{ readonly name: string; readonly write: () => Promise<unknown> }> = [
+      { name: "a timer turn arrives", write: () => backend.mutation(internal.events.timerTurn, { workflow: WORKFLOW, event: "requeue", generation }) },
+      { name: "the laptop takes it", write: () => backend.mutation(api.worker.take, takeOf("requeueDue")) },
+      {
+        name: "its lease is renewed",
+        write: async () => backend.mutation(api.worker.heartbeat, { run: (await runningRun(backend)).run, leaseMs: 60_000 }),
+      },
+      {
+        name: "its run completes",
+        write: async () => backend.mutation(api.worker.complete, { workflow: WORKFLOW, run: (await runningRun(backend)).run, endState: "checked" }),
+      },
+      {
+        name: "a later turn is skipped",
+        write: () => backend.mutation(api.events.refuseTimerTurn, { workflow: WORKFLOW, event: "requeue", generation, reason: "nobody took the last" }),
+      },
+    ];
+    const reruns: Array<{ readonly turn: number; readonly name: string; readonly again: boolean }> = [];
+    for (const turn of [1, 2, 3]) {
+      setSystemTime(new Date(START + turn * TURN_EVERY_MS));
+      for (const { name, write } of writes) reruns.push({ turn, name, again: await runsAgainAfter(backend, write) });
+    }
+    expect(reruns.filter(({ again }) => again).map(({ turn, name }) => `${turn}: ${name}`)).toEqual(
+      [1, 2, 3].flatMap((turn) => [`${turn}: a timer turn arrives`, `${turn}: the laptop takes it`]),
+    );
+    expect(await askedTogether(backend)).toEqual([]);
+  });
+
+  test.each(wakes)("wakes a waiting machine at once when $name", async ({ prepare, write, shows }) => {
+    const { backend } = await registered();
+    await prepare(backend);
+    expect(stepsOf(await askedTogether(backend))).not.toContain(shows);
+    expect(await runsAgainAfter(backend, () => write(backend))).toBe(true);
+    expect(stepsOf(await askedTogether(backend))).toContain(shows);
+  });
+});

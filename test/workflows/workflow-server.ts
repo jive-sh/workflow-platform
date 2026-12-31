@@ -24,6 +24,7 @@ import {
   type WorkflowGraph,
 } from "../../src";
 import { findComponentFunction } from "../../src/compute/component-function";
+import { couldHandOut } from "../../src/workflows/waiting";
 import { jsonNull } from "../nulls";
 import { PROVIDERS } from "./providers";
 
@@ -235,6 +236,8 @@ export interface Call {
 type Arguments = Readonly<Record<string, unknown>>;
 
 const Steps = Schema.Array(Schema.Record(Schema.String, Schema.Unknown));
+/** What a test says a component answers of one step (`stepStates`), as far as `couldHandOut` reads it. */
+const StepState = Schema.Struct({ paused: Schema.Boolean, heads: Schema.Array(Schema.String), running: Schema.Number, limit: Schema.Number });
 const Registering = Schema.Struct({ graph: Schema.Struct({ name: Schema.String }) });
 const CallArguments = Schema.Record(Schema.String, Schema.Unknown);
 const nothing = () => Promise.resolve({});
@@ -405,6 +408,16 @@ export const start = async (server: Server) => {
           heartbeat: mutationGeneric(recording("heartbeat", () => NULL)),
           waiting: queryGeneric(
             answering(({ workflow, step }) => Option.getOrElse(Record.get(server.stepStates, `${String(workflow)}/${String(step)}`), () => NULL)),
+          ),
+          takeableSteps: queryGeneric(
+            recording("takeableSteps", ({ workflow, steps }) =>
+              Schema.decodeUnknownSync(Schema.Array(Schema.String))(steps).flatMap((step) =>
+                Option.match(
+                  Option.filter(Option.flatMap(Record.get(server.stepStates, `${String(workflow)}/${step}`), Schema.decodeUnknownOption(StepState)), couldHandOut),
+                  { onNone: () => [], onSome: ({ heads }) => [{ step, heads: [...heads] }] },
+                ),
+              ),
+            ),
           ),
         }),
       [`./${name}/workflows.ts`]: () =>

@@ -294,6 +294,10 @@ export const workerRunAnswer = runAnswerValidator;
 export const oldestTakeableArgs = v.object({ steps: v.array(v.object({ workflow: v.string(), step: v.string(), drainOnly: v.optional(v.boolean()) })) });
 /** When the oldest task the steps may take entered its queue, or null for none. */
 export const oldestTakeableResult = v.union(v.null(), v.number());
+/** Steps of one workflow a signed-in person's machine watches (`worker.takeableSteps`). */
+export const takeableStepsArgs = v.object({ workflow: v.string(), steps: v.array(v.string()) });
+/** Those of them that could hand out a task now, each with the flows at the head of its queues; null for a workflow not registered. */
+export const takeableStepsResult = v.union(v.null(), v.array(v.object({ step: v.string(), heads: v.array(v.string()) })));
 
 export const pruneNowArgs = v.object({ workflow: v.string(), now: v.optional(v.number()) });
 export const pruneNowResult = v.object({ runs: v.number(), turnTasks: v.number() });

@@ -1231,8 +1231,13 @@ circular dependency on `jive-abstract-organization`:
   - The answer lists each named step that could hand out a task now, with the flows at the head of its queues:
     `[{ workflow, step, heads }]`. A step qualifies when its workflow isn't paused, a task waits at it, and its budget
     has room. The answer holds no task's fields, files or notes.
-  - It reads each step through its workflow's component (`worker.waiting`, the query warm machines watch), so every read
-    is indexed and bounded, and Convex re-runs it only when one of those reads changes.
+  - It asks each workflow's component once for all the steps named of it (`worker.takeableSteps`), so every read is
+    indexed and bounded and the workflow's row is read once per run. Convex re-runs it only when one of those reads
+    changes, and it reads only what could change the answer (6.12.2). A paused workflow, or a step whose budget is 0,
+    has none of its queues read. A budget's running runs are read only while a task waits at one of its steps. So a
+    task arriving, a run freeing a budget a task waits on, a resume or a raised budget runs it again at once. A run
+    ending while no task waits, a lease renewed, a skipped timer turn or a model report renewed doesn't. Before 6.12.2
+    it read the workflow's row once for each step and re-ran whenever any run of a budget it served ended.
   - The machine calls `take` once for each answer that lists a step. `take` still decides everything else (budgets,
     pauses, the spending hold, model accounts, versions). A machine that gets nothing from it asks again no sooner
     than a minute later while the answer stays the same.

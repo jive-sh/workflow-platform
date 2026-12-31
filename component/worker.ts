@@ -1,9 +1,10 @@
-import { type ObjectType, v } from "convex/values";
+import { type Infer, type ObjectType, v } from "convex/values";
 import { Array as Arr, Option, Schema } from "effect";
 import { affinityBranchValidator } from "../src/affinity-branch";
 import { modelChoiceValidator } from "../src/model-selection";
 import { isTrue, optionalField } from "../src/optional-field";
 import {
+  type Budgets,
   budgetOfStepKind,
   inputPlacesOf,
   outsideFailureValidator,
@@ -14,11 +15,14 @@ import {
   taskNoteValidator,
 } from "../src/graph";
 import { takenBy, waitingAnswer, waitingFor } from "../src/compute/component-validators";
+import { takeableStepsArgs, takeableStepsResult } from "../src/workflows/component-validators";
+import { couldHandOut } from "../src/workflows/waiting";
 import { readWorkflowPlaceTotals } from "./placeCounts";
 import { internal } from "./_generated/api";
-import { internalMutation, mutation, query } from "./_generated/server";
+import { type DatabaseReader, internalMutation, mutation, query } from "./_generated/server";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
+import { findWorkflow, type WorkflowRow } from "./store";
 
 const offeredStep = { workflow: v.string(), step: v.string(), drainOnly: v.optional(v.boolean()) };
 const offeredStepOf = (offered: ObjectType<typeof offeredStep>) => ({
@@ -163,6 +167,52 @@ export const oldestTakeable = mutation({
 /** A flow's `notBefore` as an index range takes it: absent for a flow that waits for no retry time. */
 const encodeNotBefore = Schema.encodeSync(Schema.Tuple([Schema.Literal("notBefore"), Schema.OptionFromUndefinedOr(Schema.Number)]));
 
+/** The budget a step's runs count against, and its limit, or none for a step not registered or that runs no budget. */
+const findStepBudget = (workflow: WorkflowRow, step: string): Option.Option<{ readonly budget: keyof Budgets; readonly limit: number }> =>
+  Option.flatMap(
+    Arr.findFirst(workflow.graph.steps, (one) => one.id === step),
+    ({ kind }) => {
+      const budget = budgetOfStepKind(kind);
+      return budget === "none" ? Option.none() : Option.some({ budget, limit: workflow.budgets[budget] });
+    },
+  );
+
+/** The flows at the head of `step`'s queues, the oldest ready task at each and an interrupted one: one indexed read each. */
+const readHeads = async (db: DatabaseReader, workflow: WorkflowRow, step: string): Promise<Array<string>> => {
+  const heads: Array<string> = [];
+  for (const place of inputPlacesOf(workflow.graph, step)) {
+    const maybeHead = Option.fromNullOr(
+      await db
+        .query("flows")
+        .withIndex("by_workflow_place_retry", (q) =>
+          q
+            .eq("workflow", workflow.name)
+            .eq("place", place)
+            .eq(...encodeNotBefore(["notBefore", Option.none()])),
+        )
+        .first(),
+    );
+    heads.push(...Option.toArray(Option.map(maybeHead, ({ _id }) => _id)));
+  }
+  const maybeInterrupted = Option.fromNullOr(
+    await db
+      .query("flows")
+      .withIndex("by_resume", (q) => q.eq("workflow", workflow.name).eq("resumeFrom.step", step))
+      .first(),
+  );
+  heads.push(...Option.toArray(Option.map(maybeInterrupted, ({ _id }) => _id)));
+  return heads;
+};
+
+/** How many runs of `budget` are running, read no further than `limit` of them, since more can't change what it decides. */
+const countRunning = async (db: DatabaseReader, workflow: WorkflowRow, { budget, limit }: { readonly budget: keyof Budgets; readonly limit: number }) =>
+  (
+    await db
+      .query("stepRuns")
+      .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", workflow.name).eq("budget", budget).eq("status", "running"))
+      .take(Math.max(1, limit))
+  ).length;
+
 /**
  * What decides whether a machine of `step` could take a task now, for a warm machine's live watch (the launcher's
  * `waiting`): the workflow paused, the oldest ready task at each of the step's queues and an interrupted one, the runs
@@ -174,54 +224,67 @@ export const waiting = query({
   args: waitingFor.fields,
   returns: waitingAnswer,
   handler: async (ctx, args) => {
-    const maybeWorkflow = Option.fromNullOr(
-      await ctx.db
-        .query("workflows")
-        .withIndex("by_name", (q) => q.eq("name", args.workflow))
-        .unique(),
-    );
-    const maybeStep = Option.flatMap(maybeWorkflow, ({ graph }) => Arr.findFirst(graph.steps, (one) => one.id === args.step));
-    if (Option.isNone(maybeWorkflow) || Option.isNone(maybeStep)) return;
+    const maybeWorkflow = await findWorkflow(ctx.db, args.workflow);
+    const maybeBudget = Option.flatMap(maybeWorkflow, (workflow) => findStepBudget(workflow, args.step));
+    if (Option.isNone(maybeWorkflow) || Option.isNone(maybeBudget)) return;
     const workflow = maybeWorkflow.value;
-    const budget = budgetOfStepKind(maybeStep.value.kind);
-    if (budget === "none") return;
-    const heads: Array<string> = [];
-    for (const place of inputPlacesOf(workflow.graph, args.step)) {
-      const maybeHead = Option.fromNullOr(
-        await ctx.db
-          .query("flows")
-          .withIndex("by_workflow_place_retry", (q) =>
-            q
-              .eq("workflow", workflow.name)
-              .eq("place", place)
-              .eq(...encodeNotBefore(["notBefore", Option.none()])),
-          )
-          .first(),
-      );
-      heads.push(...Option.toArray(Option.map(maybeHead, ({ _id }) => _id)));
-    }
-    const maybeInterrupted = Option.fromNullOr(
-      await ctx.db
-        .query("flows")
-        .withIndex("by_resume", (q) => q.eq("workflow", workflow.name).eq("resumeFrom.step", args.step))
-        .first(),
-    );
-    heads.push(...Option.toArray(Option.map(maybeInterrupted, ({ _id }) => _id)));
-    const limit = workflow.budgets[budget];
-    const running = await ctx.db
-      .query("stepRuns")
-      .withIndex("by_workflow_budget_status", (q) => q.eq("workflow", workflow.name).eq("budget", budget).eq("status", "running"))
-      .take(Math.max(1, limit));
+    const heads = await readHeads(ctx.db, workflow, args.step);
+    const running = await countRunning(ctx.db, workflow, maybeBudget.value);
     const maybeInProgress = Option.isSome(Option.fromUndefinedOr(workflow.graph.inProgress))
       ? Option.some((await readWorkflowPlaceTotals(ctx.db, workflow)).inProgress)
       : Option.none<number>();
     return {
       paused: isTrue(Option.fromUndefinedOr(workflow.paused)),
       heads,
-      running: running.length,
-      limit,
+      running,
+      limit: maybeBudget.value.limit,
       ...optionalField("inProgress", maybeInProgress),
     };
+  },
+});
+
+/**
+ * Of `steps` of one workflow, those that could hand out a task now (`couldHandOut`), each with the flows at the head of
+ * its queues, for a signed-in person's machine's live wait (`workflowFunctions`' `waiting`). The workflow's row is read
+ * once for all of them, and nothing is read that can't change the answer: no queue of a paused workflow or of a step
+ * whose budget is 0, since `couldHandOut` refuses those whatever waits, and a budget's running runs only once a task
+ * waits in front of one of its steps. So a run that ends while no task waits, or a task reaching an end state, never
+ * makes a watcher's query run again; a task arriving, a run freeing a budget a task waits on, a resume or a budget
+ * raised does. A step the workflow doesn't have, or that runs no budget (a sub-workflow step), is left out. None for a
+ * workflow not registered.
+ */
+export const findTakeableSteps = async (
+  db: DatabaseReader,
+  { workflow: name, steps }: Infer<typeof takeableStepsArgs>,
+): Promise<Option.Option<Array<{ readonly step: string; readonly heads: Array<string> }>>> => {
+  const maybeWorkflow = await findWorkflow(db, name);
+  if (Option.isNone(maybeWorkflow)) return Option.none();
+  const workflow = maybeWorkflow.value;
+  const paused = isTrue(Option.fromUndefinedOr(workflow.paused));
+  if (paused) return Option.some([]);
+  const runningOf = new Map<keyof Budgets, number>();
+  const takeable: Array<{ readonly step: string; readonly heads: Array<string> }> = [];
+  for (const step of Arr.dedupe(steps)) {
+    const maybeBudget = Option.filter(findStepBudget(workflow, step), ({ limit }) => limit > 0);
+    if (Option.isNone(maybeBudget)) continue;
+    const heads = await readHeads(db, workflow, step);
+    if (heads.length === 0) continue;
+    const { budget, limit } = maybeBudget.value;
+    const maybeCounted = Option.fromUndefinedOr(runningOf.get(budget));
+    const running = Option.isSome(maybeCounted) ? maybeCounted.value : await countRunning(db, workflow, maybeBudget.value);
+    runningOf.set(budget, running);
+    if (couldHandOut({ paused, heads, running, limit })) takeable.push({ step, heads });
+  }
+  return Option.some(takeable);
+};
+
+export const takeableSteps = query({
+  args: takeableStepsArgs.fields,
+  returns: takeableStepsResult,
+  handler: async (ctx, args) => {
+    const maybeTakeable = await findTakeableSteps(ctx.db, args);
+    if (Option.isNone(maybeTakeable)) return;
+    return maybeTakeable.value;
   },
 });
 

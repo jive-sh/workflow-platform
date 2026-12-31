@@ -701,6 +701,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         Name
       >;
+      takeableSteps: FunctionReference<
+        "query",
+        "internal",
+        { steps: Array<string>; workflow: string },
+        null | Array<{ heads: Array<string>; step: string }>,
+        Name
+      >;
       waiting: FunctionReference<
         "query",
         "internal",

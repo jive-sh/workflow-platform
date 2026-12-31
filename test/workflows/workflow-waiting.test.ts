@@ -42,6 +42,19 @@ describe("a step a waiting worker serves", () => {
     expect(await waiting({}, [WRITE, { workflow: "elsewhere", step: "write" }])).toEqual([]);
   });
 
+  test("is asked of its workflow's component once, together with the other steps named of that workflow", async () => {
+    const started = await start({ ...SERVER, stepStates: { "review/write": free, "review/check": free } });
+    const answer = await started.read("waiting", { steps: [WRITE, COUNT, { workflow: "review", step: "check" }] });
+    expect(answer).toEqual([
+      { workflow: "review", step: "write", heads: ["f1"] },
+      { workflow: "review", step: "check", heads: ["f1"] },
+    ]);
+    expect(started.asked("takeableSteps")).toEqual([
+      { workflow: "review", steps: ["write", "check"] },
+      { workflow: "tally", steps: ["count"] },
+    ]);
+  });
+
   test("that it doesn't name is never answered", async () => {
     expect(await waiting({ "review/write": free, "tally/count": free }, [COUNT])).toEqual([{ workflow: "tally", step: "count", heads: ["f1"] }]);
   });
