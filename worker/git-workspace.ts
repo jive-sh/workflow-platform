@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { Array as Arr, Data, Effect, Option, pipe, Record, Semaphore } from "effect";
+import { Array as Arr, Data, Effect, Option, pipe, Predicate, Record, Semaphore } from "effect";
 import {
   affinityBranchProblems,
   formatAffinityKey,
@@ -186,6 +186,42 @@ const removeLeftGitLocks = (mirrorPath: string): void => {
   for (const path of [...top, ...nested]) rmSync(path, { force: true });
 };
 
+/** What a mirror's path holds, as far as the files and git prove it. Only `Damaged` lets a writer delete it. */
+type MirrorState = { readonly _tag: "Absent" } | { readonly _tag: "Present" } | { readonly _tag: "Damaged"; readonly reason: string };
+const ABSENT: MirrorState = { _tag: "Absent" };
+const PRESENT: MirrorState = { _tag: "Present" };
+const damaged = (reason: string): MirrorState => ({ _tag: "Damaged", reason });
+
+const isFsErrorWithCode = (error: unknown, code: string): boolean => Predicate.isObject(error) && "code" in error && error["code"] === code;
+
+/** Whether `path` is missing. Any error but "no such file" is thrown: it says nothing about the path. */
+const isMissing = (path: string): boolean => {
+  try {
+    statSync(path);
+    return false;
+  } catch (error) {
+    if (isFsErrorWithCode(error, "ENOENT")) return true;
+    throw error;
+  }
+};
+
+/** A HEAD git can read: a symbolic ref, or a commit id of SHA-1 or SHA-256. */
+const VALID_HEAD = /^(?:ref: refs\/\S+|[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * What a mirror's files say, read directly rather than through git, so that an error reading them (a short NFS outage, a
+ * stale handle) is thrown and read as "could not tell", never as damage. Damage is proved by what the files hold: no
+ * `HEAD`, `objects` or `refs`, or a `HEAD` git cannot read.
+ */
+const readMirrorFiles = (mirrorPath: string): MirrorState => {
+  if (isMissing(mirrorPath)) return ABSENT;
+  const lacking = ["HEAD", "objects", "refs"].filter((name) => isMissing(join(mirrorPath, name)));
+  if (lacking.length > 0) return damaged(`it has no ${lacking.join(", ")}`);
+  const head = readFileSync(join(mirrorPath, "HEAD"), "utf8").trim();
+  if (!VALID_HEAD.test(head)) return damaged(`its HEAD reads "${head.slice(0, 60)}", which is no ref or commit`);
+  return PRESENT;
+};
+
 /**
  * Manages shared bare git mirrors on a volume that several machines may mount, and a disposable checkout per task on the
  * machine's own disk.
@@ -319,13 +355,28 @@ export class GitMirrorWorkspace {
     });
   }
 
-  /** Whether `mirrorPath` holds a bare repository. */
-  private isMirror(mirrorPath: string, affinityBranch: AffinityBranch): Effect.Effect<boolean, GitWorkspaceError> {
-    if (!existsSync(mirrorPath)) return Effect.succeed(false);
-    return Effect.map(
-      this.runMirrorGit("verify-mirror", affinityBranch, mirrorPath, ["rev-parse", "--is-bare-repository"]),
-      (verified) => verified.exitCode === 0 && verified.stdout.trim() === "true",
-    );
+  /**
+   * What `mirrorPath` holds: nothing, a bare mirror, or something proved damaged. When neither its files nor git can say
+   * (a read fails, git fails to start, or git refuses a mirror whose files look whole), it fails with "could not tell": the
+   * mirror is kept, since running checkouts borrow its objects, and the run fails so its task is tried again.
+   */
+  private mirrorStateOf(mirrorPath: string, affinityBranch: AffinityBranch): Effect.Effect<MirrorState, GitWorkspaceError> {
+    const couldNotTell = (cause: string) =>
+      new GitWorkspaceError({
+        operation: "verify-mirror",
+        repo: affinityBranch.repo,
+        branch: affinityBranch.branch,
+        cause: `could not tell whether ${mirrorPath} holds a mirror (${cause}), so it is kept as it is, and this run fails so its task is tried again`,
+      });
+    return Effect.gen({ self: this }, function* () {
+      const files = yield* Effect.try({ try: () => readMirrorFiles(mirrorPath), catch: (error) => couldNotTell(String(error)) });
+      if (files._tag !== "Present") return files;
+      const verified = yield* Effect.mapError(this.runMirrorGit("verify-mirror", affinityBranch, mirrorPath, ["rev-parse", "--is-bare-repository"]), (error) =>
+        couldNotTell(error.cause),
+      );
+      if (verified.exitCode !== 0) return yield* Effect.fail(couldNotTell(verified.stderr.trim() || `git rev-parse exited with code ${verified.exitCode}`));
+      return verified.stdout.trim() === "true" ? PRESENT : damaged("it is a repository with a working tree, not a bare mirror");
+    });
   }
 
   /** Turns off garbage collection in a mirror, whose objects every checkout borrows. */
@@ -372,19 +423,41 @@ export class GitMirrorWorkspace {
     const fetch = () => this.runMirrorGit("fetch", affinityBranch, mirrorPath, [...REMOTE_SAFETY, "fetch", "--no-tags", "--", remoteUrl, refspec]);
 
     return Effect.gen({ self: this }, function* () {
-      if (existsSync(mirrorPath)) removeLeftGitLocks(mirrorPath);
-      if (existsSync(mirrorPath) && !(yield* this.isMirror(mirrorPath, affinityBranch))) {
+      const state = yield* this.mirrorStateOf(mirrorPath, affinityBranch);
+      if (state._tag === "Damaged") {
+        yield* Effect.logWarning(`replacing the mirror at ${mirrorPath}: ${state.reason}`);
         rmSync(mirrorPath, { recursive: true, force: true });
         this.evictRepoKeys(affinityBranch.repo);
       }
-      if (existsSync(mirrorPath)) yield* this.keepEveryObject(mirrorPath, affinityBranch);
-      else yield* this.cloneMirrorAtomic(mirrorPath, remoteUrl, affinityBranch);
+      if (state._tag === "Present") {
+        removeLeftGitLocks(mirrorPath);
+        yield* this.keepEveryObject(mirrorPath, affinityBranch);
+      } else yield* this.cloneMirrorAtomic(mirrorPath, remoteUrl, affinityBranch);
 
       let fetched = yield* fetch();
       if (fetched.exitCode !== 0) {
-        // Distinguish local bare-mirror corruption from transient remote/branch errors; recover corrupted mirrors once.
+        // A fetch fails far more often for the remote than for the mirror: rule the remote out with one cheap call before
+        // checking the whole mirror, which on a large one over NFS could outlast every other writer's wait for the lock.
+        const listed = yield* this.runGit("ls-remote", affinityBranch, [...REMOTE_SAFETY, "ls-remote", "--", remoteUrl, `refs/heads/${branch}`]);
+        if (listed.exitCode !== 0) {
+          return yield* Effect.fail(
+            new GitWorkspaceError({
+              operation: "fetch",
+              repo: affinityBranch.repo,
+              branch,
+              cause: `${fetched.stderr.trim() || `git fetch exited with code ${fetched.exitCode}`}; ${remoteUrl} did not answer either (${listed.stderr.trim() || `git ls-remote exited with code ${listed.exitCode}`}), so the mirror is kept as it is`,
+            }),
+          );
+        }
+        if (listed.stdout.trim().length === 0) {
+          return yield* Effect.fail(
+            new GitWorkspaceError({ operation: "fetch", repo: affinityBranch.repo, branch, cause: `${affinityBranch.repo} has no branch ${branch}` }),
+          );
+        }
+        // The remote has the branch, so the mirror may be what failed: check it, and replace it only when the check fails.
         const health = yield* this.runMirrorGit("fsck", affinityBranch, mirrorPath, ["fsck", "--connectivity-only"]);
         if (health.exitCode !== 0) {
+          yield* Effect.logWarning(`replacing the mirror at ${mirrorPath}: git fsck found it damaged: ${health.stderr.trim().slice(0, 500)}`);
           rmSync(mirrorPath, { recursive: true, force: true });
           this.evictRepoKeys(affinityBranch.repo);
           yield* this.cloneMirrorAtomic(mirrorPath, remoteUrl, affinityBranch);
@@ -410,10 +483,12 @@ export class GitMirrorWorkspace {
     const { repo, branch } = affinityBranch;
     const refusal = (cause: string) => new GitWorkspaceError({ operation: "read-only mirror", repo, branch, cause });
     return Effect.gen({ self: this }, function* () {
-      if (!(yield* this.isMirror(mirrorPath, affinityBranch))) {
+      const state = yield* this.mirrorStateOf(mirrorPath, affinityBranch);
+      if (state._tag !== "Present") {
+        const what = state._tag === "Damaged" ? `no usable mirror of ${repo} at ${mirrorPath} (${state.reason})` : `no mirror of ${repo} at ${mirrorPath}`;
         return yield* Effect.fail(
           refusal(
-            `the volume holds no mirror of ${repo} at ${mirrorPath}, and this machine mounts it read-only, so it cannot make one. ` +
+            `the volume holds ${what}, and this machine mounts it read-only, so it cannot make one. ` +
               "A step whose machine mounts the volume read-write makes the mirror when its task starts: run one first, or mount the volume read-write here",
           ),
         );

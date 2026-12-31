@@ -870,6 +870,16 @@ Every write to a mirror (the first clone, a fetch, replacing a damaged mirror) h
   the server releases a dead client's locks once its lease expires
   ([RFC 8881 §8.4.1](https://www.rfc-editor.org/rfc/rfc8881#section-8.4.1)). The next writer removes any lock file git
   itself left in the mirror (`packed-refs.lock`, `refs/…/<branch>.lock`).
+- **A mirror is replaced only on proof that it is damaged (6.9.1).** Running checkouts borrow its objects, so a writer
+  reads the mirror's own files first: no `HEAD`, `objects` or `refs`, a `HEAD` git cannot read, or a repository that
+  isn't bare, proves damage, and the writer clones it again. When it can't tell (reading the files fails, git fails to
+  start, or git refuses a mirror whose files look whole, as on a short NFS outage), the mirror is kept as it is and the
+  run fails, saying `could not tell whether … holds a mirror`, so its task is tried again.
+- **A failed fetch is blamed on the remote first (6.9.1).** Before checking the whole mirror with
+  `git fsck --connectivity-only`, which on a large mirror over NFS could outlast the other writers' wait for the lock, the
+  writer asks the repository where the branch is (`git ls-remote`). When the repository doesn't answer, or has no such
+  branch, the run fails saying so, and the mirror is neither checked nor touched. Only when the repository has the branch
+  is the mirror checked, and replaced if the check fails.
 - **Not yet proved on a DigitalOcean share.** CI proves the lock between processes on one disk. That it excludes two
   droplets on one share, and that the share releases the lock of a droplet killed while it writes, rest on those
   specifications until the live run on a droplet confirms them

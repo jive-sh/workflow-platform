@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Cause, Data, Deferred, Effect, Exit, Fiber, Option, pipe, Record, Schema } from "effect";
 import { FileStore, TaskSchema, Workflow, type AffinityBranch, type GitWorkspaceCheckout, type MachineSpec } from "../../src/index";
@@ -782,5 +782,92 @@ describe("a run of a step whose machine keeps git mirrors", () => {
   test("fails with the connector's reason when it refuses to read the repository", async () => {
     const { errors } = await runWith({ repo: "acme/app", answer: () => ({ status: "refused", reason: "no read grant" }) });
     expect(errors).toEqual([expect.stringContaining("the git-host connector refused to read acme/app: no read grant")]);
+  });
+});
+
+describe("a mirror a writer finds in doubt", () => {
+  const branch: AffinityBranch = { repo: "jive-sh/jive", branch: "main" };
+
+  /** A mirror made by one checkout, and what a later run must leave as it is: its objects, refs and HEAD. */
+  const madeMirror = async (prefix: string) => {
+    const root = makeScratchDir(prefix);
+    const upstream = createUpstreamRepo(root, "main");
+    const mirrorsRoot = join(root, "volume", "mirrors");
+    const worktreesRoot = join(root, "scratch", "checkouts");
+    const writer = createGitMirrorWorkspace({ ...GIT_MIRROR_WORKSPACE_DEFAULTS, mirrorsRoot, worktreesRoot, resolveRemoteUrl: () => upstream.upstreamBare });
+    await Effect.runPromise(writer.withCheckout({ taskId: "first", affinityBranch: branch }, () => Effect.void));
+    const mirrorPath = mirrorPathOf(mirrorsRoot, branch.repo);
+    const contents = () => [treeHash(join(mirrorPath, "objects")), treeHash(join(mirrorPath, "refs")), readFileSync(join(mirrorPath, "HEAD"), "utf8")];
+    const calls: Array<ReadonlyArray<string>> = [];
+    /** A workspace on the same mirror whose git answers `verify` for the mirror check, and runs everything else. */
+    const workspaceWith = (
+      verify: (input: Parameters<IGitRunner["run"]>[0]) => Effect.Effect<{ exitCode: number; stdout: string; stderr: string }, GitWorkspaceError>,
+    ) =>
+      createGitMirrorWorkspace({
+        ...GIT_MIRROR_WORKSPACE_DEFAULTS,
+        mirrorsRoot,
+        worktreesRoot,
+        resolveRemoteUrl: () => upstream.upstreamBare,
+        maybeGitRunner: Option.some({
+          *run(input) {
+            calls.push(input.args);
+            if (input.args.includes("--is-bare-repository")) return yield* verify(input);
+            return yield* bunGitRunner.run(input);
+          },
+        }),
+      });
+    const real = (input: Parameters<IGitRunner["run"]>[0]) => Effect.gen(() => bunGitRunner.run(input));
+    return { root, upstream, mirrorPath, contents, calls, workspaceWith, real };
+  };
+  const messageOf = (exit: Exit.Exit<unknown, GitWorkspaceError>): string =>
+    Exit.isFailure(exit) ? Option.match(Cause.findErrorOption(exit.cause), { onNone: () => Cause.pretty(exit.cause), onSome: (error) => error.message }) : "";
+
+  test.each([
+    { name: "git answers with an error, as on a short NFS outage", fails: false },
+    { name: "git fails to start", fails: true },
+  ])("is kept, and the run fails, when $name", async ({ fails }) => {
+    const { mirrorPath, contents, calls, workspaceWith } = await madeMirror("could-not-tell");
+    const before = contents();
+    const workspace = workspaceWith(() =>
+      fails
+        ? Effect.fail(new GitWorkspaceError({ operation: "git rev-parse", repo: "", branch: "", cause: "spawn failed" }))
+        : Effect.succeed({ exitCode: 128, stdout: "", stderr: "fatal: unable to read HEAD: Input/output error" }),
+    );
+    const exit = await Effect.runPromiseExit(workspace.withCheckout({ taskId: "doubt", affinityBranch: branch }, () => Effect.void));
+    expect(messageOf(exit)).toContain(`could not tell whether ${mirrorPath} holds a mirror`);
+    expect(messageOf(exit)).toContain("so it is kept as it is");
+    expect(contents()).toEqual(before);
+    expect(calls.filter((args) => args.includes("--bare") || args.includes("fetch"))).toEqual([]);
+  });
+
+  test("is replaced when its files prove it damaged", async () => {
+    const { upstream, mirrorPath, workspaceWith, real } = await madeMirror("damaged");
+    rmSync(join(mirrorPath, "objects"), { recursive: true, force: true });
+    const commit = await Effect.runPromise(
+      workspaceWith(real).withCheckout({ taskId: "repair", affinityBranch: branch }, (checkout) => Effect.succeed(checkout.commit)),
+    );
+    expect(commit).toBe(upstream.firstCommit);
+    expect(existsSync(join(mirrorPath, "objects"))).toBe(true);
+  });
+
+  test("is not checked, and kept, when the fetch fails because the branch is gone", async () => {
+    const { contents, calls, workspaceWith, real } = await madeMirror("branch-gone");
+    const before = contents();
+    const exit = await Effect.runPromiseExit(
+      workspaceWith(real).withCheckout({ taskId: "gone", affinityBranch: { ...branch, branch: "gone" } }, () => Effect.void),
+    );
+    expect(messageOf(exit)).toContain("jive-sh/jive has no branch gone");
+    expect(calls.filter((args) => args.includes("fsck"))).toEqual([]);
+    expect(contents()).toEqual(before);
+  });
+
+  test("is not checked, and kept, when the fetch fails because the remote doesn't answer", async () => {
+    const { root, upstream, contents, calls, workspaceWith, real } = await madeMirror("unreachable");
+    const before = contents();
+    renameSync(upstream.upstreamBare, join(root, "moved.git"));
+    const exit = await Effect.runPromiseExit(workspaceWith(real).withCheckout({ taskId: "offline", affinityBranch: branch }, () => Effect.void));
+    expect(messageOf(exit)).toContain(`${upstream.upstreamBare} did not answer either`);
+    expect(calls.filter((args) => args.includes("fsck"))).toEqual([]);
+    expect(contents()).toEqual(before);
   });
 });
