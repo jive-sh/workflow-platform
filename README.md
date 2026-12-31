@@ -1130,7 +1130,7 @@ circular dependency on `jive-abstract-organization`:
   local permissions for the requested organization and purpose (`work` or `intake`). Supply the same authorizer
   as `maybeAuthorizeWorkerSession` for worker comments. For people, `authorizePerson(ctx, { ownerOnly, sessionToken })`
   checks membership and any required management permission. Return the verified account for comments and model reports.
-- **Waiting between takes (6.8.0):** a signed-in person's machine, such as a laptop serving workflows through skill-sync,
+- **Waiting between takes (6.9.0):** a signed-in person's machine, such as a laptop serving workflows through skill-sync,
   needn't ask `take` on a timer. It subscribes to the worker query `waiting({ sessionToken, steps })`, naming the
   steps it serves as it names them to `take`, at most 200:
   - The answer lists each named step that could hand out a task now, with the flows at the head of its queues:
@@ -1149,7 +1149,7 @@ circular dependency on `jive-abstract-organization`:
   - While it waits, the machine keeps its model offers in the activity view with `reportModels({ sessionToken,
     packageVersions, modelOffers })`. This is the same report `take` carries, admitted the same way, and it answers
     `{ renewInMs }`: two minutes, which keeps the three-minute report from expiring.
-  - Upgrading from 6.7: `WorkflowReferences.maybeWaiting` and `maybeReportModels` are required, so an organization
+  - Upgrading from 6.8: `WorkflowReferences.maybeWaiting` and `maybeReportModels` are required, so an organization
     that offers neither sets both to `Option.none()`. Its machines then keep asking `take` on their own timer.
 - **Retracting feedback (5.4.0):** `workerHttp`'s `retractFeedback` serves `POST /worker/feedback/retract` with
   `{ "item": "<id>" }`, beside `POST /worker/feedback`, under the same intake session credential. The internal
