@@ -369,16 +369,9 @@ describe("workflowFunctions.deliverResourceEvent", () => {
     });
   });
 
-  test("delivers resource events to a pre-6.1.0 workflow definition without an eventMappers property", async () => {
-    const legacyDirect = {
-      name: direct.name,
-      maybeReview: direct.maybeReview,
-      package: direct.package,
-      task: direct.task,
-      endStates: direct.endStates,
-      graph: direct.graph,
-      runnableSteps: direct.runnableSteps,
-    };
+  test("delivers resource events to a pre-6.1.0 workflow definition without an eventMappers property at runtime", async () => {
+    const legacyDirect = { ...direct };
+    Reflect.deleteProperty(legacyDirect, "eventMappers");
     const inventory: WorkflowConnectorInventory = {
       findAddress: () => Option.none(),
       findConnection: async () => Option.none(),

@@ -10,6 +10,7 @@ import {
   type InstalledWorkflow,
   type OrganizationWorkflow,
   type ResourceEventEnvelope,
+  type ResourceEventMapper,
 } from "../../src";
 
 const run = function* () {
@@ -174,42 +175,57 @@ describe("event mappers on workflow definitions", () => {
     expect(() => withEventMapper(base, "changed", mapper)).toThrow("Cannot attach event mapper to change event changed of workflow compiled");
   });
 
-  test("accepts pre-6.1.0 workflow definitions constructed without an eventMappers property", () => {
+  test("preserves eventMappers under Pick and Omit on WorkflowDefinition while remaining runtime-safe if missing", () => {
     const built = makeWorkflow({
-      name: "legacy",
+      name: "typed",
       resources: { repo: { provider: "git-host", type: "repository" } },
       events: {
         prOpened: { ...Workflow.EVENT_DEFAULTS, kind: "task", maybeSource: Option.some({ resource: "repo", eventTypes: ["pull_request.opened"] }) },
       },
       lines: [{ event: "prOpened" }],
     });
-    const legacy = {
-      name: built.name,
-      maybeReview: built.maybeReview,
-      package: built.package,
-      task: built.task,
-      endStates: built.endStates,
-      graph: built.graph,
-      runnableSteps: built.runnableSteps,
+    const withMapper = withEventMapper(built, "prOpened", mapper);
+
+    type PickedDefinition = Pick<Workflow.WorkflowDefinition, "name" | "graph" | "eventMappers">;
+    type OmittedDefinition = Omit<Workflow.WorkflowDefinition, "graph">;
+    type PickedConcrete = Pick<Workflow.WorkflowDefinition<typeof PrTask.fields, "done", never>, "name" | "graph" | "eventMappers">;
+    type OmittedConcrete = Omit<Workflow.WorkflowDefinition<typeof PrTask.fields, "done", never>, "graph">;
+
+    const picked: PickedDefinition = { name: withMapper.name, graph: withMapper.graph, eventMappers: withMapper.eventMappers };
+    const omitted: OmittedDefinition = {
+      name: withMapper.name,
+      maybeReview: withMapper.maybeReview,
+      package: withMapper.package,
+      task: withMapper.task,
+      endStates: withMapper.endStates,
+      runnableSteps: {},
+      eventMappers: withMapper.eventMappers,
     };
+    const pickedConcrete: PickedConcrete = withMapper;
+    const omittedConcrete: OmittedConcrete = withMapper;
+    const asOrganizationWorkflow: OrganizationWorkflow = withMapper;
+    const asInstalledDefinition: InstalledWorkflow["definition"] = withMapper;
 
-    const asDefinition: Workflow.WorkflowDefinition<typeof PrTask.fields, "done", never> = legacy;
-    const asOrganizationWorkflow: OrganizationWorkflow = legacy;
-    const asInstalledDefinition: InstalledWorkflow["definition"] = legacy;
+    const pickedMappers: Readonly<Record<string, ResourceEventMapper>> = picked.eventMappers;
+    const omittedMappers: Readonly<Record<string, ResourceEventMapper>> = omitted.eventMappers;
+    const pickedConcreteMappers: Readonly<Record<string, ResourceEventMapper>> = pickedConcrete.eventMappers;
+    const omittedConcreteMappers: Readonly<Record<string, ResourceEventMapper>> = omittedConcrete.eventMappers;
+    const orgMappers: Readonly<Record<string, ResourceEventMapper>> = asOrganizationWorkflow.eventMappers;
+    const installedMappers: Readonly<Record<string, ResourceEventMapper>> = asInstalledDefinition.eventMappers;
 
-    expect("eventMappers" in asDefinition).toBe(false);
-    expect(eventMapperOf(asDefinition, "prOpened")).toEqual(Option.none());
-    expect(asOrganizationWorkflow.name).toBe("legacy");
-    expect(asInstalledDefinition.name).toBe("legacy");
+    expect(Object.keys(pickedMappers)).toEqual(["prOpened"]);
+    expect(Object.keys(omittedMappers)).toEqual(["prOpened"]);
+    expect(Object.keys(pickedConcreteMappers)).toEqual(["prOpened"]);
+    expect(Object.keys(omittedConcreteMappers)).toEqual(["prOpened"]);
+    expect(Object.keys(orgMappers)).toEqual(["prOpened"]);
+    expect(Object.keys(installedMappers)).toEqual(["prOpened"]);
+    expect(eventMapperOf(picked, "prOpened")).toEqual(Option.some(mapper));
+    expect(eventMapperOf(omitted, "prOpened")).toEqual(Option.some(mapper));
+
+    const legacy = { ...built };
+    Reflect.deleteProperty(legacy, "eventMappers");
+    expect("eventMappers" in legacy).toBe(false);
     expect(eventMapperOf(legacy, "prOpened")).toEqual(Option.none());
-    expect(matchingResourceStartEvents([legacy], { provider: "git-host", resourceType: "repository", eventType: "pull_request.opened" })).toEqual([
-      {
-        workflow: "legacy",
-        event: "prOpened",
-        resource: "repo",
-        maybeDeclaredResource: Option.some({ provider: "git-host", type: "repository" }),
-      },
-    ]);
 
     const wrapped = withEventMapper(legacy, "prOpened", mapper);
     expect(wrapped.graph).toEqual(legacy.graph);

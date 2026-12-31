@@ -41,12 +41,14 @@ import type { FieldsSchema, TaskSchema } from "./task-schema";
 
 export * from "./outcome";
 
-/** Pure mappers from incoming resource provider events to raw task fields, keyed by start event id. */
-export interface WorkflowEventMappers {
-  readonly eventMappers: Readonly<Record<string, ResourceEventMapper>>;
-}
-
-interface WorkflowDefinitionCore<Fields extends FieldsSchema = FieldsSchema, EndState extends string = string, Services = unknown> {
+/**
+ * One workflow: its task schema, the steps tasks go through, the lines between them, the events that start flows,
+ * the end states it names and its budget defaults. `graph` is the form the Convex component runs; `runnableSteps` is
+ * what workers run, and `Services` what its steps require of the worker running them. `package` is the npm package it
+ * comes from, as that package's build recorded it, which an organization records when it registers the workflow; none
+ * for a workflow defined outside a package build.
+ */
+export interface WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, EndState extends string = string, Services = unknown> {
   readonly name: string;
   readonly maybeReview: Option.Option<ReviewSettings>;
   readonly package: Option.Option<WorkflowPackage>;
@@ -54,25 +56,14 @@ interface WorkflowDefinitionCore<Fields extends FieldsSchema = FieldsSchema, End
   readonly endStates: ReadonlyArray<EndState>;
   readonly graph: WorkflowGraph;
   readonly runnableSteps: Readonly<Record<string, RunnableStep<Fields["Type"], string, Services>>>;
-}
-
-/**
- * One workflow: its task schema, the steps tasks go through, the lines between them, the events that start flows,
- * the end states it names and its budget defaults. `graph` is the form the Convex component runs; `runnableSteps` is
- * what workers run, and `Services` what its steps require of the worker running them. `package` is the npm package it
- * comes from, as that package's build recorded it, which an organization records when it registers the workflow; none
- * for a workflow defined outside a package build. `eventMappers` is present on definitions built by 6.1.0+ and omitted
- * on pre-6.1.0 workflow packages.
- */
-export type WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, EndState extends string = string, Services = unknown> =
-  WorkflowDefinitionCore<Fields, EndState, Services> | (WorkflowDefinitionCore<Fields, EndState, Services> & WorkflowEventMappers);
-
-interface AnyWorkflowCore<out Services = unknown> extends Omit<WorkflowDefinitionCore, "runnableSteps"> {
-  readonly runnableSteps: Readonly<Record<string, AnyRunnableStep<Services>>>;
+  /** Pure mappers from incoming resource provider events to raw task fields, keyed by start event id. */
+  readonly eventMappers: Readonly<Record<string, ResourceEventMapper>>;
 }
 
 /** A workflow whatever its fields and services are, for code that runs or reads all of them. */
-export type AnyWorkflow<Services = unknown> = AnyWorkflowCore<Services> | (AnyWorkflowCore<Services> & WorkflowEventMappers);
+export interface AnyWorkflow<out Services = unknown> extends Omit<WorkflowDefinition, "runnableSteps"> {
+  readonly runnableSteps: Readonly<Record<string, AnyRunnableStep<Services>>>;
+}
 
 /** The fields a timer's turn names, as stored (encoded), each checked against the task schema where the workflow is made. */
 export interface TurnFields<in Writers> {
@@ -692,22 +683,15 @@ export const make = <
   return definition;
 };
 
-type WithPossibleEventMappers<T> = T | (T & WorkflowEventMappers);
-
-const eventMappersOf = (workflow: WithPossibleEventMappers<Pick<WorkflowDefinitionCore, "name">>): Readonly<Record<string, ResourceEventMapper>> =>
-  "eventMappers" in workflow
-    ? Option.getOrElse(Option.fromUndefinedOr(workflow.eventMappers), () => Record.empty<string, ResourceEventMapper>())
-    : Record.empty<string, ResourceEventMapper>();
-
 /**
  * Attaches or replaces a pure resource-event mapper on a workflow's `task` or `request` start event without changing
  * its serialized `graph`. Useful for workflows compiled from BPMN diagrams.
  */
-export const withEventMapper = <W extends WithPossibleEventMappers<Pick<WorkflowDefinitionCore, "name" | "graph">>>(
+export const withEventMapper = <W extends Pick<WorkflowDefinition, "name" | "graph" | "eventMappers">>(
   workflow: W,
   eventId: string,
   mapper: ResourceEventMapper,
-): W & WorkflowEventMappers => {
+): W => {
   const maybeEvent = Arr.findFirst(workflow.graph.events, (candidate) => candidate.id === eventId);
   if (Option.isNone(maybeEvent)) {
     throw new TypeError(`Cannot attach event mapper to unknown event ${eventId} of workflow ${workflow.name}`);
@@ -720,12 +704,12 @@ export const withEventMapper = <W extends WithPossibleEventMappers<Pick<Workflow
   return {
     ...workflow,
     eventMappers: {
-      ...eventMappersOf(workflow),
+      ...Option.getOrElse(Option.fromUndefinedOr(workflow.eventMappers), () => Record.empty<string, ResourceEventMapper>()),
       [eventId]: mapper,
     },
   };
 };
 
 /** The optional resource-event mapper attached to a workflow's start event, if any. */
-export const eventMapperOf = (workflow: WithPossibleEventMappers<Pick<WorkflowDefinitionCore, "name">>, eventId: string): Option.Option<ResourceEventMapper> =>
-  Record.get(eventMappersOf(workflow), eventId);
+export const eventMapperOf = (workflow: Pick<WorkflowDefinition, "eventMappers">, eventId: string): Option.Option<ResourceEventMapper> =>
+  Option.flatMap(Option.fromUndefinedOr(workflow.eventMappers), (mappers) => Record.get(mappers, eventId));
