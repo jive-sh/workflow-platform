@@ -38,6 +38,7 @@ export const TaskRead = Schema.Struct({
       note: Schema.OptionFromOptionalKey(Schema.String),
     }),
   ),
+  olderStepRunsLeftOut: Schema.OptionFromOptionalKey(Schema.Literal(true)),
 });
 type TaskRun = (typeof TaskRead.Type)["stepRuns"][number];
 
@@ -47,6 +48,15 @@ export const Withdrawal = Schema.Union([
   Schema.Struct({ outcome: Schema.Literal("whenStepEnds"), step: Schema.String }),
   Schema.Struct({ outcome: Schema.Literal("alreadyWithdrawn"), at: Schema.Finite }),
 ]);
+
+/**
+ * The refusal for a task with more step runs than `tasks.get` gives: what of them stays is told from every one, so the
+ * task is left as it is. The route answers it as 409.
+ */
+export const RETRACTION_RUNS_LEFT_OUT = {
+  tag: "TaskRunsLeftOut",
+  message: "this item's task has more step runs than one read gives, so what of them stays can't be told",
+} as const;
 
 /** The refusal for an organization that gives no retraction settings or withdraw reference: the route answers it as 404. */
 export const RETRACTION_NOT_OFFERED = { tag: "RetractionNotOffered", message: "this organization doesn't retract feedback" } as const;

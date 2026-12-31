@@ -16,6 +16,7 @@ import { workerChecks, type AuthorizeWorkerSession, type WorkerModel, type Worke
 import type { WorkerPurpose } from "../worker-access/claims";
 import { servicesOfStep } from "../worker-access/registered";
 import type { WorkerFunctionReference } from "../worker-access/settings";
+import { everyRowUpTo } from "../rows";
 import { requireWorkflowAccount, type AuthorizeWorkflowAccount, type WorkflowAuthCtx } from "../workflows/access";
 import type { proposalTables } from "../workflows/proposals";
 import { isThumbsUp, refuseAgentName, refuseCommentText, refuseElementKey, refuseEmoji, refuseReplyKey, refuseVersion, refuseWorkflowName } from "./checks";
@@ -99,6 +100,13 @@ const findProposalRef = (version: WorkflowVersion): Option.Option<string> => (ve
 const isSameVersion = (one: WorkflowVersion, other: WorkflowVersion): boolean => Equal.equals(findProposalRef(one), findProposalRef(other));
 const isSameReactor = (one: Reactor, other: Reactor): boolean =>
   one.kind === "person" ? other.kind === "person" && one.account === other.account : other.kind === "agent" && one.agent === other.agent;
+
+/**
+ * The most comments one answer gives. Each comes with its reactions, an index range of its own, of which Convex allows a
+ * transaction 4,096 (https://docs.convex.dev/production/state/limits). More than that is refused, never answered with
+ * some of them left out.
+ */
+const MOST_COMMENTS = 4000;
 
 const oldestFirst = Order.mapInput(Order.Number, ({ _creationTime }: { readonly _creationTime: number }) => _creationTime);
 
@@ -230,25 +238,33 @@ export const workflowCommentFunctions = ({
     Option.match(findProposalRef(version), { onNone: () => findRegisteredGraph(ctx, workflow), onSome: (ref) => findProposedGraph(ctx, { workflow, ref }) });
 
   return {
-    /** Each element's conversations on one version of a workflow, each with its comments root first and their reactions, oldest first. */
+    /**
+     * Each element's conversations on one version of a workflow, each with its comments root first and their reactions,
+     * oldest first: every comment on that version, or `TooManyRows` past `MOST_COMMENTS`.
+     */
     list: query({
       args: { workflow: v.string(), version: workflowVersionValidator, sessionToken: v.string() },
       handler: async (ctx, args) => {
         const { workflow, version } = args;
         await person(ctx, args.sessionToken);
-        const rows = await ctx.db
-          .query("workflowComments")
-          .withIndex("by_place", (q) =>
-            Option.match(findProposalRef(version), {
-              onNone: () =>
-                q
-                  .eq("workflow", workflow)
-                  .eq("version.kind", version.kind)
-                  .eq("version.ref", ...ABSENT),
-              onSome: (ref) => q.eq("workflow", workflow).eq("version.kind", version.kind).eq("version.ref", ref),
-            }),
-          )
-          .take(512);
+        const rows = await everyRowUpTo({
+          what: `the comments on ${workflow}`,
+          most: MOST_COMMENTS,
+          take: (most) =>
+            ctx.db
+              .query("workflowComments")
+              .withIndex("by_place", (q) =>
+                Option.match(findProposalRef(version), {
+                  onNone: () =>
+                    q
+                      .eq("workflow", workflow)
+                      .eq("version.kind", version.kind)
+                      .eq("version.ref", ...ABSENT),
+                  onSome: (ref) => q.eq("workflow", workflow).eq("version.kind", version.kind).eq("version.ref", ref),
+                }),
+              )
+              .take(most),
+        });
         const views = await Promise.all(Arr.sort(rows, oldestFirst).map(async (row) => ({ row, comment: await viewOf(ctx, row) })));
         const roots = views.filter(({ row }) => Option.isNone(Option.fromNullOr(row.conversation)));
         const conversationOf = (conversation: GenericId<"workflowComments">) => ({
@@ -332,7 +348,10 @@ export const workflowCommentFunctions = ({
 
     // Worker functions: a run of `maybeAnsweredBy` whose step lists `WorkflowComments`, on the device that took it.
 
-    /** One comment, where it is (with its version's graph and a link a person opens), and its whole conversation, root first. */
+    /**
+     * One comment, where it is (with its version's graph and a link a person opens), and its whole conversation, root
+     * first: every reply, or `TooManyRows` past `MOST_COMMENTS`.
+     */
     commentGet: query({
       args: { run: v.string(), comment: v.id("workflowComments"), sessionToken: v.string() },
       handler: async (ctx, args) => {
@@ -341,10 +360,15 @@ export const workflowCommentFunctions = ({
         const row = await commentOf(ctx, comment);
         const maybeConversation = Option.fromNullOr(row.conversation);
         const root = Option.isSome(maybeConversation) ? await commentOf(ctx, maybeConversation.value) : row;
-        const replies = await ctx.db
-          .query("workflowComments")
-          .withIndex("by_conversation_key", (q) => q.eq("conversation", root._id))
-          .take(512);
+        const replies = await everyRowUpTo({
+          what: `the replies to comment ${root._id}`,
+          most: MOST_COMMENTS,
+          take: (most) =>
+            ctx.db
+              .query("workflowComments")
+              .withIndex("by_conversation_key", (q) => q.eq("conversation", root._id))
+              .take(most),
+        });
         const comments = await Promise.all([root, ...Arr.sort(replies, oldestFirst)].map((one) => viewOf(ctx, one)));
         const { workflow, version, element } = root;
         return {

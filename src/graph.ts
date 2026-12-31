@@ -625,7 +625,8 @@ export const everySubWorkflowTaskEnded = "ended";
 
 /**
  * One thing a step, or a call that sent the task back, said about a task, at the time it was said. `step` is absent on a
- * note no step wrote, such as the reason a task was requeued. `workflow` names the task's workflow, which differs from
+ * note no step wrote, such as the reason a task was requeued, or the first of a task's newest 1,024 notes saying that
+ * older ones are left out. `workflow` names the task's workflow, which differs from
  * the reader's for a note on a parent task.
  */
 /** The run that wrote a note on another workflow's or another task's behalf (`StepOutcome.others`): its workflow, step and task. */

@@ -33,7 +33,7 @@ import {
 } from "./limits";
 import { readsOfStep, stepsActingOutside } from "./registered";
 import { attempt, findRefusalTag } from "./refusals";
-import { changesOf, RETRACTION_NOT_OFFERED, TaskRead, Withdrawal, type FeedbackRetraction } from "./retraction";
+import { changesOf, RETRACTION_NOT_OFFERED, RETRACTION_RUNS_LEFT_OUT, TaskRead, Withdrawal, type FeedbackRetraction } from "./retraction";
 import type { FeedbackSettings, WorkerAccessInput } from "./settings";
 import { takeArguments, taskFinder } from "./take";
 
@@ -372,6 +372,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         if (Option.isNone(maybeAdded)) return { outcome: "notFound" };
         const { task } = maybeAdded.value;
         const read = Schema.decodeUnknownSync(TaskRead)(await ctx.runQuery(workflows.task, { workflow, task }));
+        if (Option.isSome(read.olderStepRunsLeftOut)) throw refusal(RETRACTION_RUNS_LEFT_OUT.tag, RETRACTION_RUNS_LEFT_OUT.message);
         const acting = stepsActingOutside(await ctx.runQuery(workflows.workflow, { workflow }));
         const changesThatStay = changesOf({ runs: read.stepRuns, acting, retraction });
         if (Option.exists(read.endedAs, (end) => retraction.keepWhenEndedAs.includes(end))) {

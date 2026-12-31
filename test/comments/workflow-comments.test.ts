@@ -22,6 +22,7 @@ import {
   type WorkflowVersion,
 } from "../../src";
 import { modules } from "../component/modules";
+import { nth } from "../present";
 import { workflowOf } from "../components";
 import { jsonNull } from "../nulls";
 import { workflowReferences } from "../worker-access/workflow-references";
@@ -733,4 +734,48 @@ test("over the platform's real component, a worker takes a comment's task, and t
     created: true,
   });
   expect(await take()).toEqual(NULL);
+});
+
+describe("more comments than one read gave before 6.6.0, 512", () => {
+  /** A conversation's first comment, whose `conversation` is null in Convex. */
+  const ROOT = Schema.encodeSync(Schema.Struct({ conversation: Schema.OptionFromNullOr(Schema.Never) }))({ conversation: Option.none() });
+  const agentOf = { kind: "agent", agent: "answerer", workflow: "answering", run: "answering" };
+  const Listed = Schema.Array(Schema.Struct({ element: Schema.String, conversations: Schema.Array(Schema.Unknown) }));
+  const Conversation = Schema.Struct({ comments: Schema.Array(Schema.Struct({ text: Schema.String })) });
+  type App = Awaited<ReturnType<typeof start>>["app"];
+  /** Writes `count` conversations on one element, or replies in one conversation, oldest first. */
+  const write = (app: App, count: number, row: (n: number) => object) =>
+    app.run(async ({ db }) => {
+      for (let n = 0; n < count; n += 1) await db.insert("workflowComments", { ...PLACE, author: byAuthorKind, createdAt: n, text: `old ${n}`, ...row(n) });
+    });
+
+  test("a member's list holds the newest comment, on an element after the one with 600 conversations", async () => {
+    const { app, add, byReader } = await start(SERVER);
+    await write(app, 600, () => ({ ...ROOT, element: "step:a" }));
+    await add("the newest", { element: "step:z" });
+    const listed = await byReader("list", { workflow: "drawn", version: CURRENT });
+    expect(Schema.decodeUnknownSync(Listed)(listed).map(({ element, conversations }) => ({ element, conversations: conversations.length }))).toEqual([
+      { element: "step:a", conversations: 600 },
+      { element: "step:z", conversations: 1 },
+    ]);
+    expect(listed).toMatchObject([{ element: "step:a" }, { element: "step:z", conversations: [{ comments: [{ text: "the newest" }] }] }]);
+  });
+
+  test("a run reads every one of a conversation's 601 replies, the newest last, whatever their keys", async () => {
+    const { app, add, byWorker } = await start(SERVER);
+    const root = await add("root");
+    await write(app, 600, (n) => ({ conversation: root, author: agentOf, key: `k${String(n).padStart(3, "0")}` }));
+    // Its key sorts after every other one.
+    await write(app, 1, () => ({ conversation: root, author: agentOf, key: "zz", text: "the newest", createdAt: 1000 }));
+    const { comments } = Schema.decodeUnknownSync(Conversation)(await byWorker("commentGet", { run: "answering", comment: root }));
+    expect([comments.length, nth(comments, 0).text, nth(comments, comments.length - 1).text]).toEqual([602, "root", "the newest"]);
+  });
+
+  test("more than 4,000 comments on one version, or replies in one conversation, are refused rather than answered in part", async () => {
+    const { app, add, byReader, byWorker } = await start(SERVER);
+    const root = await add("root");
+    await write(app, 4001, (n) => ({ conversation: root, author: agentOf, key: `k${n}` }));
+    await expect(byReader("list", { workflow: "drawn", version: CURRENT })).rejects.toMatchObject(refusal("TooManyRows", "more than the 4000"));
+    await expect(byWorker("commentGet", { run: "answering", comment: root })).rejects.toMatchObject(refusal("TooManyRows", "more than the 4000"));
+  });
 });

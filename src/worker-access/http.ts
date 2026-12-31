@@ -4,7 +4,7 @@ import { findSessionWorker, type WorkerSessionCtx } from "./checks";
 import { ORG_SESSION_TOKEN_PREFIX, WORKER_REFUSED, allowsWorkflow, type Worker, type WorkerPurpose } from "./claims";
 import { MAX_FEEDBACK_BYTES, MAX_FEEDBACK_ID, MAX_FILE_BYTES, MAX_FILE_NAME } from "./limits";
 import { attempt, findRefusalTag } from "./refusals";
-import { FeedbackRetraction, RETRACTION_NOT_OFFERED, statusOfRetraction } from "./retraction";
+import { FeedbackRetraction, RETRACTION_NOT_OFFERED, RETRACTION_RUNS_LEFT_OUT, statusOfRetraction } from "./retraction";
 import type { WorkerAccessInput, WorkerFunctionReference } from "./settings";
 import { sha256 } from "./sha256";
 
@@ -170,7 +170,7 @@ export const workerHttp = (
     /**
      * `POST /worker/feedback/retract` with `{ "item": "<id>" }`: the device that added the item withdraws its task, in one
      * transaction (`retractFeedback`). Answers 200, 404 or 409 with `{ outcome, … }`; an organization that retracts nothing
-     * answers 404 with a refusal and no outcome.
+     * answers 404 with a refusal and no outcome, and a task with more runs than one read gives 409 with a refusal.
      */
     retractFeedback: httpActionGeneric(async (ctx, request) => {
       const maybeAuth = await findFeedbackWorker(ctx, request);
@@ -184,6 +184,7 @@ export const workerHttp = (
       const retracted = await attempt(() => ctx.runMutation(references.retractFeedback, { item, sessionToken }));
       if (Result.isFailure(retracted)) {
         if (Option.contains(findRefusalTag(retracted.failure), RETRACTION_NOT_OFFERED.tag)) return refuse(404, RETRACTION_NOT_OFFERED.message);
+        if (Option.contains(findRefusalTag(retracted.failure), RETRACTION_RUNS_LEFT_OUT.tag)) return refuse(409, RETRACTION_RUNS_LEFT_OUT.message);
         return refuseWorker();
       }
       const done = Schema.decodeUnknownSync(FeedbackRetraction)(retracted.success);

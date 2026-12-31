@@ -2,13 +2,17 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { convexTest } from "convex-test";
 import { mutationGeneric } from "convex/server";
 import { v } from "convex/values";
-import { Option } from "effect";
+import { Option, Schema } from "effect";
 import { api, internal } from "../../component/_generated/api";
 import type { Doc, Id } from "../../component/_generated/dataModel";
 import type { DatabaseWriter } from "../../component/_generated/server";
 import schema from "../../component/schema";
 import { type GraphLine, lineIdOf, type WorkflowGraph } from "../../src/graph";
+import { MOST_NOTES, OLDER_NOTES_LEFT_OUT } from "../../component/notes";
+import { MOST_TASK_RUNS } from "../../component/tasks";
+import { nulls } from "../nulls";
 import { found, nth } from "../present";
+import { TakenStep } from "../../worker/platform-client";
 import { modules } from "./modules";
 
 /*
@@ -252,6 +256,147 @@ describe("tasks.find", () => {
     await seed(backend, 70, (db, n) => db.insert("flows", { workflow: "plain", task, startedBy: "a change", place: "end:done", enteredAt: START + n }));
     expect(fieldsOf(await backend.query(api.tasks.find, { workflow: "plain", where: { n: 1 }, limit: 1 }))).toEqual([{ n: 1 }]);
   });
+});
+
+describe("a task's notes", () => {
+  /** What a worker of 4.3.0 decodes a take into (worker/platform-client.ts at 7b90593): a cut list of notes reaches it too. */
+  const File = Schema.Struct({ name: Schema.String, ref: Schema.String });
+  const TAKEN_BY_4_3_0 = Schema.Struct({
+    run: Schema.String,
+    workflow: Schema.String,
+    step: Schema.String,
+    task: Schema.Struct({
+      id: Schema.String,
+      fields: Schema.Unknown,
+      files: Schema.Array(File),
+      notes: Schema.Array(
+        Schema.Struct({
+          workflow: Schema.String,
+          step: Schema.optionalKey(Schema.String),
+          note: Schema.String,
+          at: Schema.Number,
+          by: Schema.optionalKey(Schema.Struct({ workflow: Schema.String, step: Schema.String, task: Schema.String })),
+        }),
+      ),
+    }),
+    lastFingerprint: Schema.optionalKey(Schema.String),
+    modelResource: Schema.optionalKey(Schema.String),
+    modelChoice: Schema.optionalKey(Schema.Struct({ resource: Schema.String, model: Schema.String, connector: Schema.String })),
+    resources: Schema.optionalKey(
+      Schema.Record(Schema.String, Schema.Struct({ connection: Schema.String, provider: Schema.String, type: Schema.String, instance: Schema.String })),
+    ),
+  });
+  const waitingQueue = { line: lineIdOf({ from: { event: "arrive" }, to: { step: "check" } }) };
+
+  /**
+   * A task waiting in front of check, with `runs` notes from its runs of check, then `left` notes left on it, each at its
+   * own time in that order. Their text sorts unlike their age, as the index of the runs with a note orders them.
+   */
+  const withNotes = async ({ runs, left }: { readonly runs: number; readonly left: number }) => {
+    const backend = makeBackend();
+    await backend.mutation(api.workflows.register, { graph: plain });
+    const task = await backend.mutation(api.tasks.create, { workflow: "plain", fields: { n: 0 } });
+    const flow = await flowOf(backend, task, "arrive");
+    const total = runs + left;
+    const textOf = (n: number) => `note ${String((n * 37) % total).padStart(5, "0")}`;
+    await seed(backend, total, (db, n) =>
+      n < runs
+        ? db.insert("stepRuns", { ...runOf(flow, n), step: "check", status: "ended", note: textOf(n) })
+        : db.insert("taskNotes", { task, note: textOf(n), at: START + n + 1 }),
+    );
+    /** What each reader is given: `tasks.notes`, `tasks.find`, the note `tasksAt` shows, and the notes a worker takes the task with. */
+    const read = async () => {
+      const notes = (await backend.query(api.tasks.notes, { task })).map(({ note }) => note);
+      const foundNotes = nth(await backend.query(api.tasks.find, { workflow: "plain", where: { n: 0 }, limit: 1 }), 0).notes.map(({ note }) => note);
+      const maybeShown = Option.fromUndefinedOr(
+        nth((await backend.query(api.places.tasksAt, { workflow: "plain", place: waitingQueue, paginationOpts: { numItems: 10, ...nulls("cursor") } })).page, 0)
+          .note,
+      );
+      const answer = await found(backend.mutation(api.worker.take, { worker: "w", steps: [{ workflow: "plain", step: "check" }], leaseMs: MINUTE }));
+      const taken = answer.task.notes.map(({ note }) => note);
+      // The notes each worker decodes the take into: this version's and 4.3.0's.
+      const decoded = [Schema.decodeUnknownSync(TakenStep)(answer), Schema.decodeUnknownSync(TAKEN_BY_4_3_0)(answer)].map(({ task }) => task.notes.length);
+      return { notes, foundNotes, maybeShown, taken, decoded };
+    };
+    const texts = (from: number) => Array.from({ length: total - from }, (_, k) => textOf(from + k));
+    return { read, texts, total, textOf };
+  };
+
+  test.each([
+    { name: "1,100 notes left on it", runs: 0, left: 1100 },
+    { name: "1,100 notes of its runs", runs: 1100, left: 0 },
+    { name: "600 notes of its runs and 600 left on it after them", runs: 600, left: 600 },
+  ])(
+    "of a task with $name, every reader is given the newest 1,024, after one note saying older ones are left out",
+    async (input) => {
+      const { read, texts, total, textOf } = await withNotes(input);
+      const newest = [OLDER_NOTES_LEFT_OUT, ...texts(total - MOST_NOTES)];
+      expect(await read()).toEqual({
+        notes: newest,
+        foundNotes: newest,
+        maybeShown: Option.some(textOf(total - 1)),
+        taken: newest,
+        decoded: [MOST_NOTES + 1, MOST_NOTES + 1],
+      });
+    },
+    LONG,
+  );
+
+  test(
+    "of a task with 1,024, every reader is given all of them, oldest first, and none says any is left out",
+    async () => {
+      const { read, texts, textOf } = await withNotes({ runs: 1000, left: 24 });
+      const every = texts(0);
+      expect(await read()).toEqual({ notes: every, foundNotes: every, maybeShown: Option.some(textOf(1023)), taken: every, decoded: [MOST_NOTES, MOST_NOTES] });
+    },
+    LONG,
+  );
+
+  test(
+    "of a task that ran 2,100 times, its latest note is given past the runs before it that left none",
+    async () => {
+      const backend = makeBackend();
+      await backend.mutation(api.workflows.register, { graph: plain });
+      const task = await backend.mutation(api.tasks.create, { workflow: "plain", fields: { n: 0 } });
+      const flow = await flowOf(backend, task, "arrive");
+      // The first 1,100 runs left a note, the next 999 none, and the last one the newest.
+      await seed(backend, 2100, (db, n) =>
+        db.insert("stepRuns", { ...runOf(flow, n), step: "check", status: "ended", ...(n < 1100 || n === 2099 ? { note: `run ${n}` } : {}) }),
+      );
+      const notes = (await backend.query(api.tasks.notes, { task })).map(({ note }) => note);
+      expect([nth(notes, 0), nth(notes, notes.length - 1), notes.length]).toEqual([OLDER_NOTES_LEFT_OUT, "run 2099", MOST_NOTES + 1]);
+    },
+    LONG,
+  );
+});
+
+describe("tasks.get", () => {
+  const withRuns = async (count: number) => {
+    const backend = makeBackend();
+    await backend.mutation(api.workflows.register, { graph: plain });
+    const task = await backend.mutation(api.tasks.create, { workflow: "plain", fields: {} });
+    const flow = await flowOf(backend, task, "arrive");
+    await seed(backend, count, (db, n) => db.insert("stepRuns", { ...runOf(flow, n), step: "check", status: "ended" }));
+    const read = await found(backend.query(api.tasks.get, { task }));
+    return { calls: read.stepRuns.map(({ call }) => call), maybeOlderStepRunsLeftOut: Option.fromUndefinedOr(read.olderStepRunsLeftOut) };
+  };
+  const upTo = (from: number, until: number) => Array.from({ length: until - from }, (_, k) => from + k + 1);
+
+  test(
+    "of a task with 1,100 runs gives the newest 1,024, oldest first, and says older ones are left out",
+    async () => {
+      expect(await withRuns(1100)).toEqual({ calls: upTo(1100 - MOST_TASK_RUNS, 1100), maybeOlderStepRunsLeftOut: Option.some(true) });
+    },
+    LONG,
+  );
+
+  test(
+    "of a task with 1,024 runs gives every one, and its answer has no olderStepRunsLeftOut, as before 6.6.0",
+    async () => {
+      expect(await withRuns(MOST_TASK_RUNS)).toEqual({ calls: upTo(0, MOST_TASK_RUNS), maybeOlderStepRunsLeftOut: Option.none() });
+    },
+    LONG,
+  );
 });
 
 describe("stepStats", () => {

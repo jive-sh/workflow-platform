@@ -4,7 +4,7 @@ import { createsTasks, type WorkflowGraph } from "../src/graph";
 import { admissionPlaces, inProgressTasks } from "./admission";
 import type { Doc } from "./_generated/dataModel";
 import type { DatabaseReader, DatabaseWriter } from "./_generated/server";
-import { everyRow } from "./rows";
+import { everyRow } from "../src/rows";
 
 /**
  * The most flows of a workflow without maintained counts that are counted in one read. An organization counts them and

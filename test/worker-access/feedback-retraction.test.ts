@@ -1,10 +1,22 @@
 import { authorizeWorkerFor, sessionFor } from "../sessions";
 import { expect, test } from "bun:test";
-import { componentsGeneric, defineSchema, httpRouter, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
+import {
+  componentsGeneric,
+  defineSchema,
+  httpRouter,
+  internalMutationGeneric,
+  internalQueryGeneric,
+  makeFunctionReference,
+  mutationGeneric,
+  type FunctionReference,
+  type MutationBuilder,
+} from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
-import { Option, Schema } from "effect";
+import { Option, Predicate, Schema } from "effect";
 import type { ComponentApi } from "../../component/_generated/component";
+import type { DataModel } from "../../component/_generated/dataModel";
+import { MOST_TASK_RUNS } from "../../component/tasks";
 import platformSchema from "../../component/schema";
 import { TaskSchema, WORKER_ACCESS_DEFAULTS, Workflow, workerFunctions, workerHttp, workerTables, type WorkerAccessInput } from "../../src";
 import { modules } from "../component/modules";
@@ -64,6 +76,46 @@ const intake = {
 const work = { ...intake, purpose: "work" };
 const ITEM = "2026-12-26T20-38-46-verify-routing-against-visible-history";
 
+const componentMutation: MutationBuilder<DataModel, "public"> = mutationGeneric;
+/** Records ended runs of Draft for a task, as a task that went through it again and again has: a module the test adds to the component. */
+const seedRuns = componentMutation({
+  args: { task: v.string(), count: v.number() },
+  handler: async (ctx, { task, count }) => {
+    const id = Option.getOrThrow(Option.fromNullOr(ctx.db.normalizeId("tasks", task)));
+    const flow = Option.getOrThrow(
+      Option.fromNullOr(
+        await ctx.db
+          .query("flows")
+          .withIndex("by_task_started_by", (q) => q.eq("task", id))
+          .first(),
+      ),
+    );
+    for (let n = 0; n < count; n += 1) {
+      await ctx.db.insert("stepRuns", {
+        workflow: "refine",
+        task: id,
+        flow: flow._id,
+        step: "draft",
+        budget: "cpu",
+        status: "ended",
+        startedAt: n,
+        endedAt: n + 1,
+        endState: "drafted",
+        takenFrom: { place: flow.place, enteredAt: flow.enteredAt },
+        version: "v",
+        call: n + 1,
+        spend: { fresh: 0, cacheWrite: 0, cacheRead: 0, output: 0, requests: 0, costUsd: 0, compiles: 0 },
+        used: { ownCpuSeconds: 0, childCpuSeconds: 0, peakMemoryMb: 0, filesWritten: 0 },
+        files: [],
+        transcripts: [],
+      });
+    }
+  },
+});
+/** A reference to a component answers every name it is asked for, so there is nothing in it to check. */
+const isSeeding = (value: object): value is { readonly seed: { readonly runs: FunctionReference<"mutation", "internal", { task: string; count: number }> } } =>
+  Predicate.isNotNullish(value);
+
 /** An organization's server with the real component behind its workflow functions, and the feedback routes mounted. */
 const USUAL = { endStates: ["retracted"], withdraws: true };
 async function organization(input: { readonly endStates: ReadonlyArray<string>; readonly withdraws: boolean } = USUAL) {
@@ -115,7 +167,8 @@ async function organization(input: { readonly endStates: ReadonlyArray<string>; 
       }),
     }),
   });
-  const platform = app.registerComponent<ComponentApi>("refine", platformSchema, modules);
+  const platform = app.registerComponent<ComponentApi>("refine", platformSchema, { ...modules, "./seed.ts": async () => ({ runs: seedRuns }) });
+  const seeding = Option.getOrThrow(Option.liftPredicate(platform, isSeeding));
   await app.mutation(makeFunctionReference<"mutation">("workflows:register"), {});
   await app.finishAllScheduledFunctions(() => {});
   const post = async (identity: object, path: string, body: object) => {
@@ -139,7 +192,8 @@ async function organization(input: { readonly endStates: ReadonlyArray<string>; 
     Schema.decodeUnknownSync(Schema.Struct({ endedAs: Schema.optionalKey(Schema.String) }))(
       Option.getOrThrow(Option.fromNullOr(await app.query(platform.tasks.get, { task }))),
     );
-  return { app, add, retract, take, taken, complete, read };
+  const runsOf = (task: string, count: number) => app.mutation(seeding.seed.runs, { task, count });
+  return { app, add, retract, take, taken, complete, read, runsOf };
 }
 
 test("an item queued before its first step is found by its id and the delivering machine alone, and ends retracted", async () => {
@@ -252,4 +306,22 @@ test("a registered version with no retracted end, or an organization that can't 
   const without = await organization({ endStates: ["retracted"], withdraws: false });
   await without.add();
   expect(await without.retract()).toEqual({ status: 404, body: { refused: true, reason: "this organization doesn't retract feedback" } });
+});
+
+test("a task with more runs than one read gives is left as it is and the refusal says why, since what of them stays can't be told", async () => {
+  const org = await organization();
+  const task = await org.add();
+  await org.runsOf(task, MOST_TASK_RUNS + 1);
+  expect(await org.retract()).toEqual({
+    status: 409,
+    body: { refused: true, reason: "this item's task has more step runs than one read gives, so what of them stays can't be told" },
+  });
+  expect(await org.read(task)).toEqual({});
+});
+
+test("a task with as many runs as one read gives is retracted, naming what stays", async () => {
+  const org = await organization();
+  const task = await org.add();
+  await org.runsOf(task, MOST_TASK_RUNS);
+  expect((await org.retract()).body).toMatchObject({ outcome: "retracted", task });
 });

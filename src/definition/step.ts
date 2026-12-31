@@ -29,8 +29,8 @@ export interface StepInput<Fields> {
   readonly files: ReadonlyArray<TaskFile>;
   /**
    * Everything said about the task so far, oldest first: its own step runs' notes, the reasons calls sent it back, and
-   * the notes on the tasks above it whose sub-workflow steps made it. An agent step puts what it needs of them in its
-   * prompt.
+   * the notes on the tasks above it whose sub-workflow steps made it. Past 1,024, the newest 1,024, after one note no step
+   * wrote saying that older ones are left out. An agent step puts what it needs of them in its prompt.
    */
   readonly notes: ReadonlyArray<TaskNote>;
   /** For an inputs gate (`inputsChanged`): the fingerprint its last settled turn recorded. */

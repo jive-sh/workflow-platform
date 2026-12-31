@@ -24,8 +24,8 @@ import type { SelectedModel } from "../src/model-selection";
 import { optionalField } from "../src/optional-field";
 import { internal } from "./_generated/api";
 import { decide, deleteReview, type Review } from "./review";
-import { notesOf, stepRunsWithNotes } from "./notes";
-import { everyRow, rowsUntilFound } from "./rows";
+import { notesOfTask } from "./notes";
+import { everyRow, rowsUntilFound } from "../src/rows";
 import {
   deleteWorkflowPlaceCounts,
   initializePlaceCounts,
@@ -1149,14 +1149,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   }
 
   *notesOfTask(task: TaskRow) {
-    const runs = yield* Effect.promise(() => stepRunsWithNotes(this.ctx.db, task._id));
-    const left = yield* Effect.promise(() =>
-      this.ctx.db
-        .query("taskNotes")
-        .withIndex("by_task", (q) => q.eq("task", task._id))
-        .take(512),
-    );
-    return notesOf({ task, runs, left });
+    return yield* Effect.promise(() => notesOfTask(this.ctx.db, task));
   }
 
   *deleteWorkflow(workflow: WorkflowRow) {

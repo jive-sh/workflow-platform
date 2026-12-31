@@ -361,6 +361,20 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   with `TooManyRows`. A place with 0 holds none, so a deploy can rely on it to see whether work is under way. It fails for a workflow that had more than 15,000
   flows, ended ones included, when it was first registered on 5.6: those can't be counted in one transaction. Check that
   number on the version that runs now before moving such a workflow to 5.6.
+- **The newest of what was said and run (6.6.0):** a list a person or a worker acts on holds the newest rows, or says it
+  left older ones out; a read that decides something reads every row or refuses.
+  - A task's notes, as `tasks.notes`, `tasks.find` and a step's `notes` give them, are every note up to 1,024, oldest
+    first. Past that come the newest 1,024, after one note no step wrote: `older notes on this task are left out: these
+    are the newest`. Once more than 1,024 of a task's runs left a note, the notes of its newest 2,048 runs are read, so a
+    task that runs a step again and again costs a take no more than that. The note `tasksAt` shows is the newest.
+  - `tasks.get` gives a task's newest 1,024 step runs, oldest first, with `olderStepRunsLeftOut: true` only when it
+    has older ones, so the answer for any other task is what it was before. `retractFeedback` leaves such a task as it
+    is and refuses (`TaskRunsLeftOut`, which `POST /worker/feedback/retract` answers with 409), since what of its runs
+    stays is told from every one.
+  - The comment functions' `list` gives every comment on the version and `commentGet` every reply in the conversation,
+    up to 4,000, each with its reactions; past that they fail with `TooManyRows`.
+  - Registration revokes the stale compute grants on every connection the workflow's compute bindings name, and fails
+    with `TooManyRows` for a workflow with more than 12,000 of them.
 
 ## Importing tasks into a paused workflow
 
@@ -412,7 +426,8 @@ const task = await ctx.runMutation(internal.migration.importReview, {
   consecutive failures as `priorFailures` and a pending retry deadline as `notBefore` in Unix milliseconds. For child work supply the queue before the sub-workflow.
 - Supply Unix milliseconds including fractions. Notes with equal timestamps use `ordinal`, defaulting to input order.
   Supply `by` only for a resolved writer with workflow, step and task. Keep other provenance in the source archive.
-  Check `tasks.get`, `tasks.find`, `tasks.notes` and `places.tasksAt` before removing the temporary module.
+  Check `tasks.get`, `tasks.find`, `tasks.notes` and `places.tasksAt` before removing the temporary module. They give a
+  task's newest 1,024 notes and runs, and say when they leave older ones out.
 
 Keep the migration and component references out of public functions, worker routes and workflow hooks. The internal
 mutation rejects authenticated user and worker identities. A deployment admin credential grants migration authority, including direct access to installed components.

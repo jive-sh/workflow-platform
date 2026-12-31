@@ -3,6 +3,7 @@ import { ConvexError } from "convex/values";
 import { Array as Arr, Equal, Option, pipe, Record, Result } from "effect";
 import { validComputeInstance, validDigitalOceanShareId } from "../compute/instance";
 import { workflowHolder } from "../compute/tables";
+import { everyRow } from "../rows";
 import { computeWorker, isModelAlternative, type BoundResource, type ResourceDeclaration } from "../graph";
 import { permissionsOf, resourcesOfStep, type WorkflowDeclarations } from "./declarations";
 import { isSafeBoundId } from "./resource-call";
@@ -319,12 +320,17 @@ export class OrganizationResources {
     await this.inventory.allow(ctx, { connection: input.connection, holder: workflowHolder(input.workflow), grants });
   }
 
-  /** A removed declaration has no bind call at deploy. Revoke its stale grants as part of registration. */
+  /**
+   * A removed declaration has no bind call at deploy. Revoke its stale grants as part of registration, on every connection
+   * one of the workflow's compute bindings names; past what one transaction reads, registration is refused (`TooManyRows`).
+   */
   async reconcileComputeBindings(ctx: ResourceWrites, workflow: string): Promise<void> {
-    const bindings = await ctx.db
-      .query("resourceBindings")
-      .withIndex("by_provider_workflow", (q) => q.eq("provider", "compute").eq("workflow", workflow))
-      .take(512);
+    const bindings = await everyRow(`the compute bindings of ${workflow}`, (most) =>
+      ctx.db
+        .query("resourceBindings")
+        .withIndex("by_provider_workflow", (q) => q.eq("provider", "compute").eq("workflow", workflow))
+        .take(most),
+    );
     const connections = new Set(bindings.map(({ connection }) => connection));
     for (const connection of connections) await this.regrant(ctx, { workflow, connection }, Option.none());
   }

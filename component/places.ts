@@ -5,7 +5,7 @@ import { inputPlacesOf, placeAtStartOf, placeRefValidator, taskFileValidator } f
 import type { Doc } from "./_generated/dataModel";
 import { type QueryCtx, query } from "./_generated/server";
 import { optionalField } from "../src/optional-field";
-import { notesOf, stepRunsWithNotes } from "./notes";
+import { latestNoteOf } from "./notes";
 import { findWorkflow } from "./store";
 
 /**
@@ -68,16 +68,6 @@ export const pendingForUpgrade = query({
     return pending;
   },
 });
-
-/** The latest thing said about a task, by a step or by a call that sent it back; none when nothing has been. */
-const latestNoteOf = async (ctx: QueryCtx, task: Doc<"tasks">): Promise<Option.Option<string>> => {
-  const runs = await stepRunsWithNotes(ctx.db, task._id);
-  const left = await ctx.db
-    .query("taskNotes")
-    .withIndex("by_task", (q) => q.eq("task", task._id))
-    .take(512);
-  return Option.map(Arr.last(notesOf({ task, runs, left })), ({ note }) => note);
-};
 
 /** Who holds a task in a step: the run's worker and try, and when its worker was last heard from. */
 const holderOf = async (ctx: QueryCtx, run: Doc<"stepRuns">) => {
@@ -229,7 +219,7 @@ export const tasksAt = query({
         fields,
         startedBy: flow.startedBy,
         enteredAt: flow.enteredAt,
-        ...optionalField("note", await latestNoteOf(ctx, task)),
+        ...optionalField("note", await latestNoteOf(ctx.db, task)),
         ...(Option.isSome(maybeRun) ? { run: await holderOf(ctx, maybeRun.value) } : {}),
       });
     }

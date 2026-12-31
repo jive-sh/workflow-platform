@@ -322,6 +322,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             task: string;
             workflow: string;
           };
+          olderStepRunsLeftOut?: true;
           places: Array<{ place: string; startedBy: string }>;
           stepRuns: Array<{
             agent?: string;

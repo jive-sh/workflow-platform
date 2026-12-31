@@ -8,7 +8,7 @@ import { runEngine } from "./runEngine";
 import { runLimitsOf } from "./admission";
 import { optionalField } from "../src/optional-field";
 import { readWorkflowPlaceTotals } from "./placeCounts";
-import { everyRow } from "./rows";
+import { everyRow } from "../src/rows";
 import { findWorkflow } from "./store";
 
 /** The limits as `counts` answers them: null where there is none. */

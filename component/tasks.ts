@@ -23,10 +23,10 @@ import { internalMutation, mutation, query, type QueryCtx } from "./_generated/s
 import { withdrawalValidator } from "./schema";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
-import { notesOf, stepRunsWithNotes } from "./notes";
+import { notesOfTask } from "./notes";
 import { recordFlowInserted } from "./placeCounts";
 import { optionalField } from "../src/optional-field";
-import { everyRow, rowsUntilFound } from "./rows";
+import { everyRow, rowsUntilFound } from "../src/rows";
 import { findWorkflow } from "./store";
 
 /** A task arrives: through the workflow's task event, or through a named request event. Fields are already encoded by the task schema. */
@@ -83,7 +83,14 @@ const stepRunValidator = v.object({
   skippedOthers: v.optional(v.array(skippedOtherValidator)),
 });
 
-/** A task as it is now: its fields, files, every place its flows are, and the record of every step it went through. */
+/** How many of a task's step runs `get` gives: the newest, since a task in progress keeps every run however many. */
+export const MOST_TASK_RUNS = 1024;
+
+/**
+ * A task as it is now: its fields, files, every place its flows are, and the record of the steps it went through: its
+ * newest `MOST_TASK_RUNS` step runs, oldest first, and `olderStepRunsLeftOut: true` only when it has older ones, so the
+ * answer for a task with no more runs than that is what it was before 6.6.0.
+ */
 export const get = query({
   // Any string, so a task id that came from outside, such as another task's run writing to it, reads as no task.
   args: { task: v.string() },
@@ -101,6 +108,7 @@ export const get = query({
       affinityBranch: v.optional(affinityBranchValidator),
       places: v.array(v.object({ startedBy: v.string(), place: v.string() })),
       stepRuns: v.array(stepRunValidator),
+      olderStepRunsLeftOut: v.optional(v.literal(true)),
     }),
   ),
   handler: async (ctx, args) => {
@@ -113,10 +121,12 @@ export const get = query({
       .query("flows")
       .withIndex("by_task_started_by", (q) => q.eq("task", task._id))
       .take(256);
-    const runs = await ctx.db
+    const newestRuns = await ctx.db
       .query("stepRuns")
       .withIndex("by_task", (q) => q.eq("task", task._id))
-      .take(1024);
+      .order("desc")
+      .take(MOST_TASK_RUNS + 1);
+    const runs = newestRuns.slice(0, MOST_TASK_RUNS).toReversed();
     return {
       id: task._id,
       ...optionalField("createdAt", Option.fromUndefinedOr(task.createdAt)),
@@ -147,6 +157,7 @@ export const get = query({
         ...optionalField("note", Option.fromUndefinedOr(run.note)),
         ...optionalField("skippedOthers", Option.fromUndefinedOr(run.skippedOthers)),
       })),
+      ...(newestRuns.length > MOST_TASK_RUNS ? { olderStepRunsLeftOut: true as const } : {}),
     };
   },
 });
@@ -255,24 +266,18 @@ export const withdraw = mutation({
   },
 });
 
-/** Everything said about a task, oldest first: its step runs' notes and the reasons calls sent it back. */
+/**
+ * Everything said about a task, oldest first: its step runs' notes and the reasons calls sent it back. Past `MOST_NOTES`,
+ * the newest that many, after a note saying that older ones are left out.
+ */
 export const notes = query({
   args: { task: v.id("tasks") },
   returns: v.array(taskNoteValidator),
   handler: async (ctx, args) => {
     const maybeTask = Option.fromNullOr(await ctx.db.get(args.task));
-    return Option.isNone(maybeTask) ? [] : await notesOfTask(ctx, maybeTask.value);
+    return Option.isNone(maybeTask) ? [] : await notesOfTask(ctx.db, maybeTask.value);
   },
 });
-
-const notesOfTask = async (ctx: QueryCtx, task: Doc<"tasks">) => {
-  const runs = await stepRunsWithNotes(ctx.db, task._id);
-  const left = await ctx.db
-    .query("taskNotes")
-    .withIndex("by_task", (q) => q.eq("task", task._id))
-    .take(512);
-  return notesOf({ task, runs, left });
-};
 
 /** An object of values Convex can hold, as everything it stores and every argument is. */
 const isStoredObject = (value: unknown): value is Record<string, Value> => Predicate.isObject(value);
@@ -406,7 +411,7 @@ export const find = query({
         taskId: task._id,
         fields,
         files: task.files,
-        notes: await notesOfTask(ctx, task),
+        notes: await notesOfTask(ctx.db, task),
         at: place.startsWith("step:") ? { step: place.slice(5) } : place.startsWith("end:") ? { end: place.slice(4) } : { line: place.slice(5) },
       });
       if (found.length >= args.limit) break;

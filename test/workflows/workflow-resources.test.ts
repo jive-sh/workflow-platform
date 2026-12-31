@@ -626,6 +626,19 @@ describe("a replaced connection", () => {
     await runWrite((ctx) => orgResources.reconcileComputeBindings(ctx, "review"));
     expect(grantsOn("compute:c1")).toEqual(given());
   });
+
+  test("revokes stale compute grants on a connection only bindings past the first 512 name", async () => {
+    // Bindings the workflow no longer declares, as a removed declaration leaves them: 600 on c1, then one on c2.
+    const stale = Array.from({ length: 601 }, (_, n) => ({ ...BOUND.machines, resource: `gone${n}`, connection: n === 600 ? "compute:c2" : "compute:c1" }));
+    const { orgResources, runWrite, grantsOn } = await start({
+      ...SERVER,
+      resources: { code: Option.getOrThrow(Record.get(RESOURCES, "code")) },
+      lists: ["code"],
+      bindings: stale,
+    });
+    await runWrite((ctx) => orgResources.reconcileComputeBindings(ctx, "review"));
+    expect([grantsOn("compute:c1"), grantsOn("compute:c2")]).toEqual([given(), given()]);
+  });
 });
 
 describe("what a workflow can't start without", () => {

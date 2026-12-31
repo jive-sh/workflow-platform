@@ -146,6 +146,7 @@ export const taskGetResult = v.union(
     affinityBranch: v.optional(affinityBranchValidator),
     places: v.array(v.object({ startedBy: v.string(), place: v.string() })),
     stepRuns: v.array(taskStepRun),
+    olderStepRunsLeftOut: v.optional(v.literal(true)),
   }),
 );
 

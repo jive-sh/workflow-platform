@@ -13,7 +13,10 @@ export type TaskPlace = { readonly line: string } | { readonly step: string } | 
 /** Which tasks to look at: those waiting in front of a step, in a step, at an end state, or on one line. */
 export type TasksAt = { readonly inFrontOf: string } | { readonly step: string } | { readonly end: string } | { readonly line: string };
 
-/** One task another step's run found: its fields as stored (encoded by its workflow's task schema), files, notes and place. */
+/**
+ * One task another step's run found: its fields as stored (encoded by its workflow's task schema), files, notes and place.
+ * Its notes are those a step is given (`StepInput.notes`): past 1,024, the newest, after one saying older ones are left out.
+ */
 export interface FoundTask {
   readonly taskId: string;
   readonly workflow: string;
