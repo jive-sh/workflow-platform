@@ -6,7 +6,7 @@ import type { BoundResource } from "../graph";
 import type { ModelChoice } from "../model-groups";
 import type { SelectedModel } from "../model-selection";
 import { findGroup, permissionsOf, resourcesOfStep, type WorkflowDeclarations } from "./declarations";
-import { groupsOf, type ModelGroupDeclaration, type ModelReport } from "./model-offers";
+import { groupsOf, workerConnectionOf, type ModelGroupDeclaration, type ModelReport } from "./model-offers";
 import type { ModelConnectorInventory, ResourceBindings, ResourceReads } from "./resources";
 
 /** One account of one connector, as a run reserves it. A worker's own models count as accounts of that worker. */
@@ -35,6 +35,7 @@ export const isGeneration = ({ provider, type }: Pick<BoundResource, "provider" 
   provider === "agentic" && type === "generative-inference";
 export const isClassifier = ({ provider, type }: Pick<BoundResource, "provider" | "type">): boolean => provider === "classifier" && type === "classifier";
 const keyOf = ({ resource, model }: ModelChoice): string => JSON.stringify([resource, model]);
+const accountKey = ({ connection, instance }: Account): string => JSON.stringify({ connection, instance });
 /** Maximum per-account device snapshots read for one workflow's dashboard model view. */
 const MAX_ACCOUNT_MODEL_REPORTS = 256;
 
@@ -155,10 +156,9 @@ export class OrganizationModels {
     const local = this.declarations.workerResources(workflow);
     const readings = new Map<string, Option.Option<ActivityModelBinding>>();
     const slots = new Map<string, Option.Option<Slot>>();
-    const windows = new Map<string, ActivityModelBinding["maybeWindows"]>();
     const models = new Map<string, Reading>();
     const readSlot = async (account: Account): Promise<Option.Option<Slot>> => {
-      const id = JSON.stringify([account.connection, account.instance]);
+      const id = accountKey(account);
       const maybeKnown = Option.fromUndefinedOr(slots.get(id));
       if (Option.isSome(maybeKnown)) return maybeKnown.value;
       const maybeSlot = await this.findSlot(ctx, account);
@@ -179,18 +179,23 @@ export class OrganizationModels {
     ): Promise<Option.Option<{ readonly reading: ActivityModelBinding; readonly maybeSlot: Option.Option<Slot> }>> => {
       const maybeReading = await readOrganization(choice, binding);
       if (Option.isNone(maybeReading)) return Option.none();
-      return Option.some({ reading: maybeReading.value, maybeSlot: await readSlot(binding) });
+      // A generation instance identifies a subscription. A classifier instance names a model on the connection.
+      const account = isGeneration(binding) ? accountKey(binding) : JSON.stringify({ connection: binding.connection });
+      const reading = { ...maybeReading.value, maybeAccount: Option.some(account) };
+      return Option.some({ reading, maybeSlot: await readSlot(binding) });
     };
     const readWorkerChoice = async (
       choice: ModelChoice,
+      binding: BoundResource,
     ): Promise<Option.Option<{ readonly reading: ActivityModelBinding; readonly maybeSlot: Option.Option<Slot> }>> => {
       let maybeFallback: Option.Option<{ readonly reading: ActivityModelBinding; readonly maybeSlot: Option.Option<Slot> }> = Option.none();
       for (const report of reports) {
         const maybeOffer = this.readOffer(choice, report);
         if (Option.isNone(maybeOffer)) continue;
-        const account: Account = { connection: JSON.stringify(["worker", report.account, report.device]), instance: choice.resource };
+        const account: Account = { connection: workerConnectionOf(report), instance: choice.resource };
         const maybeSlot = await readSlot(account);
-        const candidate = { reading: maybeOffer.value, maybeSlot };
+        const maybeAccount = isGeneration(binding) ? Option.some(JSON.stringify({ worker: account })) : Option.none();
+        const candidate = { reading: { ...maybeOffer.value, maybeAccount }, maybeSlot };
         if (maybeOffer.value.available && Option.isSome(maybeSlot)) return Option.some(candidate);
         if (Option.isNone(maybeFallback)) maybeFallback = Option.some(candidate);
       }
@@ -205,21 +210,13 @@ export class OrganizationModels {
       );
       if (Option.isNone(maybeBinding) || !this.permits(workflow, group, choice, maybeBinding.value)) continue;
       const binding = maybeBinding.value;
-      const maybeResolved = isProvided ? await readWorkerChoice(choice) : await readOrganizationChoice(choice, binding);
+      const maybeResolved = isProvided ? await readWorkerChoice(choice, binding) : await readOrganizationChoice(choice, binding);
       if (Option.isNone(maybeResolved)) continue;
       const { reading, maybeSlot } = maybeResolved.value;
-      const allowance = isProvided ? resource : binding.connection;
-      if (!windows.has(allowance)) windows.set(allowance, reading.maybeWindows);
       models.set(keyOf(choice), {
         binding,
         maybeSlot,
-        shown: {
-          ...reading,
-          maybeWindows: Option.flatten(Option.fromUndefinedOr(windows.get(allowance))),
-          available: reading.available && Option.isSome(maybeSlot),
-          // Only tells the platform which choices share a subscription. It publishes a number in its place.
-          maybeAccount: Option.some(JSON.stringify([isProvided ? "worker" : "connection", allowance])),
-        },
+        shown: { ...reading, available: reading.available && Option.isSome(maybeSlot) },
       });
     }
     return (choice: ModelChoice): Option.Option<Reading> => Option.fromUndefinedOr(models.get(keyOf(choice)));

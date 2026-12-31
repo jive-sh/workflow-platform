@@ -115,6 +115,17 @@ export const findSessionWorker = async (
   });
 };
 
+export const findDeviceRun = async (ctx: WorkerCtx, { run, device }: Pick<WorkerRun, "run" | "device">) =>
+  Option.filter(
+    Option.fromNullOr(
+      await ctx.db
+        .query("workerRuns")
+        .withIndex("by_run", (q) => q.eq("run", run))
+        .unique(),
+    ),
+    (row) => row.device === device,
+  );
+
 /** Worker and comment functions enforce the same session, launch and run ownership checks. */
 export const workerChecks = ({
   organization,
@@ -135,14 +146,8 @@ export const workerChecks = ({
 
   /** The run's row when this device took it, or a refusal: a run without a row is refused too. */
   const ownRun = async (ctx: WorkerCtx, who: Worker, run: string): Promise<WorkerRun> => {
-    const maybeRow = Option.fromNullOr(
-      await ctx.db
-        .query("workerRuns")
-        .withIndex("by_run", (q) => q.eq("run", run))
-        .unique(),
-    );
     const taken = Option.getOrThrowWith(
-      Option.filter(maybeRow, ({ device }) => device === who.device),
+      await findDeviceRun(ctx, { run, device: who.device }),
       () => new ConvexError({ tag: "RunNotYours", message: "that run isn't this device's" }),
     );
     refuseWorkflow(who, taken.workflow);

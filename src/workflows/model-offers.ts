@@ -6,6 +6,9 @@ import type { ModelChoice, ModelGroupKind } from "../model-groups";
 export type WorkerModelResources = Readonly<Record<string, readonly string[]>>;
 export type ModelGroupDeclaration = { readonly kind: ModelGroupKind; readonly choices: readonly ModelChoice[] };
 
+/** A busy worker can refresh its reading only for the run it is still serving. */
+export const modelReportOnly = v.object({ workflow: v.string(), run: v.string(), observedAt: v.number() });
+
 export const modelOffer = v.object({
   workflow: v.string(),
   resource: v.string(),
@@ -34,6 +37,8 @@ export const modelReport = v.object({
   offers: v.array(modelOffer),
 });
 export type ModelReport = Infer<typeof modelReport>;
+
+export const workerConnectionOf = ({ account, device }: Pick<ModelReport, "account" | "device">) => JSON.stringify(["worker", account, device]);
 
 /** The model resources a workflow's own workers provide. */
 export const deviceResources = (grants: WorkerModelResources, workflow: string): ReadonlyArray<string> =>

@@ -2,6 +2,7 @@ import { v, type VAny } from "convex/values";
 import { modelWindow } from "../src/activity-validators";
 import { outsideFailureValidator, placeRefValidator, taskFileValidator } from "../src/graph";
 import { modelChoiceValidator } from "../src/model-selection";
+import { modelReportOnly } from "../src/workflows/model-offers";
 
 /**
  * What a worker sends, as JSON: to the organization's worker functions, and to the thread that sends a run's heartbeats. A
@@ -60,6 +61,7 @@ export const taking = v.object({
   modelPriority: v.optional(v.literal(true)),
   modelGroups: v.optional(v.literal(true)),
   modelOffers: v.optional(v.array(modelOffer.extend({ workflow: v.string() }))),
+  reportOnly: v.optional(modelReportOnly),
   /** The version of each workflow's package on a machine that brings its own, for an organization that takes only some. */
   packageVersions: v.optional(v.record(v.string(), v.string())),
 });

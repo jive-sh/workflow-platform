@@ -115,10 +115,10 @@ interface Server {
   readonly runs: Readonly<Record<string, object>>;
   readonly recent: ReadonlyArray<object>;
   readonly claims: ReadonlyArray<object>;
-  readonly capacity: (instance: string) => {
-    readonly available: boolean;
-    readonly maybeWindows: ActivityModelBinding["maybeWindows"];
-  };
+  readonly capacity: (input: {
+    readonly instance: string;
+    readonly maybeModel: Option.Option<string>;
+  }) => Pick<ActivityModelBinding, "available" | "maybeWindows" | "maybePlan">;
   readonly provides: ReadonlyArray<{ readonly provider: string; readonly type: string }>;
   readonly workerModels: ReadonlyArray<string>;
   /** Whether the organization's providers name the permissions they pin, as those defined with 0.11.0 of their abstract do. */
@@ -136,7 +136,7 @@ const SERVER: Server = {
   runs: {},
   recent: [],
   claims: [],
-  capacity: () => ({ available: true, maybeWindows: Option.none() }),
+  capacity: () => ({ ...MODEL_BINDING_DEFAULTS, available: true }),
   provides: [
     { provider: "agentic", type: "generative-inference" },
     { provider: "classifier", type: "classifier" },
@@ -225,10 +225,10 @@ const start = async (server: Server) => {
     allow: async (_ctx, input) => {
       allowCalls.push(input);
     },
-    inferenceAvailable: async (_ctx, { instance }) => server.capacity(instance).available,
-    findModelCapacity: async (_ctx, binding) => {
-      const { available, maybeWindows } = server.capacity(binding.instance);
-      return Option.some({ ...MODEL_BINDING_DEFAULTS, icon: "claude", connector: "The claude", available, maybeWindows });
+    inferenceAvailable: async (_ctx, { instance }) => server.capacity({ instance, maybeModel: Option.none() }).available,
+    findModelCapacity: async (_ctx, { instance }, _holder, model) => {
+      const capacity = server.capacity({ instance, maybeModel: Option.some(model) });
+      return Option.some({ ...MODEL_BINDING_DEFAULTS, icon: "claude", connector: "The claude", ...capacity });
     },
   };
 
@@ -697,7 +697,7 @@ describe("the model a run takes", () => {
         }),
       ),
     );
-    expect(await pick({ ...ready, capacity: (instance) => ({ available: instance !== "one", maybeWindows: Option.none() }) })).toEqual(
+    expect(await pick({ ...ready, capacity: ({ instance }) => ({ ...MODEL_BINDING_DEFAULTS, available: instance !== "one" }) })).toEqual(
       Option.some(expect.objectContaining({ resource: "spare", maybeChoice: Option.some({ resource: "spare", model: "small", connector: "The claude" }) })),
     );
     const held = { ...ready, claims: [{ run: "r1" }], runs: { r1: { status: "running" } } };
@@ -756,7 +756,7 @@ describe("the model a run takes", () => {
     expect(await check(ready, { ...choice, model: "small" })).toBe(false);
     expect(await check(ready, { ...choice, connector: "Another" })).toBe(false);
     expect(await check(ready, choice, { ...OPUS, connection: "worker" })).toBe(false);
-    expect(await check({ ...ready, capacity: () => ({ available: false, maybeWindows: Option.none() }) })).toBe(false);
+    expect(await check({ ...ready, capacity: () => ({ ...MODEL_BINDING_DEFAULTS, available: false }) })).toBe(false);
   });
 
   describe("on the worker's own account", () => {
@@ -810,6 +810,62 @@ describe("the model a run takes", () => {
       expect(orgModels.findAdditionalModels("review", "write", Option.some(makeReport(...offers)))).toEqual(Option.none());
     });
 
+    test("shows one subscription per device supplying models on the same generation resource", async () => {
+      const writer = { ...WRITER.writer, choices: ["big", "small", "tiny"].map((model) => ({ resource: "opus", model })) };
+      const { orgModels, runRead } = await start({ ...local, groups: { writer }, lists: ["opus"], bindings: [] });
+      const daily = [{ window: "Daily", remainingPercent: 0, resetsAt: 1_900_000_000_000 }];
+      const weekly = [{ window: "Weekly", remainingPercent: 65, resetsAt: 1_900_400_000_000 }];
+      const exhausted = { available: false, plan: "Pro", windows: daily };
+      const laptop = makeReport(offer("opus", "big", exhausted), offer("opus", "small", exhausted));
+      const desktop = { ...makeReport(offer("opus", "small", { plan: "Max", windows: weekly }), offer("opus", "tiny")), device: "desktop" };
+      const shown = await runRead((ctx) => orgModels.readGroups(ctx, "review", {}, [laptop, desktop]));
+      const connector = { icon: "", connector: "Codex" };
+      expect(shown).toEqual({
+        writer: {
+          active: 1,
+          choices: [
+            { ...connector, name: "big", windows: daily, subscription: { id: 0, plan: "Pro" } },
+            { ...connector, name: "small", windows: weekly, subscription: { id: 1, plan: "Max" } },
+            { ...connector, name: "tiny", windows: weekly, subscription: { id: 1, plan: "Max" } },
+          ],
+        },
+      });
+      expect(JSON.stringify(shown)).not.toMatch(/"me"|laptop|desktop|opus|worker|account|device/);
+      const maybeSelected = await runRead((ctx) => orgModels.selectModel(ctx, "review", writer, {}, Option.some(desktop)));
+      expect(maybeSelected).toEqual(
+        Option.some(
+          expect.objectContaining({
+            connection: JSON.stringify(["worker", desktop.account, desktop.device]),
+            instance: "opus",
+            maybeChoice: Option.some({ resource: "opus", model: "small", connector: "Codex" }),
+          }),
+        ),
+      );
+    });
+
+    test("keeps a worker subscription separate from an installed subscription with identical account fields", async () => {
+      const { orgModels, runRead } = await start({ ...ready, workerModels: ["opus"], bindings: [] });
+      const report = makeReport(offer("opus", "big", { plan: "Pro" }));
+      const spare = { ...OPUS, connection: JSON.stringify(["worker", report.account, report.device]), instance: "opus" };
+      const shown = await runRead((ctx) => orgModels.readGroups(ctx, "review", { spare }, [report]));
+      expect(shown).toMatchObject({ writer: { active: 0, choices: [{ subscription: { id: 0, plan: "Pro" } }, { subscription: { id: 1 } }] } });
+    });
+
+    test("keeps worker classifiers grouped by resource across devices", async () => {
+      const judging = { ...JUDGING.judging, choices: [...JUDGING.judging.choices, { resource: "judge", model: "other" }] };
+      const { orgModels, runRead } = await start({
+        ...local,
+        groups: { judging },
+        maybeGroup: Option.some("judging"),
+        lists: ["judge"],
+        bindings: [],
+      });
+      const laptop = makeReport(offer("judge", "jev"));
+      const desktop = { ...makeReport(offer("judge", "other")), device: "desktop" };
+      const shown = await runRead((ctx) => orgModels.readGroups(ctx, "review", {}, [laptop, desktop]));
+      expect(shown).toMatchObject({ judging: { active: 0, choices: [{ subscription: { id: 0 } }, { subscription: { id: 0 } }] } });
+    });
+
     test("finds per-device reports independently and aggregates multiple active devices in readGroups", async () => {
       const multi: Server = {
         ...WRITING,
@@ -857,40 +913,110 @@ describe("the model a run takes", () => {
         writer: {
           active: 0,
           choices: [
-            { name: "big", connector: "DeviceTwo" },
-            { name: "small", connector: "DeviceTwo" },
+            { name: "big", connector: "DeviceTwo", subscription: { id: 0 } },
+            { name: "small", connector: "DeviceTwo", subscription: { id: 1 } },
           ],
         },
       });
     });
   });
 
-  test("shares one allowance for models on one account, and hides private connection ids", async () => {
-    const windowsOf = (instance: string) => ({
-      available: true,
-      maybeWindows: Option.some([{ window: instance, remainingPercent: 10 }]),
+  const readWriter = async (server: Server) => {
+    const { orgModels, orgResources, runRead } = await start(server);
+    return runRead(async (ctx) => {
+      const bindings = await orgResources.boundAmong(ctx, "review", ["opus", "spare"]);
+      const shown = await orgModels.readGroups(ctx, "review", bindings, []);
+      const maybeSelected = await orgModels.selectModel(ctx, "review", WRITER.writer, bindings, Option.none());
+      return { shown, maybeSelected };
     });
-    const { orgModels, orgResources, runRead } = await start({
-      ...WRITING,
-      resources: { opus: OPUS_DECLARED, spare: OPUS_DECLARED },
-      groups: WRITER,
-      capacity: windowsOf,
-      claims: [{ run: "r1" }],
-      runs: { r1: { status: "running" } },
-      bindings: [BOUND.opus, BOUND.spare],
+  };
+
+  test("shows each subscription on one connection and selects the second when the first is exhausted", async () => {
+    const daily = [{ window: "Daily", remainingPercent: 0, resetsAt: 1_900_000_000_000 }];
+    const weekly = [{ window: "Weekly", remainingPercent: 65, resetsAt: 1_900_400_000_000 }];
+    const { shown, maybeSelected } = await readWriter({
+      ...ready,
+      capacity: ({ instance }) =>
+        instance === "one"
+          ? { available: false, maybePlan: Option.some("Pro"), maybeWindows: Option.some(daily) }
+          : { available: true, maybePlan: Option.some("Max"), maybeWindows: Option.some(weekly) },
     });
-    const shown = await runRead(async (ctx) => orgModels.readGroups(ctx, "review", await orgResources.boundAmong(ctx, "review", ["opus", "spare"]), []));
-    const windows = [{ window: "one", remainingPercent: 10 }];
+    const connector = { icon: "claude", connector: "The claude" };
+    expect(shown).toEqual({
+      writer: {
+        active: 1,
+        choices: [
+          { ...connector, name: "big", windows: daily, subscription: { id: 0, plan: "Pro" } },
+          { ...connector, name: "small", windows: weekly, subscription: { id: 1, plan: "Max" } },
+        ],
+      },
+    });
+    expect(JSON.stringify(shown)).not.toMatch(/models:|a1|connection|instance|one|two|opus|spare/);
+    expect(maybeSelected).toEqual(
+      Option.some(
+        expect.objectContaining({
+          connection: "models:a1",
+          instance: "two",
+          maybeChoice: Option.some({ resource: "spare", model: "small", connector: "The claude" }),
+        }),
+      ),
+    );
+  });
+
+  test("shares one subscription across resource names but checks each exact model", async () => {
+    const windows = [{ window: "Weekly", remainingPercent: 45, resetsAt: 1_900_000_000_000 }];
+    const { shown, maybeSelected } = await readWriter({
+      ...ready,
+      bindings: [BOUND.opus, { ...BOUND.spare, instance: BOUND.opus.instance }],
+      capacity: ({ maybeModel }) => ({
+        available: Option.exists(maybeModel, (model) => model === "small"),
+        maybePlan: Option.some("Max"),
+        maybeWindows: Option.some(windows),
+      }),
+    });
+    const reading = { windows, subscription: { id: 0, plan: "Max" } };
     expect(shown).toMatchObject({
       writer: {
         active: 1,
         choices: [
-          { name: "big", windows, subscription: { id: 0 } },
-          { name: "small", windows, subscription: { id: 0 } },
+          { name: "big", ...reading },
+          { name: "small", ...reading },
         ],
       },
     });
-    expect(JSON.stringify(shown)).not.toMatch(/models:|connection|a1/);
+    expect(maybeSelected).toEqual(
+      Option.some(expect.objectContaining({ instance: "one", maybeChoice: Option.some({ resource: "spare", model: "small", connector: "The claude" }) })),
+    );
+  });
+
+  test.each([
+    { name: "another instance on this connection", spare: BOUND.spare },
+    { name: "this instance on another connection", spare: bound("spare", "models:a2", BOUND.opus.instance) },
+  ])("a live claim leaves a separate subscription and free slot for $name", async ({ spare }) => {
+    const { shown, maybeSelected } = await readWriter({
+      ...ready,
+      bindings: [BOUND.opus, spare],
+      claims: [{ run: "r1" }],
+      runs: { r1: { status: "running" } },
+    });
+    expect(shown).toMatchObject({ writer: { active: 1, choices: [{ subscription: { id: 0 } }, { subscription: { id: 1 } }] } });
+    expect(maybeSelected).toEqual(Option.some(expect.objectContaining({ connection: spare.connection, instance: spare.instance })));
+  });
+
+  test("classifiers on one connection still share their allowance across model instances", async () => {
+    const { orgModels, orgResources, runRead } = await start({
+      ...WRITING,
+      resources: { ...RESOURCES, alternate: Option.getOrThrow(Record.get(RESOURCES, "judge")) },
+      bindings: [BOUND.judge, { ...BOUND.judge, resource: "alternate", instance: "other" }],
+      groups: { judging: { kind: "decision", choices: [...JUDGING.judging.choices, { resource: "alternate", model: "other" }] } },
+      maybeGroup: Option.some("judging"),
+      lists: ["judge", "alternate"],
+    });
+    const shown = await runRead(async (ctx) => {
+      const bindings = await orgResources.boundAmong(ctx, "review", ["judge", "alternate"]);
+      return orgModels.readGroups(ctx, "review", bindings, []);
+    });
+    expect(shown).toMatchObject({ judging: { active: 0, choices: [{ subscription: { id: 0 } }, { subscription: { id: 0 } }] } });
   });
 });
 

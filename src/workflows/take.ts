@@ -8,7 +8,7 @@ import type { WorkflowComponentApi } from "./component-api";
 import { findGroup, resourcesOfStep } from "./declarations";
 import type { Installation, WorkflowModel } from "./installation";
 import { findPackage, type InstalledWorkflow } from "./installed";
-import { modelReport, permittedOffers, type ModelReport } from "./model-offers";
+import { modelReport, modelReportOnly, permittedOffers, workerConnectionOf, type ModelReport } from "./model-offers";
 import type { FreeModel } from "./models";
 import type { ResourceBindings, ResourceRequirement } from "./resources";
 import { readSpendingLimit } from "./spending-limit";
@@ -20,6 +20,7 @@ export const takeArguments = {
   modelPriority: v.optional(v.boolean()),
   modelGroups: v.optional(v.boolean()),
   modelReports: v.optional(v.array(modelReport)),
+  reportOnly: v.optional(modelReportOnly),
   managed: v.optional(v.boolean()),
 };
 type Taking = ObjectType<typeof takeArguments>;
@@ -92,8 +93,17 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
     const reports = new Map<string, ModelReport>();
     const draining = new Map<string, WorkflowGraph>();
     const mayOffer = isTrue(Option.fromUndefinedOr(args.managed)) && isTrue(Option.fromUndefinedOr(args.modelGroups));
-    for (const { workflow, account, device, version, offers } of Option.getOrElse(Option.fromUndefinedOr(args.modelReports), () => [])) {
-      if (device !== args.worker || isComputeDevice(device) || !args.steps.some((one) => one.workflow === workflow)) continue;
+    const incoming = Option.getOrElse(Option.fromUndefinedOr(args.modelReports), () => []);
+    const maybeRefresh = Option.fromUndefinedOr(args.reportOnly);
+    const now = Date.now();
+    const observedAt = Option.match(maybeRefresh, { onNone: () => now, onSome: (refresh) => refresh.observedAt });
+    const expiresAt = observedAt + MODEL_REPORT_TTL_MS;
+    if (Option.isSome(maybeRefresh)) {
+      if (!mayOffer || incoming.length !== 1 || !Number.isSafeInteger(observedAt) || observedAt > now || expiresAt <= now) return { reports, draining };
+    }
+    for (const { workflow, account, device, version, offers } of incoming) {
+      if (device !== args.worker || isComputeDevice(device)) continue;
+      if (Option.isSome(maybeRefresh) ? maybeRefresh.value.workflow !== workflow : !args.steps.some((one) => one.workflow === workflow)) continue;
       const { component, definition } = installed(workflow);
       const grants = declarations.workerResources(workflow);
       const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }));
@@ -124,10 +134,25 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
       const report = { workflow, account, device, version, offers: mayOffer ? permittedOffers(definition.graph, grants, offers) : [] };
       reports.set(workflow, report);
       if (!mayOffer) continue;
-      const now = Date.now();
-      const row = { ...report, expiresAt: now + MODEL_REPORT_TTL_MS };
+      const row = { ...report, expiresAt };
       const maybeExisting = await models.findReport(ctx, workflow, account, device);
-      if (Option.isNone(maybeExisting)) {
+      if (Option.isSome(maybeRefresh)) {
+        if (offers.length === 0 || report.offers.length !== offers.length || Option.isNone(maybeExisting)) continue;
+        // Expiry orders persisted observations. An unchanged ordinary poll can leave it untouched between turns.
+        if (maybeExisting.value.version !== version || maybeExisting.value.expiresAt >= expiresAt) continue;
+        const { run } = maybeRefresh.value;
+        const maybeClaim = await models.findModelOfRun(ctx, workflow, run);
+        if (Option.isNone(maybeClaim) || maybeClaim.value.connection !== workerConnectionOf(report)) continue;
+        const claim = maybeClaim.value;
+        // A claim can outlive its run. runOf checks the lease for runs with a model choice, even before scheduled cleanup.
+        const maybeRun = Option.fromNullOr(await ctx.runQuery(component.worker.runOf, { run }));
+        if (Option.isNone(maybeRun) || maybeRun.value.workflow !== workflow || maybeRun.value.status !== "running") continue;
+        const maybeChoice = Option.fromUndefinedOr(maybeRun.value.modelChoice);
+        const maybeModel = Option.fromUndefinedOr(claim.model);
+        if (!Option.exists(maybeChoice, (choice) => choice.resource === claim.resource && Option.contains(maybeModel, choice.model))) continue;
+        if (claim.binding.connection !== "worker" || !grants.includes(claim.resource)) continue;
+        await ctx.db.replace(maybeExisting.value._id, row);
+      } else if (Option.isNone(maybeExisting)) {
         await ctx.db.insert("workerModelReports", row);
       } else if (!sameReportContent(maybeExisting.value, report) || maybeExisting.value.expiresAt - now <= MODEL_REPORT_REFRESH_BEFORE_MS) {
         await ctx.db.replace(maybeExisting.value._id, row);
@@ -336,6 +361,10 @@ export const taskTaker = ({ organization, installed, declarations, resources, mo
   };
 
   return async (ctx: Context, args: Taking) => {
+    if (Option.isSome(Option.fromUndefinedOr(args.reportOnly))) {
+      if (args.steps.length === 0 && !isComputeDevice(args.worker)) await readReports(ctx, args);
+      return Option.none();
+    }
     if (isComputeDevice(args.worker) && !(await mayComputeTake(ctx, args))) return Option.none();
     const reported = await readReports(ctx, args);
     const workflowRequirements = new Map<string, ReadonlyArray<ResourceRequirement>>();

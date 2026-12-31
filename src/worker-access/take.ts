@@ -1,10 +1,10 @@
 import type { GenericMutationCtx } from "convex/server";
 import { type Infer, type ObjectType, v } from "convex/values";
 import { Option, Record, Schema } from "effect";
-import { isTrue } from "../optional-field";
+import { isTrue, optionalField } from "../optional-field";
 import type { workerTakenTask } from "../workflows/component-validators";
-import { deviceResources, modelOffer, type ModelReport } from "../workflows/model-offers";
-import { isComputeWorker, type WorkerModel } from "./checks";
+import { deviceResources, modelOffer, modelReportOnly, type ModelReport } from "../workflows/model-offers";
+import { findDeviceRun, isComputeWorker, type WorkerModel } from "./checks";
 import { refuseWorkflow, type Worker } from "./claims";
 import { refuseLease, refuseMoreThan } from "./limits";
 import { findRegisteredVersion } from "./registered";
@@ -16,6 +16,7 @@ export const takeArguments = {
   modelPriority: v.optional(v.boolean()),
   modelGroups: v.optional(v.boolean()),
   modelOffers: v.optional(v.array(modelOffer)),
+  reportOnly: v.optional(modelReportOnly),
   steps: v.array(v.object({ workflow: v.string(), step: v.string() })),
   leaseMs: v.number(),
   packageVersions: v.optional(v.record(v.string(), v.string())),
@@ -51,7 +52,17 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
     const mayOffer = isTrue(Option.fromUndefinedOr(args.modelGroups));
     const admitted = new Set<string>();
     const reports: Array<ModelReport> = [];
-    for (const workflow of new Set(args.steps.map((step) => step.workflow))) {
+    const maybeRefresh = Option.fromUndefinedOr(args.reportOnly);
+    const requested = new Set(args.steps.map((step) => step.workflow));
+    if (Option.isSome(maybeRefresh)) {
+      const { workflow, run, observedAt } = maybeRefresh.value;
+      refuseWorkflow(who, workflow);
+      if (args.steps.length > 0 || isComputeWorker(who) || !mayOffer || offers.length === 0 || Object.keys(versions).length !== 1) return { admitted, reports };
+      const maybeTaken = await findDeviceRun(ctx, { run, device: who.device });
+      if (!Option.exists(maybeTaken, (row) => row.workflow === workflow && row.takenAt <= observedAt)) return { admitted, reports };
+      requested.add(workflow);
+    }
+    for (const workflow of requested) {
       const grants = deviceResources(workerModelResources, workflow);
       if (!versioned.has(workflow) && grants.length === 0) {
         admitted.add(workflow);
@@ -65,13 +76,9 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
       if (grants.length === 0 || isComputeWorker(who)) continue;
       const maybeAccount = who.maybeAccount;
       if (Option.isNone(maybeAccount)) continue;
-      reports.push({
-        workflow,
-        version,
-        account: maybeAccount.value,
-        device: who.device,
-        offers: mayOffer ? offers.filter((one) => one.workflow === workflow && grants.includes(one.resource)) : [],
-      });
+      const authorized = mayOffer ? offers.filter((one) => one.workflow === workflow && grants.includes(one.resource)) : [];
+      if (Option.isSome(maybeRefresh) && authorized.length !== offers.length) continue;
+      reports.push({ workflow, version, account: maybeAccount.value, device: who.device, offers: authorized });
     }
     return { admitted, reports };
   };
@@ -81,20 +88,21 @@ export const taskFinder = (input: Pick<WorkerAccessInput, "workflows" | "require
     for (const step of args.steps) refuseWorkflow(who, step.workflow);
     if (isComputeWorker(who) && !mayNameCompute(who)) return Option.none();
     refuseLease(args.leaseMs);
-    // Read only authorized offers, once per workflow, in the transaction that claims the task.
+    const maybeRefresh = Option.fromUndefinedOr(args.reportOnly);
     const { admitted, reports } = await admit(ctx, who, args);
-    if (admitted.size === 0) return Option.none();
+    if (admitted.size === 0 || (Option.isSome(maybeRefresh) && reports.length !== 1)) return Option.none();
     const maybeAnswer = Option.fromNullishOr(
       await ctx.runMutation(workflows.take, {
         worker: who.device,
         steps: args.steps.filter(({ workflow }) => admitted.has(workflow)),
         leaseMs: args.leaseMs,
+        ...optionalField("reportOnly", maybeRefresh),
         ...(isTrue(Option.fromUndefinedOr(args.modelPriority)) ? { modelPriority: true } : {}),
         ...(isTrue(Option.fromUndefinedOr(args.modelGroups)) ? { modelGroups: true } : {}),
         ...(reports.length > 0 ? { modelReports: reports, managed: true } : {}),
       }),
     );
-    if (Option.isNone(maybeAnswer)) return Option.none();
+    if (Option.isSome(maybeRefresh) || Option.isNone(maybeAnswer)) return Option.none();
     const taken = Option.getOrThrowWith(Option.liftPredicate(isTaken)(maybeAnswer.value), () => new Error("the internal take answered no task"));
     const { run, workflow, step, task } = taken;
     refuseWorkflow(who, workflow);
