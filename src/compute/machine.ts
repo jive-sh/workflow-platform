@@ -56,7 +56,7 @@ export const WARM_RENEWAL_MARGIN_MS = 5 * 60_000;
 /**
  * How often a warm machine asks `take` again while the launcher's answer still shows a task it gave nothing for: `take`
  * may refuse for what the answer doesn't show (no model free, the spending hold, an in-progress limit per value), and the
- * launcher counts that machine as the one for the task. The launcher's own turn comes every 60 seconds too.
+ * launcher counts that machine as the one for the task. The launcher claims its workflow every 60 seconds too, while it runs.
  */
 export const WARM_RETAKE_AFTER_MS = 60_000;
 

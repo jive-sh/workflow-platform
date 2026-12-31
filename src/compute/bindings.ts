@@ -88,6 +88,7 @@ export interface LauncherComponent {
   workflows: { get: FunctionReference<"query", "internal", { workflow: string }, Infer<typeof Wire.maybeRegistration>> };
   worker: {
     machineDemand: FunctionReference<"mutation", "internal", Infer<typeof Wire.demand>, { start: string[]; drain: string[]; more: boolean }>;
+    hasMachineWork: FunctionReference<"query", "internal", Infer<typeof Wire.machineWorkFor>, boolean>;
     waiting: FunctionReference<"query", "internal", Infer<typeof Wire.waitingFor>, Infer<typeof Wire.waitingAnswer>>;
     hasTaken: FunctionReference<"query", "internal", Infer<typeof Wire.takenBy>, boolean>;
   };

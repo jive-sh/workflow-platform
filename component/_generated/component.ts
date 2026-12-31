@@ -609,6 +609,16 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      hasMachineWork: FunctionReference<
+        "query",
+        "internal",
+        {
+          steps: Array<{ places: Array<string>; step: string }>;
+          workflow: string;
+        },
+        boolean,
+        Name
+      >;
       hasTaken: FunctionReference<
         "query",
         "internal",

@@ -14,7 +14,7 @@ import {
   taskFileValidator,
   taskNoteValidator,
 } from "../src/graph";
-import { takenBy, waitingAnswer, waitingFor } from "../src/compute/component-validators";
+import { machineWorkFor, takenBy, waitingAnswer, waitingFor } from "../src/compute/component-validators";
 import { takeableStepsArgs, takeableStepsResult } from "../src/workflows/component-validators";
 import { couldHandOut } from "../src/workflows/waiting";
 import { readWorkflowPlaceTotals } from "./placeCounts";
@@ -301,6 +301,57 @@ export const hasTaken = query({
           .first(),
       ),
     ),
+});
+
+/**
+ * Whether a task waits for one of a workflow's machine steps: a flow ready at one of the step's places, one whose retry
+ * time has come there, or one interrupted in the step. The launcher's wake asks it of a workflow with no machine starting
+ * or running, before it claims one, so an idle workflow costs a wake only these index reads, each of which finds nothing.
+ * It reads neither the workflow nor its budgets: whether a machine may start is the claim's to decide.
+ */
+export const hasMachineWork = query({
+  args: machineWorkFor.fields,
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    const now = Date.now();
+    for (const { step, places } of args.steps) {
+      for (const place of places) {
+        const maybeReady = Option.fromNullOr(
+          await ctx.db
+            .query("flows")
+            .withIndex("by_workflow_place_retry", (q) =>
+              q
+                .eq("workflow", args.workflow)
+                .eq("place", place)
+                .eq(...encodeNotBefore(["notBefore", Option.none()])),
+            )
+            .first(),
+        );
+        if (Option.isSome(maybeReady)) return true;
+        const maybeDue = Option.fromNullOr(
+          await ctx.db
+            .query("flows")
+            .withIndex("by_workflow_place_retry", (q) =>
+              q
+                .eq("workflow", args.workflow)
+                .eq("place", place)
+                .gt(...encodeNotBefore(["notBefore", Option.none()]))
+                .lte("notBefore", now),
+            )
+            .first(),
+        );
+        if (Option.isSome(maybeDue)) return true;
+      }
+      const maybeInterrupted = Option.fromNullOr(
+        await ctx.db
+          .query("flows")
+          .withIndex("by_resume", (q) => q.eq("workflow", args.workflow).eq("resumeFrom.step", step))
+          .first(),
+      );
+      if (Option.isSome(maybeInterrupted)) return true;
+    }
+    return false;
+  },
 });
 
 /** Which step a run is of, its task, and whether it is still running; the workforce reads it to check the step's access. */

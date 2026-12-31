@@ -183,6 +183,11 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
   - The worker loop decides when a machine stops asking for work, the launcher decides which machines exist, and the
     connector only creates and removes what it is told to.
   - An idle warm machine never holds back another step's waiting task: the launcher drains it for the room.
+  - The launcher's wake claims a workflow only while it has a machine starting or running, or a task waiting for a
+    machine step whose machines are bound ([issue 66](https://github.com/jive-sh/workflow-platform/issues/66)): before,
+    every wake claimed every machine workflow, 5,760 claims a day on an idle server with four of them. An `always`
+    workflow with no machine is claimed every five minutes instead, since a raised budget, a lifted pause or a new binding
+    enqueues nothing, so its machine starts at most about six minutes after one.
 
 - **Decided (2026-12-30): a machine runs the platform version its organization's server runs, and a workflow package
   names only its own packages** ([issue 57](https://github.com/jive-sh/workflow-platform/issues/57)). 6.0.0 changed what

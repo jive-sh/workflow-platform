@@ -670,9 +670,22 @@ await activateComputeScheduler(ctx, { module: "computeLauncher" })
 
 The helper records one scheduled wake per module in `computeSchedules`. Repeated activation keeps a
 pending wake and replaces a canceled or failed one. Every minute the internal `computeLauncher:wake`
-mutation schedules both the next wake and the `computeLauncher:launch` action in one transaction.
-A stale generation cannot schedule another turn. Empty queues and failed launch actions leave the next
-wake in place. Remove the app's previous cron for `computeLauncher:launch` when switching to this scheduler.
+mutation schedules the next wake and, in the same transaction, a `computeLauncher:launch` turn that claims only:
+
+- each workflow with a machine starting or running, which the claim refreshes, reads and removes;
+- each workflow with a step on a machine once a task waits for one of those steps (ready, due for its retry, or
+  interrupted) and the organization bound a worker resource for them, so a new task still gets its machine on the
+  next wake;
+- every five minutes, each workflow that keeps a machine warm with `keepWarm: { kind: "always" }` and has none, since
+  raising its budget, lifting its pause or binding its machines enqueues nothing. Its machine starts at most about six
+  minutes after that, or about eleven when the wake that would have checked runs late.
+
+A wake with nothing to claim schedules no turn, and costs only index reads that find nothing (`worker.hasMachineWork`
+in the workflow's component). A claim of a workflow with no machine starting or running stops at its registration when
+no machine step has room in its budget. If the wake can't decide, its turn claims every workflow, as `launch` with no
+arguments does. A stale generation cannot schedule another turn. Empty queues and failed turns leave the next wake in
+place, and the next wake, a minute later, claims again. Remove the app's previous cron for `computeLauncher:launch` when
+switching to this scheduler.
 
 The launcher resolves `resources.requirementsFor(ctx, workflow)` and asks the organization for
 `resources.findWorkerCapability(ctx, { workflow, step, resource, permission: "run", binding })`. The binding
