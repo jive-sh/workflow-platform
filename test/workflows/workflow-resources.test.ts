@@ -436,13 +436,13 @@ const REFUSED_BINDINGS = [
     name: "a pin on what is no mount",
     args: { ...machines, immutableId: SHARE },
     tag: "ResourcePinInvalid",
-    message: "can pin only a declared DigitalOcean filesystem mount",
+    message: "resource machines of review declares no permission its provider pins to an immutable id",
   },
   {
-    name: "a pin that is no share's id",
-    args: { resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: "x" },
+    name: "a mount pin that is no plain text",
+    args: { resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: "1/2" },
     tag: "ResourcePinInvalid",
-    message: "to a share UUID",
+    message: "resource data of review is pinned to an immutable id that is no plain text",
   },
   {
     name: "a pin on a repository read only",
@@ -492,6 +492,21 @@ describe("binding a resource", () => {
     expect(grantsOn("compute:c1")).toEqual(
       given(grant("filesystem", "pool/data", "mount", Option.some(SHARE)), grant("filesystem", "pool/data", "administer")),
     );
+  });
+
+  test("pins a mount to any plain id, which its connector compares with the share, and only on a connector that compares pins", async () => {
+    const { orgResources, runWrite, grantsOn } = await start({ ...SERVER, bindings: [] });
+    await runWrite((ctx) =>
+      orgResources.bind(ctx, { workflow: "review", resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: "x" }),
+    );
+    expect(grantsOn("compute:c1")).toEqual(given(grant("filesystem", "pool/data", "mount", Option.some("x")), grant("filesystem", "pool/data", "administer")));
+    const elsewhere = await start({ ...SERVER, computeSystem: "aws", bindings: [] });
+    await expect(
+      elsewhere.runWrite((ctx) =>
+        elsewhere.orgResources.bind(ctx, { workflow: "review", resource: "data", connection: "compute:c1", instance: "pool/data", immutableId: SHARE }),
+      ),
+    ).rejects.toMatchObject(refused("ResourcePinInvalid", "The installed connector does not support the filesystem mount pin."));
+    expect(elsewhere.allowCalls).toEqual([]);
   });
 
   test("pins a repository's source writes to the id it is bound with, and leaves its reads on its name", async () => {

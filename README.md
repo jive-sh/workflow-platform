@@ -1063,8 +1063,11 @@ the providers in `boundCalls` (`pinnedPermissionsOf`) and names no provider itse
 that gives an id is refused. A binding stored with an id whose provider no longer names a pin is refused too, whenever its
 connection's grants are written again (`ResourcePinInvalid`), rather than granted by name. That happens to a compute mount
 pinned under 5.8.0 when the organization's provider registry still has `jive-resource-provider-compute` 0.3.0 or earlier.
-Move the organization to `jive-abstract-organization` 0.79.0 together with 5.9.0. Compute keeps the rules it had
-before 5.9.0: only a declared filesystem `mount` on a DigitalOcean connection is pinned, to a share UUID.
+Move the organization to `jive-abstract-organization` 0.79.0 together with 5.9.0. A compute pin follows the same rule as any
+other: `bindResource` takes any plain id for a permission the provider pins (a filesystem's `mount`), and the connector
+compares it with the share it acts on, as jive-connector-digitalocean does when a machine mounts one. Before 6.12.1 it
+took only a DigitalOcean share UUID. A compute pin is still granted only on a DigitalOcean connection, the one compute connector
+that compares share pins: on another, writing the grants refuses it.
 
 A deploy binds all of one workflow's resources in one `bindResources` call (`{ workflow, bindings }`, 6.12.0), one
 transaction (`OrganizationResources.bindAll`). Each binding is checked as `bindResource` checks it. Then each connection's
@@ -1269,7 +1272,7 @@ circular dependency on `jive-abstract-organization`:
   `computeLauncherTables`, plus `modelRunClaims`, `workerModelReports`, `resourceBindings`), `WorkflowDeclarations`,
   `OrganizationResources`, `OrganizationModels`, `isGeneration`, `isClassifier`, `StepRunUses`, `findNewest`, `permittedOffers`, `deviceResources`,
   `groupsOf`, `boundCallResolver`, `findBoundArguments`, `canonicalBindingId`, `pinnedPermissionsOf`, `isSafeBoundId`, and
-  `validDigitalOceanShareId`.
+  `validDigitalOceanShareId` (which `bindResource` no longer applies since 6.12.1: kept for callers outside the platform).
 
 ## Developing it
 

@@ -1,7 +1,7 @@
 import type { DocumentByName } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Array as Arr, Equal, Option, pipe, Record, Result, Struct } from "effect";
-import { validComputeInstance, validDigitalOceanShareId } from "../compute/instance";
+import { validComputeInstance } from "../compute/instance";
 import { workflowHolder } from "../compute/tables";
 import { everyRow } from "../rows";
 import { computeWorker, isModelAlternative, type BoundResource, type ResourceDeclaration } from "../graph";
@@ -387,11 +387,8 @@ export class OrganizationResources {
     if (Option.isSome(maybeImmutableId)) {
       const id = maybeImmutableId.value;
       const pinned = this.pinnedPermissionsOf(declared);
-      if (declared.provider === "compute") {
-        if (pinned.length === 0 || account.system !== DIGITALOCEAN || !validDigitalOceanShareId(id)) {
-          throw refusal("ResourcePinInvalid", `${what} can pin only a declared DigitalOcean filesystem mount to a share UUID.`);
-        }
-      } else if (pinned.length === 0) {
+      // The id is the system's own: its connector compares it with the resource it acts on, as DigitalOcean's does a share's.
+      if (pinned.length === 0) {
         throw refusal("ResourcePinInvalid", `${what} declares no permission its provider pins to an immutable id, so it is bound by its name alone.`);
       } else if (!isPlainImmutableId(id)) {
         throw refusal("ResourcePinInvalid", `${what} is pinned to an immutable id that is no plain text.`);
