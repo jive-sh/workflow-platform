@@ -28,7 +28,8 @@ const warm = Workflow.make({
       access: { ...Workflow.NO_ACCESS, resources: ["machines"] },
       run: function* ({ fields }) {
         // A task with n of 0 or less holds the worker past any limit, as a step that hangs does.
-        if (fields.n <= 0) yield* Effect.sleep(Duration.seconds(30));
+        // Any other task takes a few milliseconds, so that two tasks never end in the same one.
+        yield* Effect.sleep(fields.n <= 0 ? Duration.seconds(30) : Duration.millis(5));
         return Workflow.outcome("done");
       },
     }),
