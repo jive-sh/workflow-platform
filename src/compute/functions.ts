@@ -1,6 +1,9 @@
-import { httpActionGeneric } from "convex/server";
+import { httpActionGeneric, makeFunctionReference } from "convex/server";
 import { Option, Schema } from "effect";
+import { sha256 } from "../worker-access/sha256";
 import { componentFunction, findComponentFunction } from "./component-function";
+import { reportedOutputOf } from "./machine-runs";
+import { withoutSessionTokens } from "./start-failures";
 import { workerReportPath } from "./worker-report";
 
 /** The output a worker sends, base64, and the rest of its report, with room to spare. */
@@ -16,6 +19,7 @@ const Report = Schema.Struct({
 });
 const decodeReport = Schema.decodeUnknownOption(Schema.fromJsonString(Report));
 const encodeReport = Schema.encodeSync(Report);
+const encodeExit = Schema.encodeSync(Schema.Struct({ exitCode: Schema.OptionFromNullOr(Schema.Number) }));
 const isAccepted = Schema.is(Schema.Struct({ status: Schema.Literal("accepted") }));
 /** Empty body for status-only HTTP responses, including 204 No Content which forbids a non-null body. */
 const NO_BODY = Schema.encodeSync(Schema.Tuple([Schema.OptionFromNullOr(Schema.Never)]))([Option.none()]);
@@ -26,6 +30,8 @@ export interface ComputeFunctionsInput {
   readonly mount: string;
   readonly system: string;
   readonly components: Readonly<Record<string, object>>;
+  /** The module the organization's compute launcher is exported from (`computeLauncher`), whose `report` takes a machine's report. */
+  readonly launcherModule: string;
 }
 
 /**
@@ -38,20 +44,42 @@ export const computeFunctions = (input: ComputeFunctionsInput) => {
   if (Option.isNone(findComponentFunction<"action">(components, { mount, module: "reports", name: "report" }))) {
     throw new Error(`the compute connector ${mount} has no component; convex.config.ts installs it with installConnectors`);
   }
+  const launcherReport = makeFunctionReference<"mutation", Record<string, unknown>, unknown>(`${input.launcherModule}:report`);
+  const launcherReportTaken = makeFunctionReference<"query", Record<string, unknown>, unknown>(`${input.launcherModule}:reportTaken`);
   return {
     /** The path `workerReport` is routed at in the app's `http.ts`. */
     workerReportPath: workerReportPath(system),
     /**
      * `POST <workerReportPath>`, which the app's `http.ts` routes here: a worker's machine posts its result once, with
-     * the one-time secret made for that worker. The connector takes it or not, and the machine learns only which.
+     * the one-time secret made for that worker, and learns only whether it was taken. A machine of the stateless machine
+     * contract (8.0.0) names its `<pool>/<name>`, and its launch takes the report: its output is kept as a file, with
+     * session tokens removed. A machine the connector started through its bound operations names its connector tag,
+     * which holds no `/`, and the connector takes its report as before.
      */
     workerReport: httpActionGeneric(async (ctx, request) => {
       const text = await request.text();
       if (new TextEncoder().encode(text).length > WORKER_REPORT_MAX_BYTES) return answerOnly(413);
       const maybeReport = decodeReport(text);
       if (Option.isNone(maybeReport)) return answerOnly(400);
-      const taken = await ctx.runAction(componentFunction<"action">(components, { mount, module: "reports", name: "report" }), encodeReport(maybeReport.value));
-      return answerOnly(isAccepted(taken) ? 204 : 403);
+      const report = maybeReport.value;
+      if (!report.worker.includes("/")) {
+        const taken = await ctx.runAction(componentFunction<"action">(components, { mount, module: "reports", name: "report" }), encodeReport(report));
+        return answerOnly(isAccepted(taken) ? 204 : 403);
+      }
+      const maybeOutput = reportedOutputOf(report.outputBase64);
+      if (Option.isNone(maybeOutput)) return answerOnly(400);
+      const output = withoutSessionTokens(maybeOutput.value);
+      // Nothing is stored for a report nobody would take: the launcher is asked first, and decides again when it takes it.
+      const claim = { worker: report.worker, secretHash: await sha256(report.secret), timedOut: report.timedOut };
+      if ((await ctx.runQuery(launcherReportTaken, claim)) !== true) return answerOnly(403);
+      const outputFile = await ctx.storage.store(new Blob([output], { type: "text/plain" }));
+      const reported = { ...claim, ...encodeExit({ exitCode: report.exitCode }), output, outputFile };
+      const taken = await ctx.runMutation(launcherReport, reported).catch(async (error: unknown) => {
+        await ctx.storage.delete(outputFile);
+        throw error;
+      });
+      if (taken !== "accepted") await ctx.storage.delete(outputFile);
+      return answerOnly(taken === "accepted" ? 204 : 403);
     }),
   };
 };

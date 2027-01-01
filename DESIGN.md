@@ -247,6 +247,31 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
   - Open, for the connector: who may write a share is set where it is made. A share a non-root image mounts read-write
     needs to be writable by that image's user, which only the connector, mounting the share on the droplet as root, can
     arrange (for example by giving the share's root to the image's configured user before `docker run`).
+- **Decided (2027-01-01): connectors are stateless, so a machine's run lives on its launch row (8.0.0)**
+  ([issue 78](https://github.com/jive-sh/workflow-platform/issues/78)). Alex: connectors hold nothing but the sign-in,
+  offer no storage and no timers, and no connector-specific logic moves into organizations. The design, accepted on
+  1 January, is posted on the issue.
+  - A connector of `jive-resource-provider-compute` 0.8.0's machine contract answers only what its cloud shows:
+    `createMachine`, `getMachine`, `destroyMachine` and `listMachines`, each by the worker id the launcher chose and this
+    deployment's own address (`deployment`), from which, with the organization, it derives the label it puts on every
+    resource it makes. So two deployments of one organization never see each other's machines.
+  - The launch row keeps the rest: the hash of the one-time report secret (the secret goes to the machine alone), when
+    the create was sent, the output file (session tokens removed, kept 7 days), and the removal: due, attempts, the
+    last reason, and when the connector said nothing is left. The launcher's own wake is the one clock: no timer per
+    machine.
+  - One rule covers every failure: a launch whose create was sent ends with the connector saying nothing carrying the
+    machine's label is left. A removal that leaves something is tried again after 1, 2, 4 … minutes, at most an hour,
+    without end, through the machine's own connection and then the organization's others to the same account, and
+    members see that the machine may still be running. An empty listing within 5 minutes of a create that lost its
+    answer settles nothing. Each hour the launcher lists the pools of machines it confirmed gone that day, and removes
+    one listed again; a listed machine with no launch is left to whoever made it.
+  - The organization says which contract its connector has (`connector: { contract: "machine", system }` or
+    `{ contract: "bound" }`), since Convex's component reference answers every function name and can't be asked. A
+    launch keeps the contract it was started with: one of the bound contract is read and removed through `getBound` and
+    `removeBound` to its end, and its report still goes to its connector (a tag without `/`).
+  - Rejected: the launcher finding the connector's contract by itself, which no Convex call can; and a report checked
+    against the machine's organization session, which a warm machine renews inside the container while the host's copy
+    of it doesn't move.
 
 ## Constraints found (2026-11-27)
 

@@ -111,6 +111,7 @@ const fixture = async (keepWarm: KeepWarm) => {
       workflows,
       components,
       maybeWorkerScopedPool: Option.some(pool),
+      connector: { contract: "bound" },
       resources: {
         requirementsFor: async () => [
           {
@@ -121,6 +122,7 @@ const fixture = async (keepWarm: KeepWarm) => {
         ],
         findAvailableModel: async () => Option.none(),
         modelChoiceAvailable: async () => false,
+        findConnectionsOfAccount: async () => [],
         mayRunMachine: async (_, request) => control.permitted && request.binding.instance === pool,
       },
       readSpendingLimit: async () => ({ holds: false }),

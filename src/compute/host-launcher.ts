@@ -6,6 +6,9 @@ import type { ComputeLauncherInput } from "./bindings";
 import { computeLauncherFunctions } from "./launcher";
 import { prepareCompute, requireActiveCompute, type PrepareComputeInput } from "./prepare";
 
+/** The launcher's resource hooks the host passes on unchanged. */
+type PassedResource = "requirementsFor" | "findAvailableModel" | "modelChoiceAvailable" | "findConnectionsOfAccount";
+
 /**
  * Host-level compute launcher configuration: wires activation gating (`requireActiveCompute`), the check that a step's
  * machine may run on its binding, and `prepareCompute` around `computeLauncherFunctions` without duplicating scheduling logic.
@@ -17,6 +20,7 @@ export interface ComputeHostLauncherInput extends Pick<
   | "mount"
   | "workerModule"
   | "maybeWorkerScopedPool"
+  | "connector"
   | "workflows"
   | "components"
   | "readSpendingLimit"
@@ -27,7 +31,7 @@ export interface ComputeHostLauncherInput extends Pick<
     readonly organization: string;
     readonly installed: ReadonlyArray<{ readonly mount: string }>;
   };
-  readonly resources: Pick<ComputeLauncherInput["resources"], "requirementsFor" | "findAvailableModel" | "modelChoiceAvailable"> & {
+  readonly resources: Pick<ComputeLauncherInput["resources"], PassedResource> & {
     /** Current bound resources listed in `step`'s access for `workflow`, or none when the step lists none. */
     findBoundFor(
       ctx: GenericMutationCtx<GenericDataModel>,
@@ -55,6 +59,7 @@ export const computeHostLauncherFunctions = (input: ComputeHostLauncherInput) =>
     mount,
     workerModule: input.workerModule,
     maybeWorkerScopedPool,
+    connector: input.connector,
     workflows,
     components,
     resources: {
@@ -64,6 +69,7 @@ export const computeHostLauncherFunctions = (input: ComputeHostLauncherInput) =>
       },
       findAvailableModel: (ctx, names, bound) => resources.findAvailableModel(ctx, names, bound),
       modelChoiceAvailable: (ctx, workflow, group, bound) => resources.modelChoiceAvailable(ctx, workflow, group, bound),
+      findConnectionsOfAccount: (ctx, asked) => resources.findConnectionsOfAccount(ctx, asked),
       async mayRunMachine(ctx, request) {
         await requireActiveCompute(ctx.db, scope);
         const { workflow, step, resource, binding, permission } = request;

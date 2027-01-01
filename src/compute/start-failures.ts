@@ -21,18 +21,17 @@ export const isFailedEnd = (result: string): boolean => !NEUTRAL_ENDS.has(result
 /** Whether a launch's result says a machine ran and then failed: a failed end of a launch the connector started. */
 export const isFailedMachine = (result: string): boolean => isFailedEnd(result) && !result.startsWith("not started:");
 
+const SESSION_TOKEN = new RegExp(`${ORG_SESSION_TOKEN_PREFIX}\\S*`, "g");
+
+/** A machine's output with every organization session token in it removed, as a launch keeps any of it. Pure. */
+export const withoutSessionTokens = (output: string): string => output.replaceAll(SESSION_TOKEN, "[session token removed]");
+
 /**
  * The end of a machine's output as its launch keeps it, with every organization session token in it removed: the machine's
  * environment holds its session, and a custom command may print anything. None for output with nothing left in it.
  */
 export const keptOutputOf = (output: string): Option.Option<string> =>
-  Option.liftPredicate(
-    output
-      .replaceAll(new RegExp(`${ORG_SESSION_TOKEN_PREFIX}\\S*`, "g"), "[session token removed]")
-      .slice(-KEPT_OUTPUT_CHARACTERS)
-      .trim(),
-    (kept) => kept.length > 0,
-  );
+  Option.liftPredicate(withoutSessionTokens(output).slice(-KEPT_OUTPUT_CHARACTERS).trim(), (kept) => kept.length > 0);
 
 /** What a step's machines are, as the launcher would start one now: its fingerprint and the platform version it would run. */
 export interface StepAssignment {
