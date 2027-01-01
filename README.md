@@ -541,6 +541,42 @@ comes back in the answer: no link to the file is made.
 The organization exports `transcript` and the internal `transcriptFile` query, which `transcript` alone calls, from its
 `workflowView` module (`viewModule` in `WORKFLOW_VIEW_DEFAULTS`).
 
+## A workflow page's reads
+
+A workflow page shows the tasks running and waiting now, and, in its Finished view, figures over the tasks that finished
+in the last hour, day and week. It gets them from two reads of the organization's `workflowViewFunctions`. Each takes
+`workflow` and `sessionToken`.
+
+| Read | Answers | How a page reads it |
+| --- | --- | --- |
+| `activityNow` | Each place's first 50 tasks running and waiting, how many when there are more, and the routing of the workflow's model groups (`ActivityNow`) | Follow it: it reads only the queues and the runs of the tasks steps run, so it costs the same however much history there is |
+| `activityFinished` | The 1-hour, 24-hour and 7-day windows ending at `asOf` (`ActivityFinished`) | Read it once when the Finished view opens, and again at each five-minute mark while it shows and the page can be seen, with `asOf` at the end of that five-minute step. Never follow it: it reads the whole week, and a subscription reads the week again each time a task finishes. Read this way, a page left on Finished costs twelve reads an hour. |
+
+`activityRuntimeOf({ asOf, now, maybeFinished })` puts the two answers together into the `ActivityRuntime` the diagram
+draws, with the figures one `activityRuntime` answer has. Without a Finished answer, every window is null, which the
+diagram shows as unavailable. `activityFinished` answers null for arrivals (`count`) and for the steps' and edges' own
+completions (`completed`), which no page shows.
+
+The diagram keeps that timing itself: give `mountActivity` and each `update` `maybeReadFinished`, a function that reads
+`activityFinished` once, and give as `maybeRuntime` the followed `activityNow` answer put together with no Finished answer.
+
+```ts
+import { activityRuntimeOf } from "@jive-sh/workflow-platform"
+import { ACTIVITY_DEFAULTS } from "@jive-sh/workflow-platform/dashboard/activity.ts"
+
+client.onUpdate(api.workflowView.activityNow, { workflow, sessionToken }, (now) =>
+  view.update({
+    ...ACTIVITY_DEFAULTS,
+    workflow: definition,
+    maybeRuntime: Option.some(activityRuntimeOf({ asOf: Date.now(), now, maybeFinished: Option.none() })),
+    maybeReadFinished: Option.some((asOf) => client.query(api.workflowView.activityFinished, { workflow, asOf, sessionToken })),
+  }),
+)
+```
+
+`activityRuntime`, the two in one answer, is deprecated. It stays for pages that still follow it, but it reads the week
+again on every change to the workflow's tasks.
+
 ## Importing tasks into a paused workflow
 
 Use `taskMigration` in deployment code for a one-time transfer. Register the destination paused, stop producers,
@@ -1462,8 +1498,9 @@ circular dependency on `jive-abstract-organization`:
 - **Admission & spending-limit storage:** `workflowAdmissionTables`, `workflowsPaused`, `writeWorkflowPause`,
   `spendingLimitTables`, `spendingReadArgs`, `readSpendingLimit`, `setSpendingLimit`, `recordSpendingReading`.
 - **Member views & owner controls:** `workflowViewFunctions` (`WORKFLOW_VIEW_DEFAULTS`) exposes `list`, `workflow`,
-  `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`, `tasks`, `taskNotes`, the `transcript` action
-  and its internal `transcriptFile` query (see [A run's transcript](#a-runs-transcript)), `workflowPause`,
+  `activityNow`, `activityFinished`, `activityRuntime` (deprecated, see [A workflow page's reads](#a-workflow-pages-reads)),
+  `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`, `tasks`, `taskNotes`, the `transcript` action and its internal
+  `transcriptFile` query (see [A run's transcript](#a-runs-transcript)), `workflowPause`,
   `spendingLimit`, and owner-only `setWorkflowPause`, `setRunLimit`, `setBudgets`, `setSpendingLimit`, `createTask` and
   `moveTaskTo` (7.3.0, see [A workflow's tasks, by hand](#a-workflows-tasks-by-hand-730)), decoupled from organization
   authentication via `authorizePerson: AuthorizeWorkflowPerson`. Each public function requires `sessionToken: string`.

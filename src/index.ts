@@ -24,6 +24,7 @@ export * from "./affinity-branch";
 export * from "./resource-events";
 export * from "./activity";
 export * from "./activity-runtime";
+export * from "./activity-parts";
 export * from "./activity-graph";
 export * from "./definition/outside-service";
 export * from "./compute/machine";

@@ -47,6 +47,14 @@ export type ActivityUsageStats = Immutable<Infer<typeof Wire.usageStats>>;
 export type ActivityWindow = Immutable<Infer<typeof Wire.window>>;
 export type ActivityMeasurements = Immutable<Infer<typeof Wire.measurements>>;
 export type ActivityRuntime = Immutable<Infer<typeof Wire.runtime>>;
+/** A place's tasks now, without its windows. */
+export type ActivityLive = Immutable<Infer<typeof Wire.live>>;
+/** What a runtime holds of now, without history: `activityNow`'s answer. */
+export type ActivityNow = Immutable<Infer<typeof Wire.now>>;
+export type ActivityWindows = Immutable<Infer<typeof Wire.windows>>;
+export type ActivityFinishedPlace = Immutable<Infer<typeof Wire.finishedPlace>>;
+/** What a runtime holds of history, without its live tasks: `activityFinished`'s answer. */
+export type ActivityFinished = Immutable<Infer<typeof Wire.finished>>;
 export type ActivityAttempt = Immutable<Infer<typeof Wire.attempt>>;
 export type ActivityCompletion = Immutable<Infer<typeof Wire.completion>>;
 /** What a source recorded of a workflow's runs. Null means the source could not read it whole. */

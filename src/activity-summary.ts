@@ -4,7 +4,9 @@ import type {
   ActivityCompletion,
   ActivityHistory,
   ActivityHours,
+  ActivityLive,
   ActivityMeasurements,
+  ActivityNow,
   ActivityRuntime,
   ActivityStats,
   ActivityTask,
@@ -290,6 +292,22 @@ const measurements = (asOf: number, series: Series): ActivityMeasurements => {
       ...sent("usage", usageOf(finished)),
     };
   };
+  return { ...liveOf(series), windows: { 1: window(1), 24: window(24), 168: window(168) } };
+};
+
+/** A window no history was read for: every figure unknown. */
+export const UNREAD_WINDOW: ActivityWindow = Struct.pick(UNAVAILABLE, ["count", "completed", "time", "wait", "cpu", "usage"]);
+
+/** A place's live tasks alone, taken from anything that holds them, a whole runtime's place included. */
+export const liveTasksOf = (place: ActivityLive): ActivityLive => ({
+  ...sent("running", Option.fromNullOr(place.running)),
+  ...sent("queued", Option.fromNullOr(place.queued)),
+  ...optionalField("runningCount", Option.fromUndefinedOr(place.runningCount)),
+  ...optionalField("queuedCount", Option.fromUndefinedOr(place.queuedCount)),
+});
+
+/** A place's live tasks as they are sent: the first `MOST_TASKS` of each, and how many when there are more. */
+const liveOf = (series: Pick<Series, "maybeRunning" | "maybeQueued">): ActivityLive => {
   const maybeRunning = Option.map(series.maybeRunning, listed);
   const maybeQueued = Option.map(series.maybeQueued, listed);
   const first = (maybeTasks: Option.Option<readonly ActivityTask[]>) => Option.map(maybeTasks, (tasks) => tasks.slice(0, MOST_TASKS));
@@ -303,7 +321,56 @@ const measurements = (asOf: number, series: Series): ActivityMeasurements => {
     ...sent("queued", first(maybeQueued)),
     ...optionalField("runningCount", beyond(maybeRunning)),
     ...optionalField("queuedCount", beyond(maybeQueued)),
-    windows: { 1: window(1), 24: window(24), 168: window(168) },
+  };
+};
+
+/** Where a place is on the diagram: a step's card, or the line (edge) into a step. */
+interface Place {
+  readonly kind: "edge" | "step";
+  readonly id: string;
+}
+
+/**
+ * The tasks a place shows: a step lists the tasks running in it, and tasks waiting in front of it on any of its edges or
+ * in its manual-entry queue; an edge lists only those waiting on it, and never any running.
+ */
+const liveAt = (input: {
+  readonly place: Place;
+  readonly edgeOf: (id: string) => Option.Option<ActivityWorkflow["edges"][number]>;
+  readonly maybeRunning: Option.Option<readonly RunningTask[]>;
+  readonly maybeQueued: Option.Option<readonly QueuedTask[]>;
+}) => {
+  const { place, edgeOf } = input;
+  const isStep = place.kind === "step";
+  const waitsHere = (task: QueuedTask) => {
+    if ("edge" in task) return isStep ? Option.exists(edgeOf(task.edge), (edge) => edge.to === place.id) : task.edge === place.id;
+    return isStep && task.step === place.id;
+  };
+  return {
+    maybeRunning: Option.map(input.maybeRunning, (tasks) => tasks.filter((task) => isStep && task.step === place.id)),
+    maybeQueued: Option.map(input.maybeQueued, (tasks) => tasks.filter(waitsHere)),
+    waitsHere,
+  };
+};
+
+const edgesOf = (workflow: ActivityWorkflow) => {
+  const edges = new Map(workflow.edges.map((edge) => [edge.id, edge]));
+  return (id: string) => Option.fromUndefinedOr(edges.get(id));
+};
+
+/** The live tasks of a workflow and of each of its steps and edges, as `summarizeHistory` lists them, with no history. */
+export const summarizeLive = (input: {
+  readonly workflow: ActivityWorkflow;
+  readonly maybeRunning: Option.Option<readonly RunningTask[]>;
+  readonly maybeQueued: Option.Option<readonly QueuedTask[]>;
+}): ActivityNow => {
+  const { workflow, maybeRunning, maybeQueued } = input;
+  const edgeOf = edgesOf(workflow);
+  const at = (place: Place) => liveOf(liveAt({ place, edgeOf, maybeRunning, maybeQueued }));
+  return {
+    workflow: liveOf({ maybeRunning, maybeQueued }),
+    steps: Object.fromEntries(workflow.steps.map(({ id }) => [id, at({ kind: "step", id })])),
+    edges: Object.fromEntries(workflow.edges.map(({ id }) => [id, at({ kind: "edge", id })])),
   };
 };
 
@@ -324,8 +391,7 @@ export const summarizeHistory = (history: HistoryRead, { metrics, localCounts }:
   );
   const byFinish = metrics === "finished";
   const finishes = new Map<string, ActivityCompletion>();
-  const edges = new Map(workflow.edges.map((edge) => [edge.id, edge]));
-  const edgeOf = (id: string) => Option.fromUndefinedOr(edges.get(id));
+  const edgeOf = edgesOf(workflow);
   const steps = new Set(workflow.steps.map(({ id }) => id));
   const incoming = Map.groupBy(byFinish ? workflow.edges.filter((edge) => steps.has(edge.from)) : [], (edge) => edge.to);
   // All windows end at asOf, so only the latest gap can affect their coverage.
@@ -393,10 +459,8 @@ export const summarizeHistory = (history: HistoryRead, { metrics, localCounts }:
     const isStep = kind === "step";
     const trackVisits = byFinish && steps.has(step);
     const runsHere = (task: RunningTask) => (isStep ? task.step === id : Option.contains(Option.fromUndefinedOr(task.edge), id));
-    const waitsHere = (task: QueuedTask) => {
-      if ("edge" in task) return isStep ? Option.exists(edgeOf(task.edge), (edge) => edge.to === id) : task.edge === id;
-      return isStep && task.step === id;
-    };
+    const here = liveAt({ place: { kind, id }, edgeOf, maybeRunning, maybeQueued });
+    const { waitsHere } = here;
     const local = hasAttempts && localCounts === "available";
     const groups = groupByRun(itemsOf(isStep ? byStep : byEdge, id));
     const arrivals: number[] = [];
@@ -433,8 +497,8 @@ export const summarizeHistory = (history: HistoryRead, { metrics, localCounts }:
     for (const [task, at] of live) if (!Option.exists(Option.fromUndefinedOr(groups.get(task)), Predicate.not(isSettled))) arrivals.push(at);
     const ifLocal = <T>(value: T) => (local ? Option.some(value) : Option.none());
     return measurements(asOf, {
-      maybeRunning: Option.map(maybeRunning, (tasks) => tasks.filter((task) => isStep && task.step === id)),
-      maybeQueued: Option.map(maybeQueued, (tasks) => tasks.filter(waitsHere)),
+      maybeRunning: here.maybeRunning,
+      maybeQueued: here.maybeQueued,
       maybeArrivals: ifLocal(arrivals),
       maybeSamples: hasAttempts && (local || trackVisits) ? Option.some(samples) : Option.none(),
       maybeVisits: trackVisits

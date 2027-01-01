@@ -1,346 +1,47 @@
 import { paginationOptsValidator } from "convex/server";
-import { Array as Arr, Option, Schema } from "effect";
+import { Array as Arr, Option } from "effect";
 import { modelChoiceValidator } from "../src/model-selection";
 import { getDocumentSize, v } from "convex/values";
 import { query, type QueryCtx } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
 import { defaultRetention, noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph";
-import { lineIdOf, type LineStart, manualStepOfPlace, placeAtStartOf } from "../src/graph";
-import { activityOfGraph } from "../src/activity-graph";
-import { summarizeHistory } from "../src/activity-summary";
-import type { ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityTask } from "../src/activity";
-import { isTrue, optionalField } from "../src/optional-field";
+import { optionalField } from "../src/optional-field";
 import { everyRow } from "../src/rows";
-import { findWorkflow, manualQueuesRange } from "./store";
+import { readActivityFinished, readActivityNow, readActivityRuntime } from "./activity";
 
-/** The runs that have ended: Convex sorts the ones without the field, given by its missing value, before every time. */
-const encodeEndedAt = Schema.encodeSync(Schema.Tuple([Schema.Literal("endedAt"), Schema.OptionFromUndefinedOr(Schema.Number)]));
+/**
+ * The tasks in a workflow's queues and steps now: each place's first 50 running and waiting, and how many when there are
+ * more, with no history. A page follows this live: it reads only the queues and the runs of the tasks steps run, so it
+ * reads no more as finished history grows, and it takes no `asOf`, so the time moving on never asks it again.
+ */
+export const activityNow = query({
+  args: { workflow: v.string() },
+  handler: (ctx, args) => readActivityNow(ctx.db, args),
+});
 
-/** Prioritize whole finished runs. An unread run invalidates only windows containing its finish. */
-async function activityRuns(
-  ctx: QueryCtx,
-  input: {
-    workflow: string;
-    from: number;
-    asOf: number;
-    flows: Doc<"flows">[];
-    completed: Set<string>;
-    ranges: number;
-    fits: (run: Doc<"stepRuns">) => boolean;
-  },
-) {
-  const { workflow, from, asOf, flows, completed, fits } = input;
-  let remaining = input.ranges;
-  const runs: Doc<"stepRuns">[] = [];
-  const finished = flows.filter((flow) => completed.has(flow._id) && flow.enteredAt <= asOf);
-  if (finished.length <= remaining) {
-    const read = async (flow: Doc<"flows">) => {
-      if (remaining-- <= 0) return false;
-      const start = runs.length;
-      const batch = await ctx.db
-        .query("stepRuns")
-        .withIndex("by_flow_ended", (q) =>
-          q
-            .eq("flow", flow._id)
-            .gt(...encodeEndedAt(["endedAt", Option.none()]))
-            .lte("endedAt", asOf),
-        )
-        .take(1024);
-      if (batch.length === 1024) {
-        runs.length = start;
-        return false;
-      }
-      for (const run of batch) {
-        if (!fits(run)) {
-          // A prefix could hide a retry or an earlier visit. Keep only complete histories.
-          runs.length = start;
-          return false;
-        }
-        runs.push(run);
-      }
-      return true;
-    };
-    finished.sort((a, b) => b.enteredAt - a.enteredAt);
-    for (const flow of finished) {
-      if (!(await read(flow))) return { runs, local: false };
-    }
-    // Local arrivals and completions also need unfinished work and finishes after asOf.
-    const count = runs.length;
-    for (const flow of flows) {
-      if (completed.has(flow._id) && flow.enteredAt <= asOf) continue;
-      if (!(await read(flow))) {
-        runs.length = count;
-        return { runs, local: false };
-      }
-    }
-    return { runs, local: true };
-  }
+/**
+ * The windows of the last hour, day and week ending at `asOf`, over the tasks that finished the workflow in them. It reads
+ * the whole week, so a page reads it once when it shows the finished figures and again at each five-minute mark while it
+ * does (the dashboard does this itself when its host gives it `maybeReadFinished`), never as a subscription: a
+ * subscription reads the week again on every task that finishes. Read that way, a page left showing them costs twelve
+ * reads an hour. Arrivals (`count`) and the steps' and edges' own completions (`completed`) are null; no page shows them.
+ */
+export const activityFinished = query({
+  args: { workflow: v.string(), asOf: v.number() },
+  handler: (ctx, args) => readActivityFinished(ctx.db, args),
+});
 
-  // Dense archives can contain more finished runs than index ranges. Keep the single
-  // workflow scan for them, plus any histories that began before the seven-day window.
-  const unavailable = { runs: [], local: false };
-  if (remaining-- <= 0) return unavailable;
-  const windowRuns = await ctx.db
-    .query("stepRuns")
-    .withIndex("by_workflow_ended", (q) => q.eq("workflow", workflow).gte("endedAt", from).lte("endedAt", asOf))
-    .take(4096);
-  if (windowRuns.length === 4096) return unavailable;
-  for (const run of windowRuns) {
-    if (!fits(run)) return unavailable;
-    runs.push(run);
-  }
-  for (const flow of flows) {
-    if (flow._creationTime >= from) continue;
-    if (remaining-- <= 0) return unavailable;
-    const earlierRuns = await ctx.db
-      .query("stepRuns")
-      .withIndex("by_flow_ended", (q) =>
-        q
-          .eq("flow", flow._id)
-          .gt(...encodeEndedAt(["endedAt", Option.none()]))
-          .lt("endedAt", from),
-      )
-      .take(1024);
-    if (earlierRuns.length === 1024) return unavailable;
-    for (const run of earlierRuns) {
-      if (!fits(run)) return unavailable;
-      runs.push(run);
-    }
-  }
-  return { runs, local: true };
-}
-
-/** A single consistent snapshot. Never return task payloads, worker identifiers, notes or transcripts. */
+/**
+ * A single consistent snapshot of a workflow's tasks now and its windows ending at `asOf`. Never return task payloads,
+ * worker identifiers, notes or transcripts.
+ *
+ * @deprecated Follow `activityNow`, and read `activityFinished` while the finished figures show: the two answers put
+ * together with `activityRuntimeOf` are this one's, for every figure a page shows. This one reads the week's history
+ * again on every change to the workflow's tasks. It stays for the pages that still ask it.
+ */
 export const activityRuntime = query({
   args: { workflow: v.string(), asOf: v.number() },
-  handler: async (ctx, { workflow, asOf }) => {
-    const maybeRow = await findWorkflow(ctx.db, workflow);
-    if (Option.isNone(maybeRow)) throw new Error(`workflow ${workflow} is not registered`);
-    const row = maybeRow.value;
-    const graph = row.graph;
-    const definition = activityOfGraph(graph);
-    const from = asOf - 7 * 86_400_000;
-    const places = new Map(graph.lines.flatMap((line) => ("step" in line.to ? [[placeAtStartOf(line), { id: line.id, step: line.to.step }] as const] : [])));
-    const terminals = new Map(
-      Option.getOrElse(Option.fromUndefinedOr(definition.ends), () => []).flatMap((one) => {
-        const place = `end:${Option.getOrElse(Option.fromUndefinedOr(one.originalId), () => one.id)}`;
-        return places.has(place) ? [] : [[place, one.id] as const];
-      }),
-    );
-    /** The line whose queue a place is, when it leads into a step. */
-    const lineFrom = (place: string) => Option.fromUndefinedOr(places.get(place));
-    const lineInto = (place: string, step: string) =>
-      Option.map(
-        Option.filter(lineFrom(place), (one) => one.step === step),
-        ({ id }) => id,
-      );
-    const active = new Map(graph.steps.map(({ id }) => [`step:${id}`, id]));
-    const running: NonNullable<ActivityHistory["running"]>[number][] = [];
-    const queued: (ActivityTask & ({ edge: string } | { step: string }))[] = [];
-    const completions: ActivityCompletion[] = [];
-    const arrivals: number[] = [];
-    let completeArrivals = true;
-    // Leave half of the Convex transaction limits for the caller and the next document.
-    // https://docs.convex.dev/production/state/limits
-    let ranges = 1,
-      rows = 1,
-      bytes = getDocumentSize(row);
-    const fits = (doc: Parameters<typeof getDocumentSize>[0]) => ++rows <= 16_000 && (bytes += getDocumentSize(doc)) <= 8 * 1024 * 1024;
-    const flowsInWindow: Doc<"flows">[] = [];
-    const completedFlows = new Set<string>();
-    // Read the live queues before historical data. Never present a partial scan as a count.
-    let liveComplete = false;
-    const incompleteFlows = () =>
-      summarizeHistory(
-        {
-          workflow: definition,
-          asOf,
-          maybeModelGroups: Option.none(),
-          maybeAttempts: Option.none(),
-          maybeCompletions: Option.none(),
-          maybeArrivals: Option.none(),
-          maybeRunning: liveComplete ? Option.some(running) : Option.none(),
-          maybeQueued: liveComplete ? Option.some(queued) : Option.none(),
-        },
-        { metrics: "finished", localCounts: "available" },
-      );
-    // A task moved to a step by hand waits in the step's manual-entry queue, which is no line of the diagram: one range.
-    if (++ranges > 2048) return incompleteFlows();
-    const manualFlows = await manualQueuesRange(ctx.db, workflow).take(4096);
-    if (manualFlows.length === 4096) return incompleteFlows();
-    for (const flow of manualFlows) {
-      if (!fits(flow)) return incompleteFlows();
-      flowsInWindow.push(flow);
-      for (const step of Option.toArray(manualStepOfPlace(flow.place))) {
-        queued.push({ id: flow.task, runId: flow._id, title: flow.task, since: flow.enteredAt, details: flow.startedBy, step });
-      }
-    }
-    for (const place of [...places.keys(), ...active.keys(), ...terminals.keys()]) {
-      if (++ranges > 2048) return incompleteFlows();
-      const isEnd = terminals.has(place);
-      if (isEnd) liveComplete = true;
-      const flows = await ctx.db
-        .query("flows")
-        .withIndex("by_workflow_place_entered", (q) => {
-          const at = q.eq("workflow", workflow).eq("place", place);
-          return isEnd ? at.gte("enteredAt", from) : at;
-        })
-        .take(4096);
-      if (flows.length === 4096) return incompleteFlows();
-      for (const flow of flows) {
-        if (!fits(flow)) return incompleteFlows();
-        flowsInWindow.push(flow);
-        if (isEnd) {
-          completedFlows.add(flow._id);
-          continue;
-        }
-        const task = { id: flow.task, runId: flow._id, title: flow.task, since: flow.enteredAt, details: flow.startedBy };
-        const maybeStep = Option.fromUndefinedOr(active.get(place));
-        const maybeResume = Option.fromUndefinedOr(flow.resumeFrom);
-        if (Option.isSome(maybeStep) && Option.isNone(maybeResume)) {
-          if (++ranges > 2048) return incompleteFlows();
-          const maybeRun = Option.fromNullOr(
-            await ctx.db
-              .query("stepRuns")
-              .withIndex("by_flow_status", (q) => q.eq("flow", flow._id).eq("status", "running"))
-              .unique(),
-          );
-          if (Option.isSome(maybeRun) && !fits(maybeRun.value)) return incompleteFlows();
-          running.push({
-            ...task,
-            step: maybeStep.value,
-            ...optionalField(
-              "queuedAt",
-              Option.map(maybeRun, (run) => run.takenFrom.enteredAt),
-            ),
-            ...optionalField(
-              "edge",
-              Option.flatMap(maybeRun, (run) => lineInto(run.takenFrom.place, maybeStep.value)),
-            ),
-          });
-        } else {
-          const maybeQueue = lineFrom(Option.match(maybeResume, { onNone: () => place, onSome: (resumeFrom) => resumeFrom.place }));
-          if (Option.isSome(maybeQueue)) queued.push({ ...task, edge: maybeQueue.value.id });
-        }
-      }
-    }
-    // Native flows predating admittedAt were inserted at admission. Imports instead
-    // preserve the source time on the task, or deliberately have no known admission.
-    const imported = new Set<string>();
-    const needsImports = flowsInWindow.some((flow) => Option.isNone(Option.fromUndefinedOr(flow.admittedAt)));
-    let importsComplete = !needsImports || ++ranges <= 2048;
-    if (needsImports && importsComplete) {
-      const sources = await ctx.db
-        .query("importSources")
-        .withIndex("by_source", (q) => q.eq("workflow", workflow))
-        .take(4096);
-      if (sources.length === 4096) {
-        importsComplete = false;
-      } else {
-        for (const source of sources) {
-          if (!fits(source)) {
-            importsComplete = false;
-            break;
-          }
-          imported.add(source.task);
-        }
-      }
-    }
-    const origins = new Map<string, { task: string; from: LineStart; at: number }>();
-    for (const flow of flowsInWindow) {
-      let maybeQueuedAt = Option.fromUndefinedOr(flow.admittedAt);
-      if (Option.isSome(maybeQueuedAt)) {
-        origins.set(flow._id, { task: flow.task, from: { event: flow.startedBy }, at: maybeQueuedAt.value });
-      } else if (importsComplete) {
-        if (!imported.has(flow.task)) maybeQueuedAt = Option.some(Math.min(Math.floor(flow._creationTime), flow.enteredAt));
-        else if (++ranges <= 2048) {
-          const maybeOriginal = Option.filter(Option.fromNullOr(await ctx.db.get(flow.task)), fits);
-          maybeQueuedAt = Option.flatMap(maybeOriginal, (original) => Option.fromUndefinedOr(original.createdAt));
-          if (Option.isNone(maybeOriginal)) importsComplete = false;
-        }
-      }
-      if (Option.isNone(maybeQueuedAt)) completeArrivals = false;
-      else arrivals.push(maybeQueuedAt.value);
-      const maybeEnd = Option.fromUndefinedOr(terminals.get(flow.place));
-      if (Option.isSome(maybeEnd))
-        completions.push({
-          taskId: flow.task,
-          runId: flow._id,
-          ...optionalField("queuedAt", maybeQueuedAt),
-          endedAt: flow.enteredAt,
-          end: maybeEnd.value,
-        });
-    }
-    const { runs, local } = await activityRuns(ctx, {
-      workflow,
-      from,
-      asOf,
-      flows: flowsInWindow,
-      completed: completedFlows,
-      fits,
-      ranges: importsComplete ? 2048 - ranges : 0,
-    });
-    // Replay in take order so retries keep the last successful origin.
-    runs.sort((a, b) => a._creationTime - b._creationTime);
-    const attempts: ActivityAttempt[] = runs.flatMap((run) => {
-      const maybeEndedAt = Option.fromUndefinedOr(run.endedAt);
-      if (Option.isNone(maybeEndedAt)) return [];
-      const endedAt = maybeEndedAt.value;
-      const maybeEdge = lineInto(run.takenFrom.place, run.step);
-      // A line encodes both endpoints. A bare end-state queue may have been retargeted.
-      const retired =
-        !places.has(run.takenFrom.place) &&
-        run.version !== row.version &&
-        Option.exists(
-          Option.fromUndefinedOr(origins.get(run.flow)),
-          (origin) =>
-            origin.task === run.task &&
-            origin.at === run.takenFrom.enteredAt &&
-            origin.at <= run.startedAt &&
-            run.takenFrom.place === `line:${lineIdOf({ from: origin.from, to: { step: run.step } })}`,
-        );
-      if (run.status === "ended") {
-        const maybeEndState = Option.fromUndefinedOr(run.endState);
-        if (Option.isNone(maybeEndState)) origins.delete(run.flow);
-        else origins.set(run.flow, { task: run.task, from: { step: run.step, endState: maybeEndState.value }, at: endedAt });
-      }
-      // A run whose started processes' CPU is unknown has no CPU figure, as one no worker measured has none.
-      const maybeCpu = Option.map(Option.fromUndefinedOr(run.used.childCpuSeconds), (child) => run.used.ownCpuSeconds + child);
-      const maybeCpuShown = Option.filter(maybeCpu, (cpu) => isTrue(Option.fromUndefinedOr(run.metered)) || cpu > 0);
-      return [
-        {
-          taskId: run.task,
-          runId: run.flow,
-          step: run.step,
-          queuedAt: run.takenFrom.enteredAt,
-          startedAt: run.startedAt,
-          endedAt,
-          settled: run.status === "ended" || completedFlows.has(run.flow),
-          ...optionalField("edge", maybeEdge),
-          ...(Option.isNone(maybeEdge) && retired ? { retiredEdge: true as const } : {}),
-          ...optionalField(
-            "cpuMs",
-            Option.map(maybeCpuShown, (cpu) => cpu * 1000),
-          ),
-          ...optionalField("usage", Option.fromUndefinedOr(run.usage)),
-          ...(isTrue(Option.fromUndefinedOr(run.usageIncomplete)) ? { usageIncomplete: true } : {}),
-        },
-      ];
-    });
-    return summarizeHistory(
-      {
-        workflow: definition,
-        asOf,
-        maybeModelGroups: Option.none(),
-        maybeAttempts: Option.some(attempts),
-        maybeCompletions: Option.some(completions),
-        maybeRunning: Option.some(running),
-        maybeQueued: Option.some(queued),
-        maybeArrivals: completeArrivals ? Option.some(arrivals) : Option.none(),
-      },
-      { metrics: "finished", localCounts: local ? "available" : "unavailable" },
-    );
-  },
+  handler: (ctx, args) => readActivityRuntime(ctx.db, args),
 });
 
 const spreadValidator = v.object({ median: v.number(), p90: v.number() });

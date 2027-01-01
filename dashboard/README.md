@@ -27,6 +27,9 @@ to convert a registered graph and [`finishedActivityRuntime(history, { localCoun
 to summarize task history for the diagram. `activityRuntime(history)` keeps statistics by step completion time
 for other consumers. Without `finishedThrough`, the diagram still shows live counts but marks the affected
 Finished counts and metrics as unavailable.
+A host reading an organization's workflow gives `maybeReadFinished`, a function that reads `activityFinished` once, and
+follows only `activityNow`. The diagram then reads the finished figures itself while its Finished view shows: when it
+opens, and at each five-minute mark while the page can be seen. See [A workflow page's reads](../README.md#a-workflow-pages-reads).
 Each update to the same workflow changes the readings on the cards already shown. It keeps the reader’s filters, zoom,
 position, highlighted path and focus. An open tooltip or task list stays open with the new readings.
 An update replaces everything the diagram shows, so give it the comment counts, callbacks and theme each time. One without
