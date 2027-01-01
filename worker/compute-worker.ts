@@ -295,8 +295,15 @@ export const runComputeWorker = function* (input: {
       new ComputeWorkerMisconfigured({ reason: `no step of ${env.JIVE_WORKFLOW} uses the compute resource ${env.JIVE_COMPUTE_RESOURCE}` }),
     );
 
-  const http = yield* HttpClient.HttpClient;
   const maybeGitWorkspace = gitWorkspaceOf({ workflow, maybeStep: env.JIVE_COMPUTE_STEP });
+  // A machine that can't keep its step's mirrors takes nothing, so it ends saying why instead of failing every run.
+  const maybeGitProblem = yield* Option.match(maybeGitWorkspace, {
+    onNone: () => Effect.succeed(Option.none<string>()),
+    onSome: (workspace) => Effect.gen(() => workspace.machineProblem()),
+  });
+  if (Option.isSome(maybeGitProblem))
+    return yield* Effect.fail(new ComputeWorkerMisconfigured({ reason: `its step keeps git mirrors (gitMirrors), but ${maybeGitProblem.value}` }));
+  const http = yield* HttpClient.HttpClient;
   /** What the worker loop does with a session's token: every run's files go through the organization's routes with it. */
   const optionsWith = (token: string) => ({
     ...WORKER_DEFAULTS,

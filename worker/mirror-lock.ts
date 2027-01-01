@@ -42,10 +42,10 @@ const tryFlock = async (lockPath: string): Promise<Option.Option<HeldLock>> => {
       },
     });
   }
-  const exitCode = await proc.exited;
-  // flock -n exits 1 when another holds the lock.
-  if (exitCode === 1) return Option.none();
-  const stderr = await new Response(proc.stderr).text();
+  const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+  // flock -n exits 1, saying nothing, when another holds the lock. busybox's flock also exits 1 when it can't open the
+  // lock file, as when the machine's user may not write where it goes, but says so: that is no reason to wait.
+  if (exitCode === 1 && stderr.trim() === "") return Option.none();
   throw new Error(`flock exited with code ${exitCode}: ${stderr.trim()}`);
 };
 

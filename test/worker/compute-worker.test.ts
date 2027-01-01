@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Effect, Exit, Option, pipe, Schema } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { FileStore } from "../../src/definition/file-store";
@@ -6,6 +9,7 @@ import * as TaskSchema from "../../src/definition/task-schema";
 import * as Workflow from "../../src/definition/workflow";
 import { PLATFORM_VERSION } from "../../src/platform-version";
 import { type ComputeWorkerEnvironment, runComputeWorker, WorkerRouteFileStore } from "../../worker/compute-worker";
+import { processUserId } from "../../worker/git-workspace";
 import { QuietOrganization, takenFrom } from "./fakes";
 import { type CompleteInput, type TakeInput, type TakenStep, WorkflowPlatformClient } from "../../worker/platform-client";
 import { entryOf } from "../present";
@@ -158,6 +162,67 @@ describe("a compute worker", () => {
     const exit = await work({ platform, environment: { ...environment("http://127.0.0.1:1"), JIVE_PLATFORM_VERSION: maybeServer }, exports: { checked } });
     expect(Exit.isFailure(exit) && String(exit.cause).includes(`this compute worker can't start: ${reason}`)).toBe(true);
     expect(platform.takes).toEqual([]);
+  });
+
+  /** Root may write any directory, so no mode keeps a worker that runs as root out of its mirrors mount. */
+  const isRoot = Option.contains(processUserId(), 0);
+
+  test.skipIf(isRoot)("takes nothing and names the mount when its user may not write the mount that holds its step's git mirrors", async () => {
+    const mirrors = mkdtempSync(join(tmpdir(), "jive-mirrors-"));
+    chmodSync(mirrors, 0o555);
+    try {
+      const mirrored = Workflow.make({
+        ...Workflow.WORKFLOW_DEFAULTS,
+        name: "mirrored",
+        task: TaskSchema.make({ fields: Schema.Struct({}) }),
+        endStates: ["done"],
+        budgets: { agents: 0, cpu: 1 },
+        resources: {
+          machines: { provider: "compute", type: "worker", permissions: ["run"] },
+          mirrors: { provider: "compute", type: "filesystem", permissions: ["mount"] },
+          source: { provider: "git-host", type: "repository", permissions: ["read"] },
+        },
+        events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
+        steps: (step) => ({
+          build: step.code({
+            ...Workflow.STEP_DEFAULTS,
+            maybeMachine: Option.some({
+              image: "registry.example.org/repo-tools:1",
+              command: ["bun", "run-worker.ts"],
+              cpus: 1,
+              memoryGib: 1,
+              timeoutSeconds: 600,
+              network: { kind: "internet" },
+              filesystems: [{ filesystem: "mirrors", path: mirrors }],
+              gitMirrors: "mirrors",
+            }),
+            access: { ...Workflow.NO_ACCESS, resources: ["machines", "mirrors", "source"] },
+            endStates: ["done"],
+            run: function* () {
+              return Workflow.outcome("done");
+            },
+          }),
+        }),
+        lines: [
+          { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "build" } },
+          { ...Workflow.LINE_DEFAULTS, from: { step: "build", endState: "done" }, to: { end: "done" } },
+        ],
+      });
+      const task = takenFrom({ run: "run-1", workflow: "mirrored", step: "build", task: { id: "task-1", fields: {}, files: [], notes: [] } });
+      const platform = new FakePlatform([task]);
+      const exit = await work({
+        platform,
+        environment: { ...environment("http://127.0.0.1:1"), JIVE_WORKFLOW: "mirrored", JIVE_COMPUTE_STEP: Option.some("build") },
+        exports: { mirrored },
+      });
+      expect(Exit.isFailure(exit) ? String(exit.cause) : "").toContain(
+        `this compute worker can't start: its step keeps git mirrors (gitMirrors), but user ${Option.getOrThrow(processUserId())} may not write ${mirrors}, where the mirrors are kept (EACCES)`,
+      );
+      expect(platform.takes).toEqual([]);
+    } finally {
+      chmodSync(mirrors, 0o755);
+      rmSync(mirrors, { recursive: true, force: true });
+    }
   });
 });
 

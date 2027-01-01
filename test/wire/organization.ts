@@ -68,8 +68,8 @@ export const organization = (answers: Answers) => {
     });
     return Response.json(reply);
   };
-  const spy = answerFetch(answer);
-  return { entries, note, close: () => spy.mockRestore() };
+  const standIn = answerFetch(answer);
+  return { entries, note, close: standIn.end };
 };
 export type Organization = ReturnType<typeof organization>;
 

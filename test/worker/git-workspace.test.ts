@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Cause, Data, Deferred, Effect, Exit, Fiber, Option, pipe, Record, Schema } from "effect";
 import { FileStore, TaskSchema, Workflow, type AffinityBranch, type GitWorkspaceCheckout, type MachineSpec } from "../../src/index";
@@ -17,6 +17,7 @@ import {
   WorkflowPlatformClient,
   type IGitRunner,
 } from "../../worker/index";
+import { processUserId } from "../../worker/git-workspace";
 import { QuietOrganization, takenFrom } from "./fakes";
 
 const SCRATCH_PARENT = join(import.meta.dir, "..", "..", ".git-workspace-test-runs");
@@ -869,5 +870,56 @@ describe("a mirror a writer finds in doubt", () => {
     expect(messageOf(exit)).toContain(`${upstream.upstreamBare} did not answer either`);
     expect(calls.filter((args) => args.includes("fsck"))).toEqual([]);
     expect(contents()).toEqual(before);
+  });
+});
+
+describe("what a machine needs to keep git mirrors", () => {
+  /** Whether this process runs as root, which may write any directory, so no mode keeps it out. */
+  const isRoot = Option.contains(processUserId(), 0);
+  /** A git runner as on an image without git: every call fails as the default runner's does there. */
+  const noGit: IGitRunner = {
+    *run() {
+      return yield* Effect.fail(new GitWorkspaceError({ operation: "git", repo: "", branch: "", cause: "git is not on this machine's image" }));
+    },
+  };
+  const problemOf = (input: { readonly mirrorsRoot: string; readonly readOnly: boolean; readonly maybeGitRunner: Option.Option<IGitRunner> }) =>
+    Effect.runPromise(
+      Effect.gen(() =>
+        createGitMirrorWorkspace({
+          ...GIT_MIRROR_WORKSPACE_DEFAULTS,
+          mirrorsRoot: input.mirrorsRoot,
+          worktreesRoot: join(input.mirrorsRoot, "..", "checkouts"),
+          resolveRemoteUrl: () => "unused",
+          maybeReadOnly: Option.some(input.readOnly),
+          maybeGitRunner: input.maybeGitRunner,
+        }).machineProblem(),
+      ),
+    );
+
+  test("is met by an image with git, whose user may write the mirrors root", async () => {
+    const mirrorsRoot = join(makeScratchDir("machine-ok"), "mirrors");
+    mkdirSync(mirrorsRoot);
+    expect(await problemOf({ mirrorsRoot, readOnly: false, maybeGitRunner: Option.none() })).toEqual(Option.none());
+  });
+
+  test("names git when the image has none", async () => {
+    const mirrorsRoot = join(makeScratchDir("machine-no-git"), "mirrors");
+    mkdirSync(mirrorsRoot);
+    expect(await problemOf({ mirrorsRoot, readOnly: false, maybeGitRunner: Option.some(noGit) })).toEqual(Option.some("git is not on this machine's image"));
+  });
+
+  test.skipIf(isRoot)("names the mirrors root and the user when that user may not write it, and asks nothing of a read-only mount", async () => {
+    const mirrorsRoot = join(makeScratchDir("machine-not-writable"), "mirrors");
+    mkdirSync(mirrorsRoot);
+    chmodSync(mirrorsRoot, 0o555);
+    try {
+      const problem = Option.getOrThrow(await problemOf({ mirrorsRoot, readOnly: false, maybeGitRunner: Option.none() }));
+      expect(problem).toBe(
+        `user ${Option.getOrThrow(processUserId())} may not write ${mirrorsRoot}, where the mirrors are kept (EACCES): give that user write access to the share, or mount it read-only`,
+      );
+      expect(await problemOf({ mirrorsRoot, readOnly: true, maybeGitRunner: Option.none() })).toEqual(Option.none());
+    } finally {
+      chmodSync(mirrorsRoot, 0o755);
+    }
   });
 });

@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
-import { Array as Arr, Effect, Option, pipe, Predicate, Record, Semaphore } from "effect";
+import { Array as Arr, Effect, Option, pipe, Predicate, Record, Result, Semaphore } from "effect";
 import {
   affinityBranchProblems,
   formatAffinityKey,
@@ -183,6 +183,9 @@ const ABSENT: MirrorState = { _tag: "Absent" };
 const PRESENT: MirrorState = { _tag: "Present" };
 const damaged = (reason: string): MirrorState => ({ _tag: "Damaged", reason });
 
+/** The user id this process runs as; none on a system without one, such as Windows. */
+export const processUserId = (): Option.Option<number> => Option.map(Option.fromUndefinedOr(process.getuid), (getuid) => getuid.call(process));
+
 const isFsErrorWithCode = (error: unknown, code: string): boolean => Predicate.isObject(error) && "code" in error && error["code"] === code;
 
 /** Whether `path` is missing. Any error but "no such file" is thrown: it says nothing about the path. */
@@ -251,6 +254,29 @@ export class GitMirrorWorkspace {
     this.readOnly = Option.getOrElse(options.maybeReadOnly, () => false);
     this.gitRunner = Option.getOrElse(options.maybeGitRunner, () => bunGitRunner);
     this.mirrorLocks = Option.getOrElse(options.maybeMirrorLocks, () => flockMirrorLocks);
+  }
+
+  /**
+   * Why this machine can't keep the mirrors, or none: its image has no git, or, unless the mount is read-only, the user
+   * the machine runs as may not write the mirrors root. The compute worker asks before it takes a task, so such a machine
+   * ends before taking one, naming what is missing, instead of failing every run.
+   */
+  *machineProblem(): Effect.fn.Return<Option.Option<string>> {
+    const version = yield* Effect.result(Effect.gen(() => this.gitRunner.run({ args: ["--version"], maybeCwd: Option.none(), env: this.env })));
+    if (Result.isFailure(version)) return Option.some(version.failure.cause);
+    const { exitCode, stderr } = version.success;
+    if (exitCode !== 0) return Option.some(`git --version exited with code ${exitCode}: ${stderr.trim()}`);
+    if (this.readOnly) return Option.none();
+    try {
+      accessSync(this.mirrorsRoot, constants.W_OK);
+      return Option.none();
+    } catch (error) {
+      const code = Predicate.isObject(error) && "code" in error ? String(error["code"]) : String(error);
+      const user = Option.match(processUserId(), { onNone: () => "this machine's user", onSome: (uid) => `user ${uid}` });
+      return Option.some(
+        `${user} may not write ${this.mirrorsRoot}, where the mirrors are kept (${code}): give that user write access to the share, or mount it read-only`,
+      );
+    }
   }
 
   /** Current bounded LRU list of warmed `<repo>#<branch>` affinity keys on this worker (at most 32). */
