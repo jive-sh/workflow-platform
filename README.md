@@ -350,7 +350,8 @@ lines of ticks, since a tick of an earlier generation stops when it fires.
   `compileUnit({ address })`, saying whether it compiles and the compiler's first error; each unit compile counts as
   one of the step's compiles.
 - **Queues:** requeue with a note, move tasks to the front, an in-progress limit per workflow or per field value (a
-  lock across steps), and retention of records (7 days and the newest 10,000 runs by default).
+  lock across steps), and retention of records (7 days and the newest 10,000 runs by default, transcripts included: see
+  [What retention deletes](#what-retention-deletes)).
 - **Withdrawing a task (5.4.0):** `tasks.withdraw({ task, endState, note })` stops all further work on a task that
   should not have been made, such as feedback handed over by mistake. `endState` is one of the workflow's end states
   that no line leaves and no change event resumes; the call refuses any other (`EndStateNotFinal`).
@@ -576,6 +577,35 @@ client.onUpdate(api.workflowView.activityNow, { workflow, sessionToken }, (now) 
 
 `activityRuntime`, the two in one answer, is deprecated. It stays for pages that still follow it, but it reads the week
 again on every change to the workflow's tasks.
+
+## What retention deletes
+
+Once a day each workflow deletes the records it no longer keeps. What it keeps is its `retention`, which a step may set
+for itself: `{ days, keepAtLeastRuns }`, 7 days and 10,000 runs where neither says.
+
+- **A step run** goes once its task has ended and the run ended more than `days` ago, unless it is one of its step's
+  newest `keepAtLeastRuns`. Its note stays on its task. **Its transcripts go with it**: the stored files are deleted, and
+  nobody can read them again.
+- **A turn task**, one a timer made, goes the same way once it has ended, with its flows, runs, notes and the runs'
+  transcripts, unless it is one of the newest `keepAtLeastRuns` at its end state.
+- **A task an item made** (a `task` or `request` event, a list, `createTask`, a feedback item) is the work's state, not its
+  history, and is never deleted, nor are its files.
+- `remove` deletes a workflow with all its tasks and runs, and the runs' transcripts.
+
+The component deletes records but can't reach the organization's file storage, so it queues each deleted run's
+transcripts with the run's workflow and task, and schedules the organization's `releaseFiles` mutation, which deletes
+them in batches of 50, a transaction each. A run's record holds what its worker reported, so `releaseFiles` deletes a
+stored file, with its `workerFiles` rows, only when those rows say a worker stored it for that run's workflow and task,
+and the task, if it is still there, doesn't name it among its own files. Every other reference leaves its file where it
+is. A deletion that releases no transcript reads nothing for it and schedules nothing.
+
+The organization exports `releaseFiles` from its `workflows` module, where `register` finds it. An organization that
+doesn't export it yet keeps working: its workflows are registered without the hook, queue nothing, and keep the
+transcripts of the runs they delete. A `releaseFiles` that fails is scheduled again by the next registration, which
+every deploy makes.
+
+The transcripts of runs deleted before this release stay stored: nothing cleans them up. Nor are other files a task
+no longer names deleted: the files of a deleted turn task, or one a later run replaced.
 
 ## Importing tasks into a paused workflow
 
@@ -1481,7 +1511,8 @@ circular dependency on `jive-abstract-organization`:
   (`register`, `registerOne`, `remove`), giving out and ending work (`take`, `waiting`, `reportModels`, `complete`, `fail`,
   `heartbeat`, `findTasks`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
   workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`, `sweepSubWorkflowTasks`), step timing telemetry
-  (`emitStepTelemetry`), resources (`bindResources`, `bindResource`,
+  (`emitStepTelemetry`), deleting the transcripts of deleted runs (`releaseFiles`, see
+  [What retention deletes](#what-retention-deletes)), resources (`bindResources`, `bindResource`,
   `unbindResource`, `moveBindings`, `unboundResources`, `resourceRequirements`, `resourceOfRun`, `callResource`), and
   readings (`counts`, `modelGroups`, `installedWorkflows`, `tasksAt`, `stepStats`, `stepRuns`,
   `workflow`, `task`, `budgets`, `spendingLimit`, `recordSpendingReading`, `prune`). The organization supplies who a person

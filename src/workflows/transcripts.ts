@@ -1,4 +1,4 @@
-import type { DataModelFromSchemaDefinition, GenericQueryCtx, SchemaDefinition } from "convex/server";
+import type { DataModelFromSchemaDefinition, GenericMutationCtx, GenericQueryCtx, SchemaDefinition } from "convex/server";
 import { ConvexError, v, type Infer, type ObjectType } from "convex/values";
 import { Option, Result } from "effect";
 import { optionalField } from "../optional-field";
@@ -73,6 +73,50 @@ export const findTranscriptPlace = async (
   if (!Option.exists(maybeStored, (row) => row.workflow === args.workflow && row.task === task)) return Option.none();
   const stored: TranscriptPlace = { at: "stored", name: file.name, ref };
   return Option.some(stored);
+};
+
+/**
+ * How many of the organization's records of one stored file a deletion reads. A worker's file is recorded once, when it is
+ * stored, so a file with this many records is none a run of one task wrote, and stays.
+ */
+const RECORDS_OF_A_FILE = 8;
+
+/** What one `releaseFiles` transaction did: files deleted, files kept, and whether more are queued. */
+export interface ReleasedTranscripts {
+  readonly deleted: number;
+  readonly kept: number;
+  readonly more: boolean;
+}
+
+/**
+ * Takes a batch of the transcripts a workflow's component released when it deleted their runs (`takeReleasedFiles`), and
+ * deletes each stored file, with the organization's records of it, when those records say a worker stored it for that run's
+ * workflow and task; the component already left out a file the task still names. Every other reference stays where it is:
+ * the run's record holds what its worker reported, which proves nothing of a file (`findTranscriptPlace`). A reference that
+ * is no file of this server's storage is one a worker keeps on its own machine.
+ */
+export const deleteReleasedTranscripts = async (
+  ctx: GenericMutationCtx<TranscriptFileModel>,
+  component: WorkflowComponentApi,
+): Promise<ReleasedTranscripts> => {
+  const { files, more } = await ctx.runMutation(component.retention.takeReleasedFiles, {});
+  let deleted = 0;
+  for (const file of files) {
+    const maybeRef = Option.fromNullOr(ctx.db.system.normalizeId("_storage", file.ref));
+    if (Option.isNone(maybeRef)) continue;
+    const ref = maybeRef.value;
+    const records = await ctx.db
+      .query("workerFiles")
+      .withIndex("by_ref", (q) => q.eq("ref", ref))
+      .take(RECORDS_OF_A_FILE);
+    const isTheRuns =
+      records.length > 0 && records.length < RECORDS_OF_A_FILE && records.every((row) => row.workflow === file.workflow && row.task === file.task);
+    if (!isTheRuns) continue;
+    if (Option.isSome(Option.fromNullOr(await ctx.db.system.get(ref)))) await ctx.storage.delete(ref);
+    for (const row of records) await ctx.db.delete(row._id);
+    deleted += 1;
+  }
+  return { deleted, kept: files.length - deleted, more };
 };
 
 /** Decodes UTF-8 exactly: a byte sequence that isn't UTF-8 fails rather than becoming U+FFFD, and a BOM stays. */

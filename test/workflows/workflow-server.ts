@@ -14,6 +14,7 @@ import {
   resourceTables,
   spendingLimitTables,
   workflowAdmissionTables,
+  workerTables,
   workflowFunctions,
   type AuthorizeWorkflowPerson,
   type ConnectorAddress,
@@ -201,7 +202,12 @@ export interface Server {
    * A connector of another release declares other ones.
    */
   readonly maybeConnectorArgs: Option.Option<PropertyValidators>;
+  /** What `review`'s component answers each `takeReleasedFiles` in turn, then that nothing is queued. */
+  readonly released: ReadonlyArray<object>;
 }
+/** What a workflow's component answers `takeReleasedFiles` with when it has nothing queued. */
+const NOTHING_RELEASED = { files: [], more: false };
+
 export const SERVER: Server = {
   resources: RESOURCES,
   lists: Object.keys(RESOURCES),
@@ -215,6 +221,7 @@ export const SERVER: Server = {
   launches: [],
   spending: [],
   runs: {},
+  released: [],
   recent: [],
   claims: [],
   capacity: () => ({ available: true }),
@@ -404,10 +411,13 @@ export const start = async (server: Server) => {
   };
   const graph = graphOf(server);
   const functions = functionsOf(server, calls);
-  const app = convexTest(defineSchema({ ...resourceTables, ...computeLauncherTables, ...spendingLimitTables, ...workflowAdmissionTables }), {
+  const app = convexTest(defineSchema({ ...resourceTables, ...computeLauncherTables, ...spendingLimitTables, ...workflowAdmissionTables, ...workerTables }), {
     "./convex/_generated/api.ts": nothing,
     "./convex/workflows.ts": () => Promise.resolve({ ...functions, registerOne: guardedRegistration(server), registerDefinition: functions.registerOne }),
   });
+  /** The batch `takeReleasedFiles` answers at its call just recorded: the next of the server's, then nothing. */
+  const releasedBatch = () =>
+    Option.getOrElse(Arr.get(server.released, calls.filter((one) => one.name === "takeReleasedFiles").length - 1), () => NOTHING_RELEASED);
   /** The platform's component of one workflow. */
   const register = (name: string, registered: () => unknown) => {
     const countsOf = () => ({
@@ -491,7 +501,11 @@ export const start = async (server: Server) => {
           unendedFirstSubWorkflowTaskOfNewestFlow: queryGeneric(recording("unendedFirstSubWorkflowTaskOfNewestFlow", () => server.newestFlowFirst)),
           waitsToBeTaken: queryGeneric(recording("waitsToBeTaken", () => server.waitsToBeTaken)),
         }),
-      [`./${name}/retention.ts`]: () => Promise.resolve({ pruneNow: actionGeneric(recording("pruneNow", () => ({ runs: 1 }))) }),
+      [`./${name}/retention.ts`]: () =>
+        Promise.resolve({
+          pruneNow: actionGeneric(recording("pruneNow", () => ({ runs: 1 }))),
+          takeReleasedFiles: mutationGeneric(recording("takeReleasedFiles", releasedBatch)),
+        }),
     });
   };
   register("review", () =>

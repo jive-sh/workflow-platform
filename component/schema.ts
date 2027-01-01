@@ -277,4 +277,11 @@ export default defineSchema({
     deliveredAt: v.number(),
     occurredAt: v.optional(v.number()),
   }).index("by_workflow_event_id", ["workflow", "event", "eventId"]),
+
+  /**
+   * The transcripts of step runs that retention or `remove` deleted, each with the workflow and task of its run, oldest
+   * first, until the organization's `releaseFiles` hook takes them (`releasedFiles.ts`). Written only for a workflow
+   * registered with that hook.
+   */
+  releasedFiles: defineTable({ workflow: v.string(), task: v.string(), ref: v.string() }),
 });

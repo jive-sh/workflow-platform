@@ -87,5 +87,6 @@ export interface WorkflowComponentApi {
   };
   readonly retention: {
     readonly pruneNow: FunctionReference<"action", "internal", Infer<typeof Wire.pruneNowArgs>, Infer<typeof Wire.pruneNowResult>>;
+    readonly takeReleasedFiles: FunctionReference<"mutation", "internal", Record<string, never>, Infer<typeof Wire.takeReleasedFilesResult>>;
   };
 }
