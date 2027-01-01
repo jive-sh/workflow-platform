@@ -453,6 +453,17 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      status: FunctionReference<
+        "query",
+        "internal",
+        { task: string },
+        | null
+        | { at: number; endState: string; state: "withdrawn" }
+        | { at: number; endedAs: string; fields: any; state: "ended" }
+        | { since: number; state: "inStep"; step: string }
+        | { state: "queued"; step: string },
+        Name
+      >;
       subWorkflowTaskEnded: FunctionReference<
         "mutation",
         "internal",

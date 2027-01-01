@@ -7,6 +7,7 @@ import { attempt, findRefusalTag } from "./refusals";
 import { FeedbackRetraction, RETRACTION_NOT_OFFERED, RETRACTION_RUNS_LEFT_OUT, statusOfRetraction } from "./retraction";
 import type { WorkerAccessInput, WorkerFunctionReference } from "./settings";
 import { sha256 } from "./sha256";
+import { FEEDBACK_STATUS_NOT_OFFERED, FeedbackStatus, statusOfFeedbackStatus } from "./status";
 
 export { ORG_SESSION_TOKEN_PREFIX };
 
@@ -21,6 +22,7 @@ export interface WorkerHttpReferences {
   readonly recordFeedback: WorkerFunctionReference<"mutation">;
   readonly forgetFile: WorkerFunctionReference<"mutation">;
   readonly retractFeedback: WorkerFunctionReference<"mutation">;
+  readonly feedbackStatus: WorkerFunctionReference<"query">;
 }
 
 /** An HTTP answer with nothing cached and nothing readable by another origin. */
@@ -64,7 +66,8 @@ const findSessionToken = (request: Request): Option.Option<string> => {
 
 /**
  * The HTTP routes a worker uses: `POST /worker/files?run=&name=` keeps a file for the run, `GET /worker/files?run=&ref=`
- * reads one, `POST /worker/feedback` adds a feedback item, and `POST /worker/feedback/retract` retracts one.
+ * reads one, `POST /worker/feedback` adds a feedback item, `POST /worker/feedback/retract` retracts one, and
+ * `GET /worker/feedback?item=` reads what became of one.
  *
  * Send the organization session in X-Jive-Session-Token or as a bearer credential.
  */
@@ -90,7 +93,7 @@ export const workerHttp = (
     return Option.map(Option.flatten(Result.getSuccess(resolved)), (worker) => ({ worker, sessionToken }));
   };
 
-  /** The authenticated intake worker when its credential may act on the feedback workflow: what both feedback routes require. */
+  /** The authenticated intake worker when its credential may act on the feedback workflow: what every feedback route requires. */
   const findFeedbackWorker = async (ctx: WorkerSessionCtx, request: Request): Promise<Option.Option<AuthenticatedWorker>> =>
     Option.map(
       Option.filter(Option.all({ auth: await findWorker(ctx, request, "intake"), feedback: maybeFeedback }), ({ auth, feedback }) =>
@@ -189,6 +192,26 @@ export const workerHttp = (
       }
       const done = Schema.decodeUnknownSync(FeedbackRetraction)(retracted.success);
       return answer(statusOfRetraction(done), done);
+    }),
+    /**
+     * `GET /worker/feedback?item=<id>`: where a feedback item the calling device added is now, writing nothing
+     * (`feedbackStatus`), under the same intake credential and checks as adding and retracting one. Answers 200 with
+     * `{ outcome: "queued" | "inStep" | "ended" | "retracted", task, … }`, or 404 with `{ outcome: "notFound" }` for an item
+     * this device never added, whoever else did; an organization that tells no status answers 404 with a refusal.
+     */
+    feedbackStatus: httpActionGeneric(async (ctx, request) => {
+      const maybeAuth = await findFeedbackWorker(ctx, request);
+      if (Option.isNone(maybeAuth)) return refuseWorker();
+      const { sessionToken } = maybeAuth.value;
+      const maybeItem = Option.fromNullOr(new URL(request.url).searchParams.get("item"));
+      if (Option.isNone(maybeItem)) return refuse(400, "not a feedback item's id");
+      const read = await attempt(() => ctx.runQuery(references.feedbackStatus, { item: maybeItem.value, sessionToken }));
+      if (Result.isFailure(read)) {
+        if (Option.contains(findRefusalTag(read.failure), FEEDBACK_STATUS_NOT_OFFERED.tag)) return refuse(404, FEEDBACK_STATUS_NOT_OFFERED.message);
+        return refuseWorker();
+      }
+      const status = Schema.decodeUnknownSync(FeedbackStatus)(read.success);
+      return answer(statusOfFeedbackStatus(status), status);
     }),
   };
 };

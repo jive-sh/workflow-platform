@@ -53,5 +53,6 @@ export {
   type WorkflowReferences,
 } from "./settings";
 export { FeedbackRetraction, type ChangeThatStays } from "./retraction";
+export { FeedbackStatus } from "./status";
 export { workerTables } from "./tables";
 export { takeArguments, taskFinder, type Taken } from "./take";

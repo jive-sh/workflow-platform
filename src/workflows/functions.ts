@@ -519,6 +519,11 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       args: { workflow: v.string(), task: v.string() },
       handler: (ctx, { workflow, task }) => ctx.runQuery(installed(workflow).component.tasks.get, { task }),
     }),
+    /** Where a task is now, from a fixed few rows however long its history (the component's `tasks.status`); null for no such task. */
+    taskStatus: internalQuery({
+      args: { workflow: v.string(), task: v.string() },
+      handler: (ctx, { workflow, task }) => ctx.runQuery(installed(workflow).component.tasks.status, { task }),
+    }),
     /** Activity reads never reserve a slot. Only the reporting account can see its active device snapshots. */
     modelGroups: internalQuery({
       args: modelGroupsArguments,

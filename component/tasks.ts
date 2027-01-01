@@ -1,10 +1,11 @@
 import { affinityBranchValidator } from "../src/affinity-branch";
 import { migrationArgs, migrationOwnerValidator, type TaskSnapshot } from "../src/migration";
-import { compareValues, ConvexError, convexToJson, type Value, v } from "convex/values";
+import { compareValues, ConvexError, convexToJson, type Infer, type Value, v } from "convex/values";
 import { Array as Arr, Option, Predicate, Struct } from "effect";
 import { modelChoiceValidator } from "../src/model-selection";
 import {
   createsTasks,
+  endStateOfPlace,
   lineFrom,
   noteWriterValidator,
   inputPlacesOf,
@@ -12,6 +13,7 @@ import {
   placeAtStartOf,
   placeRefValidator,
   skippedOtherValidator,
+  stepOfPlace,
   stepSpendValidator,
   stepUsedValidator,
   taskFileValidator,
@@ -21,6 +23,7 @@ import {
 import type { Doc, Id } from "./_generated/dataModel";
 import { type DatabaseReader, internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
 import { withdrawalValidator } from "./schema";
+import { taskStatus, taskStatusResult } from "../src/workflows/component-validators";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
 import { notesOfTask } from "./notes";
@@ -159,6 +162,62 @@ export const get = query({
       })),
       ...(newestRuns.length > MOST_TASK_RUNS ? { olderStepRunsLeftOut: true as const } : {}),
     };
+  },
+});
+
+type TaskStatus = Infer<typeof taskStatus>;
+/** Where one of a task's flows is: every status but a withdrawal, which is the task's. */
+type FlowStatus = Exclude<TaskStatus, { readonly state: "withdrawn" }>;
+
+/**
+ * What `status` answers, read from the task's row, its workflow's registered graph and the one flow each task-creating
+ * event started for it: never its step runs or the flows its change events started, so it reads as many rows for a task
+ * that went through its steps a thousand times as for a new one. The place of its arrival flow says where it is; a task
+ * with flows from more than one such event is told by the one furthest along: in a step before queued before ended.
+ */
+export const readTaskStatus = async (db: DatabaseReader, task: string): Promise<Option.Option<TaskStatus>> => {
+  const maybeId = Option.fromNullOr(db.normalizeId("tasks", task));
+  const maybeTask = Option.isNone(maybeId) ? Option.none() : Option.fromNullOr(await db.get(maybeId.value));
+  if (Option.isNone(maybeTask)) return Option.none();
+  const row = maybeTask.value;
+  const maybeWithdrawn = Option.fromUndefinedOr(row.withdrawn);
+  if (Option.isSome(maybeWithdrawn)) return Option.some({ state: "withdrawn", endState: maybeWithdrawn.value.endState, at: maybeWithdrawn.value.at });
+  const graph = Option.getOrThrowWith(await findWorkflow(db, row.workflow), () => new ConvexError(`workflow ${row.workflow} is not registered`)).graph;
+  const fields: unknown = row.fields;
+  const arrivals: Array<Doc<"flows">> = [];
+  for (const event of graph.events.filter(createsTasks)) {
+    const maybeFlow = Option.fromNullOr(
+      await db
+        .query("flows")
+        .withIndex("by_task_started_by", (q) => q.eq("task", row._id).eq("startedBy", event.id))
+        .first(),
+    );
+    arrivals.push(...Option.toArray(maybeFlow));
+  }
+  const statusOf = (flow: Doc<"flows">): FlowStatus => {
+    const maybeStep = stepOfPlace(flow.place);
+    if (Option.isSome(maybeStep)) return { state: "inStep", step: maybeStep.value, since: flow.enteredAt };
+    // A line's queue is the line, or the end state it leaves from (`placeAtStartOf`).
+    const maybeLine = Arr.findFirst(graph.lines, (line) => placeAtStartOf(line) === flow.place && "step" in line.to);
+    const maybeNext = Option.flatMap(maybeLine, ({ to }) => ("step" in to ? Option.some(to.step) : Option.none()));
+    if (Option.isSome(maybeNext)) return { state: "queued", step: maybeNext.value };
+    const maybeEnd = endStateOfPlace(flow.place);
+    if (Option.isSome(maybeEnd)) return { state: "ended", endedAs: maybeEnd.value, at: flow.enteredAt, fields };
+    throw new ConvexError(`task ${row._id} waits at ${flow.place}, which its registered graph has no line from`);
+  };
+  const rank: Readonly<Record<FlowStatus["state"], number>> = { inStep: 0, queued: 1, ended: 2 };
+  const statuses = arrivals.map(statusOf).toSorted((a, b) => rank[a.state] - rank[b.state]);
+  return Option.some(Option.getOrThrowWith(Arr.head(statuses), () => new ConvexError(`task ${row._id} has no flow from an event that creates tasks`)));
+};
+
+/** Where a task is now (`readTaskStatus`), or null for an id that is no task of this workflow. */
+export const status = query({
+  args: { task: v.string() },
+  returns: taskStatusResult,
+  handler: async (ctx, args) => {
+    const maybeStatus = await readTaskStatus(ctx.db, args.task);
+    if (Option.isNone(maybeStatus)) return;
+    return maybeStatus.value;
   },
 });
 

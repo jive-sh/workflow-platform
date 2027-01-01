@@ -167,6 +167,19 @@ export const taskGetResult = v.union(
   }),
 );
 
+/**
+ * Where a task is now (the component's `tasks.status`), in one of four forms: withdrawn (to which end, when), ended at an
+ * end state no line leaves (when its arrival flow got there, with the fields it ended with), in a step (since its arrival
+ * flow entered it), or queued before a step.
+ */
+export const taskStatus = v.union(
+  v.object({ state: v.literal("withdrawn"), endState: v.string(), at: v.number() }),
+  v.object({ state: v.literal("ended"), endedAs: v.string(), at: v.number(), fields: v.any() }),
+  v.object({ state: v.literal("inStep"), step: v.string(), since: v.number() }),
+  v.object({ state: v.literal("queued"), step: v.string() }),
+);
+export const taskStatusResult = v.union(v.null(), ...taskStatus.members);
+
 export const workerRunOfResult = v.union(
   v.null(),
   v.object({

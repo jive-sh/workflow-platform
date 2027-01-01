@@ -35,6 +35,7 @@ export interface WorkflowComponentApi {
   };
   readonly tasks: {
     readonly get: FunctionReference<"query", "internal", { task: string }, Infer<typeof Wire.taskGetResult>>;
+    readonly status: FunctionReference<"query", "internal", { task: string }, Infer<typeof Wire.taskStatusResult>>;
     readonly create: FunctionReference<"mutation", "internal", Infer<typeof Wire.taskCreateArgs>, string>;
     readonly find: FunctionReference<"query", "internal", Infer<typeof Wire.taskFindArgs>, Infer<typeof Wire.taskFindResult>>;
     readonly moveToFront: FunctionReference<"mutation", "internal", Infer<typeof Wire.moveToFrontArgs>, Infer<typeof Wire.moveToFrontResult>>;
