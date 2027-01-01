@@ -7,7 +7,7 @@ import type { SelectedModel } from "../model-selection";
 import { findGroup, permissionsOf, resourcesOfStep, type WorkflowDeclarations } from "./declarations";
 import { groupsOf, workerConnectionOf, type ModelGroupDeclaration, type ModelReport } from "./model-offers";
 import { connectorIdOf } from "./resource-call";
-import type { ModelConnectorInventory, ModelTarget, ResourceBindings, ResourceReads } from "./resources";
+import type { ModelConnectorInventory, ModelTarget, ResourceBindings, ResourceDataModel, ResourceReads } from "./resources";
 
 /** One account of one connector, as a run reserves it. A worker's own models count as accounts of that worker. */
 interface Account {
@@ -24,6 +24,8 @@ export interface FreeModel extends Slot {
   readonly binding: BoundResource;
   readonly maybeChoice: Option.Option<SelectedModel>;
 }
+/** Saved reports carry the server's deadline. A live claim supplies only its own offers. */
+type Report = ModelReport | ResourceDataModel["workerModelReports"]["document"];
 interface Reading {
   readonly binding: BoundResource;
   readonly maybeSlot: Option.Option<Slot>;
@@ -65,14 +67,34 @@ export class OrganizationModels {
     );
   }
 
-  /** The account index serializes competing claims across workflows. Only a live lease holds its slot. */
-  private async findSlot(ctx: ResourceReads, { connection, instance }: Account): Promise<Option.Option<Slot>> {
-    const maybeClaim = Option.fromNullOr(
+  private async findAccountClaim(ctx: ResourceReads, { connection, instance }: Account) {
+    return Option.fromNullOr(
       await ctx.db
         .query("modelRunClaims")
         .withIndex("by_account", (q) => q.eq("connection", connection).eq("instance", instance))
         .unique(),
     );
+  }
+
+  /** One index read normally suffices. Other workflows can retain slots before this workflow's own in the same index. */
+  async workerClaims(ctx: ResourceReads, connection: string, grants: ReadonlyArray<string>) {
+    const claims = await ctx.db
+      .query("modelRunClaims")
+      .withIndex("by_account", (q) => q.eq("connection", connection))
+      .take(grants.length + 1);
+    if (claims.length > grants.length) {
+      for (const instance of grants) {
+        if (claims.some((claim) => claim.instance === instance)) continue;
+        const maybeClaim = await this.findAccountClaim(ctx, { connection, instance });
+        if (Option.isSome(maybeClaim)) claims.push(maybeClaim.value);
+      }
+    }
+    return claims.filter((claim) => grants.includes(claim.instance));
+  }
+
+  /** The account index serializes competing claims across workflows. Only a live lease holds its slot. */
+  private async findSlot(ctx: ResourceReads, { connection, instance }: Account): Promise<Option.Option<Slot>> {
+    const maybeClaim = await this.findAccountClaim(ctx, { connection, instance });
     const maybeHeld = Option.flatMap(maybeClaim, ({ workflow, run }) =>
       Option.map(this.declarations.findInstalled(workflow), ({ component }) => ({ component, run })),
     );
@@ -143,7 +165,7 @@ export class OrganizationModels {
   }
 
   /** What a worker's report says of one of its own models. */
-  private readOffer({ resource, model }: ModelChoice, report: ModelReport): Option.Option<ActivityModelBinding> {
+  private readOffer({ resource, model }: ModelChoice, report: Report): Option.Option<ActivityModelBinding> {
     const maybeOffer = Arr.findFirst(report.offers, (one) => one.resource === resource && one.model === model);
     return Option.map(maybeOffer, (offer) => ({
       ...MODEL_BINDING_DEFAULTS,
@@ -152,6 +174,7 @@ export class OrganizationModels {
       available: offer.available,
       maybeWindows: Option.fromNullishOr(offer.windows),
       maybePlan: Option.fromUndefinedOr(offer.plan),
+      ...("expiresAt" in report ? { reportExpiresAt: report.expiresAt } : {}),
     }));
   }
 
@@ -161,7 +184,7 @@ export class OrganizationModels {
     workflow: string,
     groups: ReadonlyArray<ModelGroupDeclaration>,
     bound: ResourceBindings,
-    reports: ReadonlyArray<ModelReport>,
+    reports: ReadonlyArray<Report>,
   ) {
     const local = this.declarations.workerResources(workflow);
     const readings = new Map<string, Option.Option<ActivityModelBinding>>();
@@ -288,7 +311,7 @@ export class OrganizationModels {
   }
 
   /** Every model of a workflow's groups as a member sees it. */
-  async readGroups(ctx: ResourceReads, workflow: string, bound: ResourceBindings, reports: ReadonlyArray<ModelReport>) {
+  async readGroups(ctx: ResourceReads, workflow: string, bound: ResourceBindings, reports: ReadonlyArray<Report>) {
     const graph = Option.getOrThrow(this.declarations.findGraph(workflow));
     const findModel = await this.readModels(ctx, workflow, Object.values(groupsOf(graph)), bound, reports);
     return activityModelGroups({ graph, resolve: (choice) => Option.map(findModel(choice), ({ shown }) => shown) });

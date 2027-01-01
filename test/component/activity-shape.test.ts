@@ -43,6 +43,7 @@ test("what the page of a workflow gets is what the activity validators state", a
     icon: "typesafe",
     connector: "Primary",
     subscription: { id: 0, plan: "Max" },
+    reportExpiresAt: 180_000,
     windows: [{ window: "5h", remainingPercent: 40, resetsAt: 5 }],
   };
   const history = { workflow: definition, asOf: 0, running: [], queued: [], attempts: [], completions: [], arrivals: [] };
@@ -62,5 +63,5 @@ test("what the page of a workflow gets is what the activity validators state", a
   expect(await read("measured")).toMatchObject({
     edges: { [lineIdOf({ from: { event: "arrive" }, to: { step: "check" } })]: { queued: [{ details: "arrive" }] } },
   });
-  expect(await read("reported")).toMatchObject({ modelGroups: { writing: { active: 0 } } });
+  expect(await read("reported")).toMatchObject({ modelGroups: { writing: { active: 0, choices: [choice] } } });
 });

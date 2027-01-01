@@ -106,7 +106,8 @@ const memberMachine = () => {
       modelOffers: offersAt(remainingPercent),
     });
   const hidden = { writer: { active: NULL, choices: [{ name: choice.model, icon: "", windows: NULL }] } };
-  const reading = (remainingPercent: number) => ({
+  const reading = (remainingPercent: number, reportExpiresAt: number) => ({
+    reportExpiresAt,
     connector: "First",
     subscription: { plan: "Claude Max" },
     windows: [{ window: "Weekly", remainingPercent, resetsAt: 4_000_000 }],
@@ -122,7 +123,7 @@ test("a lease heartbeat cannot refresh a member's writer reading during a long r
     await app.mutation(component.workflows.register, { graph, package: source });
     await app.finishAllScheduledFunctions(() => {});
     expect(await poll(63)).toEqual(NULL);
-    expect(await groups(reporter)).toMatchObject({ writer: { active: 0, choices: [reading(63)] } });
+    expect(await groups(reporter)).toMatchObject({ writer: { active: 0, choices: [reading(63, 1_180_000)] } });
     expect(await groups(other)).toEqual(hidden);
     await expect(activity(sessionToken)).rejects.toThrow("No member session");
 
@@ -137,7 +138,7 @@ test("a lease heartbeat cannot refresh a member's writer reading during a long r
     }
     // A busy writer still has a reading, even though it cannot take another run.
     setSystemTime(new Date(1_179_999));
-    expect(await groups(reporter)).toMatchObject({ writer: { active: NULL, choices: [reading(63)] } });
+    expect(await groups(reporter)).toMatchObject({ writer: { active: NULL, choices: [reading(63, 1_180_000)] } });
     setSystemTime(new Date(1_180_000));
     expect(await groups(reporter)).toEqual(hidden);
     setSystemTime(new Date(1_209_999));
@@ -147,7 +148,8 @@ test("a lease heartbeat cannot refresh a member's writer reading during a long r
     await app.mutation(makeFunctionReference<"mutation">("workers:complete"), { ...running, endState: "done" });
     expect(await groups(reporter)).toEqual(hidden);
     expect(await poll(37)).toEqual(NULL);
-    expect(await groups(reporter)).toMatchObject({ writer: { active: 0, choices: [reading(37)] } });
+    const saved = await found(app.run(({ db }) => db.query("workerModelReports").unique()));
+    expect(await groups(reporter)).toMatchObject({ writer: { active: 0, choices: [reading(37, saved.expiresAt)] } });
     expect(await groups(other)).toEqual(hidden);
   } finally {
     setSystemTime();
@@ -165,15 +167,15 @@ test("a waiting machine stays in its member's activity view while it renews its 
     setSystemTime(new Date(1_120_000));
     expect(await renew(63)).toEqual({ renewInMs: 120_000 });
     setSystemTime(new Date(1_180_000));
-    expect(await groups(reporter)).toMatchObject({ writer: { choices: [reading(63)] } });
+    expect(await groups(reporter)).toMatchObject({ writer: { choices: [reading(63, 1_300_000)] } });
     // The machine's subscription was used meanwhile, by its own runs: the next renewal shows what is left.
     setSystemTime(new Date(1_240_000));
     expect(await renew(50)).toEqual({ renewInMs: 120_000 });
-    expect(await groups(reporter)).toMatchObject({ writer: { choices: [reading(50)] } });
+    expect(await groups(reporter)).toMatchObject({ writer: { choices: [reading(50, 1_420_000)] } });
     expect(await groups(other)).toEqual(hidden);
     // A machine that stops renewing (asleep, gone) drops out once its last report runs out.
     setSystemTime(new Date(1_419_999));
-    expect(await groups(reporter)).toMatchObject({ writer: { choices: [reading(50)] } });
+    expect(await groups(reporter)).toMatchObject({ writer: { choices: [reading(50, 1_420_000)] } });
     setSystemTime(new Date(1_420_000));
     expect(await groups(reporter)).toEqual(hidden);
   } finally {

@@ -56,7 +56,8 @@ export const model = v.object(modelFields);
 export const modelGroup = v.object({ kind: v.union(v.literal("agent"), v.literal("decision")), title: v.optional(v.string()), choices: v.array(model) });
 
 export const runtimeModelGroup = v.object({
-  choices: v.array(model),
+  /** A worker reading expires at this Unix millisecond even if the subscription sends no further updates. */
+  choices: v.array(v.object({ ...modelFields, reportExpiresAt: v.optional(v.number()) })),
   /** Zero-based preference for new work. Null means no eligible choice. */
   active: v.union(v.number(), orNull),
 });

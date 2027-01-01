@@ -13,11 +13,13 @@ import { declaredResource } from "./graph-reads";
 import type { ModelChoice } from "./model-groups";
 import { optionalField } from "./optional-field";
 
+type RuntimeChoice = ActivityRuntimeModelGroup["choices"][number];
+
 /**
  * What a model is bound to, after `...MODEL_BINDING_DEFAULTS`. Resolve only authorized bindings. The installation determines
  * eligibility for this exact resource and model.
  */
-export interface ActivityModelBinding {
+export interface ActivityModelBinding extends Pick<RuntimeChoice, "reportExpiresAt"> {
   readonly icon: string;
   readonly connector: string;
   readonly available: boolean;
@@ -170,7 +172,11 @@ export const activityModelGroups = ({
     choices: group.choices.map((choice) =>
       Option.match(lookup(choice), {
         onNone: () => ({ ...displayModel(choice.model, Option.none()), ...displayWindows(Option.none()) }),
-        onSome: (binding) => ({ ...displayModel(choice.model, Option.some(binding)), ...subscriptionOf(choice, binding) }),
+        onSome: (binding) => ({
+          ...displayModel(choice.model, Option.some(binding)),
+          ...subscriptionOf(choice, binding),
+          ...optionalField("reportExpiresAt", Option.fromUndefinedOr(binding.reportExpiresAt)),
+        }),
       }),
     ),
   }));
@@ -194,14 +200,16 @@ export const runtimeModelGroups = ({
 const displayReport = (report: ActivityRuntimeModelGroup, declaration: ActivityModelGroup): Option.Option<ActivityRuntimeModelGroup> => {
   const names = (choices: readonly ActivityModel[]) => JSON.stringify(choices.map(({ name }) => name));
   if (names(report.choices) !== names(declaration.choices)) return Option.none();
-  const choices = report.choices.map((model): ActivityModel => {
+  const choices = report.choices.map((model): RuntimeChoice => {
     const maybeModel = Option.some(model);
     const shown = displayModel(model.name, maybeModel);
     if (!isBound(shown)) return { ...shown, ...displayWindows(Option.none()) };
+    const maybeDeadline = Option.filter(Option.fromUndefinedOr(model.reportExpiresAt), (at) => Number.isSafeInteger(at) && at > 0);
     const maybeSubscription = Option.filter(Option.fromUndefinedOr(model.subscription), ({ id }) => Number.isInteger(id));
     return {
       ...shown,
       ...displayWindows(Option.fromNullishOr(model.windows)),
+      ...optionalField("reportExpiresAt", maybeDeadline),
       ...optionalField(
         "subscription",
         Option.map(maybeSubscription, (one) => displaySubscription(one.id, Option.fromUndefinedOr(one.plan))),

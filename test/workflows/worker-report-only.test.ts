@@ -340,6 +340,62 @@ test("a delayed reading cannot cross completion, an unchanged poll or a new turn
   }
 });
 
+test.each([0, 2])("a same-device poll supersedes a delayed reading with %i earlier unrelated claims", async (unrelated) => {
+  setSystemTime(new Date(1_000_000));
+  try {
+    const { app, reports, startRun, take, state } = await reportingWorker();
+    const sibling = { ...poll, sessionToken: sessionFor(writer) };
+    expect(await take(poll)).toEqual(NULL);
+    const idle = await reports();
+    setSystemTime(new Date(1_010_000));
+    expect(await take(sibling)).toEqual(NULL);
+    expect(await reports()).toEqual(idle);
+
+    setSystemTime(new Date(1_020_000));
+    const { update } = await startRun();
+    // The account index orders by instance. Two old slots sort before opus and fill the one-grant prefix plus its lookahead.
+    await app.run(async ({ db }) => {
+      for (let i = 0; i < unrelated; i++) {
+        const instance = "earlier-" + i;
+        await db.insert("modelRunClaims", {
+          workflow: "tally",
+          run: "other-" + i,
+          connection: JSON.stringify(["worker", writer.subject, writer.device]),
+          instance,
+          resource: instance,
+          binding: { provider: "agentic", type: "generative-inference", connection: "worker", instance: choice.model },
+          model: choice.model,
+        });
+      }
+    });
+    const running = await state();
+    setSystemTime(new Date(1_030_000));
+    const delayed = update(Date.now());
+    setSystemTime(new Date(1_040_000));
+    expect(await take(sibling)).toEqual(NULL);
+    const confirmed = await reports();
+    expect(confirmed).toMatchObject([{ offers: [offer(63)], confirmedAt: 1_040_000 }]);
+    expect(confirmed.map((row) => row.expiresAt)).toEqual(idle.map((row) => row.expiresAt));
+    setSystemTime(new Date(1_050_000));
+    expect(await take(delayed)).toEqual(NULL);
+    expect(await reports()).toEqual(confirmed);
+    const waiting = { sessionToken: sibling.sessionToken, packageVersions: poll.packageVersions, modelOffers: poll.modelOffers };
+    await app.mutation(makeFunctionReference<"mutation">("workers:reportModels"), waiting);
+    const renewed = await reports();
+    expect(renewed).toMatchObject([{ offers: [offer(63)] }]);
+    expect(renewed.some((row) => Option.exists(Option.fromUndefinedOr(row.confirmedAt), (at) => at >= 1_050_000 && at < 1_055_000))).toBe(true);
+    expect(renewed.map((row) => row.expiresAt)).toEqual(idle.map((row) => row.expiresAt));
+    setSystemTime(new Date(1_060_000));
+    expect(await take(update(1_045_000))).toEqual(NULL);
+    expect(await reports()).toEqual(renewed);
+    expect(await take(update(1_055_000))).toEqual(NULL);
+    expect(await reports()).toMatchObject([{ offers: [offer(37)], expiresAt: 1_235_000 }]);
+    expect(await state()).toEqual(running);
+  } finally {
+    setSystemTime();
+  }
+});
+
 test("a live run cannot refresh another account's existing report on the same device", async () => {
   setSystemTime(new Date(1_000_000));
   try {

@@ -37,7 +37,7 @@ import { findGroup } from "./declarations";
 import { WORKFLOW_FUNCTIONS_MODULE } from "./install";
 import { workflowInstallation, type WorkflowInstallation, type WorkflowModel } from "./installation";
 import { findPackage, readInstalledOverview, type OrganizationWorkflow } from "./installed";
-import { groupsOf, permittedOffers, type ModelReport } from "./model-offers";
+import { groupsOf, permittedOffers } from "./model-offers";
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs";
 import { otherTasks, otherWriteValidator } from "./other-tasks";
 import { resourceBindingArgs, resourceBindingValidator, resourceRequirementWithUseValidator, unboundResourceValidator } from "./resources";
@@ -528,7 +528,8 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
         const { component, definition } = installed(workflow);
         const local = declarations.workerResources(workflow);
         const names = Object.values(groupsOf(definition.graph)).flatMap(({ choices }) => choices.map(({ resource }) => resource));
-        const read = async (reports: ReadonlyArray<ModelReport>) => models.readGroups(ctx, workflow, await resources.boundAmong(ctx, workflow, names), reports);
+        const read = async (reports: ReadonlyArray<WorkflowModel["workerModelReports"]["document"]>) =>
+          models.readGroups(ctx, workflow, await resources.boundAmong(ctx, workflow, names), reports);
         if (local.length === 0) return read([]);
         const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.get, { workflow }));
         const maybeCurrent = Option.filter(

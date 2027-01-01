@@ -826,8 +826,8 @@ describe("the models a member sees beside a workflow's activity", () => {
       writer: {
         active: 0,
         choices: [
-          { name: "big", connector: "DeviceTwo" },
-          { name: "small", connector: "DeviceTwo" },
+          { name: "big", connector: "DeviceTwo", reportExpiresAt: now + 60_000 },
+          { name: "small", connector: "DeviceTwo", reportExpiresAt: now + 60_000 },
         ],
       },
     });

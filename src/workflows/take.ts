@@ -167,8 +167,9 @@ const reportReader =
       const maybeExisting = await models.findReport(ctx, workflow, account, device);
       if (Option.isSome(maybeRefresh)) {
         if (offers.length === 0 || report.offers.length !== offers.length || Option.isNone(maybeExisting)) continue;
-        // Expiry orders persisted observations. An unchanged ordinary poll can leave it untouched between turns.
+        // A concurrent poll can confirm the existing reading without renewing its lifetime.
         if (maybeExisting.value.version !== version || maybeExisting.value.expiresAt >= expiresAt) continue;
+        if (Option.exists(Option.fromUndefinedOr(maybeExisting.value.confirmedAt), (at) => at >= observedAt)) continue;
         const { run } = maybeRefresh.value;
         const maybeClaim = await models.findModelOfRun(ctx, workflow, run);
         if (Option.isNone(maybeClaim) || maybeClaim.value.connection !== workerConnectionOf(report)) continue;
@@ -188,6 +189,15 @@ const reportReader =
         await ctx.db.insert("workerModelReports", row);
       } else if (!sameReportContent(maybeExisting.value, report) || maybeExisting.value.expiresAt - now <= MODEL_REPORT_REFRESH_BEFORE_MS) {
         await ctx.db.replace(maybeExisting.value._id, row);
+      } else {
+        // Only a live run can have a delayed refresh. Keep idle polls free of writes.
+        for (const claim of await models.workerClaims(ctx, workerConnectionOf(report), grants)) {
+          if (claim.workflow !== workflow || claim.binding.connection !== "worker") continue;
+          const maybeRun = Option.fromNullOr(await ctx.runQuery(component.worker.runOf, { run: claim.run }));
+          if (!Option.exists(maybeRun, (run) => run.workflow === workflow && run.status === "running")) continue;
+          await ctx.db.patch(maybeExisting.value._id, { confirmedAt: now });
+          break;
+        }
       }
     }
     return { reports, draining };
