@@ -97,9 +97,14 @@ export interface FailInput extends Immutable<Infer<typeof Wire.failure>> {
 }
 
 const WorkflowBudgets = Schema.Array(
-  Schema.Struct({ workflow: Schema.String, budgets: Schema.NullOr(Schema.Struct({ agents: Schema.Number, cpu: Schema.Number })) }),
+  Schema.Struct({
+    workflow: Schema.String,
+    budgets: Schema.NullOr(Schema.Struct({ agents: Schema.Number, cpu: Schema.Number })),
+    /** The package it was registered from; missing for one registered from none, and from an organization on a platform that answered no package. */
+    package: Schema.optionalKey(Schema.Struct({ name: Schema.String, version: Schema.String })),
+  }),
 );
-/** Each workflow's budget limits as registered, or null for one not registered. */
+/** Each workflow's budget limits as registered, or null for one not registered, and the package it was registered from. */
 export type WorkflowBudgets = typeof WorkflowBudgets.Type;
 const decodeBudgets = Schema.decodeUnknownEffect(WorkflowBudgets);
 
@@ -114,7 +119,8 @@ export interface IWorkflowPlatformClient<Completion extends Option.Option<TaskWi
    * a take costs tens of milliseconds, and a take makes one per workflow it is given, so asking for all 30 of a
    * workforce's workflows held each take near a second while nothing could run (2026-11-29). The workforce's `budgets`
    * query reads only each workflow's registration summary, never its graph. None when the workforce has no `budgets`
-   * function: the worker then asks for every step.
+   * function: the worker then asks for every step. Each row also names the package the workflow was registered from, which
+   * a worker that loads workflows by version (`registeredCode`) loads.
    */
   budgets(): Effect.fn.Return<Option.Option<WorkflowBudgets>, PlatformCallFailed>;
   /** The next task for one of the steps a worker offers; none when nothing waits that it may take. */

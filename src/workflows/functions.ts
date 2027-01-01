@@ -68,8 +68,16 @@ const registerOneArguments = { workflow: v.string(), hooks: workforceHooksValida
 const namedDeclaration = { provider: v.optional(v.string()), type: v.optional(v.string()) };
 export const modelGroupsArguments = { workflow: v.string(), sessionToken: v.string() };
 
-/** A workflow's budget limits as `budgets` answers them: null for one not registered. */
-const encodeBudgets = Schema.encodeSync(Schema.Struct({ budgets: Schema.OptionFromNullOr(Schema.Struct({ agents: Schema.Number, cpu: Schema.Number })) }));
+/**
+ * A workflow's budget limits as `budgets` answers them, null for one not registered, and the package it was registered from
+ * (its name and version), left out for one registered from none: what a worker loads that workflow's code at.
+ */
+const encodeBudgets = Schema.encodeSync(
+  Schema.Struct({
+    budgets: Schema.OptionFromNullOr(Schema.Struct({ agents: Schema.Number, cpu: Schema.Number })),
+    package: Schema.OptionFromOptionalKey(Schema.Struct({ name: Schema.String, version: Schema.String })),
+  }),
+);
 
 /** What a registration that was refused says: a `ConvexError`'s tag and message, or an error's message. */
 const Refusal = Schema.Struct({ data: Schema.Struct({ tag: Schema.String, message: Schema.String }) });
@@ -622,8 +630,9 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
     }),
     /**
      * Each installed workflow's budget limits, or null for one not registered, so a worker asks `take` only for steps a
-     * budget can admit (`WorkerFunctions.budgets`). It reads each workflow's registration summary, never its graph; the
-     * worker's `take` still checks the budgets on the workflow's row.
+     * budget can admit (`WorkerFunctions.budgets`), and the package it was registered from, so a worker that loads
+     * workflows by version (`registeredCode`) loads the one the organization runs. It reads each workflow's registration
+     * summary, never its graph; the worker's `take` still checks the budgets on the workflow's row.
      */
     budgets: internalQuery({
       args: {},
@@ -634,7 +643,13 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
           definition: { name },
         } of list) {
           const maybeRegistered = Option.fromNullOr(await ctx.runQuery(component.workflows.registrationSummary, { workflow: name }));
-          rows.push({ workflow: name, ...encodeBudgets({ budgets: Option.map(maybeRegistered, ({ budgets }) => budgets) }) });
+          rows.push({
+            workflow: name,
+            ...encodeBudgets({
+              budgets: Option.map(maybeRegistered, ({ budgets }) => budgets),
+              package: Option.flatMap(maybeRegistered, (registered) => Option.fromUndefinedOr(registered.package)),
+            }),
+          });
         }
         return rows;
       },

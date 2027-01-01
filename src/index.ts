@@ -59,3 +59,4 @@ export * from "./workflows/view";
 export * from "./worker-access/index";
 export * from "./comments/index";
 export { taskMigration, type MigrationOwner, type TaskSnapshot } from "./migration";
+export * from "./package-spec";

@@ -57,3 +57,25 @@ export {
   workOnce,
   workUntilIdle,
 } from "./worker";
+export {
+  fixedCode,
+  type ImportPackage,
+  type IWorkerSignIn,
+  type IWorkflowCode,
+  type IWorkWatch,
+  type LoadedCode,
+  longLivedStepsOf,
+  NO_WATCH,
+  type Offered,
+  type OfferedStep,
+  type Reading,
+  type RegisteredPackage,
+  registeredCode,
+  unrenewedSession,
+  type SessionSchedule,
+  type StopWhen,
+  workAsMachine,
+  type WorkerMachine,
+} from "./worker-loop";
+/** This copy of the platform's version, which a machine that installs workflow packages installs beside them. */
+export { PLATFORM_VERSION } from "../src/platform-version";

@@ -195,9 +195,10 @@ test("budgets reads each installed workflow's registration summary, never a row,
   const before = await f.measured(() => f.budgets());
   // `tally` isn't registered: it has neither a summary nor a row to read.
   expect(before).toMatchObject({ calls: ["registrationSummary", "registrationSummary"], rowsRead: 0, summariesRead: 1 });
-  expect(before.answer).toEqual([{ workflow: f.workflow, budgets: { agents: 1, cpu: 1 } }]);
+  // Beside the budgets, the package it was registered from, which a worker loads it at: from the same summary.
+  expect(before.answer).toEqual([{ workflow: f.workflow, budgets: { agents: 1, cpu: 1 }, package: { name: "review-workflow", version: "1.0.0" } }]);
   await f.app.mutation(f.component.workflows.setBudgets, { workflow: f.workflow, budgets: { agents: 0, cpu: 3 } });
-  expect(await f.budgets()).toEqual([{ workflow: f.workflow, budgets: { agents: 0, cpu: 3 } }]);
+  expect(await f.budgets()).toEqual([{ workflow: f.workflow, budgets: { agents: 0, cpu: 3 }, package: { name: "review-workflow", version: "1.0.0" } }]);
 });
 
 test("a renewal is kept only for this device and account, for a workflow it may serve at the version registered", async () => {

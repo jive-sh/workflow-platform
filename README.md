@@ -21,7 +21,7 @@ The package includes the following entry points.
 | --- | --- |
 | `@jive-sh/workflow-platform` | Defining workflows (`Workflow.make`, `TaskSchema.make`), the step services (`AgentRunner`, `FileStore`, `ProgramBuild`, `Tasks`, `WorkflowComments`) and the graph types |
 | `@jive-sh/workflow-platform/component/convex.config.js` | The Convex component a workforce installs once per workflow (`app.use(workflowPlatform, { name })`) |
-| `@jive-sh/workflow-platform/worker/index.js` | The worker loop (`workOnce`, `workUntilIdle`, `workForever`) and its Convex client |
+| `@jive-sh/workflow-platform/worker/index.js` | The worker loop every machine runs (`workAsMachine`), one turn of it (`workOnce`, `workUntilIdle`, `workForever`) and its Convex client |
 | `@jive-sh/workflow-platform/dashboard/index.js` | [Activity diagrams and inspection](dashboard/README.md) with live counts, comparisons, step and line details, all-time metrics and run transcripts |
 
 Convex can bundle `worker/worker.js` and `worker/platform-client.js` with a package's workflow definitions, so those two
@@ -1226,8 +1226,33 @@ runs on a machine the launcher starts, writes a file through the organization an
 
 The worker loop's options take the same narrowing: `maybeSteps` limits a worker to some steps, and `maybeFileStoreOf` gives each
 run its own file store. `maybeRunTimeout` stops a run that passes it and leaves the run to its lease; a warm machine sets
-it to its step's `timeoutSeconds`. `workWhileWarm` is a warm machine's loop, which `compute-worker.ts` runs for a
+it to its step's `timeoutSeconds`. `workWhileWarm` runs the worker loop (see below) with a warm machine's launcher, as `compute-worker.ts` does for a
 workflow whose `keepWarm` isn't `never`.
+
+## One worker loop for every machine
+
+Every machine that works on an organization's workflows runs the same loop, `workAsMachine`, whether it is a droplet the
+launcher starts or a person's laptop. It takes a step when the organization has one for it, runs the step with its
+workflow's code at the version the organization runs, reports how the step ended, and otherwise waits on one live query
+until its answer shows a task the machine could take. While it waits, it asks nothing on a timer.
+
+What differs between machines is only what they give the loop (`WorkerMachine`):
+
+| Input | A droplet (`compute-worker.ts`) | A laptop |
+| --- | --- | --- |
+| `signIn`: how it signs in and renews | The session the launcher put in its environment; a warm one renews it through the launcher's `renew` | Its person's session, which `jive-daemon` keeps and renews; the loop never renews it (`unrenewedSession`) |
+| `watch`: the one live query it waits on | The launcher's `waiting` for its launch; none for a machine that doesn't keep warm (`NO_WATCH`) | The organization's `workers:waiting` for the steps it offers |
+| `code`: which workflows it accepts, and their code | The workflow its launcher installed, at the version the organization runs (`fixedCode`) | The workflows its person named, each loaded at the version the organization registered (`registeredCode`) |
+| `options`: what its runs are given | Its worker id, a 2-minute lease, the organization's file routes for each run | Its worker id, its model accounts (`maybeModelOffers`), the organization's file routes |
+| `stop`: when it stops | At its first idle take, or after `keepWarm`'s idle seconds, or never; a failed turn ends it | Never while it runs; a failed turn is tried again after 30 seconds |
+
+`registeredCode` reads, once a turn, what the organization's `budgets` answers: since this release each row also names
+the package the workflow was registered from (`{ workflow, budgets, package: { name, version } }`). It loads each accepted
+workflow's `<package>/workflows` at that version through the `importPackage` it is given, keeps what it loaded per
+version, and refuses code whose own `package` names another version. The turn's take reports those versions
+(`packageVersions`), and uses the same read for its budget check, so a turn makes one read and one take. Only the
+workflows a machine accepted are ever loaded or offered: a task of another workflow that reaches it is failed without
+running, as any worker fails a step it has no code for.
 
 ## The organization's spending limit (1.13.0)
 

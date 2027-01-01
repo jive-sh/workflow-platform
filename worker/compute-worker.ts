@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConvexClient, ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
-import { Array as Arr, Cause, Clock, Data, Duration, Effect, Option, pipe, Predicate, Record, Schema } from "effect";
+import { Array as Arr, Cause, Clock, Data, Duration, Effect, Exit, Option, pipe, Record, Schema } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { FileStore, FileStoreError, type IFileStore } from "../src/definition/file-store";
 import type { AnyWorkflow } from "../src/definition/workflow";
@@ -20,11 +20,15 @@ import { gitMirrorMountOf } from "../src/compute/git-mirrors";
 import { WARM_RETAKE_AFTER_MS } from "../src/compute/machine";
 import { PLATFORM_VERSION } from "../src/platform-version";
 import { computeResourcesOf, warmKeepingOf } from "../src/graph";
+import { findWorkflow } from "./find-workflow";
 import { createGitMirrorWorkspace, GIT_MIRROR_WORKSPACE_DEFAULTS, type GitMirrorWorkspace } from "./git-workspace";
 import { ConvexWorkflowPlatformClient, PlatformCallFailed, type TakenStep, WorkflowPlatformClient } from "./platform-client";
 import { SessionDeadline, startSessionWatchdog } from "./session-watchdog";
-import { type IMachineLaunch, isSameAnswer, logRun, MachineLaunch, type MachineSession, WaitingAnswer, workWhileWarm } from "./warm-machine";
-import { WORKER_DEFAULTS, workUntilIdle } from "./worker";
+import { type IMachineLaunch, isSameAnswer, MachineLaunch, type MachineSession, WaitingAnswer, workWhileWarm } from "./warm-machine";
+import { WORKER_DEFAULTS } from "./worker";
+import { fixedCode, NO_WATCH, unrenewedSession, workAsMachine } from "./worker-loop";
+
+export { findWorkflow } from "./find-workflow";
 
 /** What the launcher puts in the machine's environment, checked before anything else runs. */
 export const ComputeWorkerEnvironment = Schema.Struct({
@@ -67,19 +71,8 @@ export class ComputeWorkerMisconfigured extends Data.TaggedError("ComputeWorkerM
 /** How long a taken task stays this worker's without a heartbeat; heartbeats go every third of it. */
 const LEASE_MS = 2 * 60_000;
 
-const isWorkflowDefinition = (value: unknown): value is AnyWorkflow =>
-  Predicate.isObject(value) && "name" in value && "graph" in value && "runnableSteps" in value;
-
-interface NamedWorkflow {
-  readonly exports: Readonly<Record<string, unknown>>;
-  readonly workflow: string;
-}
-/** The definition named `workflow` among a module's exports, whatever each export is called. */
-export const findWorkflow = (input: NamedWorkflow): Option.Option<AnyWorkflow<never>> =>
-  Arr.findFirst(Object.values(input.exports), (value): value is AnyWorkflow<never> => isWorkflowDefinition(value) && value.name === input.workflow);
-
 /**
- * The steps of `workflow` on its compute resource `resource`, as `workUntilIdle` takes them: the one step a machine of
+ * The steps of `workflow` on its compute resource `resource`, as the worker loop offers them: the one step a machine of
  * its own was started for, or else every step that names no machine.
  */
 export const computeStepsOf = (input: { readonly workflow: AnyWorkflow; readonly resource: string; readonly maybeStep: Option.Option<string> }) => {
@@ -310,10 +303,18 @@ export const runComputeWorker = function* (input: {
   const maybeKeeping = warmKeepingOf(workflow.graph);
   const runs = yield* pipe(
     Option.isNone(maybeKeeping)
-      ? Effect.gen(function* () {
-          const results = yield* Effect.gen(() => workUntilIdle(optionsWith(env.JIVE_ORG_SESSION_TOKEN)));
-          for (const result of results) if (result._tag === "Ran") yield* logRun(result);
-          return results.length;
+      ? // The worker loop with what the launcher gave this machine: its session for as long as its launch, and the code it
+        // installed. It stops the first time a take finds nothing, so the machine is removed.
+        Effect.gen(function* () {
+          const platform = yield* WorkflowPlatformClient;
+          return yield* workAsMachine<string, "stop", ReadonlyArray<AnyWorkflow<never>>>({
+            signIn: unrenewedSession({ session: env.JIVE_ORG_SESSION_TOKEN, platform }),
+            watch: NO_WATCH,
+            code: fixedCode({ workflows: [workflow], maybeSteps: Option.some(steps) }),
+            options: optionsWith,
+            stop: { idle: { _tag: "First" }, onFailedTurn: "stop" },
+            retakeAfterMs: WARM_RETAKE_AFTER_MS,
+          });
         })
       : Effect.gen(function* () {
           const maybeWarm = Option.all({
@@ -351,6 +352,12 @@ export const runComputeWorker = function* (input: {
   return runs;
 };
 
+/**
+ * The machine's exit code for how its worker ended: 0 once no task is left (or, on a warm machine, once it stops: idle past its
+ * `keepWarm` time, its launch over, its session not renewed), 1 when it could not work. Pure.
+ */
+export const exitCodeOf = (exit: Exit.Exit<unknown, unknown>): 0 | 1 => (Exit.isSuccess(exit) ? 0 : 1);
+
 if (import.meta.main) {
   const program = pipe(
     Effect.all({
@@ -378,6 +385,5 @@ if (import.meta.main) {
     Effect.tapCause((cause) => Effect.logError(Cause.pretty(cause))),
     Effect.provide(FetchHttpClient.layer),
   );
-  // The machine's exit code is the worker's result: 0 once no task is left, 1 when it could not work.
-  Effect.runPromiseExit(program).then((exit) => process.exit(exit._tag === "Success" ? 0 : 1));
+  Effect.runPromiseExit(program).then((exit) => process.exit(exitCodeOf(exit)));
 }

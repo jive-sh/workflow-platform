@@ -689,6 +689,14 @@ describe("the organization's own code", () => {
     ]);
   });
 
+  test("says beside each workflow's budgets the package it was registered from, which a worker loads it at", async () => {
+    const { read } = await start(SERVER);
+    expect(await read("budgets")).toEqual([
+      { workflow: "review", budgets: { agents: 1, cpu: 1 }, package: { name: "review-workflow", version: "1.0.0" } },
+      { workflow: "tally", budgets: { agents: 0, cpu: 1 } },
+    ]);
+  });
+
   test("changes budgets and queues, prunes and removes in the components", async () => {
     const { change, act, asked } = await start(SERVER);
     const front = { workflow: "tally", tasks: ["t1"], note: "first" };
