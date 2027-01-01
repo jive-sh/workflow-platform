@@ -274,11 +274,21 @@ export class OrganizationModels {
 
   /**
    * The worker's own classifiers a step's run needs beside its generation choice. None when the step can't run on this
-   * worker: it offers a classifier not at all or more than once, or one must be the organization's while its writer is the worker's.
+   * worker: a classifier its workflow takes from the worker is offered not at all or more than once, or one is the
+   * organization's while its writer may be the worker's and the worker doesn't run that mix
+   * (`runsOrganizationClassifierBesideLocalWriter`). Which classifiers are the worker's is the organization's
+   * declaration (`workerResources`) alone: one it declares the worker's is never taken from the organization's binding,
+   * and one it doesn't is never taken from the worker's offers.
    */
-  findAdditionalModels(workflow: string, stepId: string, maybeReport: Option.Option<ModelReport>): Option.Option<ResourceBindings> {
+  findAdditionalModels(input: {
+    readonly workflow: string;
+    readonly step: string;
+    readonly maybeReport: Option.Option<ModelReport>;
+    readonly runsOrganizationClassifierBesideLocalWriter: boolean;
+  }): Option.Option<ResourceBindings> {
+    const { workflow, maybeReport } = input;
     const local = this.declarations.workerResources(workflow);
-    const maybeStep = this.declarations.findStep(workflow, stepId);
+    const maybeStep = this.declarations.findStep(workflow, input.step);
     const maybeGroup = Option.flatMap(Option.all({ graph: this.declarations.findGraph(workflow), step: maybeStep }), ({ graph, step }) =>
       findGroup(graph, step),
     );
@@ -300,7 +310,7 @@ export class OrganizationModels {
     const needsOrganizations = names.some(
       (resource) => !local.includes(resource) && isLocalWriter && Option.exists(this.declarations.findResource(workflow, resource), isClassifier),
     );
-    return needsOrganizations
+    return needsOrganizations && !input.runsOrganizationClassifierBesideLocalWriter
       ? Option.none()
       : Option.all(
           Record.fromIterableWith(
@@ -308,6 +318,59 @@ export class OrganizationModels {
             (resource) => [resource, findOwn(resource)],
           ),
         );
+  }
+
+  /** The classifiers an agent's step lists beside its group: each one its access names that its group doesn't choose from. */
+  classifiersBesideGroup(workflow: string, stepId: string): ReadonlyArray<string> {
+    const maybeStep = Option.filter(this.declarations.findStep(workflow, stepId), ({ kind }) => kind === "agent");
+    const maybeGroup = Option.flatMap(Option.all({ graph: this.declarations.findGraph(workflow), step: maybeStep }), ({ graph, step }) =>
+      findGroup(graph, step),
+    );
+    if (Option.isNone(maybeGroup)) return [];
+    const { choices } = maybeGroup.value;
+    return Option.getOrElse(Option.map(maybeStep, resourcesOfStep), () => []).filter(
+      (resource) => !choices.some((choice) => choice.resource === resource) && Option.exists(this.declarations.findResource(workflow, resource), isClassifier),
+    );
+  }
+
+  /**
+   * Whether an agent's run may classify now with a classifier its step lists beside its group, which the organization
+   * binds as `binding`. Each check keeps what a run's own model is held to, but the account:
+   * - The workflow declares the resource a classifier that may classify, of `binding`'s type: the run does nothing else
+   *   with it.
+   * - A decision group of the workflow chooses `binding`'s model for it: the model pin. The run classifies only with a
+   *   model the workflow was written for, never one the binding is later pointed at.
+   * - Its connector says that model has room: the run sends no work to a model that is exhausted or gone.
+   * - It is no binding to the worker's machine: the organization's declaration (`workerResources`) says which
+   *   classifiers are the worker's, and those have no connector.
+   * No account is reserved: runs classify with it at once, as with a worker's own classifiers.
+   */
+  async mayClassifyBesideGroup(ctx: ResourceReads, workflow: string, resource: string, binding: BoundResource): Promise<boolean> {
+    const isDeclared = Option.exists(
+      this.declarations.findResource(workflow, resource),
+      (declared) =>
+        isClassifier(declared) && permissionsOf(declared).includes("classify") && declared.provider === binding.provider && declared.type === binding.type,
+    );
+    const isPinned = Option.exists(this.declarations.findGraph(workflow), (graph) =>
+      Object.values(groupsOf(graph)).some(
+        ({ kind, choices }) => kind === "decision" && choices.some((choice) => choice.resource === resource && choice.model === binding.instance),
+      ),
+    );
+    if (!isDeclared || !isPinned || binding.connection === "worker") return false;
+    return Option.exists(await this.inventory.findModelCapacity(ctx, targetOf(binding), binding.instance), ({ available }) => available);
+  }
+
+  /**
+   * Whether every classifier the organization binds beside an agent's group may classify now (`mayClassifyBesideGroup`),
+   * of the step's bindings `bound`: true for a step that lists none. One with no binding may not, so its step isn't run.
+   */
+  async classifiersBesideGroupReady(ctx: ResourceReads, workflow: string, stepId: string, bound: ResourceBindings): Promise<boolean> {
+    const local = this.declarations.workerResources(workflow);
+    for (const resource of this.classifiersBesideGroup(workflow, stepId).filter((name) => !local.includes(name))) {
+      const maybeBinding = Record.get(bound, resource);
+      if (Option.isNone(maybeBinding) || !(await this.mayClassifyBesideGroup(ctx, workflow, resource, maybeBinding.value))) return false;
+    }
+    return true;
   }
 
   /** Every model of a workflow's groups as a member sees it. */

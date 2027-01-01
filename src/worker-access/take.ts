@@ -2,6 +2,7 @@ import type { GenericMutationCtx } from "convex/server";
 import { ConvexError, type Infer, type ObjectType, v } from "convex/values";
 import { Option, Record, Schema } from "effect";
 import { isTrue, optionalField } from "../optional-field";
+import { runsOrganizationClassifierBesideLocalWriter, statedPlatformVersionOf, workflowVersionsOf } from "../platform-version";
 import type { workerTakenTask } from "../workflows/component-validators";
 import { MODEL_REPORT_RENEW_EVERY_MS } from "../workflows/take";
 import { deviceResources, modelOffer, modelReportOnly, type ModelReport } from "../workflows/model-offers";
@@ -71,7 +72,8 @@ const admission = (input: AdmissionInput) => {
     if (Option.isSome(maybeRefresh)) {
       const { workflow, run, observedAt } = maybeRefresh.value;
       refuseWorkflow(who, workflow);
-      if (requested.size > 0 || isComputeWorker(who) || !mayOffer || offers.length === 0 || Object.keys(versions).length !== 1) return { admitted, reports };
+      const isOneWorkflow = Object.keys(workflowVersionsOf(versions)).length === 1;
+      if (requested.size > 0 || isComputeWorker(who) || !mayOffer || offers.length === 0 || !isOneWorkflow) return { admitted, reports };
       const maybeTaken = await findDeviceRun(ctx, { run, device: who.device });
       if (!Option.exists(maybeTaken, (row) => row.workflow === workflow && row.takenAt <= observedAt)) return { admitted, reports };
       requested.add(workflow);
@@ -112,7 +114,7 @@ export const modelReportKeeper = (input: AdmissionInput) => {
   return async (ctx: GenericMutationCtx<WorkerModel>, who: Worker, args: Reporting): Promise<{ readonly renewInMs: number }> => {
     const reportModels = Option.getOrThrowWith(input.workflows.maybeReportModels, () => new ConvexError({ tag: "WorkerRefused", message: REPORTS_NOT_KEPT }));
     if (isComputeWorker(who)) throw new ConvexError({ tag: "WorkerRefused", message: "a machine the launcher started has no models of its own to report" });
-    const requested = Object.keys(args.packageVersions);
+    const requested = Object.keys(workflowVersionsOf(args.packageVersions));
     refuseMoreThan("the list of workflows", requested.length, 200);
     for (const workflow of requested) refuseWorkflow(who, workflow);
     const { reports } = await admit(ctx, who, {
@@ -149,10 +151,11 @@ export const taskFinder = (input: AdmissionInput & Pick<WorkerAccessInput, "mayb
     if (isComputeWorker(who) && !mayNameCompute(who)) return Option.none();
     refuseLease(args.leaseMs);
     const maybeRefresh = Option.fromUndefinedOr(args.reportOnly);
+    const versions = Option.getOrElse(Option.fromUndefinedOr(args.packageVersions), () => ({}));
     const { admitted, reports } = await admit(ctx, who, {
       requested: args.steps.map(({ workflow }) => workflow),
       offers: Option.getOrElse(Option.fromUndefinedOr(args.modelOffers), () => []),
-      versions: Option.getOrElse(Option.fromUndefinedOr(args.packageVersions), () => ({})),
+      versions,
       mayOffer: isTrue(Option.fromUndefinedOr(args.modelGroups)),
       maybeRefresh,
       checksRegisteredVersion: true,
@@ -166,6 +169,7 @@ export const taskFinder = (input: AdmissionInput & Pick<WorkerAccessInput, "mayb
         ...optionalField("reportOnly", maybeRefresh),
         ...(isTrue(Option.fromUndefinedOr(args.modelPriority)) ? { modelPriority: true } : {}),
         ...(isTrue(Option.fromUndefinedOr(args.modelGroups)) ? { modelGroups: true } : {}),
+        ...(runsOrganizationClassifierBesideLocalWriter(statedPlatformVersionOf(versions)) ? { organizationClassifierBesideLocalWriter: true } : {}),
         ...(reports.length > 0 ? { modelReports: reports, managed: true } : {}),
       }),
     );

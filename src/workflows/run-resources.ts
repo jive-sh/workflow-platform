@@ -79,11 +79,33 @@ export const runResourceReader = ({ installed, declarations, resources, models }
     return isOwn ? resolved : refused("the resource call does not belong to the current run");
   };
 
+  /**
+   * A classifier an agent's step lists beside its group, bound to one of the organization's connections (`ofRun` refuses a
+   * worker's own): the run took no claim of it, whichever writer it took. Only a live run of this step of this workflow
+   * reaches it, so a run of another step can't classify with what this step lists. It classifies and does nothing else,
+   * with the model it is bound to, never one the call names, and only while that model may classify
+   * (`OrganizationModels.mayClassifyBesideGroup`, which says what each of those checks keeps).
+   */
+  const ofBesideGroup = async (ctx: ResourceReads, args: Infer<typeof asked>, resolved: Bound): Promise<ResourceOfTaken> => {
+    const { workflow, step, resource } = args;
+    if (isTrue(Option.fromUndefinedOr(args.generation))) return refused("inference requires the run's selected model resource");
+    const maybeId = Option.fromUndefinedOr(args.run);
+    if (Option.isNone(maybeId)) return refused("resource calls require a running step");
+    const isOwn = Option.exists(
+      await readRun(ctx, workflow, maybeId.value),
+      (active) => active.status === "running" && active.workflow === workflow && active.step === step,
+    );
+    if (!isOwn) return refused("the resource call does not belong to the current run");
+    if (!(await models.mayClassifyBesideGroup(ctx, workflow, resource, resolved.bound))) return refused("the classifier is no longer authorized or available");
+    return { ...resolved, model: resolved.bound.instance };
+  };
+
   return async (ctx: ResourceReads, args: Infer<typeof asked>): Promise<ResourceOfTaken> => {
     const { workflow, step, resource } = args;
     const resolved = await resources.ofRun(ctx, { workflow, step, resource });
     if (resolved.status === "refused") return resolved;
     const { bound } = resolved;
+    if (isClassifier(bound) && models.classifiersBesideGroup(workflow, step).includes(resource)) return ofBesideGroup(ctx, args, resolved);
     const { graph } = installed(workflow).definition;
     const maybeStep = declarations.findStep(workflow, step);
     const namesGroup = Option.exists(maybeStep, (one) => Option.isSome(Option.fromUndefinedOr(one.modelGroup)));

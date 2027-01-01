@@ -1293,3 +1293,117 @@ test("a decision can invoke only the chosen classifier, and a different bound mo
   expect(seen).toEqual([{ choice, bindings: ["spare"] }]);
   expect(calls).toEqual([{ run: taken.run, resource: "spare", module: "classifiers", function: "classify", args: {} }]);
 });
+
+describe("a writer of the worker's machine beside the organization's classifier", () => {
+  /** A platform whose organization answers each resource call, recording it. */
+  class ClassifyingPlatform extends FakePlatform {
+    readonly resourceCallsMade: Array<unknown> = [];
+    override resourceCalls() {
+      const made = this.resourceCallsMade;
+      const calls: IResourceCalls = {
+        *call(input) {
+          made.push(input);
+          return { labels: ["ready"] };
+        },
+      };
+      return Option.some(calls);
+    }
+  }
+  const classifier = { provider: "classifier", type: "classifier", permissions: ["classify"] } as const;
+  const judged: Array<unknown> = [];
+  const workflow = Workflow.make({
+    ...Workflow.WORKFLOW_DEFAULTS,
+    name: "counted",
+    task: TaskSchema.make({ fields: Schema.Struct({ n: Schema.Number }) }),
+    endStates: ["done"],
+    budgets: { agents: 1, cpu: 0 },
+    resources: { writer: generation, jev: classifier },
+    modelGroups: {
+      drafting: { kind: "agent", choices: [{ resource: "writer", model: "opus" }] },
+      checking: { kind: "decision", choices: [{ resource: "jev", model: "jev-latest" }] },
+    },
+    events: { arrive: { ...Workflow.EVENT_DEFAULTS, kind: "task" } },
+    steps: (step) => ({
+      count: step.agent({
+        ...Workflow.STEP_DEFAULTS,
+        modelGroup: "drafting",
+        endStates: ["done"],
+        access: { ...Workflow.NO_ACCESS, services: [AgentRunner, Resources], resources: ["writer", "jev"] },
+        run: function* () {
+          const runner = yield* AgentRunner;
+          yield* runner.run({ ...RUN_DEFAULTS, prompt: "draft", files: [] });
+          const resources = yield* Resources;
+          judged.push(yield* resources.call({ resource: "jev", module: "classifiers", function: "classify", args: { state: { text: "draft" } } }));
+          return Workflow.outcome("done");
+        },
+      }),
+    }),
+    lines: [
+      { ...Workflow.LINE_DEFAULTS, from: { event: "arrive" }, to: { step: "count" } },
+      { ...Workflow.LINE_DEFAULTS, from: { step: "count", endState: "done" }, to: { end: "done" } },
+    ],
+  });
+  const modelChoice = { resource: "writer", model: "opus", connector: "Laptop" };
+  const WRITER = { provider: "agentic", type: "generative-inference", connection: "worker", instance: "opus" };
+  const JEV = { provider: "classifier", type: "classifier", connection: "models:a1", instance: "jev-latest" };
+  const maybeOffers: WorkerOptions["maybeModelOffers"] = Option.some(function* () {
+    return [{ ...modelChoice, available: true }];
+  });
+
+  const execute = async (resources: object) => {
+    judged.length = 0;
+    const drafts: Array<string> = [];
+    const platform = new ClassifyingPlatform({ complete: true, fail: true });
+    platform.handsOut = takenFrom({ ...handedOut, modelChoice, resources });
+    const runner: IAgentRunner = {
+      *run() {
+        throw new Error("ambient runner called");
+      },
+      maybeForResource: Option.some((selected) => ({
+        maybeForResource: Option.none(),
+        *run(input) {
+          drafts.push(`${selected.binding.connection}/${selected.binding.instance}: ${input.prompt}`);
+          return {
+            maybeUsage: Option.none(),
+            output: "reply",
+            agent: "test",
+            transcript: { name: "log", ref: "ref" },
+            stoppedAtTurnLimit: false,
+            spend: noSpend,
+          };
+        },
+      })),
+    };
+    await Effect.runPromise(
+      pipe(
+        Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [workflow], leaseMs: 60_000, maybeModelOffers: maybeOffers })),
+        Effect.provideService(WorkflowPlatformClient, platform),
+        Effect.provideService(FileStore, new UnusedFileStore()),
+        Effect.provideService(AgentRunner, runner),
+      ),
+    );
+    return { platform, drafts };
+  };
+
+  test("runs, writing on the machine and classifying through the organization, as the run's, with what the step asked", async () => {
+    const { platform, drafts } = await execute({ writer: WRITER, jev: JEV });
+    expect(platform.calls).toEqual(["complete"]);
+    expect(drafts).toEqual(["worker/opus: draft"]);
+    expect(platform.resourceCallsMade).toEqual([
+      { run: taken.run, resource: "jev", module: "classifiers", function: "classify", args: { state: { text: "draft" } } },
+    ]);
+    expect(judged).toEqual([{ labels: ["ready"] }]);
+  });
+
+  test.each([
+    { name: "bound to nothing", resources: { writer: WRITER } },
+    { name: "bound to this machine, which doesn't offer it", resources: { writer: WRITER, jev: { ...JEV, connection: "worker" } } },
+    { name: "bound as another type", resources: { writer: WRITER, jev: { ...JEV, type: "generative-inference" } } },
+  ])("refuses the run before its code runs when the classifier is $name", async ({ resources }) => {
+    const { platform, drafts } = await execute(resources);
+    expect(platform.calls).toEqual(["fail"]);
+    expect(nth(platform.failures, 0)).toContain("bound inference resource");
+    expect(drafts).toEqual([]);
+    expect(platform.resourceCallsMade).toEqual([]);
+  });
+});

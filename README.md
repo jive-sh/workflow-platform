@@ -1419,6 +1419,22 @@ The worker needs an `AgentRunner.maybeForResource` adapter for the installed gen
 run's scoped resource client for inference and returns the usual transcript and spend. Classifier resources serve
 classification steps through their own connector.
 
+An agent step can also list a classifier beside its group, one of a decision group's resources (8.4.0). The
+organization's `workerModelResources` alone says whose it is. One it declares the worker's must be offered by that worker,
+exactly once, and its run never reaches a connector for it. One it doesn't is the organization's. The organization must
+bind it to the model a decision group chooses for it, and that model's connector must say it has room, or the step
+isn't given out. The run then reaches it through `Resources`, with the model it is bound to, only to classify and
+only while the run is live. Whichever writer the run took, it takes no account of the classifier's.
+
+A step whose writer is a worker's own and whose classifier is the organization's goes only to a worker that states a
+platform version from 8.4.0 on. A worker states it in `take`'s `packageVersions` under the key
+`@jive-sh/workflow-platform`, beside its workflows' versions. `ConvexWorkflowPlatformClient` does that for a signed-in
+machine's take. It leaves the key out of a run's refresh (`reportOnly`), and a server from 8.4.0 leaves the key out of
+`reportModels`' workflows. A worker that states no version, as one before 8.4.0 doesn't, is never given such a step:
+it would refuse the run, and that would use one of the task's tries. The task waits for a worker that can run it. A
+server before 8.4.0 reads only the versions of the workflows a take's steps name, so it takes such a worker's take as
+before, and gives out no such step.
+
 A worker whose organization has no `resourceCall` refuses to start for a step that lists `Resources`.
 A step can use the same resource client on a managed worker or on a machine the platform starts.
 The worker keeps task files through the organization's authenticated file routes for that run.

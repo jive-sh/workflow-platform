@@ -21,6 +21,8 @@ export const takeArguments = {
   leaseMs: v.number(),
   modelPriority: v.optional(v.boolean()),
   modelGroups: v.optional(v.boolean()),
+  /** The worker runs an organization's classifier beside a writer of its own machine (`runsOrganizationClassifierBesideLocalWriter`). */
+  organizationClassifierBesideLocalWriter: v.optional(v.boolean()),
   modelReports: v.optional(v.array(modelReport)),
   reportOnly: v.optional(modelReportOnly),
   managed: v.optional(v.boolean()),
@@ -278,7 +280,13 @@ export const taskTaker = (installation: Installation) => {
     } = installed(name);
     const maybeReport = Option.fromUndefinedOr(reports.get(name));
     const maybeStep = declarations.findStep(name, id);
-    if (Option.isNone(maybeStep) || Option.isNone(models.findAdditionalModels(name, id, maybeReport))) return Option.none();
+    const maybeAdditional = models.findAdditionalModels({
+      workflow: name,
+      step: id,
+      maybeReport,
+      runsOrganizationClassifierBesideLocalWriter: isTrue(Option.fromUndefinedOr(args.organizationClassifierBesideLocalWriter)),
+    });
+    if (Option.isNone(maybeStep) || Option.isNone(maybeAdditional)) return Option.none();
     const step = maybeStep.value;
     if (Option.isSome(Option.fromUndefinedOr(step.modelGroup))) {
       const maybeGroup = findGroup(graph, step);
@@ -321,6 +329,7 @@ export const taskTaker = (installation: Installation) => {
     if (Option.isSome(Option.fromUndefinedOr(step.modelGroup))) {
       const maybeGroup = findGroup(graph, step);
       if (Option.isNone(maybeGroup) || !(await isWaiting())) return Option.none();
+      if (!(await models.classifiersBesideGroupReady(ctx, name, id, boundOfStep))) return Option.none();
       return Option.map(await models.selectModel(ctx, name, maybeGroup.value, boundOfStep, maybeReport), using);
     }
     const names = generativeResourceNames(graph, step);
@@ -387,6 +396,7 @@ export const taskTaker = (installation: Installation) => {
    */
   const claim = async (
     ctx: Context,
+    args: Taking,
     taken: Taken,
     { workflow, steps }: Candidate,
     { reports }: Reported,
@@ -421,7 +431,12 @@ export const taskTaker = (installation: Installation) => {
       await ctx.runMutation(workflow.component.worker.fail, { run, error: maybeRefusal.value });
       return Option.none();
     }
-    const maybeAdditional = models.findAdditionalModels(taken.workflow, step, Option.fromUndefinedOr(reports.get(taken.workflow)));
+    const maybeAdditional = models.findAdditionalModels({
+      workflow: taken.workflow,
+      step,
+      maybeReport: Option.fromUndefinedOr(reports.get(taken.workflow)),
+      runsOrganizationClassifierBesideLocalWriter: isTrue(Option.fromUndefinedOr(args.organizationClassifierBesideLocalWriter)),
+    });
     const maybeSelected = Arr.findFirst(steps, ({ offered }) => offered.step === step);
     const maybeModel = Option.flatMap(maybeSelected, (one) => one.maybeModel);
     const maybeChoice = Option.flatMap(maybeSelected, choiceOf);
@@ -484,6 +499,6 @@ export const taskTaker = (installation: Installation) => {
       }),
     );
     if (Option.isNone(maybeTaken) || reported.draining.has(maybeTaken.value.workflow)) return maybeTaken;
-    return await claim(ctx, maybeTaken.value, oldest, reported, workflowRequirements);
+    return await claim(ctx, args, maybeTaken.value, oldest, reported, workflowRequirements);
   };
 };
