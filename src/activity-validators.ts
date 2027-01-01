@@ -130,16 +130,39 @@ export const window = v.object({
   usage: v.union(v.array(usageStats), orNull),
 });
 
-export const measurements = v.object({
+/** What a place has now: its first tasks running and waiting, and how many when it lists only some. */
+export const liveFields = {
   running: v.union(v.array(task), orNull),
   queued: v.union(v.array(task), orNull),
   runningCount: v.optional(v.number()),
   queuedCount: v.optional(v.number()),
-  windows: v.object({ 1: window, 24: window, 168: window }),
-});
+};
+export const live = v.object(liveFields);
+export const windows = v.object({ 1: window, 24: window, 168: window });
+export const measurements = v.object({ ...liveFields, windows });
 
 export const runtimeModelGroups = v.record(v.string(), runtimeModelGroup);
 export const places = v.record(v.string(), measurements);
+
+/** A runtime's tasks as they are now, with no history: what a page follows live. */
+export const now = v.object({
+  modelGroups: v.optional(runtimeModelGroups),
+  workflow: live,
+  steps: v.record(v.string(), live),
+  edges: v.record(v.string(), live),
+});
+
+/** A place's history alone. */
+export const finishedPlace = v.object({ windows });
+export const finishedPlaces = v.record(v.string(), finishedPlace);
+/** A runtime's history alone: the windows ending at `asOf`, over the tasks that finished the workflow in them. */
+export const finished = v.object({
+  asOf: v.number(),
+  workflow: finishedPlace,
+  steps: finishedPlaces,
+  edges: finishedPlaces,
+  ends: v.optional(finishedPlaces),
+});
 export const runtime = v.object({
   asOf: v.number(),
   /** Omitted groups have no current routing report. Past invocations keep their recorded choice. */

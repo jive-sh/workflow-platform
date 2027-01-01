@@ -8,6 +8,7 @@ import {
   type ActionBuilder,
   type FunctionReturnType,
   type GenericDataModel,
+  type GenericQueryCtx,
   type MutationBuilder,
   type QueryBuilder,
 } from "convex/server";
@@ -70,8 +71,9 @@ export interface WorkflowViewFunctionsInput {
 }
 
 /**
- * WHAT A MEMBER SEES of the organization's workflows: the reads the dashboard makes (`workflow`, `activityRuntime`,
- * `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`), each under the same name and arguments, `list`, every
+ * WHAT A MEMBER SEES of the organization's workflows: the reads the dashboard makes (`workflow`, `activityNow`,
+ * `activityFinished`, `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`), each under the same name
+ * and arguments, `list`, every
  * installed workflow with its counts, and `tasks` and `taskNotes`, a workflow's tasks and one task's notes a page at a
  * time, and `transcript`, a run's transcript a part at a time. Each answers only a person authorized for this
  * organization; a worker's or a CI job's token reads nothing. Each reaches only the workflow it names, through its own
@@ -94,6 +96,20 @@ export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
       ReturnType<typeof Option.getOrNull<ReturnType<typeof activityModelGroups>>>
     >(`${input.workflowModule}:modelGroups`),
     transcriptFile: makeFunctionReference<"query", ObjectType<typeof transcriptArgs>, Infer<typeof transcriptFileResult>>(`${input.viewModule}:transcriptFile`),
+  };
+  /**
+   * An answer of the workflow's tasks now with the routing its workers report for its model groups, where the workflow has
+   * model groups. An answer that is null, as a stand-in component may give, stays null.
+   */
+  const withModelGroups = async <Answer extends object>(
+    ctx: GenericQueryCtx<GenericDataModel>,
+    args: { readonly workflow: string; readonly sessionToken: string },
+    answer: Answer,
+  ) => {
+    const hasGroups = Option.isSome(Option.fromUndefinedOr(installed(args.workflow).definition.graph.modelGroups));
+    if (!hasGroups || Option.isNone(Option.fromNullOr(answer))) return answer;
+    const maybeGroups = Option.fromNullOr(await ctx.runQuery(own.modelGroups, { workflow: args.workflow, sessionToken: args.sessionToken }));
+    return { ...answer, ...Record.getSomes({ modelGroups: maybeGroups }) };
   };
 
   return {
@@ -134,21 +150,33 @@ export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
         return ctx.runQuery(componentOf(args.workflow).workflows.get, Struct.omit(args, ["sessionToken"]));
       },
     }),
+    /** @deprecated Follow `activityNow`, and read `activityFinished` while the finished figures show (`steps.activityRuntime`). */
     activityRuntime: query({
       args: { workflow: v.string(), asOf: v.number(), sessionToken: v.string() },
       handler: async (ctx, args) => {
         await member(ctx, args.sessionToken);
-        const { component, definition } = installed(args.workflow);
-        const runtime = await ctx.runQuery(component.steps.activityRuntime, Struct.omit(args, ["sessionToken"]));
-        const hasGroups = Option.isSome(Option.fromUndefinedOr(definition.graph.modelGroups));
-        if (!hasGroups || Option.isNone(Option.fromNullOr(runtime))) return runtime;
-        const maybeGroups = Option.fromNullOr(
-          await ctx.runQuery(own.modelGroups, {
-            workflow: args.workflow,
-            sessionToken: args.sessionToken,
-          }),
-        );
-        return { ...runtime, ...Record.getSomes({ modelGroups: maybeGroups }) };
+        const runtime = await ctx.runQuery(componentOf(args.workflow).steps.activityRuntime, Struct.omit(args, ["sessionToken"]));
+        return withModelGroups(ctx, args, runtime);
+      },
+    }),
+    /** The workflow's tasks now, with the routing of its model groups, for a page to follow live (`steps.activityNow`). */
+    activityNow: query({
+      args: { workflow: v.string(), sessionToken: v.string() },
+      handler: async (ctx, args) => {
+        await member(ctx, args.sessionToken);
+        const now = await ctx.runQuery(componentOf(args.workflow).steps.activityNow, Struct.omit(args, ["sessionToken"]));
+        return withModelGroups(ctx, args, now);
+      },
+    }),
+    /**
+     * The workflow's windows ending at `asOf`, for a page to read once when it shows them and again at each five-minute
+     * mark, never to follow (`steps.activityFinished`).
+     */
+    activityFinished: query({
+      args: { workflow: v.string(), asOf: v.number(), sessionToken: v.string() },
+      handler: async (ctx, args) => {
+        await member(ctx, args.sessionToken);
+        return ctx.runQuery(componentOf(args.workflow).steps.activityFinished, Struct.omit(args, ["sessionToken"]));
       },
     }),
     /** The tasks on each line, in each step and at each end state of a workflow. */

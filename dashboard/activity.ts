@@ -1,5 +1,5 @@
 import { Option } from "effect";
-import type { ActivityRuntime, ActivityWorkflow } from "../src/activity";
+import type { ActivityFinished, ActivityRuntime, ActivityWorkflow } from "../src/activity";
 import type { Theme } from "./activity-legend";
 import { renderActivity } from "./activity-view";
 import type { ComparedSide, Differences } from "./compare";
@@ -32,6 +32,14 @@ export interface ActivityData {
   readonly commentCounts: ReadonlyMap<string, number>;
   readonly differences: ReadonlyMap<string, "new" | "removed" | "changed">;
   readonly maybeCompare: Option.Option<Comparison>;
+  /**
+   * Reads the workflow's finished figures once, with windows ending at `asOf` (the organization's `activityFinished`).
+   * With it, the diagram reads them itself while it shows them, when they start to show and at each five-minute mark
+   * while the page can be seen, and takes from `maybeRuntime` only the tasks running and waiting now, which the host
+   * follows with `activityNow` and gives as `activityRuntimeOf({ asOf, now, maybeFinished: Option.none() })`.
+   * Without it, `maybeRuntime` is shown whole, as the host reads it.
+   */
+  readonly maybeReadFinished: Option.Option<(asOf: number) => Promise<ActivityFinished>>;
 }
 /** A diagram of a definition alone, in the device's colours, that takes no selection and no comment. */
 export const ACTIVITY_DEFAULTS = {
@@ -43,6 +51,7 @@ export const ACTIVITY_DEFAULTS = {
   commentCounts: new Map<string, number>(),
   differences: new Map<string, "new" | "removed" | "changed">(),
   maybeCompare: Option.none(),
+  maybeReadFinished: Option.none(),
 } as const;
 
 /** Asks a host for the part of a page's height that shows, in CSS pixels; none when it can't say. */

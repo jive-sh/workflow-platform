@@ -1,6 +1,6 @@
 import type { FunctionReference } from "convex/server";
 import type { Infer } from "convex/values";
-import type { ActivityRuntime } from "../activity";
+import type { ActivityFinished, ActivityNow, ActivityRuntime } from "../activity";
 import type { budgetsValidator } from "../graph";
 import type * as ComputeWire from "../compute/component-validators";
 import type * as Wire from "./component-validators";
@@ -25,6 +25,8 @@ export interface WorkflowComponentApi {
     readonly setBudgets: FunctionReference<"mutation", "internal", { workflow: string; budgets: Infer<typeof budgetsValidator> }, NullValue>;
   };
   readonly steps: {
+    readonly activityNow: FunctionReference<"query", "internal", { workflow: string }, ActivityNow>;
+    readonly activityFinished: FunctionReference<"query", "internal", { workflow: string; asOf: number }, ActivityFinished>;
     readonly activityRuntime: FunctionReference<"query", "internal", { workflow: string; asOf: number }, ActivityRuntime>;
     readonly recentRuns: FunctionReference<"query", "internal", { workflow: string; step: string; limit: number }, Array<Infer<typeof Wire.recentRunResult>>>;
     readonly stepStats: FunctionReference<"query", "internal", Infer<typeof Wire.stepStatsArgs>, Infer<typeof Wire.stepStatsResult>>;

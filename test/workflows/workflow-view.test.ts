@@ -140,6 +140,8 @@ const ANSWERS: Readonly<Record<string, unknown>> = {
   "workflows.counts": COUNTS,
   "workflows.overview": { version: "v1", package: SOURCE, counts: COUNTS },
   "steps.activityRuntime": { asOf: 5, steps: {}, edges: {} },
+  "steps.activityNow": { steps: {}, edges: {} },
+  "steps.activityFinished": { asOf: 5, steps: {}, edges: {} },
   "steps.stepStats": { runs: 4 },
   "steps.stepRuns": { page: [RUN, CODE_RUN], isDone: true, continueCursor: "" },
   "places.tasksAt": { page: [], isDone: true, continueCursor: "" },
@@ -192,7 +194,7 @@ const start = (changed: Readonly<Record<string, unknown>> = {}, workflows = [rev
       [`./${workflow}/_generated/api.ts`]: () => Promise.resolve({}),
       [`./${workflow}/workflows.ts`]: () =>
         Promise.resolve({ ...reads("workflows", "get", "counts", "overview"), ...writes("workflows", "setPaused", "setRunLimit", "setBudgets") }),
-      [`./${workflow}/steps.ts`]: () => Promise.resolve(reads("steps", "activityRuntime", "stepStats", "stepRuns")),
+      [`./${workflow}/steps.ts`]: () => Promise.resolve(reads("steps", "activityNow", "activityFinished", "activityRuntime", "stepStats", "stepRuns")),
       [`./${workflow}/places.ts`]: () => Promise.resolve(reads("places", "tasksAt")),
       [`./${workflow}/tasks.ts`]: () => Promise.resolve({ ...reads("tasks", "get", "list", "notesPage"), ...writes("tasks", "moveTo") }),
     });
@@ -222,6 +224,8 @@ describe("a member", () => {
     { name: "workflow", args: { workflow: "review" }, asks: "workflows.get" },
     { name: "counts", args: { workflow: "review" }, asks: "workflows.counts" },
     { name: "activityRuntime", args: { workflow: "review", asOf: 1_798_000_000_000 }, asks: "steps.activityRuntime" },
+    { name: "activityNow", args: { workflow: "review" }, asks: "steps.activityNow" },
+    { name: "activityFinished", args: { workflow: "review", asOf: 1_798_000_000_000 }, asks: "steps.activityFinished" },
     { name: "tasksAt", args: { workflow: "review", place: { inFrontOf: "work" }, ...page }, asks: "places.tasksAt" },
     { name: "stepStats", args: { workflow: "review", step: "work", since: 1, until: 2 }, asks: "steps.stepStats" },
   ])("reads $name of a workflow from its component, as the dashboard asks", async ({ name, args, asks }) => {
@@ -290,10 +294,25 @@ describe("a member", () => {
     expect(unregistered.calls).toHaveLength(1);
   });
 
+  test("follows a workflow's tasks now with its model groups' routing, and reads its history without", async () => {
+    const modelGroups = { writer: [{ model: "opus" }] };
+    const { member: caller, calls } = start({ "own.modelGroups": modelGroups });
+    expect(await caller.read("activityNow", { workflow: "writing" })).toEqual({ steps: {}, edges: {}, modelGroups });
+    expect(await caller.read("activityFinished", { workflow: "writing", asOf: 5 })).toEqual({ asOf: 5, steps: {}, edges: {} });
+    expect(calls).toEqual([
+      { workflow: "writing", name: "steps.activityNow", args: { workflow: "writing" } },
+      { workflow: "the organization", name: "modelGroups", args: { workflow: "writing", sessionToken: expect.stringMatching(/^jive_org_/) } },
+      { workflow: "writing", name: "steps.activityFinished", args: { workflow: "writing", asOf: 5 } },
+    ]);
+    expect(await start().member.read("activityNow", { workflow: "review" })).toEqual({ steps: {}, edges: {} });
+  });
+
   test.each([
     { name: "workflow", args: {} },
     { name: "counts", args: {} },
     { name: "activityRuntime", args: { asOf: 1 } },
+    { name: "activityNow", args: {} },
+    { name: "activityFinished", args: { asOf: 1 } },
     { name: "task", args: { task: "t1" } },
   ])("reads no $name of a workflow the organization doesn't install", async ({ name, args }) => {
     const { member: caller, calls } = start();
@@ -309,6 +328,8 @@ test.each([...STRANGERS, ...JOBS])("$name reads nothing", async ({ maybeIdentity
     ["list", {}],
     ["workflow", { workflow: "review" }],
     ["activityRuntime", { workflow: "review", asOf: 1 }],
+    ["activityNow", { workflow: "review" }],
+    ["activityFinished", { workflow: "review", asOf: 1 }],
     ["counts", { workflow: "review" }],
     ["tasksAt", { workflow: "review", place: { step: "work" }, ...page }],
     ["stepStats", { workflow: "review", step: "work", since: 0 }],

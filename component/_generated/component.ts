@@ -131,6 +131,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     steps: {
+      activityFinished: FunctionReference<
+        "query",
+        "internal",
+        { workflow: string; asOf: number },
+        import("../../src/activity").ActivityFinished,
+        Name
+      >;
+      activityNow: FunctionReference<
+        "query",
+        "internal",
+        { workflow: string },
+        import("../../src/activity").ActivityNow,
+        Name
+      >;
       activityRuntime: FunctionReference<
         "query",
         "internal",

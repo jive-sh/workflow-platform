@@ -1,7 +1,9 @@
 import { Array as Arr, Option } from "effect";
+import { activityRuntimeOf } from "../src/activity-parts";
 import type { ActivityData, ActivitySelection, ActivityView, VisibleRange } from "./activity";
 import { activityCard, reading, taskOutline } from "./activity-card";
 import { activityDetails } from "./activity-details";
+import { finishedReads, pageClock } from "./activity-finished";
 import { activityFullscreen } from "./activity-fullscreen";
 import { activityGraph, layoutActivity } from "./activity-graph";
 import { activityLegend, diagramFrame, element } from "./activity-legend";
@@ -81,6 +83,25 @@ export function renderActivity({
   let width = 0;
   /** The diagram on screen. Later readings update these elements in place. */
   let maybeShown = Option.none<Shown>();
+  /** The finished figures, read while they show when the host gives a reader. */
+  const finished = finishedReads({
+    read: (asOf) =>
+      Option.match(data.maybeReadFinished, {
+        onNone: () => Promise.reject(new Error("the host gives no reader of finished figures")),
+        onSome: (readFinished) => readFinished(asOf),
+      }),
+    onChange: () => draw(),
+    now: () => Date.now(),
+    ...pageClock(),
+    signal,
+  });
+
+  /** What is drawn: the host's data, with the finished figures read here where the host gives a reader. */
+  function shownData(): ActivityData {
+    if (Option.isNone(data.maybeReadFinished)) return data;
+    const maybeRuntime = Option.map(data.maybeRuntime, (runtime) => activityRuntimeOf({ asOf: runtime.asOf, now: runtime, maybeFinished: finished.latest() }));
+    return { ...data, maybeRuntime };
+  }
 
   /** Move new content onto the cards already shown, keeping each one's position, trace and open tooltip. */
   function updateBoxes({ flow, boxes }: { flow: HTMLElement; boxes: Map<string, HTMLElement> }, next: Map<string, HTMLElement>) {
@@ -130,8 +151,10 @@ export function renderActivity({
   function draw() {
     if (signal.aborted) return;
     const generation = ++sequence;
-    const { workflow, maybeRuntime } = data;
     const { hours, metric, mode } = filters;
+    finished.show(Option.isSome(data.maybeReadFinished) && Option.isSome(data.maybeRuntime) && mode === "finished");
+    const shown = shownData();
+    const { workflow, maybeRuntime } = shown;
     frame.theme(data.theme);
     legend.title.textContent = workflow.title;
     legend.toggle.hidden = !data.showLegend;
@@ -159,7 +182,10 @@ export function renderActivity({
       const totals = element(
         "div",
         "totals",
-        Option.match(maybeCompleted, { onNone: () => "Finished unavailable", onSome: (completed) => completed + " finished" }),
+        Option.match(maybeCompleted, {
+          onNone: () => (Option.isNone(finished.latest()) && finished.isReading() ? "Reading finished tasks…" : "Finished unavailable"),
+          onSome: (completed) => completed + " finished",
+        }),
       );
       updateSummary(element("strong", "", "Whole workflow · " + periods[hours]), totals, reading(filters, maybeWindow));
     }
@@ -173,7 +199,7 @@ export function renderActivity({
     const { nodes, connections } = graph;
     const boxes = new Map<string, HTMLElement>();
     for (const [id, shape] of nodes) {
-      const box = activityCard(shape, { data, filters, details, selected, select });
+      const box = activityCard(shape, { data: shown, filters, details, selected, select });
       boxes.set(id, box);
       flow.append(box);
     }
@@ -318,13 +344,15 @@ export function renderActivity({
       else legend.close();
     },
     update(next) {
-      if (next.workflow.id !== data.workflow.id) {
+      const isAnotherWorkflow = next.workflow.id !== data.workflow.id;
+      if (isAnotherWorkflow) {
         clearDiagram();
         viewport.clear();
         selection.select([]);
         selected = "";
       }
       data = next;
+      if (isAnotherWorkflow) finished.reset();
       const panels = element("div");
       panels.innerHTML = modelPanelsHtml(data);
       reconcileChildren({ current: modelPanels, next: panels, adopt: adoptNothing });
