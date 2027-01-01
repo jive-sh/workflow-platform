@@ -304,7 +304,9 @@ export const activityRuntime = query({
         if (Option.isNone(maybeEndState)) origins.delete(run.flow);
         else origins.set(run.flow, { task: run.task, from: { step: run.step, endState: maybeEndState.value }, at: endedAt });
       }
-      const cpu = run.used.ownCpuSeconds + run.used.childCpuSeconds;
+      // A run whose started processes' CPU is unknown has no CPU figure, as one no worker measured has none.
+      const maybeCpu = Option.map(Option.fromUndefinedOr(run.used.childCpuSeconds), (child) => run.used.ownCpuSeconds + child);
+      const maybeCpuShown = Option.filter(maybeCpu, (cpu) => isTrue(Option.fromUndefinedOr(run.metered)) || cpu > 0);
       return [
         {
           taskId: run.task,
@@ -316,7 +318,10 @@ export const activityRuntime = query({
           settled: run.status === "ended" || completedFlows.has(run.flow),
           ...optionalField("edge", maybeEdge),
           ...(Option.isNone(maybeEdge) && retired ? { retiredEdge: true as const } : {}),
-          ...(isTrue(Option.fromUndefinedOr(run.metered)) || cpu > 0 ? { cpuMs: cpu * 1000 } : {}),
+          ...optionalField(
+            "cpuMs",
+            Option.map(maybeCpuShown, (cpu) => cpu * 1000),
+          ),
           ...optionalField("usage", Option.fromUndefinedOr(run.usage)),
           ...(isTrue(Option.fromUndefinedOr(run.usageIncomplete)) ? { usageIncomplete: true } : {}),
         },
@@ -490,7 +495,11 @@ export const stepStats = query({
     }),
     /** The wall time of the finished runs, added up, so it can be split across steps. */
     wallSeconds: v.number(),
-    cpuSeconds: v.object({ own: v.number(), child: v.number() }),
+    /**
+     * The CPU of the worker's own work and of the processes that ended while the runs ran, added up. `child` adds up the
+     * runs that know theirs; `childUnknownRuns`, present only when there are some, counts the runs that don't.
+     */
+    cpuSeconds: v.object({ own: v.number(), child: v.number(), childUnknownRuns: v.optional(v.number()) }),
     peakMemoryMb: v.number(),
     filesWritten: v.number(),
     agents: v.array(v.object({ agent: v.string(), runs: v.number() })),
@@ -508,6 +517,9 @@ export const stepStats = query({
       return [...counts.entries()];
     };
     const sum = (what: (run: Doc<"stepRuns">) => number) => runs.reduce((total, run) => total + what(run), 0);
+    /** A run's started processes' CPU, where it is known. */
+    const childCpuOf = (run: Doc<"stepRuns">) => Option.getOrElse(Option.fromUndefinedOr(run.used.childCpuSeconds), () => 0);
+    const childUnknownRuns = runs.filter((run) => Option.isNone(Option.fromUndefinedOr(run.used.childCpuSeconds))).length;
 
     const byTask = new Map<string, Array<Doc<"stepRuns">>>();
     for (const run of runs) byTask.set(run.task, [...Option.getOrElse(Option.fromUndefinedOr(byTask.get(run.task)), () => []), run]);
@@ -531,14 +543,14 @@ export const stepStats = query({
         compiles: sum((run) => run.spend.compiles),
       },
       wallSeconds: sum((run) => wallMs(run) / 1000),
-      cpuSeconds: { own: sum((run) => run.used.ownCpuSeconds), child: sum((run) => run.used.childCpuSeconds) },
+      cpuSeconds: { own: sum((run) => run.used.ownCpuSeconds), child: sum(childCpuOf), ...(childUnknownRuns > 0 ? { childUnknownRuns } : {}) },
       peakMemoryMb: runs.reduce((peak, run) => Math.max(peak, run.used.peakMemoryMb), 0),
       filesWritten: sum((run) => run.used.filesWritten),
       agents: count((run) => Option.fromUndefinedOr(run.agent)).map(([agent, total]) => ({ agent, runs: total })),
       tasks: byTask.size,
       perTask: {
         wallSeconds: spreadOf(perTask((run) => wallMs(run) / 1000)),
-        cpuSeconds: spreadOf(perTask((run) => run.used.ownCpuSeconds + run.used.childCpuSeconds)),
+        cpuSeconds: spreadOf(perTask((run) => run.used.ownCpuSeconds + childCpuOf(run))),
         tokens: spreadOf(perTask(tokensOf)),
       },
       ...optionalField("countedSince", maybeCountedSince),

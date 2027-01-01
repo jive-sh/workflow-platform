@@ -748,8 +748,12 @@ export const noSpend: StepSpend = { fresh: 0, cacheWrite: 0, cacheRead: 0, outpu
 export const stepUsedValidator = v.object({
   /** CPU of the worker process's own work while the step ran. */
   ownCpuSeconds: v.number(),
-  /** CPU of processes the step started, as the step reports it. */
-  childCpuSeconds: v.number(),
+  /**
+   * CPU of the processes that ended while the step ran, as the worker's system counts them (`StepMeter`). Missing where
+   * the worker's system can't say, which is unknown and not 0. Up to 8.0.0 the step reported it, and a step that
+   * reported nothing has 0: rows and workers of those versions always hold a number here.
+   */
+  childCpuSeconds: v.optional(v.number()),
   peakMemoryMb: v.number(),
   filesWritten: v.number(),
 });

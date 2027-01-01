@@ -6,10 +6,17 @@ import type { ActivityUsage } from "../src/activity";
 import { noSpend, type StepMeasurements, type StepSpend } from "../src/graph";
 import type { StepUse } from "../src/definition/outcome";
 import { optionalField } from "../src/optional-field";
+import { finishedChildrenCpuSeconds } from "./finished-children-cpu";
 
 /**
- * Measures one step run on this worker: the worker process's CPU and memory while it ran, and the spend of every agent
- * run it made through the metered `AgentRunner`. Steps that start processes or compile report those themselves.
+ * Measures one step run on this worker: the worker process's CPU and memory while it ran, the CPU of the processes that
+ * ended while it ran (`finishedChildrenCpuSeconds`), and the spend of every agent run it made through the metered
+ * `AgentRunner`. Steps that compile outside the metered `ProgramBuild`, or pay for usage the runner doesn't see, report those.
+ *
+ * Both CPU figures are the whole process's between the step's start and its measurements. A worker loop runs one step at
+ * a time, so they are that step's, with what the worker itself did around it; a process that runs two loops at once mixes
+ * their steps' figures. A process the step started counts once it has ended and been waited for: one still running at the
+ * end is left out, and one an earlier step left running counts in the step during which it ends.
  */
 export class StepMeter {
   private readonly usage: ActivityUsage[] = [];
@@ -18,7 +25,13 @@ export class StepMeter {
   private maybeAgent = Option.none<string>();
   private transcripts: Array<TaskFile> = [];
   private readonly cpuAtStart = process.cpuUsage();
+  private readonly maybeChildCpuAtStart: Option.Option<number>;
   private peakRssBytes = process.memoryUsage().rss;
+
+  /** `childCpuSeconds` reads the CPU of this process's ended children; a test gives a system that can't say. */
+  constructor(private readonly childCpuSeconds: () => Option.Option<number> = finishedChildrenCpuSeconds) {
+    this.maybeChildCpuAtStart = childCpuSeconds();
+  }
 
   /** The organization's agent runner, with every run's spend and agent added to this meter. */
   meteredAgentRunner(inner: IAgentRunner): IAgentRunner {
@@ -70,10 +83,14 @@ export class StepMeter {
     this.transcripts = [...this.transcripts, result.transcript];
   }
 
-  /** The step's figures so far, with what the step itself reported about processes it started. */
+  /**
+   * The step's figures so far, with the compiles and usage the step reported. What a step reports of its processes' CPU
+   * (the deprecated `StepUse.childCpuSeconds`) is ignored: that figure is measured here, and left out where it can't be.
+   */
   measurements(input: { readonly files: ReadonlyArray<string>; readonly reported: StepUse; readonly maybeFingerprint: Option.Option<string> }) {
     return Effect.sync((): StepMeasurements => {
       const cpu = process.cpuUsage(this.cpuAtStart);
+      const maybeChildCpu = Option.zipWith(this.childCpuSeconds(), this.maybeChildCpuAtStart, (now, atStart) => Math.max(0, now - atStart));
       const usage = [...this.usage, ...input.reported.usage];
       this.peakRssBytes = Math.max(this.peakRssBytes, process.memoryUsage().rss);
       return {
@@ -82,7 +99,7 @@ export class StepMeter {
         spend: { ...this.spend, compiles: this.spend.compiles + input.reported.compiles },
         used: {
           ownCpuSeconds: (cpu.user + cpu.system) / 1_000_000,
-          childCpuSeconds: input.reported.childCpuSeconds,
+          ...optionalField("childCpuSeconds", maybeChildCpu),
           peakMemoryMb: this.peakRssBytes / (1024 * 1024),
           filesWritten: input.files.length,
         },

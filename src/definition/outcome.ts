@@ -13,8 +13,12 @@ export interface NewFile {
   readonly bytes: Uint8Array;
 }
 
-/** What a step measured of processes it started, which the worker cannot see. */
+/** What a step used that the worker cannot see: compiles outside the metered `ProgramBuild`, and usage it paid for. */
 export interface StepUse {
+  /**
+   * @deprecated Ignored: the worker measures the CPU of the processes a step starts itself (`StepMeter`). It is still taken,
+   * so that a step written against 8.0.0 or before compiles and runs as it is; `NOTHING_USED` sets it.
+   */
   readonly childCpuSeconds: number;
   readonly compiles: number;
   readonly usage: ReadonlyArray<ActivityUsage>;
@@ -105,7 +109,7 @@ export const withFingerprint =
     maybeFingerprint: Option.some(fingerprint),
   });
 
-/** What the step measured of processes it started: `withUsed({ ...Workflow.NOTHING_USED, childCpuSeconds })`. */
+/** What the step used that the worker cannot see: `withUsed({ ...Workflow.NOTHING_USED, compiles })`. */
 export const withUsed =
   (used: StepUse) =>
   <EndState extends string, Changes, Listed>(outcome: StepReport<EndState, Changes, Listed>): StepReport<EndState, Changes, Listed> => ({

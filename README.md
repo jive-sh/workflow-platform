@@ -229,7 +229,7 @@ A step ends in one of its end states with `Workflow.outcome("ok")`. Each of thes
 | `withNote(note)` | What the step has to say about the task, for its record and for later steps |
 | `withFiles([{ name, bytes }])` | Files of the task. One of a name it has takes its place |
 | `withFingerprint(text)` | What the step read of its inputs, given to its next run as `lastFingerprint` |
-| `withUsed({ ...Workflow.NOTHING_USED, childCpuSeconds })` | What processes it started have used |
+| `withUsed({ ...Workflow.NOTHING_USED, compiles })` | What it used that the worker can't see: compiles outside the metered `ProgramBuild`, and usage it paid for. The worker measures the CPU of the processes it starts, and ignores a `childCpuSeconds` given here |
 | `withListed(items)` | Every item of a declared list. `step.syncList` does this itself |
 | `withOthers([write])` | Writes to other tasks, applied with the step's own result |
 
@@ -383,7 +383,11 @@ lines of ticks, since a tick of an earlier generation stops when it fires.
   sync leaves it, and a field change starts no change event on it.
 - **Records:** every step run's worker, times, end state, error, spend (tokens by kind, requests, cost, compiles),
   CPU and memory, files and agent transcripts, read through the workforce's `stepStats`, `stepRuns`, `tasksAt`,
-  `counts` and `task` queries.
+  `counts` and `task` queries. The CPU is the worker process's own (`ownCpuSeconds`) and that of the processes
+  that ended and were waited for while the step ran (`childCpuSeconds`), which the worker reads with
+  `getrusage(RUSAGE_CHILDREN)` on Linux and macOS. Where its system can't say, a run has no `childCpuSeconds`, its
+  activity has no CPU figure, and `stepStats` counts it in `cpuSeconds.childUnknownRuns`. Both figures are the whole
+  worker process's, so a process that runs two worker loops at once mixes their steps'.
 - **Bounded Convex reads and OCC hygiene (5.6.0):** `workflows.counts` reads maintained per-place counters
   (`placeCounts`, backfilled atomically on registration for pre-existing workflows) instead of scanning every `flows`
   row; `worker.take` and `worker.fail` read `stepRuns` through tight indexed lookups (`by_task_step`, `by_task_note`,

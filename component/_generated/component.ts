@@ -207,7 +207,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           agents: Array<{ agent: string; runs: number }>;
           calls: number;
           countedSince?: number;
-          cpuSeconds: { child: number; own: number };
+          cpuSeconds: { child: number; childUnknownRuns?: number; own: number };
           endStates: Array<{ endState: string; runs: number }>;
           failed: number;
           filesWritten: number;
@@ -357,7 +357,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             step: string;
             transcripts: Array<{ name: string; ref: string }>;
             used: {
-              childCpuSeconds: number;
+              childCpuSeconds?: number;
               filesWritten: number;
               ownCpuSeconds: number;
               peakMemoryMb: number;
@@ -641,7 +641,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             };
             transcripts: Array<{ name: string; ref: string }>;
             used: {
-              childCpuSeconds: number;
+              childCpuSeconds?: number;
               filesWritten: number;
               ownCpuSeconds: number;
               peakMemoryMb: number;
@@ -681,7 +681,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             };
             transcripts: Array<{ name: string; ref: string }>;
             used: {
-              childCpuSeconds: number;
+              childCpuSeconds?: number;
               filesWritten: number;
               ownCpuSeconds: number;
               peakMemoryMb: number;
