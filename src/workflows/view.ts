@@ -1,14 +1,17 @@
 import {
+  actionGeneric,
+  internalQueryGeneric,
   makeFunctionReference,
   mutationGeneric,
   paginationOptsValidator,
   queryGeneric,
+  type ActionBuilder,
   type FunctionReturnType,
   type GenericDataModel,
   type MutationBuilder,
   type QueryBuilder,
 } from "convex/server";
-import { ConvexError, v, type ObjectType } from "convex/values";
+import { ConvexError, v, type Infer, type ObjectType } from "convex/values";
 import { Array as Arr, Option, Record, Struct } from "effect";
 import type { activityModelGroups } from "../activity-models";
 import { budgetsValidator, generativeResourceNames, placeRefValidator } from "../graph";
@@ -20,6 +23,15 @@ import type { WorkflowComponentApi } from "./component-api";
 import { WORKFLOW_FUNCTIONS_MODULE } from "./install";
 import { installedWorkflowsOf, readInstalledOverview, type OrganizationWorkflow } from "./installed";
 import { readSpendingLimit, setSpendingLimit, type SpendingModel } from "./spending-limit";
+import {
+  findTranscriptPlace,
+  noSuchTranscript,
+  transcriptArgs,
+  transcriptFileResult,
+  transcriptPartOf,
+  transcriptPartValidator,
+  type TranscriptFileModel,
+} from "./transcripts";
 
 const query: QueryBuilder<GenericDataModel, "public"> = queryGeneric;
 const mutation: MutationBuilder<GenericDataModel, "public"> = mutationGeneric;
@@ -27,6 +39,8 @@ const admissionQuery: QueryBuilder<AdmissionModel, "public"> = queryGeneric;
 const admissionMutation: MutationBuilder<AdmissionModel, "public"> = mutationGeneric;
 const spendingQuery: QueryBuilder<SpendingModel, "public"> = queryGeneric;
 const spendingMutation: MutationBuilder<SpendingModel, "public"> = mutationGeneric;
+const action: ActionBuilder<GenericDataModel, "public"> = actionGeneric;
+const fileQuery: QueryBuilder<TranscriptFileModel, "internal"> = internalQueryGeneric;
 
 /** A run as the component lists it, of a step or of a task. */
 type Run =
@@ -43,7 +57,7 @@ type Counts = FunctionReturnType<WorkflowComponentApi["workflows"]["counts"]>;
 /** Convex sends null for a function that returns nothing. */
 const answerNull = (): void => {};
 
-export const WORKFLOW_VIEW_DEFAULTS = { workflowModule: WORKFLOW_FUNCTIONS_MODULE } as const;
+export const WORKFLOW_VIEW_DEFAULTS = { workflowModule: WORKFLOW_FUNCTIONS_MODULE, viewModule: "workflowView" } as const;
 
 export interface WorkflowViewFunctionsInput {
   readonly workflows: ReadonlyArray<OrganizationWorkflow>;
@@ -51,16 +65,19 @@ export interface WorkflowViewFunctionsInput {
   readonly authorizePerson: AuthorizeWorkflowPerson;
   /** The Convex module exporting the organization's `counts` and `modelGroups` internal queries (defaults to `"workflows"` via `WORKFLOW_VIEW_DEFAULTS`). */
   readonly workflowModule: string;
+  /** The Convex module exporting these functions, where `transcript` finds `transcriptFile` (defaults to `"workflowView"`). */
+  readonly viewModule: string;
 }
 
 /**
  * WHAT A MEMBER SEES of the organization's workflows: the reads the dashboard makes (`workflow`, `activityRuntime`,
  * `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`), each under the same name and arguments, `list`, every
  * installed workflow with its counts, and `tasks` and `taskNotes`, a workflow's tasks and one task's notes a page at a
- * time. Each answers only a person authorized for this organization; a worker's or a CI job's token reads nothing. Each
- * reaches only the workflow it names, through its own component, so another workflow's task is no task of it. They
- * change nothing, except the owner controls that change run limits, budgets, spending limits, pause workflow admission,
- * create a task (`createTask`) and move a task to a step (`moveTaskTo`).
+ * time, and `transcript`, a run's transcript a part at a time. Each answers only a person authorized for this
+ * organization; a worker's or a CI job's token reads nothing. Each reaches only the workflow it names, through its own
+ * component, so another workflow's task is no task of it. They change nothing, except the owner controls that change run
+ * limits, budgets, spending limits, pause workflow admission, create a task (`createTask`) and move a task to a step
+ * (`moveTaskTo`).
  */
 export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
   const { list, installed } = installedWorkflowsOf(input);
@@ -76,6 +93,7 @@ export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
       ObjectType<typeof modelGroupsArguments>,
       ReturnType<typeof Option.getOrNull<ReturnType<typeof activityModelGroups>>>
     >(`${input.workflowModule}:modelGroups`),
+    transcriptFile: makeFunctionReference<"query", ObjectType<typeof transcriptArgs>, Infer<typeof transcriptFileResult>>(`${input.viewModule}:transcriptFile`),
   };
 
   return {
@@ -241,6 +259,37 @@ export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
       handler: async (ctx, args) => {
         await member(ctx, args.sessionToken);
         return ctx.runQuery(componentOf(args.workflow).tasks.notesPage, Struct.omit(args, ["sessionToken"]));
+      },
+    }),
+    /**
+     * One part of a run's transcript, named by the run (its task, step and try `call`) and which of its transcripts
+     * (`transcript`, from 0), never by a file reference: at most `TRANSCRIPT_PART_BYTES` of the text from byte `from` (0
+     * when left out), cut between characters, with `next` to pass as `from` while any is left (`transcriptPartOf`). A
+     * transcript nobody stored for that run's task on this server is refused as `TranscriptNotFound`, whatever the run's
+     * record names. It answers with the text and makes no link to the file.
+     */
+    transcript: action({
+      args: { ...transcriptArgs, from: v.optional(v.number()), sessionToken: v.string() },
+      returns: transcriptPartValidator,
+      handler: async (ctx, args) => {
+        await member(ctx, args.sessionToken);
+        const maybePlace = Option.fromNullOr(await ctx.runQuery(own.transcriptFile, Struct.omit(args, ["from", "sessionToken"])));
+        if (Option.isNone(maybePlace)) throw noSuchTranscript();
+        const place = maybePlace.value;
+        if (place.at === "worker") return { outcome: "onWorker" as const, name: place.name };
+        const maybeBlob = Option.fromNullOr(await ctx.storage.get(place.ref));
+        const maybeBytes = Option.isSome(maybeBlob) ? Option.some(new Uint8Array(await maybeBlob.value.arrayBuffer())) : Option.none<Uint8Array>();
+        return transcriptPartOf({ name: place.name, maybeBytes, from: Option.getOrElse(Option.fromUndefinedOr(args.from), () => 0) });
+      },
+    }),
+    /** Where a run's transcript is, for `transcript`, which alone calls it (`findTranscriptPlace`); null for one a member can't read. */
+    transcriptFile: fileQuery({
+      args: transcriptArgs,
+      returns: transcriptFileResult,
+      handler: async (ctx, args) => {
+        const maybePlace = await findTranscriptPlace(ctx, componentOf(args.workflow), args);
+        if (Option.isNone(maybePlace)) return;
+        return maybePlace.value;
       },
     }),
     /**

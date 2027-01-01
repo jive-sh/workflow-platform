@@ -515,6 +515,19 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      runTranscript: FunctionReference<
+        "query",
+        "internal",
+        {
+          call: number;
+          step: string;
+          task: string;
+          transcript: number;
+          workflow: string;
+        },
+        null | { file: { name: string; ref: string }; task: string },
+        Name
+      >;
       setFields: FunctionReference<
         "mutation",
         "internal",

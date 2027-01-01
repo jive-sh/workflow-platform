@@ -514,6 +514,33 @@ the activity page shows it waiting in front of its step, and a laptop's wait, th
 all see it to take. A worker older than 7.3.0 can't read `at: { manual }` from `Tasks.find`, so upgrade the workers of
 workflows whose steps read other tasks before moving a task they may find.
 
+## A run's transcript
+
+A member reads a run's transcript through `workflowViewFunctions`' `transcript` action, which names the run and never
+a file: `{ workflow, task, step, call, transcript, from?, sessionToken }`, where `call` is the run's try of the step, as
+`stepRuns` and `task` give it, and `transcript` counts the run's `transcripts` from 0. It answers one of:
+
+| `outcome` | When | With |
+| --- | --- | --- |
+| `text` | the file is UTF-8 text | `name`, `size` in bytes, `from`, `text`, and `next` while any is left |
+| `notText` | the file's bytes aren't UTF-8 | `name`, `size` |
+| `gone` | the file was stored and is deleted | `name` |
+| `onWorker` | the run's worker kept the file in its own file store, such as `DirectoryFileStore` | `name` |
+
+A part is at most `TRANSCRIPT_PART_BYTES` (2 MiB) of the file, from byte `from` (0 when left out), cut before the
+character the limit would split; pass `next` as `from` for the next part. A `from` no part gave is an
+`InvalidTranscriptPart` error. Convex storage reads a file only whole, so each part costs a read of the whole file: a
+transcript up to 2 MiB comes in one call, and one at the 5,000,000 bytes a worker may store in three.
+
+A run's record lists what its worker reported, so a reference there proves nothing. A file stored on the organization's
+server is read only when its `workerFiles` row says a worker stored it for that run's workflow and task; every other
+transcript, and a run or transcript that isn't there, is one `TranscriptNotFound` error that says nothing of what is
+stored. Anyone but a member is refused with `WorkflowAccessRefused`, a worker's and a CI job's token included. The text
+comes back in the answer: no link to the file is made.
+
+The organization exports `transcript` and the internal `transcriptFile` query, which `transcript` alone calls, from its
+`workflowView` module (`viewModule` in `WORKFLOW_VIEW_DEFAULTS`).
+
 ## Importing tasks into a paused workflow
 
 Use `taskMigration` in deployment code for a one-time transfer. Register the destination paused, stop producers,
@@ -1435,7 +1462,8 @@ circular dependency on `jive-abstract-organization`:
 - **Admission & spending-limit storage:** `workflowAdmissionTables`, `workflowsPaused`, `writeWorkflowPause`,
   `spendingLimitTables`, `spendingReadArgs`, `readSpendingLimit`, `setSpendingLimit`, `recordSpendingReading`.
 - **Member views & owner controls:** `workflowViewFunctions` (`WORKFLOW_VIEW_DEFAULTS`) exposes `list`, `workflow`,
-  `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`, `tasks`, `taskNotes`, `workflowPause`,
+  `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`, `tasks`, `taskNotes`, the `transcript` action
+  and its internal `transcriptFile` query (see [A run's transcript](#a-runs-transcript)), `workflowPause`,
   `spendingLimit`, and owner-only `setWorkflowPause`, `setRunLimit`, `setBudgets`, `setSpendingLimit`, `createTask` and
   `moveTaskTo` (7.3.0, see [A workflow's tasks, by hand](#a-workflows-tasks-by-hand-730)), decoupled from organization
   authentication via `authorizePerson: AuthorizeWorkflowPerson`. Each public function requires `sessionToken: string`.

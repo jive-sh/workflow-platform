@@ -55,6 +55,7 @@ export type { ConnectorResourceFunction, FindConnectorResourceFunction } from ".
 export * from "./workflows/spending-limit";
 export * from "./workflows/task-fields";
 export * from "./workflows/telemetry";
+export { TRANSCRIPT_PART_BYTES, textPartOf, transcriptPartValidator, type TranscriptPart } from "./workflows/transcripts";
 export * from "./workflows/view";
 export * from "./worker-access/index";
 export * from "./comments/index";

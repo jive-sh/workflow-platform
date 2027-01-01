@@ -264,6 +264,9 @@ export const taskListResult = v.object({
 export const taskNotesPageArgs = v.object({ workflow: v.string(), task: v.string(), paginationOpts: paginationOptsValidator });
 export const taskNotesPageResult = v.union(v.null(), v.object({ page: v.array(taskNoteValidator), isDone: v.boolean(), continueCursor: v.string() }));
 
+export const runTranscriptArgs = v.object({ workflow: v.string(), task: v.string(), step: v.string(), call: v.number(), transcript: v.number() });
+export const runTranscriptResult = v.union(v.null(), v.object({ task: v.string(), file: taskFileValidator }));
+
 export const taskMoveArgs = v.object({ workflow: v.string(), task: v.string(), step: v.string() });
 /** What a move answers (`Engine.moveTaskTo`). */
 export const taskMoveResult = v.union(
