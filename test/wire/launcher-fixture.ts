@@ -210,6 +210,7 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
     mount: MOUNT,
     workerModule: "workers",
     maybeWorkerScopedPool: maybeScope,
+    connector: { contract: "bound" },
     workflows: [definition],
     components,
     resources: {
@@ -228,6 +229,7 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
         asked.push({ modelChoiceAvailable: group, bound: Object.keys(bindings) });
         return group.choices.some(({ resource }) => control.models.includes(resource));
       },
+      findConnectionsOfAccount: async () => [],
       mayRunMachine: async (_ctx, request) => {
         asked.push({ mayRunMachine: request });
         return control.permitted;

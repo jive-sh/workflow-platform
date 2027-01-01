@@ -23,19 +23,40 @@ import {
   boundMachines,
   type ComputeLauncherInput,
   type CreatedMount,
+  type CreateMachine,
   type CreateWorker,
   type ExistingWorker,
+  type MachineRequest,
   type FingerprintedMachine,
   type LauncherComponent,
   type Requirement,
 } from "./bindings";
+import { sha256 } from "../worker-access/sha256";
 import { workerNameOf } from "./command";
-import { componentFunction } from "./component-function";
+import { componentFunction, findComponentFunction } from "./component-function";
 import { MACHINE_BATCH, warmSessionDeadline } from "./machine";
+import {
+  CREATE_SETTLE_MS,
+  HOURLY_MS,
+  isMachineReceipt,
+  isSameHash,
+  LISTED_AFTER_GONE_MS,
+  LISTED_AFTER_GONE_READS,
+  listedMachinesOf,
+  MACHINE_OUTPUT_KEPT_MS,
+  machineAnswerOf,
+  machineReceiptOf,
+  removalDelayOf,
+  reportedResultOf,
+  reportSecret,
+  type MachineAnswer,
+  type MachineReceipt,
+} from "./machine-runs";
 import { findStartHold, isFailedMachine, keptOutputOf, type StartHold } from "./start-failures";
 import { RESULT_GRACE_MS, workflowHolder, type Launch, type LauncherModel } from "./tables";
+import { workerReportPath } from "./worker-report";
 
-export type { ComputeLauncherInput, WorkerRequest } from "./bindings";
+export type { ComputeLauncherInput, ConnectorContract, WorkerRequest } from "./bindings";
 
 const continuation = {
   workflow: v.string(),
@@ -76,6 +97,8 @@ const isDraining = (row: Launch): boolean => isTrue(Option.fromUndefinedOr(row.d
 const isUnconfirmed = (row: Launch): boolean => isTrue(Option.fromUndefinedOr(row.cleanupUnconfirmed));
 const resultOf = (row: Launch): Option.Option<string> => Option.fromUndefinedOr(row.result);
 const neverStarted = (row: Launch): boolean => Option.exists(resultOf(row), (result) => result.startsWith("not started:"));
+/** Whether the connector answered that nothing of a launch's machine is left. */
+const isMachineGone = (row: Launch): boolean => Option.isSome(Option.fromUndefinedOr(row.machineGoneAt));
 /** Whether an ended machine's output may still be read. */
 const isPastGrace = (row: Launch): boolean => Date.now() >= row.deadline + RESULT_GRACE_MS;
 const isOf = (row: Launch, organization: string): boolean =>
@@ -194,9 +217,29 @@ const isBound = (requirement: Requirement): requirement is Extract<Requirement, 
 const isCreation = (value: unknown): value is { readonly createBound: FunctionHandle<"action", CreateWorker>; readonly mounts: ReadonlyArray<CreatedMount> } =>
   Predicate.hasProperty(value, "createBound") && Predicate.hasProperty(value, "mounts");
 const isHandle = (value: unknown): value is FunctionHandle<"action", ExistingWorker> => typeof value === "string";
+/** A claim's yes to one `createMachine`: the connector's function and the filesystems as it is asked to mount them. */
+type MachineCreation = { readonly createMachine: FunctionHandle<"action", CreateMachine>; readonly mounts: ReadonlyArray<CreatedMount> };
+const isMachineCreation = (value: unknown): value is MachineCreation => Predicate.hasProperty(value, "createMachine") && Predicate.hasProperty(value, "mounts");
+/** A claim's yes to one removal: the connector's `destroyMachine`, and each connection to try, the machine's own first. */
+type Removal = { readonly destroyMachine: FunctionHandle<"action", MachineRequest>; readonly connections: ReadonlyArray<string> };
+const isRemoval = (value: unknown): value is Removal =>
+  Predicate.hasProperty(value, "destroyMachine") && Predicate.hasProperty(value, "connections") && Array.isArray(value.connections);
+const isMachineHandle = (value: unknown): value is FunctionHandle<"action", MachineRequest> => typeof value === "string";
+
+/** What a launch's machine is asked about by: its row's connection, organization, pool, worker id and deployment. */
+const machineRequestOf = (row: Launch, receipt: MachineReceipt): MachineRequest => ({
+  connection: row.connection,
+  organization: receipt.organization,
+  id: receipt.pool,
+  worker: row.worker,
+  deployment: receipt.deployment,
+});
+/** The operations a launch's row may authorize: the bound contract's two, or the machine contract's two. */
+type WorkerOperation = "getBound" | "removeBound" | "getMachine" | "destroyMachine";
 
 /**
- * The organization exports these six functions from its existing internal launcher module.
+ * The organization exports every function this returns from its existing internal launcher module: since 8.0.0 also `report`,
+ * `removed` and `sweep`, which a machine of the stateless machine contract needs (`report` is what `computeFunctions`' route calls).
  * Reservations and scheduled work commit together. Provider actions run outside the transaction.
  */
 export function computeLauncherFunctions(input: ComputeLauncherInput) {
@@ -220,6 +263,23 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     createBound: componentFunction<"action">(input.components, { mount, module: "workers", name: "createBound" }),
     getBound: componentFunction<"action">(input.components, { mount, module: "workers", name: "getBound" }),
     removeBound: componentFunction<"action">(input.components, { mount, module: "workers", name: "removeBound" }),
+  };
+  /**
+   * The stateless machine contract's functions (8.0.0), which only this launcher calls. A launch started through them keeps
+   * them even where the organization now says its connector has the bound contract, so it is still read and removed.
+   */
+  const machineFunction = (name: "createMachine" | "getMachine" | "destroyMachine" | "listMachines") =>
+    findComponentFunction<"action">(input.components, { mount, module: "workers", name });
+  const handleOf = async (name: "createMachine" | "getMachine" | "destroyMachine"): Promise<Option.Option<string>> => {
+    const maybeFunction = machineFunction(name);
+    return Option.isSome(maybeFunction) ? Option.some(await createFunctionHandle(maybeFunction.value)) : Option.none();
+  };
+  /** Where a machine started now posts its report, on this organization's own server; none for a connector of the bound contract. */
+  const reportUrlOf = (): Option.Option<string> => {
+    const { connector } = input;
+    if (connector.contract !== "machine") return Option.none();
+    const path = workerReportPath(connector.system);
+    return Option.map(named(input.findOrganizationSiteUrl()), (site) => site + path);
   };
   /** Whether a machine is still the one its step would be given now: same organization, owner, receipt and fingerprint. */
   const isCurrentAssignment = (
@@ -260,6 +320,67 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
   const launchedNames = makeFunctionReference<"query", Record<string, never>, string[]>(`${input.module}:launched`);
   const launchedRow = makeFunctionReference<"query", { worker: string }, Parameters<typeof Option.fromNullOr<Launch>>[0]>(`${input.module}:launched`);
   const workerAction = makeFunctionReference<"action">(`${input.module}:worker`);
+  const removed = makeFunctionReference<"mutation", Record<string, unknown>, unknown>(`${input.module}:removed`);
+  const sweep = makeFunctionReference<"action">(`${input.module}:sweep`);
+
+  /**
+   * The launch a machine's report would be taken for: one of the machine contract, of this organization and installation
+   * scope, with no result yet, whose kept hash is the report secret's, and timed if the report says it timed out. None for
+   * any other report: once a launch has any result its hash is gone, so no report is taken twice or after a deadline.
+   */
+  const findReportedLaunch = async (ctx: Query, args: { readonly worker: string; readonly secretHash: string; readonly timedOut: boolean }) => {
+    if (!inScope(args.worker)) return Option.none<Launch>();
+    return Option.filter(
+      await find(ctx, args.worker),
+      (row) =>
+        Option.isSome(machineReceiptOf(row)) &&
+        isOf(row, organization) &&
+        row.state !== "ended" &&
+        Option.isNone(resultOf(row)) &&
+        Option.exists(Option.fromUndefinedOr(row.reportSecretHash), (kept) => isSameHash(kept, args.secretHash)) &&
+        (!args.timedOut || isTrue(Option.fromUndefinedOr(row.timed))),
+    );
+  };
+
+  /**
+   * The wake's part in removing machines of the machine contract: a removal for each launch whose removal is due (at most
+   * `MACHINE_BATCH`, none while one is already running) and the deletion of expired output files (at most `MACHINE_BATCH`), on
+   * every wake, so they never pile up; and in each `HOURLY_MS` a look for machines still listed after they were confirmed
+   * gone. An empty range reads no launch.
+   */
+  const wakeRemovals = async (ctx: Mutation, now: number) => {
+    const due = await ctx.db
+      .query("computeLaunches")
+      .withIndex("by_removal_due", (q) => q.gte("removalDueAt", 0).lte("removalDueAt", now))
+      .take(MACHINE_BATCH);
+    for (const row of due) {
+      const maybeJob = Option.fromUndefinedOr(row.job);
+      if (Option.isSome(maybeJob) && isLive(Option.fromNullOr(await ctx.db.system.get(maybeJob.value)))) continue;
+      const job = await ctx.scheduler.runAfter(0, workerAction, { worker: row.worker, operation: "remove" });
+      await ctx.db.patch(row._id, { job });
+    }
+    const expired = await ctx.db
+      .query("computeLaunches")
+      .withIndex("by_output_expiry", (q) => q.gte("outputExpiresAt", 0).lte("outputExpiresAt", now))
+      .take(MACHINE_BATCH);
+    for (const row of expired) {
+      for (const file of Option.toArray(Option.fromUndefinedOr(row.outputFile))) await ctx.storage.delete(file).catch(() => "already deleted");
+      await ctx.db.replace(row._id, Struct.omit(row, ["outputFile", "outputExpiresAt"]));
+    }
+    if (Math.floor(now / HOURLY_MS) === Math.floor((now - WAKE_INTERVAL_MS) / HOURLY_MS)) return;
+    const gone = await ctx.db
+      .query("computeLaunches")
+      .withIndex("by_machine_gone", (q) => q.gte("machineGoneAt", now - LISTED_AFTER_GONE_MS))
+      .take(LISTED_AFTER_GONE_READS);
+    const places = new Map<string, { connection: string; pool: string; deployment: string }>();
+    for (const row of gone) {
+      for (const receipt of Option.toArray(machineReceiptOf(row))) {
+        const place = { connection: row.connection, pool: receipt.pool, deployment: receipt.deployment };
+        places.set(JSON.stringify(place), place);
+      }
+    }
+    for (const place of [...places.values()].slice(0, MACHINE_BATCH)) await ctx.scheduler.runAfter(0, sweep, place);
+  };
 
   /**
    * The connector function a launch's machine is read or removed through, decided from the launch's own row alone: a row of
@@ -267,21 +388,50 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
    * owner. Neither the workflow's declaration nor its binding now is asked, so a machine whose workflow was removed or
    * rebound is still read and removed: a missed removal is a machine that keeps costing money.
    */
-  const workerOperation = async (row: Launch, operation: "getBound" | "removeBound"): Promise<Option.Option<string>> => {
+  const workerOperation = async (row: Launch, operation: WorkerOperation): Promise<Option.Option<string>> => {
     const maybeReceipt = Option.fromUndefinedOr(row.receipt);
     if (
       Option.isNone(maybeReceipt) ||
       Option.isNone(ownerOf(row)) ||
       !isMountedAt(row, mount) ||
       isAwaiting(row) ||
-      isUnconfirmed(row) ||
       !inScope(row.worker) ||
       !isOf(row, organization)
     )
       return Option.none();
+    const receipt = maybeReceipt.value;
+    if (isMachineReceipt(receipt)) {
+      // A machine whose run this row keeps is removed whatever became of its launch, until the connector says it is gone.
+      if (operation === "getBound" || operation === "removeBound" || isMachineGone(row)) return Option.none();
+      if (operation === "getMachine" && row.state === "ended") return Option.none();
+      return Option.filter(await handleOf(operation), (one) => one === receipt[operation]);
+    }
+    if (operation === "getMachine" || operation === "destroyMachine" || isUnconfirmed(row)) return Option.none();
     if (row.state === "ended" && (operation === "removeBound" || neverStarted(row) || isPastGrace(row))) return Option.none();
     const handle: string = await createFunctionHandle(workerFunctions[operation]);
-    return Option.liftPredicate(handle, (one) => one === maybeReceipt.value[operation]);
+    return Option.liftPredicate(handle, (one) => one === receipt[operation]);
+  };
+
+  /**
+   * The receipt a new launch is given, by the contract the organization says its connector has: the functions its machine is
+   * read and removed through, and for the machine contract this deployment's own address, which names its machine's label.
+   */
+  const receiptFor = async (pool: string): Promise<NonNullable<Launch["receipt"]>> => {
+    if (input.connector.contract === "bound") {
+      return {
+        organization,
+        pool,
+        getBound: await createFunctionHandle(workerFunctions.getBound),
+        removeBound: await createFunctionHandle(workerFunctions.removeBound),
+      };
+    }
+    const maybeReceipt = Option.all({
+      deployment: named(Option.fromUndefinedOr(process.env["CONVEX_CLOUD_URL"])),
+      getMachine: await handleOf("getMachine"),
+      destroyMachine: await handleOf("destroyMachine"),
+    });
+    if (Option.isNone(maybeReceipt)) throw new Error("the launcher can't start a machine of the machine contract: no deployment address or connector function");
+    return { organization, pool, ...maybeReceipt.value };
   };
 
   /** Whether a launch's worker has taken any run of its workflow. */
@@ -446,6 +596,11 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (Option.isNone(maybeSchedule)) return;
         // Advance the generation and enqueue the turn atomically. A failed action cannot stop the clock.
         await ctx.db.replace(maybeSchedule.value._id, await scheduleWake(ctx, input.module));
+        try {
+          await wakeRemovals(ctx, Date.now());
+        } catch {
+          // A removal that can't be scheduled now is still due, and the next wake schedules it.
+        }
         let maybeWorkflows = Option.none<ReadonlyArray<string>>();
         try {
           maybeWorkflows = Option.some(await workflowsToClaim(ctx));
@@ -506,10 +661,12 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
       args: {
         ...continuation,
         beforeCreate: v.optional(v.string()),
+        /** The sha256 of the report secret the `start` action drew for a machine of the stateless contract; never the secret. */
+        reportSecretHash: v.optional(v.string()),
         beforeWorkerAction: v.optional(
           v.object({
             launch: v.id("computeLaunches"),
-            operation: v.union(v.literal("getBound"), v.literal("removeBound")),
+            operation: v.union(v.literal("getBound"), v.literal("removeBound"), v.literal("getMachine"), v.literal("destroyMachine")),
           }),
         ),
       },
@@ -521,7 +678,17 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           const maybeRow = Option.filter(Option.fromNullOr(await ctx.db.get(id)), (row) => isOfWorkflow(row, workflow));
           const maybeHandle = Option.isNone(maybeRow) ? Option.none() : await workerOperation(maybeRow.value, operation);
           if (Option.isNone(maybeHandle)) return;
-          return maybeHandle.value;
+          if (operation !== "destroyMachine" || Option.isNone(maybeRow)) return maybeHandle.value;
+          // A removal also goes through the organization's other connections to the machine's account once its own can't.
+          const row = maybeRow.value;
+          const maybeAsked = Option.all({
+            account: Option.fromUndefinedOr(row.account),
+            pool: Option.map(machineReceiptOf(row), ({ pool }) => pool),
+          });
+          const others = Option.isNone(maybeAsked)
+            ? []
+            : await input.resources.findConnectionsOfAccount(ctx, maybeAsked.value).catch((): ReadonlyArray<string> => []);
+          return { destroyMachine: maybeHandle.value, connections: [row.connection, ...others.filter((other) => other !== row.connection)] };
         }
         const now = Date.now();
         const refreshOnly = isTrue(Option.fromUndefinedOr(args.refreshOnly));
@@ -605,6 +772,25 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
             // The confirmed step's machine now, the one `currentAssignment` compared the reservation with above.
             const { mounts } = present(Option.fromUndefinedOr(byStep.get(maybeConfirmed.value)), "a confirmed step's machine");
             const receipt = maybeReceipt.value;
+            if (isMachineReceipt(receipt)) {
+              const maybeCreate = await handleOf("createMachine");
+              const maybeHash = Option.fromUndefinedOr(args.reportSecretHash);
+              if (
+                Option.isNone(maybeCreate) ||
+                Option.isNone(maybeHash) ||
+                !Option.contains(await handleOf("getMachine"), receipt.getMachine) ||
+                !Option.contains(await handleOf("destroyMachine"), receipt.destroyMachine)
+              )
+                return false;
+              // The last write before the create: from here the machine may exist, so the launch will end in its removal.
+              await ctx.db.replace(reservation._id, {
+                ...Struct.omit(reservation, ["awaitingCreate"]),
+                reportSecretHash: maybeHash.value,
+                dispatchedAt: now,
+                timed: !isWarm(workflow),
+              });
+              return { createMachine: maybeCreate.value, mounts };
+            }
             if (
               receipt.getBound !== (await createFunctionHandle(workerFunctions.getBound)) ||
               receipt.removeBound !== (await createFunctionHandle(workerFunctions.removeBound))
@@ -667,12 +853,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           const name = workerNameOf({ workflow, unique: crypto.randomUUID() });
           const worker = `${pool}/${name}`;
           if (Option.isSome(await find(ctx, worker))) throw new Error("machine identifier already claimed");
-          const receipt = {
-            organization,
-            pool,
-            getBound: await createFunctionHandle(workerFunctions.getBound),
-            removeBound: await createFunctionHandle(workerFunctions.removeBound),
-          };
+          const receipt = await receiptFor(pool);
           const job = await ctx.scheduler.runAfter(0, workerAction, { worker, operation: "start" });
           await ctx.db.insert("computeLaunches", {
             workflow,
@@ -701,7 +882,7 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
     }),
 
     worker: internalActionGeneric({
-      args: { worker: v.string(), operation: v.optional(v.union(v.literal("start"), v.literal("refresh"))) },
+      args: { worker: v.string(), operation: v.optional(v.union(v.literal("start"), v.literal("refresh"), v.literal("remove"))) },
       handler: async (ctx, args) => {
         const { worker } = args;
         const maybeOperation = Option.fromUndefinedOr(args.operation);
@@ -733,6 +914,46 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           const answered = resourceOf(answer);
           return answered.id !== worker || answered.pool !== id;
         };
+        const maybeMachine = machineReceiptOf(row);
+        /**
+         * Asks the connector to destroy a machine of the machine contract, through its own connection and then the
+         * organization's others to the same account, and records what it answered: gone, or what was left and why.
+         */
+        const removeMachine = async (receipt: MachineReceipt) => {
+          const maybeRemoval = Option.liftPredicate(
+            await ctx.runMutation(claim, { workflow, beforeWorkerAction: { launch: row._id, operation: "destroyMachine" } }),
+            isRemoval,
+          );
+          if (Option.isNone(maybeRemoval)) {
+            const reason = "the launcher can no longer reach the connector function that started this machine";
+            await ctx.runMutation(removed, { worker, gone: false, reason });
+            return { status: "pending" };
+          }
+          const { destroyMachine, connections } = maybeRemoval.value;
+          const reasons: Array<string> = [];
+          for (const through of connections) {
+            const answer = await ctx.runAction(destroyMachine, { ...machineRequestOf(row, receipt), connection: through }).then(
+              (answered: unknown) => machineAnswerOf(answered),
+              (): MachineAnswer => ({ status: "refused", reason: "the call failed" }),
+            );
+            if (answer.status === "gone") {
+              await ctx.runMutation(removed, { worker, gone: true });
+              return { status: "gone" };
+            }
+            reasons.push(`through ${through}: ${"reason" in answer ? answer.reason : answer.status}`);
+          }
+          await ctx.runMutation(removed, { worker, gone: false, reason: reasons.join("; ") });
+          return { status: "pending" };
+        };
+        /** Gives a launch of the machine contract its first result, if it has none, and removes its machine. */
+        const endAndRemove = async (receipt: MachineReceipt, result: string) => {
+          if (Option.isNone(resultOf(row))) await ctx.runMutation(settle, { worker, result, ended: false });
+          return await removeMachine(receipt);
+        };
+        if (Option.contains(maybeOperation, "remove")) {
+          if (Option.isNone(maybeMachine)) return { status: "refused", reason: "only a machine of the machine contract is removed this way" };
+          return await removeMachine(maybeMachine.value);
+        }
         if (isRead && row.state === "ended" && (neverStarted(row) || isPastGrace(row))) return { status: "missing" };
         if (!isRead && row.state === "ended") return { status: "ended" };
         if (isStart && !isAwaiting(row)) return { status: "already dispatched" };
@@ -769,6 +990,39 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
           };
           // A warm machine runs until it is removed, so the connector is given no timeout for it.
           const machine = warm ? Struct.omit(assignment.machine, ["timeoutSeconds"]) : assignment.machine;
+          if (Option.isSome(maybeMachine)) {
+            const maybeReportUrl = reportUrlOf();
+            if (Option.isNone(maybeReportUrl)) throw new Error("the launcher has no address for a machine's report");
+            // The secret goes to the machine alone: the row keeps its hash, written with the dispatch.
+            const secret = reportSecret();
+            const reportSecretHash = await sha256(secret);
+            const maybeReply = Option.fromNullishOr(await ctx.runMutation(claim, { workflow, beforeCreate: worker, reportSecretHash }).catch(() => false));
+            if (Option.isNone(maybeReply)) return { status: "already dispatched" };
+            const maybeCreation = Option.liftPredicate(maybeReply.value, isMachineCreation);
+            if (Option.isNone(maybeCreation) || Date.now() >= deadline) {
+              await ctx.runMutation(settle, { worker, result: "not started: assignment unavailable", ended: true, pendingOnly: Option.isNone(maybeCreation) });
+              return { status: "refused" };
+            }
+            const { createMachine, mounts } = maybeCreation.value;
+            const create: CreateMachine = {
+              ...machineRequestOf(row, maybeMachine.value),
+              spec: { ...machine, filesystems: [...mounts], environment, report: { url: maybeReportUrl.value, secret } },
+            };
+            // A create whose answer is lost is no answer: the next refresh finds the machine by its label, or settles it.
+            const maybeAnswer = await ctx.runAction(createMachine, create).then(
+              (answered: unknown) => Option.some(machineAnswerOf(answered)),
+              () => Option.none<MachineAnswer>(),
+            );
+            if (Option.isNone(maybeAnswer)) return { status: "unanswered" };
+            const created = maybeAnswer.value;
+            if (created.status === "created" && created.machine.id !== worker) {
+              await ctx.runMutation(settle, { worker, result: "worker receipt mismatch", ended: false });
+              return { status: "refused", reason: "unexpected provider worker" };
+            }
+            if (created.status === "created") await ctx.runMutation(settle, { worker, ended: false, account: created.account });
+            else await ctx.runMutation(settle, { worker, result: `not started: ${"reason" in created ? created.reason : created.status}`, ended: true });
+            return { status: created.status };
+          }
           // This is the last database transaction before the external action. Never retry an ambiguous create.
           const maybeAnswered = Option.fromNullishOr(await ctx.runMutation(claim, { workflow, beforeCreate: worker }).catch(() => false));
           // A concurrent dispatch consumed the reservation. It alone owns settlement.
@@ -795,6 +1049,45 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         if (isAwaiting(row)) {
           if (!isRead) await ctx.runMutation(settle, { worker, result: "not started: dispatch interrupted", ended: true, pendingOnly: true });
           return { status: "missing" };
+        }
+        if (Option.isSome(maybeMachine)) {
+          const receipt = maybeMachine.value;
+          const request = machineRequestOf(row, receipt);
+          if (row.state === "ended") return { status: "missing" };
+          const maybeGet = Option.liftPredicate(
+            await ctx.runMutation(claim, { workflow, beforeWorkerAction: { launch: row._id, operation: "getMachine" } }),
+            isMachineHandle,
+          );
+          if (isRead) {
+            if (Option.isNone(maybeGet)) return { status: "refused", reason: "worker permission unavailable" };
+            return await ctx.runAction(maybeGet.value, request);
+          }
+          const now = Date.now();
+          const isOver = isDraining(row) || now >= deadline;
+          const overResult = now >= deadline ? "past its deadline" : "removed";
+          if (Option.isNone(maybeGet)) return await endAndRemove(receipt, "the launcher can no longer read this machine");
+          const answer = await ctx.runAction(maybeGet.value, request).then(
+            (answered: unknown) => machineAnswerOf(answered),
+            (): MachineAnswer => ({ status: "refused", reason: "the call failed" }),
+          );
+          if (answer.status === "found") {
+            if (answer.machine.id !== worker) return { status: "refused", reason: "unexpected provider worker" };
+            // A create whose answer was lost left no account: the first read that finds the machine records it, and only then.
+            if (Option.isNone(Option.fromUndefinedOr(row.account))) await ctx.runMutation(settle, { worker, ended: false, account: answer.account });
+            if (answer.machine.state === "stopped") return await endAndRemove(receipt, "stopped without a report");
+            if (isOver) return await endAndRemove(receipt, overResult);
+            if (answer.machine.state === "running" && row.state === "starting") await ctx.runMutation(settle, { worker, ended: false });
+            return { status: "found" };
+          }
+          if (answer.status === "gone") {
+            // `removed` decides whether an empty listing this soon after the create settles anything.
+            const result = row.state === "starting" ? "not started: create unanswered" : "missing at the connector";
+            await ctx.runMutation(removed, { worker, gone: true, result });
+            return { status: "gone" };
+          }
+          // No answer says nothing of the machine: it is removed once its launch is over, and read again next turn otherwise.
+          if (isOver) return await endAndRemove(receipt, overResult);
+          return { status: "unavailable" };
         }
         const authorize = async (operation: "getBound" | "removeBound") =>
           Option.liftPredicate(await ctx.runMutation(claim, { workflow, beforeWorkerAction: { launch: row._id, operation } }), isHandle);
@@ -922,6 +1215,8 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         output: v.optional(v.string()),
         ended: v.boolean(),
         pendingOnly: v.optional(v.boolean()),
+        /** The cloud account a machine of the machine contract was created in, as `createMachine` answered it. */
+        account: v.optional(v.string()),
         cleanupUnconfirmed: v.optional(v.boolean()),
       },
       handler: async (ctx: Mutation, args) => {
@@ -951,7 +1246,9 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
         }
         const maybeResult = Option.fromUndefinedOr(args.result);
         if (Option.isNone(maybeResult)) {
-          if (row.state === "starting") await ctx.db.patch(row._id, { state: "running" });
+          const maybeAccount = Option.fromUndefinedOr(args.account);
+          if (Option.isSome(maybeAccount)) await ctx.db.patch(row._id, { account: maybeAccount.value });
+          else if (row.state === "starting") await ctx.db.patch(row._id, { state: "running" });
           return;
         }
         // The first result stays: what comes after it is the launcher's own cleaning up.
@@ -962,8 +1259,135 @@ export function computeLauncherFunctions(input: ComputeLauncherInput) {
               ...encodeExit({ exitCode: Option.fromNullishOr(args.exitCode) }),
               ...(await startFailureOf(ctx, { row, result: maybeResult.value, maybeOutput: Option.fromUndefinedOr(args.output) })),
             };
+        if (Option.isSome(machineReceiptOf(row))) {
+          // The first result of a machine whose run this row keeps ends its report secret and, once a create was sent, starts
+          // its removal: every launch whose create was sent ends with the connector saying nothing of the machine is left.
+          const now = Date.now();
+          const isFirst = Option.isNone(maybeKept) && Option.isSome(Option.fromUndefinedOr(row.dispatchedAt)) && !isMachineGone(row);
+          const ending = args.ended ? { state: "ended" as const, endedAt: now } : { draining: true };
+          const removal = isFirst ? { removalDueAt: now } : {};
+          await ctx.db.replace(row._id, { ...Struct.omit(row, ["awaitingCreate", "reportSecretHash"]), ...removal, ...reported, ...ending });
+          return;
+        }
         if (args.ended) await ctx.db.replace(row._id, { ...Struct.omit(row, ["awaitingCreate"]), state: "ended", endedAt: Date.now(), ...reported });
         else await ctx.db.patch(row._id, { draining: true, ...reported });
+      },
+    }),
+
+    /**
+     * Whether a machine's report naming `worker`, with a secret of hash `secretHash`, would be taken now: what the report route
+     * asks before it stores anything, so a report nobody would take costs no file. `report` decides again when it takes one.
+     */
+    reportTaken: internalQueryGeneric({
+      args: { worker: v.string(), secretHash: v.string(), timedOut: v.boolean() },
+      handler: async (ctx: Query, args): Promise<boolean> => Option.isSome(await findReportedLaunch(ctx, args)),
+    }),
+
+    /**
+     * A machine's report, as the organization's report route passes it on (`computeFunctions(...).workerReport`): taken
+     * once, only for a launch of the machine contract that has no result yet, and only with the secret made for it, whose
+     * hash the launch keeps. Taking it gives the launch its result and starts the machine's removal at once. `output` is
+     * what the report printed, session tokens removed; `outputFile` the same as a stored file, which the route deletes
+     * when the report is refused or this mutation fails.
+     */
+    report: internalMutationGeneric({
+      args: {
+        worker: v.string(),
+        secretHash: v.string(),
+        exitCode: v.union(v.number(), v.null()),
+        timedOut: v.boolean(),
+        output: v.string(),
+        outputFile: v.id("_storage"),
+      },
+      handler: async (ctx: Mutation, args): Promise<"accepted" | "refused"> => {
+        const maybeRow = await findReportedLaunch(ctx, args);
+        if (Option.isNone(maybeRow)) return "refused";
+        const row = maybeRow.value;
+        const now = Date.now();
+        const maybeExitCode = args.timedOut ? Option.none<number>() : Option.fromNullOr(args.exitCode);
+        const result = reportedResultOf({ timedOut: args.timedOut, maybeExitCode });
+        const job = await ctx.scheduler.runAfter(0, workerAction, { worker: args.worker, operation: "remove" });
+        await ctx.db.replace(row._id, {
+          ...Struct.omit(row, ["reportSecretHash", "awaitingCreate"]),
+          result,
+          ...encodeExit({ exitCode: maybeExitCode }),
+          ...(await startFailureOf(ctx, { row, result, maybeOutput: Option.some(args.output) })),
+          outputFile: args.outputFile,
+          outputExpiresAt: now + MACHINE_OUTPUT_KEPT_MS,
+          draining: true,
+          removalDueAt: now,
+          job,
+        });
+        return "accepted";
+      },
+    }),
+
+    /**
+     * What a removal of a machine of the machine contract came to. `gone`: the connector answered that nothing carrying its
+     * label is left, which ends the launch (with `result` if it has none). Otherwise what was left and why: the launch ends,
+     * as it can take no task, and its removal is tried again later, longer each time up to an hour, without end. An empty
+     * listing of a launch still starting, less than `CREATE_SETTLE_MS` after its create was sent, settles nothing: the
+     * system may not list the machine yet.
+     */
+    removed: internalMutationGeneric({
+      args: { worker: v.string(), gone: v.boolean(), reason: v.optional(v.string()), result: v.optional(v.string()) },
+      handler: async (ctx: Mutation, args) => {
+        if (!inScope(args.worker)) return;
+        const maybeRow = Option.filter(await find(ctx, args.worker), (row) => Option.isSome(machineReceiptOf(row)) && isOf(row, organization));
+        if (Option.isNone(maybeRow)) return;
+        const row = maybeRow.value;
+        const now = Date.now();
+        const maybeResult = Option.orElse(resultOf(row), () => Option.fromUndefinedOr(args.result));
+        const maybeSettling = Option.filter(Option.fromUndefinedOr(row.dispatchedAt), (at) => row.state === "starting" && now < at + CREATE_SETTLE_MS);
+        if (args.gone && Option.isSome(maybeSettling)) {
+          const isOver = isDraining(row) || now >= row.deadline || Option.isSome(resultOf(row));
+          if (isOver) await ctx.db.patch(row._id, { removalDueAt: maybeSettling.value + CREATE_SETTLE_MS });
+          return;
+        }
+        const result = Option.getOrElse(maybeResult, () => "removed");
+        const reported = Option.isSome(resultOf(row))
+          ? {}
+          : { result, ...encodeExit({ exitCode: Option.none() }), ...(await startFailureOf(ctx, { row, result, maybeOutput: Option.none() })) };
+        const ended = row.state === "ended" ? {} : { state: "ended" as const, endedAt: now };
+        const kept = Struct.omit(row, ["awaitingCreate", "reportSecretHash", "removalDueAt", "removalAttempts", "removalFailure", "machineGoneAt"]);
+        if (args.gone) {
+          await ctx.db.replace(row._id, { ...kept, ...reported, ...ended, machineGoneAt: now });
+          return;
+        }
+        const attempts = Option.getOrElse(Option.fromUndefinedOr(row.removalAttempts), () => 0) + 1;
+        const reason = Option.getOrElse(Option.fromUndefinedOr(args.reason), () => "the connector left something of the machine");
+        const retry = { removalDueAt: now + removalDelayOf(attempts), removalAttempts: attempts, removalFailure: reason };
+        await ctx.db.replace(row._id, { ...kept, ...reported, ...ended, ...retry });
+      },
+    }),
+
+    /**
+     * The hourly look at one pool of one connection for machines still listed after their launch was confirmed gone, such
+     * as one whose create answered late: each one's removal is made due again. A listed machine this launcher has no launch
+     * for is left to whoever made it and named in the answer, never removed.
+     */
+    sweep: internalActionGeneric({
+      args: { connection: v.string(), pool: v.string(), deployment: v.string() },
+      handler: async (ctx, args) => {
+        const maybeList = machineFunction("listMachines");
+        if (Option.isNone(maybeList)) return { status: "unavailable", unknown: [] };
+        const answer: unknown = await ctx.runAction(maybeList.value, { connection: args.connection, organization, id: args.pool, deployment: args.deployment });
+        const maybeListed = listedMachinesOf(answer);
+        if (Option.isNone(maybeListed)) return { status: "unavailable", unknown: [] };
+        const unknown: Array<string> = [];
+        for (const worker of maybeListed.value) {
+          const maybeRow = Option.fromNullOr(await ctx.runQuery(launchedRow, { worker }));
+          if (Option.isNone(maybeRow)) {
+            unknown.push(worker);
+            continue;
+          }
+          const row = maybeRow.value;
+          const isOurs = Option.exists(machineReceiptOf(row), (receipt) => receipt.deployment === args.deployment && receipt.pool === args.pool);
+          if (isOurs && isMachineGone(row)) {
+            await ctx.runMutation(removed, { worker, gone: false, reason: "the machine was listed after it was confirmed gone" });
+          }
+        }
+        return { status: "swept", unknown };
       },
     }),
   };

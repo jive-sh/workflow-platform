@@ -38,7 +38,17 @@ export const computeLauncherTables = {
     connection: v.string(),
     holder: v.string(),
     /** Stable Convex function handles. Never store a create handle or session token. */
-    receipt: v.optional(v.object({ organization: v.string(), pool: v.string(), getBound: v.string(), removeBound: v.string() })),
+    receipt: v.optional(
+      v.union(
+        /** A machine started through the connector's bound operations, which keeps its run: every launch before 8.0.0. */
+        v.object({ organization: v.string(), pool: v.string(), getBound: v.string(), removeBound: v.string() }),
+        /**
+         * A machine started through the stateless machine contract (8.0.0), whose run this row keeps: the connector finds
+         * it by the label it derives from the organization, `deployment` (this server's own address) and the worker id.
+         */
+        v.object({ organization: v.string(), pool: v.string(), deployment: v.string(), getMachine: v.string(), destroyMachine: v.string() }),
+      ),
+    ),
     workflow: v.union(v.string(), v.null()),
     resource: v.union(v.string(), v.null()),
     step: v.optional(v.string()),
@@ -74,13 +84,38 @@ export const computeLauncherTables = {
      * Only members who may read the workflow see it, through its resource requirements.
      */
     output: v.optional(v.string()),
+    // The rest is written only for a launch with a machine receipt (8.0.0), whose run this row keeps whole.
+    /**
+     * The sha256 hex of the one-time secret the machine's report must carry: written in the transaction that dispatches the
+     * create, and cleared by the launch's first result of any kind, so one report at most is taken and none after.
+     */
+    reportSecretHash: v.optional(v.string()),
+    /** When `createMachine` was sent: an empty listing of the machine's label settles nothing until `CREATE_SETTLE_MS` after. */
+    dispatchedAt: v.optional(v.number()),
+    /** The cloud account or team the connection acts in, as `createMachine` answered it: a removal may go through any of its connections. */
+    account: v.optional(v.string()),
+    /** Whether the machine was created with `timeoutSeconds`, so that only its report may say it timed out. */
+    timed: v.optional(v.boolean()),
+    /** The end of what the machine printed, as its report carried it, with session tokens removed: a file, kept until `outputExpiresAt`. */
+    outputFile: v.optional(v.id("_storage")),
+    outputExpiresAt: v.optional(v.number()),
+    /** When the launcher next asks the connector to destroy the machine; cleared once it answers that nothing is left. */
+    removalDueAt: v.optional(v.number()),
+    /** How many removals in a row left something, and why the last did: shown to members while the machine may still cost money. */
+    removalAttempts: v.optional(v.number()),
+    removalFailure: v.optional(v.string()),
+    /** When the connector answered that nothing carrying the machine's label is left. */
+    machineGoneAt: v.optional(v.number()),
   })
     .index("by_worker", ["worker"])
     .index("by_state", ["state"])
     .index("by_workflow_state", ["workflow", "state"])
     .index("by_workflow_state_worker", ["workflow", "state", "worker"])
     .index("by_state_workflow", ["state", "workflow"])
-    .index("by_holder", ["holder"]),
+    .index("by_holder", ["holder"])
+    .index("by_removal_due", ["removalDueAt"])
+    .index("by_output_expiry", ["outputExpiresAt"])
+    .index("by_machine_gone", ["machineGoneAt"]),
 };
 
 export type LauncherModel = DataModelFromSchemaDefinition<SchemaDefinition<typeof computeLauncherTables, true>>;
@@ -157,6 +192,10 @@ export interface FailedMachineLaunchUse {
   readonly reason: string;
 }
 
+/** Whether a launch's machine was asked to go and something of it was left the last time: it may still cost money. */
+const isRemovalPending = (row: Launch): boolean =>
+  Option.isSome(Option.fromUndefinedOr(row.removalFailure)) && Option.isNone(Option.fromUndefinedOr(row.machineGoneAt));
+
 /**
  * Why a failed machine ended, as a member reads it: its result and exit code, and for a machine that ended before taking a
  * task, that it did, whether its step is held and until when (from `ended`, the workflow's other ended launches, newest
@@ -164,7 +203,9 @@ export interface FailedMachineLaunchUse {
  */
 const failureReasonOf = (row: Launch, ended: ReadonlyArray<Launch>): string => {
   const exit = Option.match(Option.fromNullishOr(row.exitCode), { onNone: () => "", onSome: (code) => ` (exit ${code})` });
-  const reason = `${Option.getOrElse(Option.fromUndefinedOr(row.result), () => "unknown")}${exit}`;
+  const maybePendingFailure = Option.filter(Option.fromUndefinedOr(row.removalFailure), () => isRemovalPending(row));
+  const pending = Option.match(maybePendingFailure, { onNone: () => "", onSome: (failure) => `; the machine may still be running: ${failure}` });
+  const reason = `${Option.getOrElse(Option.fromUndefinedOr(row.result), () => "unknown")}${exit}${pending}`;
   if (!isTrue(Option.fromUndefinedOr(row.endedBeforeTask))) return reason;
   const maybeHeld = Option.flatMap(
     Option.all({
@@ -205,7 +246,7 @@ export const findLatestMachineLaunchUse = async (
     if (
       !Option.contains(Option.fromNullOr(row.resource), input.resource) ||
       Option.isNone(maybeEndedAt) ||
-      !isFailedEnd(Option.getOrElse(Option.fromUndefinedOr(row.result), () => ""))
+      (!isFailedEnd(Option.getOrElse(Option.fromUndefinedOr(row.result), () => "")) && !isRemovalPending(row))
     ) {
       continue;
     }

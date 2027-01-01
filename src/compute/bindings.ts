@@ -30,6 +30,28 @@ export type CreateWorker = BoundRequest & {
 };
 export type ExistingWorker = BoundRequest & { worker: string };
 
+/**
+ * What the launcher sends with each call of the stateless machine contract (8.0.0): the connection, the organization, the
+ * pool, the worker id it chose, and its own deployment, which with the organization and the worker id names the machine's
+ * label. No owner: the launch row alone proves whose machine it is.
+ */
+export type MachineRequest = { connection: string; organization: string; id: string; worker: string; deployment: string };
+export type CreateMachine = MachineRequest & {
+  spec: Omit<Infer<typeof createdMachineValidator>, "filesystems"> & {
+    filesystems: Array<CreatedMount>;
+    environment: Record<string, string>;
+    report: { url: string; secret: string };
+  };
+};
+
+/**
+ * Which of the compute provider's contracts the connector at `mount` implements, as its installed version says: `bound`
+ * (`createBound`, `getBound`, `removeBound`: the connector keeps each machine's run), or `machine` (0.8.0's
+ * `createMachine`, `getMachine`, `destroyMachine`, `listMachines`: the launcher keeps it, and the machine reports to
+ * `workerReportPath(system)`). Either way a launch already started keeps the contract it was started with.
+ */
+export type ConnectorContract = { readonly contract: "bound" } | { readonly contract: "machine"; readonly system: string };
+
 export interface WorkerRequest {
   readonly workflow: string;
   readonly step: string;
@@ -49,6 +71,7 @@ export interface ComputeLauncherInput {
   readonly workerModule: string;
   /** The connector mount's trusted pool setting, for a deployment that is scoped to one pool. */
   readonly maybeWorkerScopedPool: Option.Option<string>;
+  readonly connector: ConnectorContract;
   readonly workflows: ReadonlyArray<AnyWorkflow>;
   /** The app's components: each installed workflow's by its name, and the compute connector's at `mount`. */
   readonly components: Readonly<Record<string, object>>;
@@ -69,6 +92,16 @@ export interface ComputeLauncherInput {
     ): Promise<boolean>;
     /** Whether the organization lets a step's machine run on this binding now; false refuses it one. */
     mayRunMachine(ctx: GenericMutationCtx<GenericDataModel>, request: WorkerRequest): Promise<boolean>;
+    /**
+     * The organization's active connections (the connector's own ids, as a launch keeps them) to the cloud `account` that
+     * reach `pool`, which a machine's removal goes through once the connection that started it can't (disconnected, say):
+     * removing a machine only lowers what it costs, and its label carries the organization and this deployment. `account`
+     * is what the connector's `createMachine` answered. None where there are none.
+     */
+    findConnectionsOfAccount(
+      ctx: GenericMutationCtx<GenericDataModel>,
+      asked: { readonly account: string; readonly pool: string },
+    ): Promise<ReadonlyArray<string>>;
   };
   readSpendingLimit(ctx: GenericMutationCtx<GenericDataModel>): Promise<{ holds: boolean }>;
   readonly findOrganizationSiteUrl: () => Option.Option<string>;

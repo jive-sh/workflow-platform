@@ -288,11 +288,13 @@ async function fixture(
     workflows: options.brokenFirst ? [broken, installed] : [installed],
     components,
     maybeWorkerScopedPool: Option.some(workerScopedPool),
+    connector: { contract: "bound" },
     resources: {
       requirementsFor,
       findAvailableModel: async (_, names, bindings) =>
         Option.map(Option.fromUndefinedOr(names.find((entry) => !unavailable.has(entry))), (name) => ({ binding: itemOf(bindings, name) })),
       modelChoiceAvailable: async () => false,
+      findConnectionsOfAccount: async () => [],
       mayRunMachine: async (_, request) => {
         requests.push(request);
         const sibling = options.sibling && request.resource === "spare" && request.step === "publish";
@@ -962,7 +964,20 @@ test("scope excludes foreign rows from provider actions without dropping their h
   expect(f.created).toEqual([]);
   expect(f.lookups).toEqual([]);
   expect(nth(await f.rows(), 0)).toMatchObject(foreign);
-  expect(Object.keys(f.launcher).sort()).toEqual(["claim", "launch", "launched", "renew", "settle", "waiting", "wake", "worker"]);
+  expect(Object.keys(f.launcher).sort()).toEqual([
+    "claim",
+    "launch",
+    "launched",
+    "removed",
+    "renew",
+    "report",
+    "reportTaken",
+    "settle",
+    "sweep",
+    "waiting",
+    "wake",
+    "worker",
+  ]);
   const read = makeFunctionReference<"action">("launcher:worker");
   expect(await f.t.action(read, { worker: foreign.worker })).toMatchObject({ status: "refused" });
   await f.t.run((ctx) => ctx.db.patch(id, { state: "ended", endedAt: Date.now() }));

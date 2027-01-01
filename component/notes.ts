@@ -140,8 +140,10 @@ interface NoteRow {
  * note where its run started, a note left on the task where it was left, each with its own `at`. Unlike `notesOfTask` it
  * leaves none out. Both kinds are read from the indexes every task already has (`by_task`, which ends in the creation
  * time), at most `numItems + 1` rows of each from the cursor on, so a page reads a bounded number of rows however many
- * notes the task has, and a note added later comes after every page already read. A page can hold fewer than `numItems`
- * notes, even none, where runs that said nothing filled its reads; its cursor still moves past them.
+ * notes the task has. A note left on the task later, and the note of a run that starts later, come after every page
+ * already read; the note of a run still going while its page is read does not: it appears where that run started, which
+ * may be in a page already read. A page can hold fewer than `numItems` notes, even none, where runs that said nothing
+ * filled its reads; its cursor still moves past them.
  */
 export const notesPageOf = async (
   db: DatabaseReader,

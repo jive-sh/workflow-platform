@@ -105,6 +105,7 @@ const fixture = async () => {
     workflows: [reports, kept, notes],
     components,
     maybeWorkerScopedPool: Option.some(pool),
+    connector: { contract: "bound" },
     resources: {
       requirementsFor: async (): Promise<ReadonlyArray<Requirement>> => {
         counts.requirements++;
@@ -114,6 +115,7 @@ const fixture = async () => {
       },
       findAvailableModel: async () => Option.none(),
       modelChoiceAvailable: async () => false,
+      findConnectionsOfAccount: async () => [],
       mayRunMachine: async () => {
         counts.capabilities++;
         return control.permitted;

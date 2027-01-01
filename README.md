@@ -484,8 +484,10 @@ of it.
 A page gives at most 100 tasks or notes, whatever it asks for. A task's place in the list is its place in the
 workflow's tasks, so tasks made while a reader pages come before the pages already read. Notes page in the order
 their records were made: a run's note where its run started, a note left on the task where it was left, each with the
-`at` it was said at. So a run's note can come before a note left while that run went on, though its `at` is later. The
-pages read the indexes every task already has, so 7.3.0 adds no index.
+`at` it was said at. So a run's note can come before a note left while that run went on, though its `at` is later. A
+note left on the task later, and the note of a run that starts later, come after every page already read; the note of a
+run still going while a page is read does not: it appears where that run started, which may be in a page already read.
+The pages read the indexes every task already has, so 7.3.0 adds no index.
 
 **A move** sets the next step of a task without an event, in one transaction:
 
@@ -783,9 +785,10 @@ The organization supplies installed workflows and components, active bindings, a
 session provider to `computeLauncherFunctions` (or `computeHostLauncherFunctions`, which adds `prepareCompute`,
 `requireActiveCompute` gating, and bound-worker capability resolution). Spread `computeLauncherTables`
 (`computePreparation`, `computeSchedules`, `computeLaunches`) into the app schema. Export
-`wake`, `launch`, `worker`, `launched`, `claim` and `settle` (plus `prepare` when using
+`wake`, `launch`, `worker`, `launched`, `claim`, `settle`, `reportTaken`, `report`, `removed` and `sweep` (plus `prepare` when using
 `computeHostLauncherFunctions` or `prepareCompute`) as internal functions from the same module, and `renew` and
-`waiting` beside them as public ones: warm machines call those two with their own session.
+`waiting` beside them as public ones: warm machines call those two with their own session. Pass `connector`, the
+contract the installed compute connector has (below), and `resources.findConnectionsOfAccount`.
 
 For organization-server compute host integration, the package also exports:
 
@@ -933,6 +936,54 @@ during removal leaves the worker draining for a later retry.
 Use `launched({ worker })` to read a historical record. A record without a receipt never authorizes a
 provider call, including a result lookup. An unexpected active record without a receipt blocks new starts
 for that workflow until the old installation records its end.
+
+### Machines of the stateless machine contract (8.0.0)
+
+A connector of `jive-resource-provider-compute` 0.8.0's machine contract keeps nothing of a machine: the launch row keeps
+its whole run. Tell the launcher which contract the connector at `mount` has, since Convex's component reference answers
+every function name and can't be asked:
+
+```ts
+computeLauncherFunctions({ ...launcher, connector: { contract: "machine", system: "digitalocean" } })
+// or, for a connector that keeps each machine's run itself:
+computeLauncherFunctions({ ...launcher, connector: { contract: "bound" } })
+```
+
+A launch keeps the contract it was started with: one started through the bound operations is read and removed through
+them to its end, whatever `connector` says now, and its report still goes to its connector.
+
+1. The claim writes the launch with a receipt naming `getMachine`, `destroyMachine` and this deployment's address
+   (`CONVEX_CLOUD_URL`), which with the organization and the worker id names the label the connector puts on every
+   resource of the machine.
+2. The start draws a one-time report secret, and the transaction that dispatches the create keeps only its sha256
+   (`reportSecretHash`) and when the create was sent (`dispatchedAt`). It calls `workers.createMachine` with
+   `{ connection, organization, id, worker, deployment, spec }`, the spec carrying `report: { url, secret }`, where `url` is
+   the organization's `workerReportPath(system)`. A create whose answer is lost is no answer: the next refresh asks
+   `getMachine`, which finds the machine by its label, and an empty listing is trusted only `CREATE_SETTLE_MS` (5 minutes)
+   after the create was sent.
+3. Each wake refreshes a live launch with `getMachine`: `running` moves the launch to running; a machine `stopped` without
+   a report, a drained launch and one past its deadline are given their result and removed. A launch with no `account`
+   (its create lost its answer) records the one `getMachine` answers, and only then writes for it.
+4. The machine posts its report to `computeFunctions(...).workerReport` with `{ worker, secret, exitCode, timedOut,
+   outputBase64 }`. The route first asks the launcher's `reportTaken` whether the report would be taken, and stores nothing
+   when it wouldn't. Otherwise it stores the output, with session tokens removed, as a file (deleted again if `report`
+   refuses or fails), and the launcher's `report` takes
+   it once, only with the secret whose hash the launch keeps, only while the launch has no result, and `timedOut` only
+   for a machine created with a timeout. Any first result clears the hash, so no report is taken after it. Taking it
+   starts the removal at once. The file is kept 7 days (`MACHINE_OUTPUT_KEPT_MS`).
+5. Removal calls `destroyMachine` through the launch's connection, then each of
+   `resources.findConnectionsOfAccount(ctx, { account, pool })`, the organization's active connections to the cloud account
+   `createMachine` answered (kept on the launch as `account`) that reach the pool, until one answers `gone`: the launch then records
+   `machineGoneAt`. Otherwise it records what was left (`removalFailure`, shown with the failed machine to members) and
+   tries again after 1, 2, 4 … minutes, at most an hour, without end. The launch ends either way, so a stuck removal
+   costs its own reads and no claim of its workflow.
+6. Every wake deletes expired output files, at most 32 at a time, so they never pile up; an empty range reads no launch.
+   Each hour it also asks `listMachines` for each pool of a machine confirmed gone that day: a machine listed again is
+   removed again. One with no launch is only listed, never destroyed.
+
+The launcher never calls a connector's `workers.update`: a machine is drained and another started (compute 0.8.0 drops
+in-place update). Nothing here depends on a connector's own tables: a launch of the bound contract uses them through
+`getBound`, `removeBound` and `reports:report` until it ends, and the connector drains them in its own later release.
 
 ### Limit a test deployment to one pool
 

@@ -382,21 +382,21 @@ describe("preparing compute", () => {
 
 describe("computeFunctions", () => {
   test("fails construction when the compute connector component is not installed", () => {
-    expect(() => computeFunctions({ mount: MOUNT, system: "digitalocean", components: {} })).toThrow("has no component");
+    expect(() => computeFunctions({ mount: MOUNT, system: "digitalocean", components: {}, launcherModule: "computeLauncher" })).toThrow("has no component");
   });
 
   test("exposes only the route a worker reports on: no worker, filesystem, volume or grant function, and no CI route", () => {
-    expect(Object.keys(computeFunctions({ mount: MOUNT, system: "digitalocean", components: componentsGeneric() })).sort()).toEqual([
-      "workerReport",
-      "workerReportPath",
-    ]);
+    const functions = computeFunctions({ mount: MOUNT, system: "digitalocean", components: componentsGeneric(), launcherModule: "computeLauncher" });
+    expect(Object.keys(functions).sort()).toEqual(["workerReport", "workerReportPath"]);
   });
 
-  test("workerReport enforces payload size, schema decoding, and returns only 204 or 403", async () => {
+  test("workerReport enforces payload size and schema decoding, and passes a legacy machine's report to its connector, answering only 204 or 403", async () => {
+    // A machine the connector started through its bound operations names its connector tag, which holds no `/`.
+    const LEGACY_TAG = `jive-worker-${"a".repeat(24)}`;
     const components: Record<string, object> = componentsGeneric();
     const accepted: Array<unknown> = [];
     const makeHttp = (answer: object) => {
-      const compute = computeFunctions({ mount: MOUNT, system: "digitalocean", components });
+      const compute = computeFunctions({ mount: MOUNT, system: "digitalocean", components, launcherModule: "computeLauncher" });
       const app = convexTest(defineSchema({}), {
         "./convex/_generated/api.ts": () => Promise.resolve({}),
         "./convex/http.ts": async () => {
@@ -428,18 +428,18 @@ describe("computeFunctions", () => {
       (
         await ok.app.fetch(ok.path, {
           method: "POST",
-          body: JSON.stringify({ worker: `${POOL}/w1`, secret: "s", exitCode: jsonNull, timedOut: true, outputBase64: "" }),
+          body: JSON.stringify({ worker: LEGACY_TAG, secret: "s", exitCode: jsonNull, timedOut: true, outputBase64: "" }),
         })
       ).status,
     ).toBe(204);
-    expect(accepted).toEqual([{ worker: `${POOL}/w1`, secret: "s", ...nulls("exitCode"), timedOut: true, outputBase64: "" }]);
+    expect(accepted).toEqual([{ worker: LEGACY_TAG, secret: "s", ...nulls("exitCode"), timedOut: true, outputBase64: "" }]);
 
     const rejected = makeHttp({ status: "refused" });
     expect(
       (
         await rejected.app.fetch(rejected.path, {
           method: "POST",
-          body: JSON.stringify({ worker: `${POOL}/w1`, secret: "wrong", exitCode: 0, timedOut: false, outputBase64: "" }),
+          body: JSON.stringify({ worker: LEGACY_TAG, secret: "wrong", exitCode: 0, timedOut: false, outputBase64: "" }),
         })
       ).status,
     ).toBe(403);
@@ -464,6 +464,7 @@ describe("computeHostLauncherFunctions", () => {
       mount: MOUNT,
       workerModule: "workers",
       maybeWorkerScopedPool: Option.some(POOL),
+      connector: { contract: "bound" } as const,
       workflows: [buildWorkflow],
       components,
       connectors: { organization: ORGANIZATION, installed: [{ mount: MOUNT }] },
@@ -472,6 +473,7 @@ describe("computeHostLauncherFunctions", () => {
         findBoundFor: async () => Option.none(),
         findAvailableModel: async () => Option.none(),
         modelChoiceAvailable: async () => false,
+        findConnectionsOfAccount: async () => [],
       },
       readSpendingLimit: async () => ({ holds: false }),
       findOrganizationSiteUrl: () => Option.some("https://fixture.convex.site"),
@@ -506,6 +508,7 @@ describe("computeHostLauncherFunctions", () => {
       mount: MOUNT,
       workerModule: "workers",
       maybeWorkerScopedPool: Option.some(POOL),
+      connector: { contract: "bound" } as const,
       workflows: [buildWorkflow],
       components,
       connectors: { organization: ORGANIZATION, installed: [{ mount: MOUNT }] },
@@ -526,6 +529,7 @@ describe("computeHostLauncherFunctions", () => {
             : Option.none(),
         findAvailableModel: async () => Option.none(),
         modelChoiceAvailable: async () => false,
+        findConnectionsOfAccount: async () => [],
       },
       readSpendingLimit: async () => ({ holds: false }),
       findOrganizationSiteUrl: () => Option.some("https://fixture.convex.site"),
