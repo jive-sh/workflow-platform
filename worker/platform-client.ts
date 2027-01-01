@@ -8,6 +8,7 @@ import type { FoundTask } from "../src/definition/tasks";
 import type { StepMeasurements } from "../src/graph";
 import type { Immutable } from "../src/immutable";
 import { optionalField } from "../src/optional-field";
+import { PLATFORM_VERSION, STATED_PLATFORM_VERSION_KEY } from "../src/platform-version";
 import { findResourceCallRefusal } from "../src/worker-access/refusals";
 import type * as Wire from "./wire-validators";
 
@@ -111,6 +112,20 @@ const decodeBudgets = Schema.decodeUnknownEffect(WorkflowBudgets);
 export type WorkerModelOffer = Immutable<Infer<typeof Wire.modelOffer>>;
 export type TakeInput = Immutable<Infer<typeof Wire.taking>>;
 export type FindTasksInput = Immutable<Infer<typeof Wire.findingTasks>>;
+
+/**
+ * A take with the platform version `version` stated among its `packageVersions` (`STATED_PLATFORM_VERSION_KEY`), so a
+ * server from 8.4.0 knows which runs the worker can take, and one before it never sees the key. A run's refresh
+ * (`reportOnly`) states none: a server before 8.4.0 keeps no report from one whose `packageVersions` names more than
+ * its one workflow. Pure.
+ */
+export const statingPlatformVersion = (input: TakeInput, version: string): TakeInput =>
+  Option.isSome(Option.fromUndefinedOr(input.reportOnly))
+    ? input
+    : {
+        ...input,
+        packageVersions: { ...Option.getOrElse(Option.fromUndefinedOr(input.packageVersions), () => ({})), [STATED_PLATFORM_VERSION_KEY]: version },
+      };
 
 /** What a worker asks of the workflow platform in Convex: take a task, report on it, and read other tasks for its run. */
 export interface IWorkflowPlatformClient<Completion extends Option.Option<TaskWithdrawal> | void = Option.Option<TaskWithdrawal>> {
@@ -275,7 +290,10 @@ class ConvexClient implements IWorkflowPlatformClient {
   }
 
   *takeNext(input: TakeInput) {
-    const taken = yield* this.call("take", { ...input, steps: [...input.steps] });
+    // Only a signed-in machine's take goes to `workers:take`, which reads `packageVersions`. The internal take an admin key calls has none.
+    const isSignedIn = Option.isSome(Option.fromUndefinedOr(this.options.sessionToken));
+    const sent = isSignedIn ? statingPlatformVersion(input, PLATFORM_VERSION) : input;
+    const taken = yield* this.call("take", { ...sent, steps: [...sent.steps] });
     return yield* Effect.mapError(decodeTaken(taken), (cause) => new PlatformCallFailed({ call: "take", cause }));
   }
 

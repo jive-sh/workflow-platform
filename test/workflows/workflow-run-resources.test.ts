@@ -94,6 +94,15 @@ describe("a run's call", () => {
     expect(await call({ ...judged, claims: [] }, classify)).toEqual({ answer: no("the run did not take this inference resource"), calls: [] });
   });
 
+  test("classifies with the organization's classifier an agent's step lists beside its group, on its binding and nothing else", async () => {
+    expect((await call(TAKEN, classify)).calls).toEqual([
+      { name: "classifiers.classify", args: { ...classify.args, id: "jev", connection: "a1", organization } },
+    ]);
+    for (const other of [{ function: "get" }, { args: { ...classify.args, id: "other" } }, { args: { ...classify.args, model: "other" } }]) {
+      expect(await call(TAKEN, { ...classify, ...other })).toEqual({ answer: no(""), calls: [] });
+    }
+  });
+
   test("reads the filesystem its step is bound to, and does nothing else on a compute connector", async () => {
     const files = { resource: "data", module: "filesystems", function: "get" };
     for (const args of [{}, { args: { id: "pool/data" } }])
@@ -192,7 +201,30 @@ describe("what a run reaches", () => {
     const chose = { ...RUNNING, runs: { r1: { ...running, modelChoice: CHOICE } } };
     expect(await ofRun(chose, { resource: "judge" })).toEqual(no("the resource call does not belong to the current run"));
     expect(await ofRun(chose, { resource: "code" })).toEqual({ status: "bound", bound: code });
-    expect(await ofRun(TAKEN, { resource: "judge" })).toEqual(no("the run did not take this inference resource"));
+  });
+
+  test("is the organization's classifier an agent's step lists beside its group, as the model it is bound to", async () => {
+    expect(await ofRun(TAKEN, { resource: "judge" })).toEqual({ status: "bound", bound: jev, model: "jev" });
+  });
+
+  const NOT_THE_RUNS = "the resource call does not belong to the current run";
+  const NO_LONGER = "the classifier is no longer authorized or available";
+  const WORKERS = "A worker-provided model has no connector operations.";
+  const runOf = (run: object): Server => ({ ...TAKEN, runs: { r1: { ...running, modelChoice: CHOICE, ...run } } });
+  const rebound = [...Object.values(BOUND).filter(({ resource }) => resource !== "judge"), { ...BOUND.judge, instance: "other" }];
+  /** A step whose own group is the classifier's, with a run that took it, though not by a claim of it. */
+  const judging: Server = { ...runOf({ modelChoice: { resource: "judge", model: "jev", connector: "The claude" } }), maybeGroup: Option.some("judging") };
+  test.each([
+    { name: "to generate with", server: TAKEN, args: { generation: true }, reason: "inference requires the run's selected model resource" },
+    { name: "for a run nobody knows", server: TAKEN, args: { run: "gone" }, reason: NOT_THE_RUNS },
+    { name: "for a run that has ended", server: runOf({ status: "ended" }), args: {}, reason: NOT_THE_RUNS },
+    { name: "for a run of another step", server: runOf({ step: "check" }), args: {}, reason: NOT_THE_RUNS },
+    { name: "while its model has no room", server: { ...TAKEN, capacity: () => ({ available: false }) }, args: {}, reason: NO_LONGER },
+    { name: "once it is bound to a model the workflow doesn't choose", server: { ...TAKEN, bindings: rebound }, args: {}, reason: NO_LONGER },
+    { name: "where the organization declares it the worker's", server: { ...TAKEN, workerModels: ["judge"] }, args: {}, reason: WORKERS },
+    { name: "that its step's own group chooses from", server: judging, args: {}, reason: "the run did not take this inference resource" },
+  ])("is no classifier beside an agent's group $name", async ({ server, args, reason }) => {
+    expect(await ofRun(server, { resource: "judge", ...args })).toEqual(no(reason));
   });
 
   const claim = (more: object) => [{ model: "big", binding: { ...opus, ...more } }];

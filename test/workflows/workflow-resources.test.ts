@@ -866,19 +866,61 @@ describe("the model a run takes", () => {
           }),
         ),
       );
-      expect(orgModels.findAdditionalModels("review", "write", maybeReport)).toEqual(
-        Option.some({ judge: { provider: "classifier", type: "classifier", connection: "worker", instance: "jev" } }),
-      );
+      for (const runsOrganizationClassifierBesideLocalWriter of [false, true]) {
+        expect(orgModels.findAdditionalModels({ workflow: "review", step: "write", maybeReport, runsOrganizationClassifierBesideLocalWriter })).toEqual(
+          Option.some({ judge: { provider: "classifier", type: "classifier", connection: "worker", instance: "jev" } }),
+        );
+      }
     });
 
     test.each([
-      { name: "has no classifier", server: local, offers: [offer("opus", "big")] },
-      { name: "has two classifiers", server: local, offers: [...both, offer("judge", "other")] },
-      { name: "says its classifier is unavailable", server: local, offers: [offer("opus", "big"), offer("judge", "jev", { available: false })] },
-      { name: "has a writer beside the organization's classifier", server: { ...local, workerModels: ["opus"] }, offers: both },
-    ])("refuses additional models when the worker $name", async ({ server, offers }) => {
+      { name: "has no classifier", server: local, offers: [offer("opus", "big")], runs: true },
+      { name: "has two classifiers", server: local, offers: [...both, offer("judge", "other")], runs: true },
+      { name: "says its classifier is unavailable", server: local, offers: [offer("opus", "big"), offer("judge", "jev", { available: false })], runs: true },
+      { name: "can't run its writer beside the organization's classifier", server: { ...local, workerModels: ["opus"] }, offers: both, runs: false },
+    ])("refuses additional models when the worker $name", async ({ server, offers, runs }) => {
       const { orgModels } = await start(server);
-      expect(orgModels.findAdditionalModels("review", "write", Option.some(makeReport(...offers)))).toEqual(Option.none());
+      const maybeReport = Option.some(makeReport(...offers));
+      expect(orgModels.findAdditionalModels({ workflow: "review", step: "write", maybeReport, runsOrganizationClassifierBesideLocalWriter: runs })).toEqual(
+        Option.none(),
+      );
+    });
+
+    describe("the organization's classifier beside an agent's group", () => {
+      const organizations: Server = { ...local, workerModels: ["opus"] };
+      const full: Server = { ...organizations, capacity: () => ({ ...MODEL_BINDING_DEFAULTS, available: false }) };
+      const { workflow: _workflow, resource: _resource, ...jev } = BOUND.judge;
+      const ready = async (server: Server, bound: Readonly<Record<string, typeof OPUS>>) => {
+        const { orgModels, runRead } = await start(server);
+        return runRead((ctx) => orgModels.classifiersBesideGroupReady(ctx, "review", "write", bound));
+      };
+
+      test("may classify while the workflow chooses its bound model and that model has room", async () => {
+        expect(await ready(organizations, { judge: jev })).toBe(true);
+        expect(await ready({ ...organizations, lists: ["opus"] }, {})).toBe(true);
+      });
+
+      test.each([
+        { name: "it is bound to nothing", server: organizations, bound: {} },
+        { name: "its model has no room", server: full, bound: { judge: jev } },
+        { name: "it is bound to a model no decision group chooses", server: organizations, bound: { judge: { ...jev, instance: "other" } } },
+        { name: "its binding is the worker's", server: organizations, bound: { judge: { ...jev, connection: "worker" } } },
+        {
+          name: "the workflow doesn't let it classify",
+          server: { ...organizations, resources: { ...organizations.resources, judge: { provider: "classifier", type: "classifier", permissions: [] } } },
+          bound: { judge: jev },
+        },
+      ])("may not classify when $name", async ({ server, bound }) => {
+        expect(await ready(server, bound)).toBe(false);
+      });
+    });
+
+    test("gives a worker that runs it a writer beside the organization's classifier, never its own offer of that classifier", async () => {
+      const { orgModels } = await start({ ...local, workerModels: ["opus"] });
+      const maybeReport = Option.some(makeReport(...both));
+      expect(orgModels.findAdditionalModels({ workflow: "review", step: "write", maybeReport, runsOrganizationClassifierBesideLocalWriter: true })).toEqual(
+        Option.some({}),
+      );
     });
 
     test("shows one subscription per device supplying models on the same generation resource", async () => {

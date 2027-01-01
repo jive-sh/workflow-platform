@@ -85,7 +85,12 @@ export interface BoundModel {
   readonly binding: BoundResource;
 }
 
-/** Whether this machine offers the chosen model, and for a writer each classifier its step's access names. */
+/**
+ * Whether this machine offers the chosen model, and for a writer each classifier its step's access names: one bound to
+ * this machine it must offer, and one bound to the organization it reaches through the organization's server, which
+ * checks each call. Which of the two a classifier is comes from the binding the server gave, as the organization's
+ * declaration says, never from what this machine offers. A classifier with no binding refuses the run.
+ */
 const isServedHere = (input: {
   readonly graph: WorkflowGraph;
   readonly step: GraphStep;
@@ -102,7 +107,7 @@ const isServedHere = (input: {
       offers.some((offer) => offer.resource === bound.resource && offer.model === choice.model && offer.connector === choice.connector),
   );
   if (!isOffered) return false;
-  // A writer can also need a local classifier. Its grant is independent of the writer selection.
+  // A writer can also need a classifier. Its binding is independent of the writer selection.
   if (step.kind !== "agent") return true;
   return resourcesOf(step).every((name) => {
     const maybeClassifier = Option.filter(declaredResource(graph, name), (one) => one.provider === "classifier" && one.type === "classifier");
@@ -113,10 +118,9 @@ const isServedHere = (input: {
       Option.exists(
         boundResource(taken, name),
         (binding) =>
-          binding.connection === "worker" &&
           binding.provider === classifier.provider &&
           binding.type === classifier.type &&
-          offers.some((offer) => offer.resource === name && offer.model === binding.instance),
+          (binding.connection !== "worker" || offers.some((offer) => offer.resource === name && offer.model === binding.instance)),
       )
     );
   });

@@ -1,6 +1,7 @@
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { Option, Predicate, Record, Schema } from "effect";
+import { PLATFORM_VERSION, STATED_PLATFORM_VERSION_KEY } from "../../src/platform-version";
 import { ConvexWorkflowPlatformClient, WORKER_FUNCTION_DEFAULTS } from "../../worker";
 import { answerFetch } from "../fetch";
 import { type Entry } from "./backend";
@@ -22,7 +23,10 @@ const FileRequest = Schema.Struct({
   ref: Schema.OptionFromOptionalKey(Schema.String),
 });
 
-/** A value as it is in JSON, without what differs from run to run: a stack's lines, and what the process used. */
+/** What the transcript says for the platform version a worker states beside its workflows' versions (8.4.0), which each release changes. */
+const STATED_VERSION = "the platform version the worker runs";
+
+/** A value as it is in JSON, without what differs from run to run: a stack's lines, what the process used, and the platform's version. */
 const pinned = (value: unknown): unknown => {
   if (typeof value === "string") {
     return value
@@ -34,9 +38,12 @@ const pinned = (value: unknown): unknown => {
   if (!Predicate.isObject(value)) return value;
   const measured = Option.isSome(Schema.decodeUnknownOption(Measured)(value));
   // The children's CPU is measured too, and stays pinned as being there: 8.0.0's organizations require the number.
-  return Record.map(value, (item, key) =>
-    measured && (key === "ownCpuSeconds" || key === "peakMemoryMb" || (key === "childCpuSeconds" && typeof item === "number")) ? "a number" : pinned(item),
-  );
+  return Record.map(value, (item, key) => {
+    if (key === STATED_PLATFORM_VERSION_KEY && item === PLATFORM_VERSION) return STATED_VERSION;
+    return measured && (key === "ownCpuSeconds" || key === "peakMemoryMb" || (key === "childCpuSeconds" && typeof item === "number"))
+      ? "a number"
+      : pinned(item);
+  });
 };
 
 /** The organization's server as a worker reaches it: every request it gets is written down, and answered from `answers`. */
