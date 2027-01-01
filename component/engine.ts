@@ -4,6 +4,7 @@ import { affinityBranchProblems, resolveAffinityBranch, type AffinityBranch } fr
 import { MACHINE_BATCH } from "../src/compute/machine";
 import { acceptsModel, type SelectedModel } from "../src/model-selection";
 import { optionalField } from "../src/optional-field";
+import { type TimerEntry, timerEntryOf } from "../src/registration-summary";
 import {
   actsOutsidePlatform,
   budgetOfStepKind,
@@ -970,14 +971,14 @@ export const deliverResourceEvent = function* (input: {
 
 export const timerFired = function* (input: TimerTurn): Run<void> {
   const store = yield* WorkflowStore;
-  // A tick of a workflow since removed, or of a registration since replaced, ends its line of ticks here.
-  const maybeTimer = yield* currentTimer(input);
+  // A tick of a workflow since removed, or of a registration since replaced, ends its line of ticks here. It reads the
+  // copy of the registration's timers, never the row with its graph (`IWorkflowStore.findTimer`).
+  const maybeTimer = yield* store.findTimer(input);
   if (Option.isNone(maybeTimer)) return;
-  const { workflow, event } = maybeTimer.value;
   // The next tick and this turn in two mutations: a turn over its time limit was rolled back with the next tick in it,
   // and the timer never fired again (2026-11-29, every 15-minute timer of the live system after a backend restart).
-  yield* store.rescheduleTimer({ workflow, event: event.id, everyMs: event.everyMs });
-  yield* store.scheduleTimerTurn({ workflow, event: event.id });
+  yield* store.rescheduleTimer(maybeTimer.value);
+  yield* store.scheduleTimerTurn(maybeTimer.value);
 };
 
 /** A timer's tick or turn; one scheduled before generations were recorded names none, and is of no registration now. */
@@ -1010,25 +1011,44 @@ const currentTimer = function* (input: TimerTurn): Run<Option.Option<Timer>> {
  * be taken (a turn's task is the same every time, so a second one waiting behind it would only repeat its work), or its
  * first step would have to wait for its workflow budget.
  */
-const whyTimerTurnCannotProgress = function* (input: { readonly workflow: WorkflowRow; readonly event: string }): Run<Option.Option<string>> {
+const whyTimerTurnCannotProgress = function* (input: TurnGate): Run<Option.Option<string>> {
   const store = yield* WorkflowStore;
-  if (isPaused(input.workflow)) return Option.some("new work is stopped by the organization");
-  const maybeStep = findEntryStep(input.workflow.graph, input.event);
-  if (Option.isNone(maybeStep)) return Option.none();
-  const step = maybeStep.value;
-  const maybeLine = lineFrom(input.workflow.graph, { event: input.event });
-  if (Option.isSome(maybeLine)) {
-    const place = placeAtEndOf(maybeLine.value);
-    if (yield* store.isWaitingStartedBy({ workflow: input.workflow.name, place, startedBy: input.event })) {
-      return Option.some(`an earlier turn still waits to be taken by ${step.id}`);
+  if (input.paused) return Option.some("new work is stopped by the organization");
+  if (Option.isNone(input.maybeEntry)) return Option.none();
+  const entry = input.maybeEntry.value;
+  const maybePlace = Option.fromUndefinedOr(entry.waitsAt);
+  if (Option.isSome(maybePlace)) {
+    if (yield* store.isWaitingStartedBy({ workflow: input.workflow, place: maybePlace.value, startedBy: input.event })) {
+      return Option.some(`an earlier turn still waits to be taken by ${entry.step}`);
     }
   }
-  const budget = budgetOfStepKind(step.kind);
+  const budget = entry.budget;
   if (budget === "none") return Option.none();
-  const limit = input.workflow.budgets[budget];
-  const running = limit === 0 ? 0 : yield* store.countRunning({ workflow: input.workflow.name, budget, upTo: limit });
-  return running < limit ? Option.none() : Option.some(`${step.id} uses ${running} of its ${budget} budget of ${limit}`);
+  const limit = input.budgets[budget];
+  const running = limit === 0 ? 0 : yield* store.countRunning({ workflow: input.workflow, budget, upTo: limit });
+  return running < limit ? Option.none() : Option.some(`${entry.step} uses ${running} of its ${budget} budget of ${limit}`);
 };
+
+/**
+ * All that decides whether a timer's turn can progress (`whyTimerTurnCannotProgress`), none of it the graph: whether the
+ * organization holds the workflow, its budgets, and where the turn enters it (`timerEntryOf`).
+ */
+interface TurnGate {
+  readonly workflow: string;
+  readonly event: string;
+  readonly paused: boolean;
+  readonly budgets: Budgets;
+  readonly maybeEntry: Option.Option<TimerEntry>;
+}
+
+/** What a workflow's row says of whether a timer's turn can progress. */
+const turnGateOfRow = ({ workflow, event }: Timer): TurnGate => ({
+  workflow: workflow.name,
+  event: event.id,
+  paused: isPaused(workflow),
+  budgets: workflow.budgets,
+  maybeEntry: timerEntryOf(workflow.graph, event.id),
+});
 
 /** Starts a timer's turn task with the event's fields, and clears the event's skipped turns. */
 const startTimerTask = function* ({ workflow, event }: Timer): Run<void> {
@@ -1047,12 +1067,21 @@ const startTimerTask = function* ({ workflow, event }: Timer): Run<void> {
  */
 export const timerTurn = function* (input: TimerTurn): Run<void> {
   const store = yield* WorkflowStore;
+  // Whether the turn can progress is decided from the copies of the registration (`IWorkflowStore.findTimer`,
+  // `readRegistrationSummary`), so a turn that can't reads no graph.
+  const maybeCurrent = yield* store.findTimer(input);
+  if (Option.isNone(maybeCurrent)) return;
+  const maybeSummary = yield* store.getRegistrationSummary(input.workflow);
+  if (Option.isNone(maybeSummary)) return;
+  const { paused, budgets } = maybeSummary.value;
+  const gate = { workflow: input.workflow, event: input.event, paused, budgets, maybeEntry: maybeCurrent.value.maybeEntry };
+  const maybeBlocked = yield* whyTimerTurnCannotProgress(gate);
+  if (Option.isSome(maybeBlocked)) return yield* store.recordSkippedTimerTurn({ workflow: input.workflow, event: input.event, reason: maybeBlocked.value });
+  // A turn that can progress reads the row: its hooks, its resources, and the fields its task starts with.
   const maybeTimer = yield* currentTimer(input);
   if (Option.isNone(maybeTimer)) return;
   const timer = maybeTimer.value;
   const { workflow, event } = timer;
-  const maybeBlocked = yield* whyTimerTurnCannotProgress({ workflow, event: event.id });
-  if (Option.isSome(maybeBlocked)) return yield* store.recordSkippedTimerTurn({ workflow: workflow.name, event: event.id, reason: maybeBlocked.value });
   const maybeDue = timerTurnDueOf(workflow);
   if (Option.isSome(maybeDue)) {
     return yield* store.scheduleHook({ hook: maybeDue.value, args: { workflow: workflow.name, event: event.id, generation: workflow.timerGeneration } });
@@ -1078,7 +1107,7 @@ export const startTimerTurn = function* (input: TimerTurn): Run<void> {
   if (Option.isNone(maybeTimer) || Option.isNone(timerTurnDueOf(maybeTimer.value.workflow))) return;
   const timer = maybeTimer.value;
   // The budget may have filled between the turn scheduling the hook and the hook admitting it.
-  const maybeBlocked = yield* whyTimerTurnCannotProgress({ workflow: timer.workflow, event: timer.event.id });
+  const maybeBlocked = yield* whyTimerTurnCannotProgress(turnGateOfRow(timer));
   if (Option.isSome(maybeBlocked)) return yield* store.recordSkippedTimerTurn({ workflow: input.workflow, event: input.event, reason: maybeBlocked.value });
   yield* startTimerTask(timer);
 };

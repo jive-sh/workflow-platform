@@ -6,6 +6,7 @@ import { Option, Record, Schema } from "effect";
 import type { ComponentApi } from "../../component/_generated/component";
 import { query } from "../../component/_generated/server";
 import schema from "../../component/schema";
+import { readRegistrationSummary } from "../../component/store";
 import * as componentWorkflows from "../../component/workflows";
 import {
   WORKER_ACCESS_DEFAULTS,
@@ -101,7 +102,7 @@ const laptop = () => {
         args: { workflow: v.string() },
         handler: async (ctx, args) => {
           calls.push("registrationSummary");
-          const maybeSummary = await componentWorkflows.readRegistrationSummary(recordReads(ctx.db, reads), args.workflow);
+          const maybeSummary = await readRegistrationSummary(recordReads(ctx.db, reads), args.workflow);
           if (Option.isNone(maybeSummary)) return;
           return maybeSummary.value;
         },

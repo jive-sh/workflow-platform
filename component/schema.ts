@@ -2,9 +2,10 @@ import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 import { affinityBranchValidator } from "../src/affinity-branch";
 import { modelChoiceValidator } from "../src/model-selection";
-import { registrationOverviewValidator, registrationSummaryValidator } from "../src/registration-summary";
+import { registrationOverviewValidator, registrationSummaryValidator, registrationTimersValidator } from "../src/registration-summary";
 import {
   activityUsageValidator,
+  budgetNameValidator,
   budgetsValidator,
   graphValidator,
   reviewValidator,
@@ -21,9 +22,8 @@ import {
   workflowPackageValidator,
 } from "../src/graph";
 
-export { withdrawalValidator };
+export { budgetNameValidator, withdrawalValidator };
 export const stepRunStatusValidator = v.union(v.literal("running"), v.literal("ended"), v.literal("failed"));
-export const budgetNameValidator = v.union(v.literal("agents"), v.literal("cpu"), v.literal("none"));
 
 export default defineSchema({
   reviews: defineTable({
@@ -67,6 +67,12 @@ export default defineSchema({
    * reads no graph. Written only with its `workflows` row, in the same transaction (`writeWorkflowRow`).
    */
   registrationOverviews: defineTable({ name: v.string(), ...registrationOverviewValidator.fields }).index("by_name", ["name"]),
+  /**
+   * A copy of each registration's timers, with the generation their ticks carry and the next retention pass
+   * (`RegistrationTimers`), so a timer's tick reads no graph. Written only with its `workflows` row, in the same
+   * transaction (`writeWorkflowRow`).
+   */
+  registrationTimers: defineTable({ name: v.string(), ...registrationTimersValidator.fields }).index("by_name", ["name"]),
 
   /** Immutable input and one binding per source operation, independent of subsequent live task edits. */
   taskImports: defineTable({

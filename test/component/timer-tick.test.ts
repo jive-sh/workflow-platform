@@ -1,21 +1,17 @@
 import { expect, test } from "bun:test";
 import { convexTest } from "convex-test";
 import { Effect, Option, pipe } from "effect";
-import { lineIdOf, type WorkflowGraph } from "../../src/graph";
+import { budgetOfStepKind, lineIdOf, type WorkflowGraph } from "../../src/graph";
 import { api, internal } from "../../component/_generated/api";
 import { timerFired, timerTurn } from "../../component/engine";
 import schema from "../../component/schema";
-import { type IWorkflowStore, WorkflowStore } from "../../component/store";
+import { type CurrentTimer, type IWorkflowStore, WorkflowStore } from "../../component/store";
 import { kept, storeOfAnswers } from "../store";
 import { modules } from "./modules";
-import { found } from "../present";
+import { found, nth } from "../present";
 
-/** A workflow row with one 15-minute timer, in timer generation 7. */
-const workflow = {
-  name: "convertForBrowser",
-  timerGeneration: 7,
-  graph: { events: [{ id: "timer.15.minute", kind: "timer", everyMs: 900_000, fields: {} }] },
-};
+/** A workflow's one 15-minute timer, in timer generation 7, as the store finds it for a tick of that generation. */
+const timer: CurrentTimer = { workflow: "convertForBrowser", generation: 7, event: "timer.15.minute", everyMs: 900_000, maybeEntry: Option.none() };
 
 /**
  * A store that records the calls a tick makes. Any other call fails the test: a tick that inserts a task, starts a flow
@@ -27,8 +23,9 @@ const recordingStore = () => {
   const store = storeOfAnswers({
     refusal: "a timer tick called",
     answers: {
-      getWorkflow: () => Effect.succeed(Option.some(workflow)),
-      rescheduleTimer: kept(() => calls.push("rescheduleTimer")),
+      findTimer: (input: { readonly maybeGeneration: Option.Option<number> }) =>
+        Effect.succeed(Option.filter(Option.some(timer), ({ generation }) => Option.contains(input.maybeGeneration, generation))),
+      rescheduleTimer: kept((args: CurrentTimer) => calls.push(`rescheduleTimer ${args.everyMs}`)),
       scheduleTimerTurn: kept(() => calls.push("scheduleTimerTurn")),
     },
   });
@@ -38,7 +35,7 @@ const recordingStore = () => {
 const fire = (store: IWorkflowStore, generation: number) =>
   Effect.runPromise(
     pipe(
-      Effect.gen(() => timerFired({ workflow: workflow.name, event: "timer.15.minute", maybeGeneration: Option.some(generation) })),
+      Effect.gen(() => timerFired({ workflow: timer.workflow, event: timer.event, maybeGeneration: Option.some(generation) })),
       Effect.provideService(WorkflowStore, store),
     ),
   );
@@ -46,10 +43,10 @@ const fire = (store: IWorkflowStore, generation: number) =>
 test("a tick schedules its next tick and its turn, and does none of the turn's work itself", async () => {
   const { calls, store } = recordingStore();
   await fire(store, 7);
-  expect(calls).toEqual(["rescheduleTimer", "scheduleTimerTurn"]);
+  expect(calls).toEqual(["rescheduleTimer 900000", "scheduleTimerTurn"]);
 });
 
-test("a tick of a replaced registration schedules nothing", async () => {
+test("a tick the store finds no current timer for schedules nothing", async () => {
   const { calls, store } = recordingStore();
   await fire(store, 6);
   expect(calls).toEqual([]);
@@ -68,6 +65,19 @@ const checking = ({ cpu, kind }: { readonly cpu: number; readonly kind: "code" |
   },
 });
 
+/** The timer a turn of `workflow` is of, when the turn carries its generation, with where its turn enters the graph. */
+const currentTimerOf = (workflow: ReturnType<typeof checking>, maybeGeneration: Option.Option<number>) =>
+  Option.filter(
+    Option.some<CurrentTimer>({
+      workflow: workflow.name,
+      generation: workflow.timerGeneration,
+      event: "timer.15.minute",
+      everyMs: 900_000,
+      maybeEntry: Option.some({ step: "check", waitsAt: "line:in", budget: budgetOfStepKind(nth(workflow.graph.steps, 0).kind) }),
+    }),
+    ({ generation }) => Option.contains(maybeGeneration, generation),
+  );
+
 /**
  * A store for a turn: `running` steps of the workflow hold its budget now, and an earlier turn waits on the timer's line
  * when `earlierTurnWaits`; every other call it records, and fails on any it doesn't expect.
@@ -77,6 +87,8 @@ const turnStore = (input: { readonly workflow: ReturnType<typeof checking>; read
   const store = storeOfAnswers({
     refusal: "a timer turn called",
     answers: {
+      findTimer: (args: { readonly maybeGeneration: Option.Option<number> }) => Effect.succeed(currentTimerOf(input.workflow, args.maybeGeneration)),
+      getRegistrationSummary: () => Effect.succeed(Option.some({ graphHash: "hash", budgets: input.workflow.budgets, paused: false })),
       getWorkflow: () => Effect.succeed(Option.some(input.workflow)),
       countRunning: (args: { upTo: number }) => Effect.succeed(Math.min(input.running, args.upTo)),
       isWaitingStartedBy: (args: { place: string; startedBy: string }) =>

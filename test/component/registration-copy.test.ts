@@ -8,16 +8,16 @@ import { graphHashOf } from "../../src/registration-summary";
 import { findWaitedStep } from "../../src/workflows/waiting";
 import { api, internal } from "../../component/_generated/api";
 import schema from "../../component/schema";
-import { registrationOverviewOf, registrationSummaryOf } from "../../component/store";
+import { registrationOverviewOf, registrationSummaryOf, registrationTimersOf } from "../../component/store";
 import { nulls } from "../nulls";
 import { found } from "../present";
 import { modules } from "./modules";
 
 /**
- * A workflow's registration summary (`registrationSummaries`) and overview (`registrationOverviews`) are copies of its
- * `workflows` row without the graph, which `writeWorkflowRow` alone writes, with the row, in the same transaction. These
- * tests hold the component to that: its source writes none of the tables anywhere else, every mutation that changes a row
- * leaves both copies agreeing with it, a row
+ * A workflow's registration summary (`registrationSummaries`), overview (`registrationOverviews`) and timers
+ * (`registrationTimers`) are copies of its `workflows` row without the graph, which `writeWorkflowRow` alone writes, with
+ * the row, in the same transaction. These tests hold the component to that: its source writes none of the tables
+ * anywhere else, every mutation that changes a row leaves every copy agreeing with it, a row
  * with no copy is answered from the row, and a copy an older release left stale after a rollback only changes who asks,
  * never what `take` hands out, until the next registration rewrites it.
  */
@@ -73,19 +73,24 @@ const copiesAndRows = (backend: Backend) =>
     const rows = await db.query("workflows").withIndex("by_creation_time").take(64);
     const fromRows = [];
     const overviewsFromRows = [];
+    const timersFromRows = [];
     for (const row of rows) {
       fromRows.push({ name: row.name, ...registrationSummaryOf(row) });
       overviewsFromRows.push({ name: row.name, ...registrationOverviewOf(row) });
+      timersFromRows.push({ name: row.name, ...registrationTimersOf(row) });
     }
     const copies = (await db.query("registrationSummaries").withIndex("by_creation_time").take(64)).map((copy) => Struct.omit(copy, ["_id", "_creationTime"]));
     const overviews = (await db.query("registrationOverviews").withIndex("by_creation_time").take(64)).map((copy) =>
       Struct.omit(copy, ["_id", "_creationTime"]),
     );
+    const timers = (await db.query("registrationTimers").withIndex("by_creation_time").take(64)).map((copy) => Struct.omit(copy, ["_id", "_creationTime"]));
     return {
       copies: Arr.sort(copies, byName),
       fromRows: Arr.sort(fromRows, byName),
       overviews: Arr.sort(overviews, byName),
       overviewsFromRows: Arr.sort(overviewsFromRows, byName),
+      timers: Arr.sort(timers, byName),
+      timersFromRows: Arr.sort(timersFromRows, byName),
     };
   });
 
@@ -116,7 +121,9 @@ describe("the registration summary", () => {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && WRITES.includes(node.expression.name.text)) {
         // The table a write names: a literal one for an insert, the one an id is of for the rest (`Id` or `GenericId`).
         const maybeTable = Option.flatMap(Arr.head(node.arguments), (first) =>
-          Option.fromNullOr(/"(workflows|registrationSummaries|registrationOverviews)"/.exec(checker.typeToString(checker.getTypeAtLocation(first)))),
+          Option.fromNullOr(
+            /"(workflows|registrationSummaries|registrationOverviews|registrationTimers)"/.exec(checker.typeToString(checker.getTypeAtLocation(first))),
+          ),
         );
         if (Option.isSome(maybeTable)) {
           const where = Option.getOrElse(Arr.head(enclosing(node.parent)), () => "(top level)");
@@ -131,13 +138,16 @@ describe("the registration summary", () => {
     expect(writes.map((write) => write.split(" ").slice(2).join(" ")).sort()).toEqual([
       "delete registrationOverviews",
       "delete registrationSummaries",
+      "delete registrationTimers",
       "delete workflows",
       "insert registrationOverviews",
       "insert registrationSummaries",
+      "insert registrationTimers",
       "insert workflows",
       "patch workflows",
       "replace registrationOverviews",
       "replace registrationSummaries",
+      "replace registrationTimers",
       "replace workflows",
     ]);
   }, 60_000);
@@ -166,8 +176,8 @@ describe("the registration summary", () => {
     const seen: Array<{ readonly name: string; readonly copies: number }> = [];
     for (const { name, change } of changes) {
       await change();
-      const { copies, fromRows, overviews, overviewsFromRows } = await copiesAndRows(backend);
-      expect({ name, copies, overviews }).toEqual({ name, copies: fromRows, overviews: overviewsFromRows });
+      const { copies, fromRows, overviews, overviewsFromRows, timers, timersFromRows } = await copiesAndRows(backend);
+      expect({ name, copies, overviews, timers }).toEqual({ name, copies: fromRows, overviews: overviewsFromRows, timers: timersFromRows });
       seen.push({ name, copies: copies.length });
     }
     expect(seen.map(({ copies }) => copies)).toEqual([1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1]);

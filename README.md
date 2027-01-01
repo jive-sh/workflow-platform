@@ -283,8 +283,9 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
 Every deploy registers every workflow again. A registration that changes nothing (the same graph, `review`, `hooks`,
 `package` and pause) writes no row, since a row holds the workflow's whole graph, and leaves its timers and its daily
 retention pass running on the jobs they have. It writes only a copy of the row that an earlier version left stale
-(`registrationSummaries`, `registrationOverviews`). One that changes the graph, `review`, `hooks` or `package` replaces
-the row and starts the timers again in a new generation, as before; one that changes only the pause writes the row once.
+(`registrationSummaries`, `registrationOverviews`, `registrationTimers`), or one it never wrote. One that changes the
+graph, `review`, `hooks` or `package` replaces the row and starts the timers again in a new generation, as before; one
+that changes only the pause writes the row once.
 A timer whose next tick is gone (a tick that failed schedules no next one) or a retention pass that is gone starts again,
 in a new generation, at the next registration: it looks for each timer's newest tick among the component's 64 newest
 scheduled functions, and one it doesn't find there starts again too, which writes the row once and never leaves two
@@ -411,6 +412,20 @@ lines of ticks, since a tick of an earlier generation stops when it fires.
   - A copy an earlier release left stale after a rollback (a run limit, a budget or a package changed while it ran) shows
     in the list until the deploy's registration rewrites it. A graph registered while it ran has another hash, so the row
     is read.
+- **Timer ticks read no graph (7.0.3):** a timer's tick only learns whether the registration it was scheduled under is
+  still the current one and how often the timer fires, so it reads a third copy of the row, `registrationTimers` (the
+  generation the ticks carry, the next retention pass, and each timer's interval and where its turn enters the graph),
+  never the row and its graph. A turn that can't progress (the workflow paused, an earlier turn
+  still waiting to be taken, its first step's budget full) decides so from that copy and the summary, and reads no graph
+  either; a turn that starts a task reads the row. The tick and the turn are still two mutations.
+  - `writeWorkflowRow` writes it with the row, in one transaction. It is a table of its own because its generation and
+    retention pass change at every start of the timers and every daily pass, which would run the queries that read the
+    summary and the overview again; nothing live reads it.
+  - A workflow registered by an earlier version has no copy until the deploy's registration writes one, even when it
+    leaves the row as it was; until then its ticks read the row, as before.
+  - An earlier release writes the row alone after a rollback. It starts the timers again, or removes the workflow, only by
+    cancelling the row's retention pass, so a copy is taken to be the row's only while the pass it names is still to run;
+    otherwise the tick reads the row, and the next registration rewrites the copy.
 - **Reads that go on past their usual size (5.6.1):** these no longer act as if the rows past a limit were not there.
   - A step that starts a sub-workflow task for each item of a list goes on once all of them have ended, up to the 8,192
     items Convex holds in one list.

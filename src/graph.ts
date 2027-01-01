@@ -244,6 +244,9 @@ export const lineOutOfStep = (input: {
 export const budgetsValidator = v.object({ agents: v.number(), cpu: v.number() });
 export type Budgets = Infer<typeof budgetsValidator>;
 
+/** A budget a step takes one unit of while a task is in it, or none (`budgetOfStepKind`). */
+export const budgetNameValidator = v.union(v.literal("agents"), v.literal("cpu"), v.literal("none"));
+
 /**
  * A resource a workflow works on: the kind of connector that provides it and its resource type (`git-host`,
  * `repository`). The workflow never names an instance: the organization running it binds each one to a resource of one
