@@ -825,12 +825,17 @@ export const register = function* (input: {
   }
   if (problems.length > 0) return yield* Effect.fail(new InvalidGraph({ workflow: graph.name, problems }));
   const maybeExisting = yield* store.getWorkflow(graph.name);
-  if (Option.isSome(maybeExisting)) yield* checkReplacement(maybeExisting.value.graph, graph);
-  const workflow = Option.isSome(maybeExisting)
-    ? yield* store.replaceGraph({ workflow: maybeExisting.value, graph, maybeReview, maybeHooks, maybePackage })
-    : yield* store.insertWorkflow({ graph, maybeReview, maybeHooks, maybePackage });
-  if (Option.isSome(maybePaused)) yield* store.setPaused({ workflow, paused: maybePaused.value });
-  yield* store.startTimers({ workflow });
+  if (Option.isNone(maybeExisting)) {
+    const workflow = yield* store.insertWorkflow({ graph, maybeReview, maybeHooks, maybePackage });
+    if (Option.isSome(maybePaused)) yield* store.setPaused({ workflow, paused: maybePaused.value });
+    yield* store.startTimers({ workflow });
+  } else {
+    yield* checkReplacement(maybeExisting.value.graph, graph);
+    const { workflow, replaced } = yield* store.replaceGraph({ workflow: maybeExisting.value, graph, maybeReview, maybeHooks, maybePackage, maybePaused });
+    // A deploy registers every workflow again. Timers start again with a new registration, and where one stopped (a tick or
+    // a retention pass that failed); a registration that changes nothing leaves running timers to run, writing no row.
+    if (replaced || !(yield* store.areTimersRunning({ workflow }))) yield* store.startTimers({ workflow });
+  }
   yield* advance(graph.name);
 };
 

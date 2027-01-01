@@ -280,6 +280,16 @@ and Jive still schedules workers and enforces limits. Decisions expire with thei
 To roll back, register the same graph without `review`. This also works while a worker holds a review.
 The workflow keeps its graph version, budgets, tasks and prior decisions. Keep the component schema installed.
 
+Every deploy registers every workflow again. A registration that changes nothing (the same graph, `review`, `hooks`,
+`package` and pause) writes no row, since a row holds the workflow's whole graph, and leaves its timers and its daily
+retention pass running on the jobs they have. It writes only a copy of the row that an earlier version left stale
+(`registrationSummaries`, `registrationOverviews`). One that changes the graph, `review`, `hooks` or `package` replaces
+the row and starts the timers again in a new generation, as before; one that changes only the pause writes the row once.
+A timer whose next tick is gone (a tick that failed schedules no next one) or a retention pass that is gone starts again,
+in a new generation, at the next registration: it looks for each timer's newest tick among the component's 64 newest
+scheduled functions, and one it doesn't find there starts again too, which writes the row once and never leaves two
+lines of ticks, since a tick of an earlier generation stops when it fires.
+
 ## What a workflow can do
 
 - **Events:** a task, a request, a change to a field (which can resume a task waiting at an end state), a timer, and a
@@ -383,7 +393,7 @@ The workflow keeps its graph version, budgets, tasks and prior decisions. Keep t
   whether to ask anything of a workflow read it instead of the row and its graph: the workers' `budgets`, a waiting
   machine's `reportModels` and `waiting`, and the launcher's claim of a workflow whose machine steps have no room.
   - A workflow registered by an earlier version has no summary until its row is next written; until then it is
-    answered from its row. Every deploy registers every workflow, which writes it.
+    answered from its row. Every deploy registers every workflow, which writes it, even when it leaves the row as it was.
   - `take` and the launcher's claims read the row itself. So a summary an earlier version left stale after a rollback
     (a pause or a budget set while it ran) can only make a machine ask in vain, or wait, between the push and the
     deploy's registration, which rewrites it. It never hands out work a pause or a budget of 0 forbids.

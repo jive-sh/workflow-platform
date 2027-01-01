@@ -1,5 +1,5 @@
 import { Array as Arr, Context, Effect, Option, pipe, Schema, Struct } from "effect";
-import { type FunctionHandle, makeFunctionReference, type WithoutSystemFields } from "convex/server";
+import { type FunctionHandle, getFunctionName, makeFunctionReference, type WithoutSystemFields } from "convex/server";
 import { compareValues } from "convex/values";
 import {
   type Budgets,
@@ -65,19 +65,30 @@ export interface IWorkflowStore {
     readonly maybeHooks: Option.Option<WorkforceHooks>;
     readonly maybePackage: Option.Option<WorkflowPackage>;
   }): Effect.fn.Return<WorkflowRow>;
-  /** Replaces the graph, hooks and package; a registration naming no package leaves the workflow with none. */
+  /**
+   * Replaces the graph, review, hooks and package, and whether the organization holds the workflow where `maybePaused`
+   * says; a registration naming no package leaves the workflow with none. The row is written only where this changes it,
+   * and its copies are repaired either way. Answers the row, and whether its graph, review, hooks or package changed.
+   */
   replaceGraph(input: {
     readonly workflow: WorkflowRow;
     readonly graph: WorkflowGraph;
     readonly maybeReview: Option.Option<Review>;
     readonly maybeHooks: Option.Option<WorkforceHooks>;
     readonly maybePackage: Option.Option<WorkflowPackage>;
-  }): Effect.fn.Return<WorkflowRow>;
+    readonly maybePaused: Option.Option<boolean>;
+  }): Effect.fn.Return<{ readonly workflow: WorkflowRow; readonly replaced: boolean }>;
   setBudgets(input: { readonly workflow: WorkflowRow; readonly budgets: Budgets }): Effect.fn.Return<void>;
   /** Sets the owner's limit over the definition's, or takes it off again. */
   setRunLimit(input: { readonly workflow: WorkflowRow; readonly maybeLimit: Option.Option<number> }): Effect.fn.Return<void>;
+  /** Holds the workflow for its organization, or lets it go; writes nothing when it already is. */
   setPaused(input: { readonly workflow: WorkflowRow; readonly paused: boolean }): Effect.fn.Return<void>;
   startTimers(input: { readonly workflow: WorkflowRow }): Effect.fn.Return<void>;
+  /**
+   * Whether the timers `startTimers` started still run: the next retention pass and every timer's next tick in the current
+   * generation are scheduled or running. Reads, and writes nothing.
+   */
+  areTimersRunning(input: { readonly workflow: WorkflowRow }): Effect.fn.Return<boolean>;
   /** Schedules a timer's next tick in its workflow's current generation, writing nothing, so a tick never contends with a call on its workflow. */
   rescheduleTimer(input: { readonly workflow: WorkflowRow; readonly event: string; readonly everyMs: number }): Effect.fn.Return<void>;
   /** Schedules a timer's turn at once, as a mutation apart from its tick (`Engine.timerTurn`), in the workflow's current generation. */
@@ -297,13 +308,15 @@ export type WorkflowRowChange = Pick<WorkflowRow, "budgets"> | Pick<WorkflowRow,
 
 /**
  * A write to a workflow's row: a new one, one replaced whole, some of its fields changed over whatever the row holds now
- * (so a caller holding an older copy of the row undoes nothing written since), or one deleted.
+ * (so a caller holding an older copy of the row undoes nothing written since), one deleted, or one kept as it is stored,
+ * which writes only the copies that disagree with it (a registration that changes nothing, after a rollback).
  */
 export type WorkflowRowWrite =
   | { readonly kind: "insert"; readonly row: WithoutSystemFields<WorkflowRow> }
   | { readonly kind: "replace"; readonly row: WorkflowRow }
   | { readonly kind: "patch"; readonly id: Id<"workflows">; readonly changes: WorkflowRowChange }
-  | { readonly kind: "delete"; readonly row: WorkflowRow };
+  | { readonly kind: "delete"; readonly row: WorkflowRow }
+  | { readonly kind: "kept"; readonly row: WorkflowRow };
 
 /** The copy of a workflow's registration (`registrationSummaries`), once one was written. */
 export const findRegistrationSummary = async (db: DatabaseReader, name: string) =>
@@ -340,13 +353,16 @@ export const registrationOverviewOf = (row: WithoutSystemFields<WorkflowRow>): R
   ...optionalField("package", Option.fromUndefinedOr(row.package)),
 });
 
+/** A workflow's row held for its organization, or let go: a row that isn't held has no `paused`. */
+export const pausedAs = (row: WorkflowRow, paused: boolean): WorkflowRow => ({ ...Struct.omit(row, ["paused"]), ...(paused ? { paused } : {}) });
+
 /**
  * THE ONE WRITER OF A WORKFLOW'S ROW. Every insert, replacement and deletion of a `workflows` row goes through here, and
  * writes the row's copies (`registrationSummaries` and `registrationOverviews`) in the same transaction, so they never
  * disagree with it once it commits. A copy is written only when it differs: a write that changes nothing it holds (a
- * timer's generation, a retention pass) writes no copy, so a query that reads the copy doesn't run again for it. Nothing
- * else in the component writes any of the three tables (test/component/registration-copy.test.ts reads the component's
- * source to hold it to that).
+ * timer's generation, a retention pass) writes no copy, so a query that reads the copy doesn't run again for it. A row
+ * `kept` is not written at all, only a copy that disagrees with it. Nothing else in the component writes any of the three
+ * tables (test/component/registration-copy.test.ts reads the component's source to hold it to that).
  */
 export const writeWorkflowRow = async (db: DatabaseWriter, write: WorkflowRowWrite): Promise<Id<"workflows">> => {
   if (write.kind === "delete") {
@@ -369,11 +385,15 @@ export const writeWorkflowRow = async (db: DatabaseWriter, write: WorkflowRowWri
   return written.id;
 };
 
-/** Writes a row that stays, and answers it as it is stored now: a changed one read back, since the caller's copy of it may be older. */
+/**
+ * Writes a row that stays, unless it is kept, and answers it as it is stored now: a changed one read back, since the
+ * caller's copy of it may be older.
+ */
 const writtenWorkflowRow = async (
   db: DatabaseWriter,
   write: Exclude<WorkflowRowWrite, { readonly kind: "delete" }>,
 ): Promise<{ readonly id: Id<"workflows">; readonly row: WithoutSystemFields<WorkflowRow> }> => {
+  if (write.kind === "kept") return { id: write.row._id, row: write.row };
   if (write.kind === "insert") return { id: await db.insert("workflows", write.row), row: write.row };
   if (write.kind === "replace") {
     await db.replace(write.row._id, write.row);
@@ -411,6 +431,26 @@ const SETTLED_TASKS = 256;
 /** A hook is a function handle the workforce created at registration, which Convex stores as a plain string, or a function's name. */
 const isFunctionHandle = (hook: string): hook is FunctionHandle<"mutation"> => hook.startsWith("function://");
 const isActionFunctionHandle = (hook: string): hook is FunctionHandle<"action"> => hook.startsWith("function://");
+
+/**
+ * How many of a workflow's newest scheduled functions `areTimersRunning` looks through for its timers' next ticks. A timer
+ * whose tick is not among them starts again, as after a change: one write of the row, and never a second line of ticks,
+ * since the new generation stops the old one.
+ */
+const NEWEST_SCHEDULED = 64;
+
+/** Whether a scheduled function is still to run, or running now. */
+const isLive = (job: { readonly state: { readonly kind: string } }): boolean => job.state.kind === "pending" || job.state.kind === "inProgress";
+
+/**
+ * Whether a scheduled function is a timer's tick. Convex names it by its canonical path, which gives the module its `.js`
+ * (`events.js:timerTick`), and convex-test by the path it was scheduled with (`events:timerTick`).
+ */
+const TIMER_TICK = getFunctionName(internal.events.timerTick);
+const isTimerTick = (name: string): boolean => name.replace(/\.js:/, ":") === TIMER_TICK;
+
+/** The arguments of a timer's tick scheduled since generations were recorded (`events.timerTick`). */
+const decodeTick = Schema.decodeUnknownOption(Schema.Tuple([Schema.Struct({ workflow: Schema.String, event: Schema.String, generation: Schema.Number })]));
 
 export class ConvexWorkflowStore implements IWorkflowStore {
   /** Convex fixes the clock for the whole mutation, so every place a task enters in it shares this time. */
@@ -495,10 +535,11 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     readonly maybeReview: Option.Option<Review>;
     readonly maybeHooks: Option.Option<WorkforceHooks>;
     readonly maybePackage: Option.Option<WorkflowPackage>;
+    readonly maybePaused: Option.Option<boolean>;
   }) {
     // A workflow registered outside a workforce keeps no hooks, and one whose registration names no package keeps none, never
     // the one an earlier registration named.
-    const replaced: WorkflowRow = {
+    const registered: WorkflowRow = {
       ...Struct.omit(input.workflow, ["review", "hooks", "package"]),
       ...optionalField("review", input.maybeReview),
       graph: input.graph,
@@ -506,10 +547,13 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       ...optionalField("hooks", input.maybeHooks),
       ...optionalField("package", input.maybePackage),
     };
-    yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "replace", row: replaced }));
-    yield* Effect.promise(() => initializePlaceCounts(this.ctx.db, replaced));
-    this.workflowCache.set(replaced.name, Option.some(replaced));
-    return replaced;
+    const updated = Option.match(input.maybePaused, { onNone: () => registered, onSome: (paused) => pausedAs(registered, paused) });
+    // A registration that changes nothing writes no row, since a row holds its whole graph.
+    const write: WorkflowRowWrite = compareValues(updated, input.workflow) === 0 ? { kind: "kept", row: input.workflow } : { kind: "replace", row: updated };
+    yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, write));
+    yield* Effect.promise(() => initializePlaceCounts(this.ctx.db, updated));
+    this.workflowCache.set(updated.name, Option.some(updated));
+    return { workflow: updated, replaced: compareValues(registered, input.workflow) !== 0 };
   }
 
   *setBudgets(input: { readonly workflow: WorkflowRow; readonly budgets: Budgets }) {
@@ -525,8 +569,8 @@ export class ConvexWorkflowStore implements IWorkflowStore {
   }
 
   *setPaused(input: { readonly workflow: WorkflowRow; readonly paused: boolean }) {
-    const kept = Struct.omit(input.workflow, ["paused"]);
-    const updated: WorkflowRow = { ...kept, ...(input.paused ? { paused: true } : {}) };
+    const updated = pausedAs(input.workflow, input.paused);
+    if (compareValues(updated, input.workflow) === 0) return;
     yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "replace", row: updated }));
     this.workflowCache.set(input.workflow.name, Option.some(updated));
   }
@@ -546,6 +590,33 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     );
     yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "patch", id: input.workflow._id, changes: { timerGeneration, pruning } }));
     this.workflowCache.set(input.workflow.name, Option.some({ ...input.workflow, timerGeneration, pruning }));
+  }
+
+  *areTimersRunning(input: { readonly workflow: WorkflowRow }) {
+    const { workflow } = input;
+    const maybePruning = Option.fromUndefinedOr(workflow.pruning);
+    if (Option.isNone(maybePruning)) return false;
+    const pruning = maybePruning.value;
+    if (!Option.exists(yield* found(() => this.ctx.db.system.get(pruning)), isLive)) return false;
+    const timers = new Set(workflow.graph.events.flatMap((event) => (event.kind === "timer" ? [event.id] : [])));
+    if (timers.size === 0) return true;
+    const newest = yield* Effect.promise(() =>
+      this.ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").order("desc").take(NEWEST_SCHEDULED),
+    );
+    // Newest first, a timer's first tick in this generation is the one its line of ticks goes on from: each tick schedules
+    // the next as it runs, so one that ended with no later one ended the line.
+    const seen = new Set<string>();
+    for (const job of newest) {
+      if (!isTimerTick(job.name)) continue;
+      const maybeTick = Option.filter(
+        Option.map(decodeTick(job.args), ([tick]) => tick),
+        (tick) => tick.workflow === workflow.name && tick.generation === workflow.timerGeneration && timers.has(tick.event),
+      );
+      if (Option.isNone(maybeTick) || seen.has(maybeTick.value.event)) continue;
+      if (!isLive(job)) return false;
+      seen.add(maybeTick.value.event);
+    }
+    return seen.size === timers.size;
   }
 
   /** Cancels the workflow's next retention pass, when one is scheduled. */

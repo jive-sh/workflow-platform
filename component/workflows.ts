@@ -11,7 +11,7 @@ import { graphHashOf, type RegistrationSummary } from "../src/registration-summa
 import { readWorkflowPlaceTotals } from "./placeCounts";
 import { maybeRegistrationSummary, workflowOverviewArgs, workflowOverviewResult } from "../src/workflows/component-validators";
 import { everyRow } from "../src/rows";
-import { findRegistrationOverview, findRegistrationSummary, findWorkflow, registrationSummaryOf, type WorkflowRow, writeWorkflowRow } from "./store";
+import { findRegistrationOverview, findRegistrationSummary, findWorkflow, pausedAs, registrationSummaryOf, type WorkflowRow, writeWorkflowRow } from "./store";
 
 /** The limits as `counts` answers them: null where there is none. */
 const encodeRunLimits = Schema.encodeSync(
@@ -56,7 +56,7 @@ export const setPaused = mutation({
     const maybeRow = await findWorkflow(ctx.db, workflow);
     if (Option.isNone(maybeRow) || Option.contains(Option.fromUndefinedOr(maybeRow.value.paused), true) === paused) return;
     const row = maybeRow.value;
-    await writeWorkflowRow(ctx.db, { kind: "replace", row: { ...Struct.omit(row, ["paused"]), ...(paused ? { paused } : {}) } });
+    await writeWorkflowRow(ctx.db, { kind: "replace", row: pausedAs(row, paused) });
     if (!paused) await ctx.scheduler.runAfter(0, internal.workflows.advance, { workflow });
   },
 });
