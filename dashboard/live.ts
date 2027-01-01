@@ -1,7 +1,7 @@
 import type { ConvexClient } from "convex/browser";
 import type { DefaultFunctionArgs, FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server";
 import type { Infer } from "convex/values";
-import { Array as Arr, Effect, Option, Result, Schedule, Schema } from "effect";
+import { Array as Arr, Effect, Option, Predicate, Result, Schedule, Schema } from "effect";
 import { generativeResourceNames, type GraphLine, type GraphStep, type TaskFile, type WorkflowGraph } from "../src/graph";
 import { modelGroupOf } from "../src/graph-reads";
 import type { Immutable } from "../src/immutable";
@@ -87,7 +87,8 @@ const readings = (client: ConvexClient, queries: WorkforceQueries, graph: Workfl
     Effect.retry(
       Effect.tryPromise({
         try: (): Promise<FunctionReturnType<Ref>> => client.query(ref, args),
-        catch: String,
+        // A reader sees this text, so an error gives its message without its class name in front.
+        catch: (cause) => (Predicate.isError(cause) ? cause.message : String(cause)),
       }),
       { times: 3, schedule: Schedule.exponential(400) },
     );

@@ -265,8 +265,7 @@ test("a selection is read once the counts are there, and what fails is said as t
   view.update(counts(1));
   // A read is tried again three times, each time after a longer wait.
   for (let tries = 0; tries < 80 && !view.panel.innerHTML; tries++) await Bun.sleep(100);
-  expect(view.panel.innerHTML).toContain("Could not read this from the workflow platform: ");
-  expect(view.panel.innerHTML).toContain("&lt;broken&gt;");
+  expect(view.panel.innerHTML).toContain("Could not read this from the workflow platform: &lt;broken&gt;");
   expect(view.panel.innerHTML).not.toContain("<broken>");
   view.destroy();
 }, 20_000);
