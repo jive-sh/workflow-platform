@@ -207,20 +207,17 @@ const cases: ReadonlyArray<Row> = [
   },
 ];
 
-let restore = () => {};
 afterEach(() => {
-  restore();
   seen.length = 0;
 });
 
 test.each(cases)("$name reaches the step as it should", async ({ fields, organization, sends, reaches }) => {
   const sent: Array<unknown> = [];
-  const spy = answerFetch(async (request) => {
+  answerFetch(async (request) => {
     const { args } = Schema.decodeSync(Sent)(await request.text());
     sent.push(args[0].args);
     return organization(args[0].args);
   });
-  restore = () => spy.mockRestore();
   const result = await Effect.runPromise(
     pipe(
       Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "w", workflows: [calling], leaseMs: 60_000 })),

@@ -229,6 +229,24 @@ Each point is marked **decided** (Alex's words, quoted) or **proposed** (open, w
     organization's own connector API.
   - One switch, not a chain: an organization's connectors, the platform and the organization package go live in one
     deploy. A connector of another version refuses a call by its arguments, before running anything.
+- **Default in effect (2027-01-01): a machine's bootstrap needs no root, and the whole machine runs as its image's user**
+  ([jive-sh/organization#29](https://github.com/jive-sh/organization/issues/29) needs an image whose user isn't root).
+  `jive-connector-digitalocean` runs the container without `--user` and with `no-new-privileges`, so the platform can't
+  become root inside it; before 7.0.4, `machineCommand`'s `mkdir -p /work` was its only step that needed root.
+  - `machineCommand` installs into `/work` where the user may write it (every image that runs as root, which starts as
+    before), and otherwise into a new mode-700 directory from `mktemp -d`, with Bun's cache there when the home can't be
+    written. The launcher is unchanged, so what it stores and asks its connector is too.
+  - A step that keeps git mirrors checks at start that the image has git and that its user may write a read-write mount,
+    so a machine that can't keep them ends before taking a task. A mirror lock whose file can't be opened fails at once:
+    busybox's `flock` exits 1 for that as for a held lock, and was read as held.
+  - Rejected: running the bootstrap as root and the step as the image's user. It needs the connector to run every
+    container as root (`--user 0`), a flag its run-flag check refuses today, and a tool on the image to drop to its user
+    (`setpriv`, `su-exec`, `gosu`) that most images lack, so it would change two packages to do what one can.
+    Rejected too: `$HOME` as the install directory, which a user without an account doesn't have, and changing `/work`'s
+    place for root images, which would move every existing machine for no gain.
+  - Open, for the connector: who may write a share is set where it is made. A share a non-root image mounts read-write
+    needs to be writable by that image's user, which only the connector, mounting the share on the droplet as root, can
+    arrange (for example by giving the share's root to the image's configured user before `docker run`).
 
 ## Constraints found (2026-11-27)
 

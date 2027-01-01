@@ -53,11 +53,29 @@ export function runsBundledWorker(command: ReadonlyArray<string>): boolean {
 const isPlatformSpec = (spec: string): boolean => spec.startsWith("@jive-sh/workflow-platform@");
 
 /**
+ * The shell step before a machine's install: it stops the machine, naming Bun, on an image without Bun, as `INSTALL_GIT`
+ * does for git.
+ */
+const REQUIRE_BUN =
+  'command -v bun > /dev/null || { echo "machineCommand: this image has no bun, which installs and runs the platform\'s worker: use an image with Bun" >&2; exit 1; }';
+
+/**
+ * The shell step that enters the directory the platform is installed in, which needs no root. It is `/work` where the
+ * machine's user may write it, as on every image that runs as root, so such an image starts as it always has. Otherwise,
+ * as on an image whose user isn't root, it is a new directory in the temporary directory that only that user may read or
+ * write (`mktemp -d` makes it with mode 700), with Bun's install cache inside it when the user's home can't be written, as
+ * for a user the image has no account for.
+ */
+const ENTER_INSTALL_DIRECTORY =
+  'if mkdir -p /work 2> /dev/null && [ -w /work ]; then cd /work; else work=$(mktemp -d "${TMPDIR:-/tmp}/jive-work.XXXXXX"); cd "$work"; [ -w "${HOME:-/}" ] || export BUN_INSTALL_CACHE_DIR="$work/.bun-install-cache"; fi';
+
+/**
  * The machine's command: install the platform at the version its organization's server runs, which the launcher puts in
- * `JIVE_PLATFORM_VERSION`, and `packages` beside it, with Bun into an empty directory, then run the platform's compute
- * worker, which exits once no task is left. A workflow package names only its own packages: a platform version among them
- * is left out, so a package published before 6.3.0 installs its organization's platform too. Refuses a package spec that
- * is not plainly a name and a version.
+ * `JIVE_PLATFORM_VERSION`, and `packages` beside it, with Bun into an empty directory (`ENTER_INSTALL_DIRECTORY`), then
+ * run the platform's compute worker, which exits once no task is left. It runs as whatever user the image runs as, root
+ * or not, and stops the machine before the install, naming Bun, on an image without Bun (`REQUIRE_BUN`). A workflow
+ * package names only its own packages: a platform version among them is left out, so a package published before 6.3.0
+ * installs its organization's platform too. Refuses a package spec that is not plainly a name and a version.
  */
 export const machineCommand = (packages: ReadonlyArray<string>): ReadonlyArray<string> => {
   const maybeBad = Arr.findFirst(packages, (one) => !PACKAGE_SPEC.test(one));
@@ -65,7 +83,8 @@ export const machineCommand = (packages: ReadonlyArray<string>): ReadonlyArray<s
   const installed = ['"@jive-sh/workflow-platform@$JIVE_PLATFORM_VERSION"', ...packages.filter((one) => !isPlatformSpec(one))];
   const script = [
     "set -e",
-    "mkdir -p /work && cd /work",
+    REQUIRE_BUN,
+    ENTER_INSTALL_DIRECTORY,
     `echo '{"private":true}' > package.json`,
     `bun add --no-progress ${installed.join(" ")} > /dev/null`,
     `exec bun ${COMPUTE_WORKER_ENTRY}`,

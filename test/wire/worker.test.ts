@@ -12,7 +12,6 @@ import { workerScenarios } from "./worker-scenarios";
  * `WRITE_TRANSCRIPT=true bun test test/wire` writes the file again.
  */
 const TRANSCRIPT = join(import.meta.dir, "worker-transcript.json");
-const ownFetch = globalThis.fetch;
 let logged = spyOn(console, "log");
 
 // A worker logs each run it couldn't report, which a scenario does on purpose.
@@ -20,7 +19,6 @@ beforeEach(() => {
   logged = spyOn(console, "log").mockImplementation(() => {});
 });
 afterEach(() => {
-  globalThis.fetch = ownFetch;
   logged.mockRestore();
 });
 

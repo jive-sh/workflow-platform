@@ -580,7 +580,8 @@ The network can be `none`, `internet`, or `addresses` with an address list and o
 access to the organization's Convex and HTTP endpoints. A command that installs packages also needs registry access.
 `machineCommand(packages)` builds a Bun install command for the workflow package's own versioned packages; the machine
 installs the platform beside them at the version its organization's server runs
-([Which platform a machine runs](#which-platform-a-machine-runs-630)). The bundled worker has no `AgentRunner`. A step that declares that service needs a custom worker command
+([Which platform a machine runs](#which-platform-a-machine-runs-630)), as whatever user the image runs as
+([An image whose user isn't root](#an-image-whose-user-isnt-root-704)). The bundled worker has no `AgentRunner`. A step that declares that service needs a custom worker command
 that provides it. For a model bound through a connector, the runner must implement `maybeForResource`. The graph
 validator recognizes the bundled entry point and the generated install command. A custom wrapper is responsible
 for providing the services its steps declare.
@@ -691,6 +692,40 @@ variable) costs a machine and leaves its task waiting. The launcher keeps why, a
   package, image, binding or platform version changes)`.
 - The hold ends when a machine of the step takes a task, when the next try exits cleanly, and at once when the step's
   fingerprint or the platform version changes, as a fixed release of the workflow package does.
+
+### An image whose user isn't root (7.0.4)
+
+A machine runs its image as the image's own user. `jive-connector-digitalocean` starts the container without `--user`
+and with `--security-opt no-new-privileges`, so nothing in it can become root. `machineCommand` needs no root, so a step
+can name an image whose default user isn't root, unchanged:
+
+- On an image that runs as root, it installs into `/work`, as before.
+- On any other, it installs into a new directory in the temporary directory (`$TMPDIR`, or `/tmp`), which `mktemp -d`
+  makes so that only that user may read or write it (mode 700). Where that user's home can't be written, as for a user
+  the image has no account for, Bun keeps its install cache in that directory too. The worker, the step and the step's
+  checkouts all run as that user.
+- The machine's session token is only in the worker's environment. No file the platform writes holds it, another user of
+  the machine can read neither the worker's environment nor the install directory, and git never gets it.
+- An image without Bun stops before the install, saying `machineCommand: this image has no bun, which installs and runs
+  the platform's worker: use an image with Bun`. An image without `sh` can't run the command at all: Docker says
+  `exec: "sh": executable file not found in $PATH` and exits with 127. The launcher keeps the end of either on the launch
+  (`endedBeforeTask`) and holds the step after three in a row.
+- A step whose machine keeps git mirrors checks when it starts, before it takes a task, that the image has git and, unless
+  the mount is read-only, that its user may write the mount. Otherwise it takes nothing and says, for example, `this
+  compute worker can't start: its step keeps git mirrors (gitMirrors), but user 10001 may not write /mnt/mirrors, where
+  the mirrors are kept (EACCES): …`. Who may write a share is set where the share is made, never by the image, so a share
+  a non-root image mounts read-write has to be writable by that image's user. `withGit` can't install git as a user
+  other than root: use an image that has git.
+- The connector runs the image's own entrypoint, with the command as its arguments. An image whose entrypoint doesn't run
+  the arguments it is given can't run `machineCommand`: Bun's `distroless` tags, for example, run everything with `bun`.
+  Use an image whose entrypoint runs its arguments, as Docker's own images and most others do, or none.
+- Each workflow that uses `machineCommand` gets a new graph and version once, when its organization upgrades to 7.0.4,
+  because the install command's text changed, as at 6.3.0. Nothing else changes for an image that runs as root.
+
+CI runs `machineCommand` in `oven/bun:1` as root, and in an image built on `oven/bun:1-alpine` whose default user is
+10001, with no home, to see where each installs. In the second, it checks that another user reads neither the session
+nor the install, that git mirrors work on a volume the user may write, and that they fail at once, naming the path, on a
+volume or a repository folder the user may not write. It also runs the command on images without Bun and without `sh`.
 
 ### Bind the launcher in the organization
 
@@ -940,8 +975,9 @@ mount of the same machine, or a step with `gitMirrors` that lists no git-host re
 the workflow is registered. `gitMirrors` is left out of the graph when it isn't set, so existing workflows keep their
 graph and version, and the launcher never sends it to the connector.
 
-**The machine's image needs `git` and `flock`,** and the common Bun images have no git. A run on an image without them
-fails, saying which is missing. None of [Bun's own images](https://github.com/oven-sh/bun/tree/main/dockerhub) adds
+**The machine's image needs `git` and `flock`,** and the common Bun images have no git. A machine on an image without
+git takes no task, and says so when it starts (7.0.4); a run that writes a mirror on an image without `flock` fails,
+saying so. None of [Bun's own images](https://github.com/oven-sh/bun/tree/main/dockerhub) adds
 git: `oven/bun:1` and `oven/bun:<version>` are built on `debian:trixie` with only `ca-certificates` and Bun added, the
 `slim` tags on `debian:trixie-slim`, the `alpine` tags on `alpine` with only `libgcc` and `libstdc++`, and the
 `distroless` tags have no shell, so `machineCommand` can't run on them at all. Either use an image of your own that has
@@ -1003,6 +1039,12 @@ Every write to a mirror (the first clone, a fetch, replacing a damaged mirror) h
 - **5.7.0's checkouts were `git worktree`s of the mirror.** A worktree's record lives in the mirror, and `git worktree
   prune` on one machine deleted the records of checkouts on another machine's disk. 6.8.0 makes none. A mirror made by
   5.7.0 keeps working; its old records are unused.
+- **Machines of different users on one share (7.0.4).** A mirror's folders belong to the user whose machine made them,
+  so a machine whose image runs as another user may not be able to write them. Its run then fails at once, naming the
+  path, for example `flock: can't open '/mnt/mirrors/jive-sh/example.git.lock': Permission denied`. Before 7.0.4,
+  busybox's `flock`, which Alpine images have, exits with the same code for that as for a lock another writer holds, and
+  the run waited out the lock's 5 minutes before failing as if another writer held it. Give the machines that write one
+  share images that run as the same user.
 
 ### A read-only mount
 
