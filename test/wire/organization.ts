@@ -33,7 +33,10 @@ const pinned = (value: unknown): unknown => {
   if (Array.isArray(value)) return value.map(pinned);
   if (!Predicate.isObject(value)) return value;
   const measured = Option.isSome(Schema.decodeUnknownOption(Measured)(value));
-  return Record.map(value, (item, key) => (measured && (key === "ownCpuSeconds" || key === "peakMemoryMb") ? "a number" : pinned(item)));
+  // The children's CPU is measured too, and stays pinned as being there: 8.0.0's organizations require the number.
+  return Record.map(value, (item, key) =>
+    measured && (key === "ownCpuSeconds" || key === "peakMemoryMb" || (key === "childCpuSeconds" && typeof item === "number")) ? "a number" : pinned(item),
+  );
 };
 
 /** The organization's server as a worker reaches it: every request it gets is written down, and answered from `answers`. */

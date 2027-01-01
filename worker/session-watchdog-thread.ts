@@ -15,6 +15,7 @@
  */
 import { dlopen } from "bun:ffi";
 import { Option } from "effect";
+import { LINUX_C_LIBRARIES } from "./c-libraries";
 
 export interface ToSessionWatchdog {
   readonly kind: "deadline";
@@ -25,14 +26,12 @@ declare const self: { onmessage: (event: { readonly data: ToSessionWatchdog }) =
 
 /** The exit code of a worker whose session ended without a renewal: the compute worker's code for "could not work". */
 const ENDED_WITHOUT_RENEWAL = 1;
-/** The C libraries of the images a machine may run: glibc, then musl on each architecture Bun ships for. */
-const C_LIBRARIES = ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"];
 /** The longest a timer waits in one go; a later deadline is checked again then. */
 const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 const endProcess = (): never => {
   console.error("jive: this machine's session passed its deadline without a renewal, so its worker ends");
-  for (const path of C_LIBRARIES) {
+  for (const path of LINUX_C_LIBRARIES) {
     try {
       dlopen(path, { _exit: { args: ["i32"], returns: "void" } }).symbols._exit(ENDED_WITHOUT_RENEWAL);
     } catch {

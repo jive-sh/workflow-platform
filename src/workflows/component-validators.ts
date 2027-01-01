@@ -89,7 +89,7 @@ export const stepStatsResult = v.object({
   endStates: v.array(v.object({ endState: v.string(), runs: v.number() })),
   spend: stepSpendValidator,
   wallSeconds: v.number(),
-  cpuSeconds: v.object({ own: v.number(), child: v.number() }),
+  cpuSeconds: v.object({ own: v.number(), child: v.number(), childUnknownRuns: v.optional(v.number()) }),
   peakMemoryMb: v.number(),
   filesWritten: v.number(),
   agents: v.array(v.object({ agent: v.string(), runs: v.number() })),
