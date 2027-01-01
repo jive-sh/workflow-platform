@@ -23,7 +23,14 @@ import type { AffinityBranch } from "../src/affinity-branch";
 import { MACHINE_BATCH } from "../src/compute/machine";
 import type { SelectedModel } from "../src/model-selection";
 import { isTrue, optionalField } from "../src/optional-field";
-import { graphHashOf, type RegistrationOverview, type RegistrationSummary } from "../src/registration-summary";
+import {
+  graphHashOf,
+  registeredTimersOf,
+  type RegistrationOverview,
+  type RegistrationSummary,
+  type RegistrationTimers,
+  type TimerEntry,
+} from "../src/registration-summary";
 import { internal } from "./_generated/api";
 import { decide, deleteReview, type Review } from "./review";
 import { notesOfTask } from "./notes";
@@ -85,14 +92,27 @@ export interface IWorkflowStore {
   setPaused(input: { readonly workflow: WorkflowRow; readonly paused: boolean }): Effect.fn.Return<void>;
   startTimers(input: { readonly workflow: WorkflowRow }): Effect.fn.Return<void>;
   /**
+   * The timer a tick or turn is of, while its workflow is registered and the registration the tick carries the generation
+   * of is the current one; none once the workflow was removed or registered again with its timers started anew. It reads
+   * the registration's copy of its timers (`registrationTimers`), never the row with its graph, unless the copy was not
+   * written yet or an older release left it behind (`RegistrationTimers`).
+   */
+  findTimer(input: {
+    readonly workflow: string;
+    readonly event: string;
+    readonly maybeGeneration: Option.Option<number>;
+  }): Effect.fn.Return<Option.Option<CurrentTimer>>;
+  /** A workflow's registration without its graph (`readRegistrationSummary`); none if it isn't registered. */
+  getRegistrationSummary(workflow: string): Effect.fn.Return<Option.Option<RegistrationSummary>>;
+  /**
    * Whether the timers `startTimers` started still run: the next retention pass and every timer's next tick in the current
    * generation are scheduled or running. Reads, and writes nothing.
    */
   areTimersRunning(input: { readonly workflow: WorkflowRow }): Effect.fn.Return<boolean>;
   /** Schedules a timer's next tick in its workflow's current generation, writing nothing, so a tick never contends with a call on its workflow. */
-  rescheduleTimer(input: { readonly workflow: WorkflowRow; readonly event: string; readonly everyMs: number }): Effect.fn.Return<void>;
+  rescheduleTimer(input: CurrentTimer): Effect.fn.Return<void>;
   /** Schedules a timer's turn at once, as a mutation apart from its tick (`Engine.timerTurn`), in the workflow's current generation. */
-  scheduleTimerTurn(input: { readonly workflow: WorkflowRow; readonly event: string }): Effect.fn.Return<void>;
+  scheduleTimerTurn(input: CurrentTimer): Effect.fn.Return<void>;
 
   /** Keeps why a timer's turn started no task, counting the turns skipped in a row. */
   recordSkippedTimerTurn(input: { readonly workflow: string; readonly event: string; readonly reason: string }): Effect.fn.Return<void>;
@@ -292,6 +312,16 @@ export interface FailureStreak {
   readonly outside: number;
 }
 
+/** A timer of a workflow's current registration (`IWorkflowStore.findTimer`): the generation its ticks carry now. */
+export interface CurrentTimer {
+  readonly workflow: string;
+  readonly generation: number;
+  readonly event: string;
+  readonly everyMs: number;
+  /** Where its turn enters the workflow; none when no step takes its tasks. */
+  readonly maybeEntry: Option.Option<TimerEntry>;
+}
+
 export class WorkflowStore extends Context.Service<WorkflowStore, IWorkflowStore>()("WorkflowStore") {}
 
 /** The workflow registered under a name. */
@@ -353,24 +383,55 @@ export const registrationOverviewOf = (row: WithoutSystemFields<WorkflowRow>): R
   ...optionalField("package", Option.fromUndefinedOr(row.package)),
 });
 
+/**
+ * A workflow's registration without its graph, for a caller that only decides whether to ask anything of it: its copy, or
+ * what its row says where no copy was written yet. None if not registered.
+ */
+export const readRegistrationSummary = async (db: DatabaseReader, name: string): Promise<Option.Option<RegistrationSummary>> => {
+  const maybeSummary = await findRegistrationSummary(db, name);
+  if (Option.isSome(maybeSummary)) return Option.some(Struct.omit(maybeSummary.value, ["_id", "_creationTime", "name"]));
+  const maybeWorkflow = await findWorkflow(db, name);
+  if (Option.isNone(maybeWorkflow)) return Option.none();
+  return Option.some(registrationSummaryOf(maybeWorkflow.value));
+};
+
+/** The copy of a workflow's timers (`registrationTimers`), once one was written. */
+export const findRegistrationTimers = async (db: DatabaseReader, name: string) =>
+  Option.fromNullOr(
+    await db
+      .query("registrationTimers")
+      .withIndex("by_name", (q) => q.eq("name", name))
+      .unique(),
+  );
+
+/** What a workflow's row says of its timers, as its copy keeps them. */
+export const registrationTimersOf = (row: WithoutSystemFields<WorkflowRow>): RegistrationTimers => ({
+  timerGeneration: row.timerGeneration,
+  ...optionalField("pruning", Option.fromUndefinedOr(row.pruning)),
+  timers: [...registeredTimersOf(row.graph)],
+});
+
 /** A workflow's row held for its organization, or let go: a row that isn't held has no `paused`. */
 export const pausedAs = (row: WorkflowRow, paused: boolean): WorkflowRow => ({ ...Struct.omit(row, ["paused"]), ...(paused ? { paused } : {}) });
 
 /**
  * THE ONE WRITER OF A WORKFLOW'S ROW. Every insert, replacement and deletion of a `workflows` row goes through here, and
- * writes the row's copies (`registrationSummaries` and `registrationOverviews`) in the same transaction, so they never
- * disagree with it once it commits. A copy is written only when it differs: a write that changes nothing it holds (a
- * timer's generation, a retention pass) writes no copy, so a query that reads the copy doesn't run again for it. A row
- * `kept` is not written at all, only a copy that disagrees with it. Nothing else in the component writes any of the three
- * tables (test/component/registration-copy.test.ts reads the component's source to hold it to that).
+ * writes the row's copies (`registrationSummaries`, `registrationOverviews` and `registrationTimers`) in the same
+ * transaction, so they never disagree with it once it commits. A copy is written only when it differs: a write that
+ * changes nothing the summary or the overview holds (a timer's generation, a retention pass) writes neither, so a query
+ * that reads one doesn't run again for it, and writes only the copy of the timers, which no query reads. A row `kept` is
+ * not written at all, only a copy that disagrees with it. Nothing else in the component writes any of the four tables
+ * (test/component/registration-copy.test.ts reads the component's source to hold it to that).
  */
 export const writeWorkflowRow = async (db: DatabaseWriter, write: WorkflowRowWrite): Promise<Id<"workflows">> => {
   if (write.kind === "delete") {
     const maybeSummary = await findRegistrationSummary(db, write.row.name);
     const maybeOverview = await findRegistrationOverview(db, write.row.name);
+    const maybeTimers = await findRegistrationTimers(db, write.row.name);
     await db.delete(write.row._id);
     if (Option.isSome(maybeSummary)) await db.delete(maybeSummary.value._id);
     if (Option.isSome(maybeOverview)) await db.delete(maybeOverview.value._id);
+    if (Option.isSome(maybeTimers)) await db.delete(maybeTimers.value._id);
     return write.row._id;
   }
   const written = await writtenWorkflowRow(db, write);
@@ -382,6 +443,10 @@ export const writeWorkflowRow = async (db: DatabaseWriter, write: WorkflowRowWri
   const maybeOverview = await findRegistrationOverview(db, overview.name);
   if (Option.isNone(maybeOverview)) await db.insert("registrationOverviews", overview);
   else if (compareValues(Struct.omit(maybeOverview.value, ["_id", "_creationTime"]), overview) !== 0) await db.replace(maybeOverview.value._id, overview);
+  const timers = { name: written.row.name, ...registrationTimersOf(written.row) };
+  const maybeTimers = await findRegistrationTimers(db, timers.name);
+  if (Option.isNone(maybeTimers)) await db.insert("registrationTimers", timers);
+  else if (compareValues(Struct.omit(maybeTimers.value, ["_id", "_creationTime"]), timers) !== 0) await db.replace(maybeTimers.value._id, timers);
   return written.id;
 };
 
@@ -625,23 +690,51 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     if (Option.isSome(maybePruning)) yield* Effect.promise(() => this.ctx.scheduler.cancel(maybePruning.value));
   }
 
-  *rescheduleTimer(input: { readonly workflow: WorkflowRow; readonly event: string; readonly everyMs: number }) {
-    yield* Effect.promise(() =>
-      this.ctx.scheduler.runAfter(input.everyMs, internal.events.timerTick, {
-        workflow: input.workflow.name,
-        event: input.event,
-        generation: input.workflow.timerGeneration,
-      }),
+  *findTimer(input: { readonly workflow: string; readonly event: string; readonly maybeGeneration: Option.Option<number> }) {
+    const maybeCopy = yield* this.currentTimersCopy(input.workflow);
+    const maybeTimers = Option.isSome(maybeCopy) ? maybeCopy : Option.map(yield* this.cachedWorkflow(input.workflow), registrationTimersOf);
+    const maybeCurrent = Option.filter(maybeTimers, (timers) => Option.contains(input.maybeGeneration, timers.timerGeneration));
+    return Option.flatMap(maybeCurrent, ({ timerGeneration, timers }) =>
+      Option.map(
+        Arr.findFirst(timers, (timer) => timer.event === input.event),
+        (timer): CurrentTimer => ({
+          workflow: input.workflow,
+          generation: timerGeneration,
+          event: timer.event,
+          everyMs: timer.everyMs,
+          maybeEntry: Option.fromUndefinedOr(timer.entry),
+        }),
+      ),
     );
   }
 
-  *scheduleTimerTurn(input: { readonly workflow: WorkflowRow; readonly event: string }) {
+  /**
+   * The copy of a workflow's timers while it is the row's: while the retention pass it names is still to run. An older
+   * release leaves a copy behind only by cancelling that pass or after it ran (`RegistrationTimers`).
+   */
+  private *currentTimersCopy(workflow: string) {
+    const maybeCopy = yield* Effect.promise(() => findRegistrationTimers(this.ctx.db, workflow));
+    const maybePruning = Option.flatMap(maybeCopy, (copy) => Option.fromUndefinedOr(copy.pruning));
+    if (Option.isNone(maybePruning)) return Option.none<RegistrationTimers>();
+    const pruning = maybePruning.value;
+    const maybeJob = yield* found(() => this.ctx.db.system.get(pruning));
+    const maybeCurrent = Option.filter(maybeCopy, () => Option.exists(maybeJob, (job) => job.state.kind === "pending"));
+    return Option.map(maybeCurrent, (copy): RegistrationTimers => Struct.omit(copy, ["_id", "_creationTime", "name"]));
+  }
+
+  *getRegistrationSummary(workflow: string) {
+    return yield* Effect.promise(() => readRegistrationSummary(this.ctx.db, workflow));
+  }
+
+  *rescheduleTimer(input: CurrentTimer) {
     yield* Effect.promise(() =>
-      this.ctx.scheduler.runAfter(0, internal.events.timerTurn, {
-        workflow: input.workflow.name,
-        event: input.event,
-        generation: input.workflow.timerGeneration,
-      }),
+      this.ctx.scheduler.runAfter(input.everyMs, internal.events.timerTick, { workflow: input.workflow, event: input.event, generation: input.generation }),
+    );
+  }
+
+  *scheduleTimerTurn(input: CurrentTimer) {
+    yield* Effect.promise(() =>
+      this.ctx.scheduler.runAfter(0, internal.events.timerTurn, { workflow: input.workflow, event: input.event, generation: input.generation }),
     );
   }
 

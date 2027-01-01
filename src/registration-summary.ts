@@ -1,6 +1,17 @@
 import { type Infer, v } from "convex/values";
 import { Option, Predicate } from "effect";
-import { budgetsValidator, fnv1aHexOf, type WorkflowGraph, workflowPackageValidator } from "./graph";
+import {
+  budgetNameValidator,
+  budgetOfStepKind,
+  budgetsValidator,
+  findEntryStep,
+  fnv1aHexOf,
+  lineFrom,
+  placeAtEndOf,
+  type WorkflowGraph,
+  workflowPackageValidator,
+} from "./graph";
+import { optionalField } from "./optional-field";
 
 /**
  * A WORKFLOW'S REGISTRATION WITHOUT ITS GRAPH: what a caller that only decides whether to ask anything of a workflow
@@ -64,3 +75,53 @@ export const hashOf = (value: unknown): string => fnv1aHexOf(JSON.stringify(with
  * the graph the component stored have the same hash whatever order their keys are in. `versionOf` is no such hash.
  */
 export const graphHashOf = (graph: WorkflowGraph): string => hashOf(graph);
+
+/**
+ * WHERE A TIMER'S TURN ENTERS ITS WORKFLOW, WITHOUT ITS GRAPH: the first step a turn's task would enter, the place an
+ * earlier turn waits to be taken in front of it, and the budget that step takes. It is all of the graph that deciding
+ * whether a turn can progress reads (`whyTimerTurnCannotProgress`), so a turn that can't reads no graph.
+ */
+export const timerEntryValidator = v.object({
+  step: v.string(),
+  /** The place at the end of the timer's line, where a turn's task waits; absent when no line leaves the timer. */
+  waitsAt: v.optional(v.string()),
+  budget: budgetNameValidator,
+});
+export type TimerEntry = Infer<typeof timerEntryValidator>;
+
+/** Where a timer's turn enters its workflow's graph; none when no step takes its tasks. */
+export const timerEntryOf = (graph: WorkflowGraph, event: string): Option.Option<TimerEntry> =>
+  Option.map(findEntryStep(graph, event), (step) => ({
+    step: step.id,
+    ...optionalField("waitsAt", Option.map(lineFrom(graph, { event }), placeAtEndOf)),
+    budget: budgetOfStepKind(step.kind),
+  }));
+
+/** A timer of a registration: its event, how often it fires, and where its turn enters (`timerEntryOf`). */
+export const registeredTimerValidator = v.object({ event: v.string(), everyMs: v.number(), entry: v.optional(timerEntryValidator) });
+export type RegisteredTimer = Infer<typeof registeredTimerValidator>;
+
+/** The timers of a graph, as a registration keeps them. */
+export const registeredTimersOf = (graph: WorkflowGraph): ReadonlyArray<RegisteredTimer> =>
+  graph.events.flatMap((event) =>
+    event.kind === "timer" ? [{ event: event.id, everyMs: event.everyMs, ...optionalField("entry", timerEntryOf(graph, event.id)) }] : [],
+  );
+
+/**
+ * WHAT A TIMER'S TICK READS OF A REGISTRATION, WITHOUT ITS GRAPH: the generation its ticks carry, its timers, and its next
+ * retention pass. The component keeps it as a third copy of the `workflows` row, written with the row in the same
+ * transaction (`writeWorkflowRow`), in a table of its own: `timerGeneration` and `pruning` change at every start of the
+ * timers and every retention pass, and the live queries that read the other two copies would run again for each. Nothing
+ * live reads this one.
+ *
+ * `pruning` tells a copy an older release left behind from the current one. An older release, which knows no such copy,
+ * writes the row alone, and it starts the timers again (a new generation) or removes the workflow only by cancelling the
+ * row's retention pass; a pass that ran left no pending pass either. So a copy is the row's for as long as the pass it
+ * names is still to run, and a tick that finds it otherwise reads the row (`ConvexWorkflowStore.findTimer`).
+ */
+export const registrationTimersValidator = v.object({
+  timerGeneration: v.number(),
+  pruning: v.optional(v.id("_scheduled_functions")),
+  timers: v.array(registeredTimerValidator),
+});
+export type RegistrationTimers = Infer<typeof registrationTimersValidator>;

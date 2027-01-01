@@ -1,5 +1,5 @@
 import { ConvexError, v } from "convex/values";
-import { Option, Schema, Struct } from "effect";
+import { Option, Schema } from "effect";
 import { budgetsValidator, graphValidator, reviewValidator, workforceHooksValidator, workflowPackageValidator, type WorkflowGraph } from "../src/graph";
 import { internal } from "./_generated/api";
 import { type DatabaseReader, internalMutation, mutation, query } from "./_generated/server";
@@ -7,11 +7,11 @@ import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
 import { runLimitsOf } from "./admission";
 import { optionalField } from "../src/optional-field";
-import { graphHashOf, type RegistrationSummary } from "../src/registration-summary";
+import { graphHashOf } from "../src/registration-summary";
 import { readWorkflowPlaceTotals } from "./placeCounts";
 import { maybeRegistrationSummary, workflowOverviewArgs, workflowOverviewResult } from "../src/workflows/component-validators";
 import { everyRow } from "../src/rows";
-import { findRegistrationOverview, findRegistrationSummary, findWorkflow, pausedAs, registrationSummaryOf, type WorkflowRow, writeWorkflowRow } from "./store";
+import { findRegistrationOverview, findWorkflow, pausedAs, readRegistrationSummary, type WorkflowRow, writeWorkflowRow } from "./store";
 
 /** The limits as `counts` answers them: null where there is none. */
 const encodeRunLimits = Schema.encodeSync(
@@ -115,18 +115,6 @@ export const get = query({
     return maybeRegistered.value;
   },
 });
-
-/**
- * A workflow's registration without its graph (`RegistrationSummary`), for a caller that only decides whether to ask
- * anything of it: its copy, or what its row says where no copy was written yet. None if not registered.
- */
-export const readRegistrationSummary = async (db: DatabaseReader, name: string): Promise<Option.Option<RegistrationSummary>> => {
-  const maybeSummary = await findRegistrationSummary(db, name);
-  if (Option.isSome(maybeSummary)) return Option.some(Struct.omit(maybeSummary.value, ["_id", "_creationTime", "name"]));
-  const maybeWorkflow = await findWorkflow(db, name);
-  if (Option.isNone(maybeWorkflow)) return Option.none();
-  return Option.some(registrationSummaryOf(maybeWorkflow.value));
-};
 
 /** `readRegistrationSummary`, for the organization's code; null if not registered. */
 export const registrationSummary = query({
