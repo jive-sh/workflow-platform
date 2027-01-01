@@ -534,7 +534,8 @@ character the limit would split; pass `next` as `from` for the next part. A `fro
 transcript up to 2 MiB comes in one call, and one at the 5,000,000 bytes a worker may store in three.
 
 A run's record lists what its worker reported, so a reference there proves nothing. A file stored on the organization's
-server is read only when its `workerFiles` row says a worker stored it for that run's workflow and task; every other
+server is read only when its `workerFiles` row says that run stored it (a row from 8.6.0 or earlier names no run, and
+then its workflow and task have to be the run's); every other
 transcript, and a run or transcript that isn't there, is one `TranscriptNotFound` error that says nothing of what is
 stored. Anyone but a member is refused with `WorkflowAccessRefused`, a worker's and a CI job's token included. The text
 comes back in the answer: no link to the file is made.
@@ -595,16 +596,25 @@ for itself: `{ days, keepAtLeastRuns }`, 7 days and 10,000 runs where neither sa
 The component deletes records but can't reach the organization's file storage, so it queues each deleted run's
 transcripts with the run's workflow and task, and schedules the organization's `releaseFiles` mutation, which deletes
 them in batches of 50, a transaction each. A run's record holds what its worker reported, so `releaseFiles` deletes a
-stored file, with its `workerFiles` rows, only when those rows say a worker stored it for that run's workflow and task,
-and the task, if it is still there, doesn't name it among its own files. Every other reference leaves its file where it
-is. A deletion that releases no transcript reads nothing for it and schedules nothing.
+stored file, with its `workerFiles` rows, only when those rows say the deleted run stored it, and the task, if it is still
+there, doesn't name it among its own files. Every other reference leaves its file where it is. A deletion that releases
+no transcript reads nothing for it and schedules nothing.
+
+A transcript belongs to the one run that stored it. `POST /worker/files` records the run on the file's `workerFiles` row,
+and `complete` and `fail` refuse a run whose measurements list a transcript stored on the organization's server that the
+run didn't store, as they refuse a file stored for another task: `WorkerRefused`, "a file the run reports wasn't stored
+for its task", before anything is written. So no two runs share a stored transcript, and deleting one run never takes
+another's. The check reads one `workerFiles` row per stored transcript the run lists, and nothing for a transcript its
+worker keeps. A row stored by 8.6.0 or earlier names no run: a run of its task may still report it, and `releaseFiles`
+deletes it only once its task is gone with all its runs, since another run of the task could name it.
 
 The organization exports `releaseFiles` from its `workflows` module, where `register` finds it. An organization that
 doesn't export it yet keeps working: its workflows are registered without the hook, queue nothing, and keep the
 transcripts of the runs they delete. A `releaseFiles` that fails is scheduled again by the next registration, which
 every deploy makes.
 
-The transcripts of runs deleted before this release stay stored: nothing cleans them up. Nor are other files a task
+The transcripts of runs deleted before 8.6.0 stay stored: nothing cleans them up. Nor do those stored by 8.6.0 or
+earlier whose runs are deleted while their task stays. Nor are other files a task
 no longer names deleted: the files of a deleted turn task, or one a later run replaced.
 
 ## Importing tasks into a paused workflow

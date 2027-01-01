@@ -689,13 +689,14 @@ export const notesPage = query({
 });
 
 /**
- * One transcript a run of one of the workflow's tasks lists, as its record holds it, with the task's id: the run is the
- * task's try `call` of `step`, and `transcript` counts its transcripts from 0. Null for no such task of the workflow, no
- * such run, or no such transcript. The record holds what the worker reported, so the caller checks the file is the task's.
+ * One transcript a run of one of the workflow's tasks lists, as its record holds it, with the ids of the task and the run:
+ * the run is the task's try `call` of `step`, and `transcript` counts its transcripts from 0. Null for no such task of the
+ * workflow, no such run, or no such transcript. The record holds what the worker reported, so the caller checks the file
+ * is the run's.
  */
 export const runTranscript = query({
   args: { workflow: v.string(), task: v.string(), step: v.string(), call: v.number(), transcript: v.number() },
-  returns: v.union(v.null(), v.object({ task: v.id("tasks"), file: taskFileValidator })),
+  returns: v.union(v.null(), v.object({ task: v.id("tasks"), file: taskFileValidator, run: v.id("stepRuns") })),
   handler: async (ctx, args) => {
     const maybeTask = await findTaskOf(ctx.db, args);
     if (Option.isNone(maybeTask) || !Number.isInteger(args.call) || !Number.isInteger(args.transcript)) return;
@@ -716,7 +717,7 @@ export const runTranscript = query({
       if (run.call > args.call) continue;
       const maybeFile = Arr.get(run.transcripts, args.transcript);
       if (Option.isNone(maybeFile)) return;
-      return { task, file: maybeFile.value };
+      return { task, file: maybeFile.value, run: run._id };
     }
     return;
   },

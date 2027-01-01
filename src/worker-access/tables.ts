@@ -23,6 +23,11 @@ export const workerTables = {
     task: v.string(),
     device: v.string(),
     writtenAt: v.number(),
+    /**
+     * The run that stored the file through `POST /worker/files`, which its transcripts must be (`complete`, `fail`). A file
+     * stored before the platform recorded it here (8.6.0 and earlier), or added with a feedback item, has none.
+     */
+    run: v.optional(v.string()),
   })
     .index("by_ref", ["ref"])
     .index("by_written_at", ["writtenAt"]),

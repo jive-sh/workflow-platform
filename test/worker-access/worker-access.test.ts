@@ -348,6 +348,62 @@ describe("completing a run", () => {
   });
 });
 
+describe("a run's transcripts", () => {
+  /** Measurements that list these transcripts, as a worker sends them with the run's end or failure. */
+  const listing = (...refs: ReadonlyArray<string>) => ({ tokens: 1, transcripts: refs.map((ref) => ({ name: "agent.json", ref })) });
+  const complete = { ...ofRun, endState: "done" };
+  const failure = { ...ofRun, error: "boom" };
+  const foreign = refusal("WorkerRefused", "a file the run reports wasn't stored for its task");
+  const ofTheRun = { workflow: "review", task: "t1", run: "r1" };
+
+  test("are passed on by complete and by fail when the run stored each, reading one record of each stored one", async () => {
+    const { machine: worker, findAsked, keepFile, fileReadsSoFar } = await start(SERVER);
+    const measurements = listing(await keepFile(ofTheRun), await keepFile(ofTheRun), "transcripts/kept-by-its-worker.json");
+    expect(await worker.call("complete", { ...complete, measurements })).toEqual(NULL);
+    expect(findAsked("complete")).toEqual(Option.some({ ...complete, measurements }));
+    expect(await worker.call("fail", { ...failure, measurements })).toEqual(NULL);
+    expect(findAsked("fail")).toEqual(Option.some({ ...failure, measurements }));
+    expect(fileReadsSoFar()).toBe(4);
+  });
+
+  test("read no file record for a report that lists none, or only ones its worker keeps", async () => {
+    const { machine: worker, fileReadsSoFar } = await start(SERVER);
+    for (const more of [{}, { measurements: { tokens: 1 } }, { measurements: listing() }, { measurements: listing("transcripts/a.json") }]) {
+      expect(await worker.call("complete", { ...complete, ...more })).toEqual(NULL);
+      expect(await worker.call("fail", { ...failure, ...more })).toEqual(NULL);
+    }
+    expect(fileReadsSoFar()).toBe(0);
+  });
+
+  test.each([
+    { name: "another run of its task, whose deletion would take it", file: { ...ofTheRun, run: "r0" } },
+    { name: "a run of another task", file: { workflow: "review", task: "t2", run: "r9" } },
+    { name: "another task, before records named runs", file: { workflow: "review", task: "t2" } },
+    { name: "a task of the same id in another workflow", file: { workflow: "tally", task: "t1" } },
+  ])("are refused by complete and by fail, before anything is written, when one was stored by $name", async ({ file }) => {
+    const { machine: worker, keepFile, calls } = await start(SERVER);
+    const measurements = listing(await keepFile(ofTheRun), await keepFile(file));
+    await expect(worker.call("complete", { ...complete, measurements })).rejects.toMatchObject(foreign);
+    await expect(worker.call("fail", { ...failure, measurements })).rejects.toMatchObject(foreign);
+    expect(calls).toEqual([]);
+  });
+
+  test("are refused when one is a file of this server no worker stored", async () => {
+    const { app, machine: worker, calls } = await start(SERVER);
+    const measurements = listing(await app.run(({ storage }) => storage.store(new Blob(["a machine's output"]))));
+    await expect(worker.call("complete", { ...complete, measurements })).rejects.toMatchObject(foreign);
+    await expect(worker.call("fail", { ...failure, measurements })).rejects.toMatchObject(foreign);
+    expect(calls).toEqual([]);
+  });
+
+  test("stored by 8.6.0 or earlier, whose record names no run, are passed on for a run of their task", async () => {
+    const { machine: worker, keepFile } = await start(SERVER);
+    const measurements = listing(await keepFile({ workflow: "review", task: "t1" }));
+    expect(await worker.call("complete", { ...complete, measurements })).toEqual(NULL);
+    expect(await worker.call("fail", { ...failure, measurements })).toEqual(NULL);
+  });
+});
+
 describe("what a run says or asks while it works", () => {
   test("a failure is passed on, with the outside service that caused it", async () => {
     const { machine: worker, findAsked } = await start(SERVER);

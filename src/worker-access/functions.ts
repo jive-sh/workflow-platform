@@ -14,6 +14,7 @@ import {
 import { ConvexError, v, type GenericId, type ObjectType } from "convex/values";
 import { Array as Arr, Option, Result, Schema, Struct } from "effect";
 import { outsideFailureValidator, stepOfPlace } from "../graph";
+import { isStoredBy } from "../workflows/transcripts";
 import { waitingArguments } from "../workflows/waiting";
 import { isComputeWorker, workerChecks, type WorkerCtx, type WorkerModel, type WorkerRun } from "./checks";
 import { allowsWorkflow, refuseWorkflow, type Worker } from "./claims";
@@ -76,6 +77,23 @@ const refuseOtherWorkflow = (run: WorkerRun, workflow: string): void => {
   if (run.workflow !== workflow) throw refusal("RunNotYours", "that run isn't of this workflow");
 };
 const isOfTask = (file: Pick<WorkerRun, "workflow" | "task">, run: WorkerRun): boolean => file.task === run.task && file.workflow === run.workflow;
+/** The transcripts a run's measurements list. Measurements `stepMeasurementsValidator` refuses list none here: the report is refused anyway. */
+const TranscriptsOf = Schema.Struct({ transcripts: Schema.Array(Schema.Struct({ ref: Schema.String })) });
+const transcriptRefsOf = (measurements: unknown): ReadonlyArray<string> =>
+  Option.match(Schema.decodeUnknownOption(TranscriptsOf)(measurements), { onNone: () => [], onSome: ({ transcripts }) => transcripts.map(({ ref }) => ref) });
+
+/**
+ * Refuses a report whose measurements list a transcript stored on this server that the run didn't store itself, as a
+ * task's file stored for another task is refused: a transcript is its run's alone, so deleting the run deletes it
+ * (`deleteReleasedTranscripts`). A reference that is no file of this server's storage is one its worker keeps. Reads one
+ * record per stored transcript, and nothing for a report without any.
+ */
+const refuseTranscriptsOfOthers = async (ctx: Reader, input: { readonly run: WorkerRun; readonly measurements: unknown }): Promise<void> => {
+  for (const ref of transcriptRefsOf(input.measurements)) {
+    if (Option.isNone(findStorageId(ctx, ref))) continue;
+    if (!Option.exists(await findFile(ctx, ref), (file) => isStoredBy(file, input.run))) throw refusal("WorkerRefused", FOREIGN_FILE);
+  }
+};
 
 /** Convex sends null for a function that returns nothing. */
 const answerNull = (): void => {};
@@ -204,6 +222,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         for (const { ref } of [...files, ...others.flatMap(filesOf)]) {
           if (!Option.exists(await findFile(ctx, ref), (file) => isOfTask(file, run))) throw refusal("WorkerRefused", FOREIGN_FILE);
         }
+        await refuseTranscriptsOfOthers(ctx, { run, measurements: args.measurements });
         // Null, or the end state the run's task was withdrawn to while the step ran (`runAnswerValidator`).
         return await ctx.runMutation(workflows.complete, Struct.omit(args, ["sessionToken"]));
       },
@@ -218,10 +237,12 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         outside: v.optional(outsideFailureValidator),
       },
       handler: async (ctx, args) => {
-        await workerOfRun(ctx, { workflow: args.workflow, run: args.run, sessionToken: args.sessionToken });
+        const run = await ownRun(ctx, await worker(ctx, "work", args.sessionToken), args.run);
+        refuseOtherWorkflow(run, args.workflow);
         refuseOver("the error", args.error, MAX_ERROR_BYTES);
         Option.map(Option.fromUndefinedOr(args.outside), (outside) => refuseOver("the outside failure", outside, MAX_ERROR_BYTES));
         refuseOver("the measurements", args.measurements, MAX_FIELDS_BYTES);
+        await refuseTranscriptsOfOthers(ctx, { run, measurements: args.measurements });
         await ctx.runMutation(workflows.fail, Struct.omit(args, ["sessionToken"]));
         return answerNull();
       },
@@ -357,7 +378,7 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         const who = await worker(ctx, "work", args.sessionToken);
         const { workflow, task } = await ownRun(ctx, who, run);
         if (name.length > MAX_FILE_NAME || size > MAX_FILE_BYTES) throw refusal("WorkerRequestTooLarge", "the file is too large");
-        await ctx.db.insert("workerFiles", { ref: storageIdOf(ctx, ref), name, size, workflow, task, device: who.device, writtenAt: Date.now() });
+        await ctx.db.insert("workerFiles", { ref: storageIdOf(ctx, ref), name, size, workflow, task, device: who.device, writtenAt: Date.now(), run });
         return answerNull();
       },
     }),

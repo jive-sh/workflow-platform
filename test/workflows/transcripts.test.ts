@@ -15,12 +15,13 @@ import {
   workflowViewFunctions,
   type AuthorizeWorkflowPerson,
 } from "../../src";
+import type { TranscriptFileModel } from "../../src/workflows/transcripts";
 import { jsonNull } from "../nulls";
 
 /*
  * A member reads a run's transcript through the organization's `transcript` view, a part at a time, over a component that
  * answers what the run's record lists. The record holds what the run's worker reported, so only a file the organization
- * recorded as stored for that run's workflow and task is read.
+ * recorded as stored by that run is read, or, recorded by 8.6.0 or earlier with no run, for that run's workflow and task.
  */
 
 const ORGANIZATION = "acme";
@@ -92,16 +93,19 @@ const start = () => {
     });
   }
   /** Stores `content` on the organization's server, as a worker's file of `file`'s workflow and task when it gives one. */
-  const store = (content: string | Uint8Array<ArrayBuffer>, maybeFile: Option.Option<{ readonly workflow: string; readonly task: string }>) =>
+  const store = (
+    content: string | Uint8Array<ArrayBuffer>,
+    maybeFile: Option.Option<Pick<TranscriptFileModel["workerFiles"]["document"], "workflow" | "task" | "run">>,
+  ) =>
     app.run(async ({ db, storage }) => {
       const ref = await storage.store(new Blob([content]));
       for (const file of Option.toArray(maybeFile)) await db.insert("workerFiles", { ref, name: NAME, size: 0, device: "d1", writtenAt: 0, ...file });
       return ref;
     });
-  /** Stores `content` as the worker that ran the run stored it: for the run's own workflow and task. */
-  const keep = (content: string | Uint8Array<ArrayBuffer>) => store(content, Option.some({ workflow: "review", task: "t1" }));
-  /** The run's record lists `ref` as its transcript, with its task. */
-  const lists = (ref: string) => listed.set("review", { task: "t1", file: { name: NAME, ref } });
+  /** Stores `content` as the worker that ran the run stored it: for the run itself, of its workflow and task. */
+  const keep = (content: string | Uint8Array<ArrayBuffer>) => store(content, Option.some({ workflow: "review", task: "t1", run: "r1" }));
+  /** The run's record lists `ref` as its transcript, with its task and its own id. */
+  const lists = (ref: string) => listed.set("review", { task: "t1", file: { name: NAME, ref }, run: "r1" });
   /** Reads the run's transcript as the caller of that identity, with what `more` says besides. */
   const readAs = (maybeIdentity: Option.Option<object>, more: object = {}) =>
     app.action(makeFunctionReference<"action">("workflowView:transcript"), { ...RUN, ...more, ...testCredential(maybeIdentity) });
@@ -176,8 +180,15 @@ describe("a member", () => {
     await expect(read({ from })).rejects.toMatchObject({ data: { tag: "InvalidTranscriptPart" } });
   });
 
+  test("reads a transcript stored by 8.6.0 or earlier, whose record names no run, for a run of its task", async () => {
+    const { store, lists, read } = start();
+    lists(await store("one line\n", Option.some({ workflow: "review", task: "t1" })));
+    expect(await read()).toEqual({ outcome: "text", name: NAME, size: 9, from: 0, text: "one line\n" });
+  });
+
   test.each([
     { name: "no file the organization recorded", file: Option.none() },
+    { name: "a file another run of its task stored", file: Option.some({ workflow: "review", task: "t1", run: "r0" }) },
     { name: "a file stored for another task", file: Option.some({ workflow: "review", task: "t2" }) },
     { name: "a file stored for another workflow's task", file: Option.some({ workflow: "other", task: "t1" }) },
   ])("is refused a transcript the run's record names that is $name, as one that isn't there", async ({ file }) => {

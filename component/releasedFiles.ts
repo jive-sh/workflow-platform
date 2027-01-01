@@ -6,12 +6,13 @@ import { mutationHookReference } from "./hooks";
 
 /**
  * RELEASED FILES: the stored transcripts of step runs that retention or `remove` deletes go to the organization, whose
- * `releaseFiles` hook deletes each file its own records say a worker stored for that run's workflow and task, and the task
- * does not name (`deleteReleasedTranscripts` in `src/workflows/transcripts.ts`): a run's record holds what its worker reported.
+ * `releaseFiles` hook deletes each file its own records say that run stored, and the task does not name
+ * (`deleteReleasedTranscripts` in `src/workflows/transcripts.ts`): a run's record holds what its worker reported.
  */
 
-/** The transcripts of one step run being deleted, with its task. */
+/** The transcripts of one step run being deleted, with its id and task. */
 export interface DeletedRun {
+  readonly run: string;
   readonly task: string;
   readonly transcripts: ReadonlyArray<TaskFile>;
 }
@@ -37,7 +38,7 @@ export const releaseTranscripts = async (
   input: { readonly workflow: string; readonly runs: ReadonlyArray<DeletedRun>; readonly findHook: () => Promise<Option.Option<string>> },
 ): Promise<void> => {
   const { workflow } = input;
-  const files = input.runs.flatMap(({ task, transcripts }) => transcripts.map(({ ref }) => ({ workflow, task, ref })));
+  const files = input.runs.flatMap(({ run, task, transcripts }) => transcripts.map(({ ref }) => ({ workflow, task, ref, run })));
   if (files.length === 0) return;
   const maybeHook = await input.findHook();
   if (Option.isNone(maybeHook)) return;
