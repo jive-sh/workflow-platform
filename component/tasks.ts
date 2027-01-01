@@ -689,6 +689,40 @@ export const notesPage = query({
 });
 
 /**
+ * One transcript a run of one of the workflow's tasks lists, as its record holds it, with the task's id: the run is the
+ * task's try `call` of `step`, and `transcript` counts its transcripts from 0. Null for no such task of the workflow, no
+ * such run, or no such transcript. The record holds what the worker reported, so the caller checks the file is the task's.
+ */
+export const runTranscript = query({
+  args: { workflow: v.string(), task: v.string(), step: v.string(), call: v.number(), transcript: v.number() },
+  returns: v.union(v.null(), v.object({ task: v.id("tasks"), file: taskFileValidator })),
+  handler: async (ctx, args) => {
+    const maybeTask = await findTaskOf(ctx.db, args);
+    if (Option.isNone(maybeTask) || !Number.isInteger(args.call) || !Number.isInteger(args.transcript)) return;
+    const task = maybeTask.value._id;
+    // A task's tries of a step count up as they start, so newest first they count down to the one asked for.
+    const runs = rowsUntilFound({
+      what: `the runs of task ${task} in step ${args.step}`,
+      usual: 16,
+      take: (most) =>
+        ctx.db
+          .query("stepRuns")
+          .withIndex("by_task_step", (q) => q.eq("task", task).eq("step", args.step))
+          .order("desc")
+          .take(most),
+    });
+    for await (const run of runs) {
+      if (run.call < args.call) return;
+      if (run.call > args.call) continue;
+      const maybeFile = Arr.get(run.transcripts, args.transcript);
+      if (Option.isNone(maybeFile)) return;
+      return { task, file: maybeFile.value };
+    }
+    return;
+  },
+});
+
+/**
  * Sets the next step of one of the workflow's tasks, by an operator (`Engine.moveTaskTo`): `moved`, `running` with the
  * step it is in now and nothing changed, `notFound`, or `refused` with why. A step the workflow lacks is an error naming
  * its steps (`UnknownStep`).
