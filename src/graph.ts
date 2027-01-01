@@ -377,6 +377,54 @@ export const findEntryStep = (graph: WorkflowGraph, event: string): Option.Optio
 export const inputPlacesOf = (graph: WorkflowGraph, step: string): ReadonlyArray<string> =>
   graph.lines.filter((line) => "step" in line.to && line.to.step === step).map(placeAtStartOf);
 
+/**
+ * THE MANUAL-ENTRY QUEUE of a step: where a task an operator moved to a step waits (`Engine.moveTaskTo`) when the step
+ * has several lines into it, so no line it didn't travel claims it. It is a place of the step, never a line of the
+ * graph, so it changes no graph, version or registration. A flow waiting there carries `resumeFrom` naming the step and
+ * this place (`IWorkflowStore.moveFlow` writes it), so it is found by the reads every take and wait already make of the
+ * flows bound to one step.
+ */
+export const manualPlaceOf = (step: string) => `manual:${step}`;
+
+export const manualStepOfPlace = (place: string): Option.Option<string> =>
+  place.startsWith("manual:") ? Option.some(place.slice("manual:".length)) : Option.none();
+
+/** The place a task moved to `step` waits at: the one queue in front of it, or its manual-entry queue when it has several. */
+export const moveDestinationOf = (graph: WorkflowGraph, step: string): string => {
+  const inputs = inputPlacesOf(graph, step);
+  return Option.getOrElse(
+    Option.filter(Arr.head(inputs), () => inputs.length === 1),
+    () => manualPlaceOf(step),
+  );
+};
+
+/**
+ * Where a task is, as a reader is told it: waiting on a line, in a step, at an end state, or in the manual-entry queue
+ * of a step. A line out of an end state is never named: its tasks wait at that end state.
+ */
+export const taskAtValidator = v.union(
+  v.object({ line: v.string() }),
+  v.object({ step: v.string() }),
+  v.object({ end: v.string() }),
+  v.object({ manual: v.string() }),
+);
+export type TaskAt = Infer<typeof taskAtValidator>;
+
+/** What `taskAtValidator` says of a stored place (`line:`, `step:`, `end:` or `manual:`). Pure. */
+export const taskAtOf = (place: string): TaskAt =>
+  Option.match(stepOfPlace(place), {
+    onSome: (step) => ({ step }),
+    onNone: () =>
+      Option.match(endStateOfPlace(place), {
+        onSome: (end) => ({ end }),
+        onNone: () =>
+          Option.match(manualStepOfPlace(place), {
+            onSome: (manual) => ({ manual }),
+            onNone: () => ({ line: place.slice("line:".length) }),
+          }),
+      }),
+  });
+
 /** A missing alternative blocks just the steps that cannot select another model. Other dependencies remain mandatory. */
 export const isModelAlternative = (graph: WorkflowGraph, name: string): boolean => {
   const isSource = graph.events.some((event) => "source" in event && Option.exists(Option.fromUndefinedOr(event.source), ({ resource }) => resource === name));

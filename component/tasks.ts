@@ -1,3 +1,4 @@
+import { paginationOptsValidator } from "convex/server";
 import { affinityBranchValidator } from "../src/affinity-branch";
 import { migrationArgs, migrationOwnerValidator, type TaskSnapshot } from "../src/migration";
 import { compareValues, ConvexError, convexToJson, type Infer, type Value, v } from "convex/values";
@@ -9,6 +10,8 @@ import {
   lineFrom,
   noteWriterValidator,
   inputPlacesOf,
+  manualPlaceOf,
+  manualStepOfPlace,
   parentRefValidator,
   placeAtStartOf,
   placeRefValidator,
@@ -17,6 +20,8 @@ import {
   stepSpendValidator,
   stepUsedValidator,
   taskFileValidator,
+  taskAtOf,
+  taskAtValidator,
   taskNoteValidator,
   type WorkflowGraph,
 } from "../src/graph";
@@ -26,7 +31,7 @@ import { withdrawalValidator } from "./schema";
 import { taskStatus, taskStatusResult } from "../src/workflows/component-validators";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
-import { notesOfTask } from "./notes";
+import { notesOfTask, notesPageOf } from "./notes";
 import { recordFlowInserted } from "./placeCounts";
 import { optionalField } from "../src/optional-field";
 import { everyRow, rowsUntilFound } from "../src/rows";
@@ -199,7 +204,9 @@ export const readTaskStatus = async (db: DatabaseReader, task: string): Promise<
     if (Option.isSome(maybeStep)) return { state: "inStep", step: maybeStep.value, since: flow.enteredAt };
     // A line's queue is the line, or the end state it leaves from (`placeAtStartOf`).
     const maybeLine = Arr.findFirst(graph.lines, (line) => placeAtStartOf(line) === flow.place && "step" in line.to);
-    const maybeNext = Option.flatMap(maybeLine, ({ to }) => ("step" in to ? Option.some(to.step) : Option.none()));
+    // A task an operator moved to a step with several lines into it waits in the step's manual-entry queue (`manualPlaceOf`).
+    const maybeLineTo = Option.flatMap(maybeLine, ({ to }) => ("step" in to ? Option.some(to.step) : Option.none()));
+    const maybeNext = Option.isSome(maybeLineTo) ? maybeLineTo : manualStepOfPlace(flow.place);
     if (Option.isSome(maybeNext)) return { state: "queued", step: maybeNext.value };
     const maybeEnd = endStateOfPlace(flow.place);
     if (Option.isSome(maybeEnd)) return { state: "ended", endedAs: maybeEnd.value, at: flow.enteredAt, fields };
@@ -484,9 +491,6 @@ async function* tasksArrivedAt(
   for (const id of later) yield* Option.toArray(Option.fromUndefinedOr(byId.get(id)));
 }
 
-/** Where a task is, as `find` reports it: the place of the flow that brought it in. */
-const taskPlaceValidator = v.union(v.object({ line: v.string() }), v.object({ step: v.string() }), v.object({ end: v.string() }));
-
 /**
  * Tasks of the workflow whose fields equal every value of `where` (compared as stored), narrowed by `at` to those
  * waiting in front of a step, in a step, at an end state or on one line; at most `limit`. Each comes with its fields,
@@ -498,7 +502,7 @@ const taskPlaceValidator = v.union(v.object({ line: v.string() }), v.object({ st
 export const find = query({
   args: { workflow: v.string(), where: v.optional(v.any()), at: v.optional(placeRefValidator), limit: v.number() },
   returns: v.array(
-    v.object({ taskId: v.id("tasks"), fields: v.any(), files: v.array(taskFileValidator), notes: v.array(taskNoteValidator), at: taskPlaceValidator }),
+    v.object({ taskId: v.id("tasks"), fields: v.any(), files: v.array(taskFileValidator), notes: v.array(taskNoteValidator), at: taskAtValidator }),
   ),
   handler: async (ctx, args) => {
     const maybeWorkflow = await findWorkflow(ctx.db, args.workflow);
@@ -508,7 +512,7 @@ export const find = query({
     const matches = matching(args.where);
     const maybePlaces = Option.map(Option.fromUndefinedOr(args.at), (at) =>
       "inFrontOf" in at
-        ? inputPlacesOf(graph, at.inFrontOf)
+        ? [...inputPlacesOf(graph, at.inFrontOf), manualPlaceOf(at.inFrontOf)]
         : "step" in at
           ? [`step:${at.step}`]
           : "end" in at
@@ -541,7 +545,7 @@ export const find = query({
         fields,
         files: task.files,
         notes: await notesOfTask(ctx.db, task),
-        at: place.startsWith("step:") ? { step: place.slice(5) } : place.startsWith("end:") ? { end: place.slice(4) } : { line: place.slice(5) },
+        at: taskAtOf(place),
       });
       if (found.length >= args.limit) break;
     }
@@ -594,6 +598,111 @@ export const moveToFront = mutation({
     const result = await runEngine(ctx, Engine.moveToFront({ workflow: args.workflow, tasks, note: args.note }));
     return { moved: [...result.moved], notWaiting: [...result.notWaiting] };
   },
+});
+
+/** The most tasks or notes one page gives, whatever it asks for, so a page reads a bounded number of rows. */
+export const MOST_PER_PAGE = 100;
+
+/** The page size a reader asked for, between 1 and `MOST_PER_PAGE`. Pure. */
+const pageSizeOf = (numItems: number): number => Math.max(1, Math.min(MOST_PER_PAGE, Math.floor(numItems)));
+
+/** This workflow's task by an id that came from outside: none for no such task, or one of another workflow. */
+const findTaskOf = async (db: DatabaseReader, input: { readonly workflow: string; readonly task: string }): Promise<Option.Option<Doc<"tasks">>> => {
+  const maybeId = Option.fromNullOr(db.normalizeId("tasks", input.task));
+  const maybeTask = Option.isNone(maybeId) ? Option.none() : Option.fromNullOr(await db.get(maybeId.value));
+  return Option.filter(maybeTask, (task) => task.workflow === input.workflow);
+};
+
+/** One task of a page of `list`. */
+const listedTaskValidator = v.object({
+  id: v.id("tasks"),
+  createdAt: v.optional(v.number()),
+  fields: v.any(),
+  endedAs: v.optional(v.string()),
+  at: taskAtValidator,
+});
+
+/** Where a task is: where the flow that brought it in is, or, for a task with none, its first flow; none for a task with no flow. */
+const placeOfTask = async (
+  ctx: QueryCtx,
+  input: { readonly task: Id<"tasks">; readonly arrivalEvents: ReadonlySet<string> },
+): Promise<Option.Option<string>> => {
+  const maybeArrival = await arrivalOf(ctx, input);
+  if (Option.isSome(maybeArrival)) return Option.some(maybeArrival.value.place);
+  const maybeFirst = Option.fromNullOr(
+    await ctx.db
+      .query("flows")
+      .withIndex("by_task_started_by", (q) => q.eq("task", input.task))
+      .first(),
+  );
+  return Option.map(maybeFirst, ({ place }) => place);
+};
+
+/**
+ * Every task of the workflow, newest first, a page at a time: its fields, when it was made, the end it reached, and where
+ * it is (`taskAtOf`): where the flow that brought it in is, or, for a task with none, its first flow. The cursor is a
+ * position in the workflow's tasks, so a task made while a reader pages comes before the pages it reads, never in them.
+ */
+export const list = query({
+  args: { workflow: v.string(), paginationOpts: paginationOptsValidator },
+  returns: v.object({ page: v.array(listedTaskValidator), isDone: v.boolean(), continueCursor: v.string() }),
+  handler: async (ctx, args) => {
+    const maybeWorkflow = await findWorkflow(ctx.db, args.workflow);
+    if (Option.isNone(maybeWorkflow)) throw new Error(`workflow ${args.workflow} is not registered`);
+    const arrivalEvents = new Set(maybeWorkflow.value.graph.events.filter(createsTasks).map((event) => event.id));
+    const result = await ctx.db
+      .query("tasks")
+      .withIndex("by_workflow", (q) => q.eq("workflow", args.workflow))
+      .order("desc")
+      .paginate({ ...args.paginationOpts, numItems: pageSizeOf(args.paginationOpts.numItems) });
+    const page = [];
+    for (const task of result.page) {
+      const maybePlace = await placeOfTask(ctx, { task: task._id, arrivalEvents });
+      if (Option.isNone(maybePlace)) continue;
+      const fields: unknown = task.fields;
+      page.push({
+        id: task._id,
+        ...optionalField("createdAt", Option.fromUndefinedOr(task.createdAt)),
+        fields,
+        ...optionalField("endedAs", Option.fromUndefinedOr(task.endedAs)),
+        at: taskAtOf(maybePlace.value),
+      });
+    }
+    return { page, isDone: result.isDone, continueCursor: result.continueCursor };
+  },
+});
+
+/** Every note of one of the workflow's tasks, oldest first, a page at a time (`notesPageOf`); null for no such task of it. */
+export const notesPage = query({
+  args: { workflow: v.string(), task: v.string(), paginationOpts: paginationOptsValidator },
+  returns: v.union(v.null(), v.object({ page: v.array(taskNoteValidator), isDone: v.boolean(), continueCursor: v.string() })),
+  handler: async (ctx, args) => {
+    const maybeTask = await findTaskOf(ctx.db, args);
+    if (Option.isNone(maybeTask)) return;
+    const { page, isDone, continueCursor } = await notesPageOf(ctx.db, {
+      task: maybeTask.value,
+      numItems: pageSizeOf(args.paginationOpts.numItems),
+      maybeCursor: Option.fromNullOr(args.paginationOpts.cursor),
+    });
+    return { page: [...page], isDone, continueCursor };
+  },
+});
+
+/**
+ * Sets the next step of one of the workflow's tasks, by an operator (`Engine.moveTaskTo`): `moved`, `running` with the
+ * step it is in now and nothing changed, `notFound`, or `refused` with why. A step the workflow lacks is an error naming
+ * its steps (`UnknownStep`).
+ */
+export const moveTo = mutation({
+  args: { workflow: v.string(), task: v.string(), step: v.string() },
+  returns: v.union(
+    v.object({ status: v.literal("moved"), step: v.string() }),
+    v.object({ status: v.literal("running"), step: v.string() }),
+    v.object({ status: v.literal("notFound") }),
+    v.object({ status: v.literal("refused"), reason: v.string() }),
+  ),
+  handler: (ctx, args) =>
+    runEngine(ctx, Engine.moveTaskTo({ workflow: args.workflow, maybeTask: Option.fromNullOr(ctx.db.normalizeId("tasks", args.task)), step: args.step })),
 });
 
 /** The next batch of a sub-workflow step's entries (`Engine.continueSubWorkflowEntries`), scheduled by the one before. */

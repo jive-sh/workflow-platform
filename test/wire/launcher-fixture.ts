@@ -1,4 +1,5 @@
 import { jest, setSystemTime, spyOn } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { actionGeneric, componentsGeneric, defineSchema, type GenericMutationCtx, makeFunctionReference, mutationGeneric } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
@@ -156,14 +157,33 @@ const mutation = (name: string) => makeFunctionReference<"mutation", Record<stri
 const query = (name: string) => makeFunctionReference<"query", Record<string, unknown>, unknown>(name);
 const action = (name: string) => makeFunctionReference<"action", Record<string, unknown>, unknown>(name);
 
-export const launching = async ({ groups, scope: maybeScope, answersChoices, registered }: FixtureOptions) => {
+/**
+ * Which scenario a call is made for. Node carries it from a call to everything the call goes on to do, the jobs it schedules
+ * and the timers they set included, so it tells a scenario's own calls from a job another test left behind: a launcher
+ * wake that test's cancelling could not catch, which runs a minute later inside this one.
+ */
+const scenarioOfCall = new AsyncLocalStorage<symbol>();
+const randomUUIDOfCrypto = crypto.randomUUID.bind(crypto);
+
+/** Plays `scenario` in a context of its own (`scenarioOfCall`), which it hands to `launching`. */
+export const inOwnContext = <A>(scenario: (own: symbol) => Promise<A>): Promise<A> => {
+  const own = Symbol("scenario");
+  return scenarioOfCall.run(own, () => scenario(own));
+};
+
+/** Runs `run` as a call of no scenario, as a job another test left behind is. */
+export const outsideEveryScenario = <A>(run: () => A): A => scenarioOfCall.exit(run);
+
+export const launching = async ({ groups, scope: maybeScope, answersChoices, registered }: FixtureOptions, own: symbol) => {
   // What a call schedules waits for `settle`, so no job runs beside the calls of a scenario.
   jest.useFakeTimers();
   setSystemTime(new Date(START));
   let now = START;
   let names = 0;
-  // A worker's name and a wake's generation are random; here they count up.
+  // A worker's name and a wake's generation are random; here they count up, for this scenario's own calls only. Any other
+  // call gets a random id, so it moves none of the names the transcript records.
   spyOn(crypto, "randomUUID").mockImplementation(() => {
+    if (!Option.contains(Option.fromUndefinedOr(scenarioOfCall.getStore()), own)) return randomUUIDOfCrypto();
     names += 1;
     return `${String(names).padStart(8, "0")}-0000-4000-8000-000000000000`;
   });

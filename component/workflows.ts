@@ -8,7 +8,7 @@ import { runEngine } from "./runEngine";
 import { runLimitsOf } from "./admission";
 import { optionalField } from "../src/optional-field";
 import { graphHashOf } from "../src/registration-summary";
-import { readWorkflowPlaceTotals } from "./placeCounts";
+import { manualCountsOf, readWorkflowPlaceTotals } from "./placeCounts";
 import { maybeRegistrationSummary, workflowOverviewArgs, workflowOverviewResult } from "../src/workflows/component-validators";
 import { everyRow } from "../src/rows";
 import { findRegistrationOverview, findWorkflow, pausedAs, readRegistrationSummary, type WorkflowRow, writeWorkflowRow } from "./store";
@@ -149,6 +149,7 @@ const readCounts = async (db: DatabaseReader, workflow: Pick<WorkflowRow, "name"
     })),
     steps: workflow.graph.steps.map((step) => ({ step: step.id, tasks: tasksAt(`step:${step.id}`) })),
     ends: workflow.graph.endStates.map((end) => ({ end, tasks: tasksAt(`end:${end}`) })),
+    ...manualCountsOf(workflow.graph, tasksAt),
     runLimit: {
       ...encodeRunLimits({ limit: maybeLimit, per: maybePer }),
       overridden,
@@ -186,6 +187,7 @@ export const counts = query({
       overridden: v.boolean(),
       per: v.union(v.object({ field: v.string(), limit: v.number() }), v.null()),
     }),
+    manual: v.optional(v.array(v.object({ step: v.string(), tasks: v.number() }))),
   }),
   handler: async (ctx, args) => readRegisteredCounts(ctx.db, args.workflow),
 });

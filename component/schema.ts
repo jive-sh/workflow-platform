@@ -117,11 +117,16 @@ export default defineSchema({
   /**
    * One task travelling through the workflow from one event. A task has one flow per event that started one:
    * its arrival, and each change of a field a change event watches.
-   * `place` is `line:<line id>`, `step:<step id>` or `end:<end state>`; `enteredAt` orders each place's queue.
+   * `place` is `line:<line id>`, `step:<step id>`, `end:<end state>` or `manual:<step id>`, a step's manual-entry queue
+   * (`manualPlaceOf`); `enteredAt` orders each place's queue.
    */
   flows: defineTable({
     admittedAt: v.optional(v.number()),
-    /** An interrupted step has no run yet. Its first real run retries from this queue. */
+    /**
+     * The step a flow waiting outside that step's lines is bound to, and the queue its run counts as taken from: an
+     * interrupted flow, in the step with no run yet, whose first real run retries from this queue; or one in the step's
+     * manual-entry queue, written with every move there (`IWorkflowStore.moveFlow`).
+     */
     resumeFrom: v.optional(v.object({ step: v.string(), place: v.string() })),
     workflow: v.string(),
     task: v.id("tasks"),

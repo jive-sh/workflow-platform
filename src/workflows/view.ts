@@ -9,7 +9,7 @@ import {
   type QueryBuilder,
 } from "convex/server";
 import { ConvexError, v, type ObjectType } from "convex/values";
-import { Option, Record, Struct } from "effect";
+import { Array as Arr, Option, Record, Struct } from "effect";
 import type { activityModelGroups } from "../activity-models";
 import { budgetsValidator, generativeResourceNames, placeRefValidator } from "../graph";
 import * as SpendingLimit from "../spending-limit";
@@ -55,10 +55,12 @@ export interface WorkflowViewFunctionsInput {
 
 /**
  * WHAT A MEMBER SEES of the organization's workflows: the reads the dashboard makes (`workflow`, `activityRuntime`,
- * `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`), each under the same name and arguments, and `list`, every
- * installed workflow with its counts. Each answers only a person authorized for this organization; a worker's or a CI
- * job's token reads nothing. They change nothing, except the owner controls that change run limits, budgets, spending
- * limits, or pause workflow admission.
+ * `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`), each under the same name and arguments, `list`, every
+ * installed workflow with its counts, and `tasks` and `taskNotes`, a workflow's tasks and one task's notes a page at a
+ * time. Each answers only a person authorized for this organization; a worker's or a CI job's token reads nothing. Each
+ * reaches only the workflow it names, through its own component, so another workflow's task is no task of it. They
+ * change nothing, except the owner controls that change run limits, budgets, spending limits, pause workflow admission,
+ * create a task (`createTask`) and move a task to a step (`moveTaskTo`).
  */
 export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
   const { list, installed } = installedWorkflowsOf(input);
@@ -68,6 +70,7 @@ export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
   /** The organization's own readings of a workflow, which know the accounts its connectors have. */
   const own = {
     counts: makeFunctionReference<"query", { workflow: string }, Counts>(`${input.workflowModule}:counts`),
+    createTask: makeFunctionReference<"mutation", { workflow: string; event: string; fields: unknown }, string>(`${input.workflowModule}:createTask`),
     modelGroups: makeFunctionReference<
       "query",
       ObjectType<typeof modelGroupsArguments>,
@@ -222,6 +225,58 @@ export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
         }
         await setSpendingLimit(ctx, { limit: args.limit, at: Date.now() });
         return answerNull();
+      },
+    }),
+    /** Every task of a workflow, newest first, a page at a time, each with its fields, the end it reached and where it is. */
+    tasks: query({
+      args: { workflow: v.string(), paginationOpts: paginationOptsValidator, sessionToken: v.string() },
+      handler: async (ctx, args) => {
+        await member(ctx, args.sessionToken);
+        return ctx.runQuery(componentOf(args.workflow).tasks.list, Struct.omit(args, ["sessionToken"]));
+      },
+    }),
+    /** Every note of one task of a workflow, oldest first, a page at a time; null for no such task of that workflow. */
+    taskNotes: query({
+      args: { workflow: v.string(), task: v.string(), paginationOpts: paginationOptsValidator, sessionToken: v.string() },
+      handler: async (ctx, args) => {
+        await member(ctx, args.sessionToken);
+        return ctx.runQuery(componentOf(args.workflow).tasks.notesPage, Struct.omit(args, ["sessionToken"]));
+      },
+    }),
+    /**
+     * Makes a task of a workflow from `fields`, which its task schema checks, through `event`, or without one through the
+     * workflow's one task event; an owner's call only. It goes through the organization's own `createTask`, which every
+     * other caller uses, so it is refused where that is: fields the schema refuses, or a declared resource left unbound.
+     */
+    createTask: mutation({
+      args: { workflow: v.string(), fields: v.any(), event: v.optional(v.string()), sessionToken: v.string() },
+      returns: v.object({ task: v.string() }),
+      handler: async (ctx, args) => {
+        await owner(ctx, args.sessionToken);
+        const { graph } = installed(args.workflow).definition;
+        const event = Option.getOrElse(Option.fromUndefinedOr(args.event), () => {
+          const taskEvents = graph.events.filter((one) => one.kind === "task").map(({ id }) => id);
+          const maybeOnly = Option.filter(Arr.head(taskEvents), () => taskEvents.length === 1);
+          if (Option.isSome(maybeOnly)) return maybeOnly.value;
+          const choices = graph.events.filter((one) => one.kind === "task" || one.kind === "request").map(({ id }) => id);
+          throw new ConvexError({
+            tag: "EventNeeded",
+            message: `workflow ${args.workflow} has ${taskEvents.length} task events, so name the event to create the task through: one of ${choices.join(", ")}`,
+          });
+        });
+        const task = await ctx.runMutation(own.createTask, { workflow: args.workflow, event, fields: args.fields });
+        return { task };
+      },
+    }),
+    /**
+     * Sets the next step of a task of a workflow, without an event; an owner's call only. It answers `moved`, `running`
+     * with the step the task is in now and nothing changed, `notFound`, or `refused` with why (`Engine.moveTaskTo`).
+     */
+    moveTaskTo: mutation({
+      args: { workflow: v.string(), task: v.string(), step: v.string(), sessionToken: v.string() },
+      handler: async (ctx, args) => {
+        await owner(ctx, args.sessionToken);
+        return ctx.runMutation(componentOf(args.workflow).tasks.moveTo, Struct.omit(args, ["sessionToken"]));
       },
     }),
     /** One task's record, for its name in a panel. */

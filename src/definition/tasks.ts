@@ -7,8 +7,11 @@ export class TasksCallFailed extends Data.TaggedError("TasksCallFailed")<{ reado
   }
 }
 
-/** Where a task is now: waiting on a line, in a step, or at an end state, as the workflow's diagram names them. */
-export type TaskPlace = { readonly line: string } | { readonly step: string } | { readonly end: string };
+/**
+ * Where a task is now: waiting on a line, in a step, at an end state, as the workflow's diagram names them, or in the
+ * manual-entry queue of a step (`manual`), where a task an operator moved to a step with several lines into it waits.
+ */
+export type TaskPlace = { readonly line: string } | { readonly step: string } | { readonly end: string } | { readonly manual: string };
 
 /** Which tasks to look at: those waiting in front of a step, in a step, at an end state, or on one line. */
 export type TasksAt = { readonly inFrontOf: string } | { readonly step: string } | { readonly end: string } | { readonly line: string };

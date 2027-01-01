@@ -1,4 +1,4 @@
-import { createsTasks, lineFrom, type WorkflowGraph } from "../src/graph";
+import { createsTasks, lineFrom, manualStepOfPlace, type WorkflowGraph } from "../src/graph";
 import { Option } from "effect";
 import type { FlowRow, WorkflowRow } from "./store";
 
@@ -26,7 +26,15 @@ export function admissionPlaces(graph: WorkflowGraph) {
   };
 }
 
+/**
+ * Whether a task whose arrival flow is at `place` is in progress: past its arrival line and not ended. A task an operator
+ * moved to a step's manual-entry queue is, wherever it came from: it counts toward the limit, though the limit never
+ * holds it back (`Engine.moveTaskTo`).
+ */
+export const isProgressPlace = (places: ReturnType<typeof admissionPlaces>, place: string): boolean =>
+  places.progressPlaces.has(place) || Option.isSome(manualStepOfPlace(place));
+
 /** Count each admitted task once, including one that is waiting between steps. */
 export function inProgressTasks(places: ReturnType<typeof admissionPlaces>, flows: ReadonlyArray<FlowRow>) {
-  return new Set(flows.filter((flow) => places.arrivalEvents.has(flow.startedBy) && places.progressPlaces.has(flow.place)).map((flow) => flow.task));
+  return new Set(flows.filter((flow) => places.arrivalEvents.has(flow.startedBy) && isProgressPlace(places, flow.place)).map((flow) => flow.task));
 }

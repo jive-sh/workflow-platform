@@ -4,6 +4,7 @@ import { compareValues } from "convex/values";
 import {
   type Budgets,
   errorKept,
+  manualStepOfPlace,
   nothingUsed,
   noSpend,
   type NoteWriter,
@@ -202,6 +203,13 @@ export interface IWorkflowStore {
   moveFlow(input: FlowMove): Effect.fn.Return<FlowRow>;
   releaseDueRetries(input: { readonly workflow: string; readonly upTo: number }): Effect.fn.Return<boolean>;
   interruptedAt(input: { readonly workflow: string; readonly step: string }): Effect.fn.Return<Option.Option<FlowRow>>;
+  /**
+   * The first `upTo` flows bound to a step that a worker may take now, oldest first: those interrupted in it and those in
+   * its manual-entry queue (`manualPlaceOf`), which wait outside its lines.
+   */
+  boundHeadsOf(input: { readonly workflow: string; readonly step: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<FlowRow>>;
+  /** Every flow waiting in a manual-entry queue of any step of a workflow: one index range over those places. */
+  flowsInManualQueues(workflow: string): Effect.fn.Return<ReadonlyArray<FlowRow>>;
   headOf(input: { readonly workflow: string; readonly place: string }): Effect.fn.Return<Option.Option<FlowRow>>;
   /** The first `upTo` flows waiting at a place that a worker may take now, oldest first. */
   headsOf(input: {
@@ -480,6 +488,17 @@ export const everyFlowOf = (db: DatabaseReader, task: Id<"tasks">) =>
       .withIndex("by_task_started_by", (q) => q.eq("task", task))
       .take(most),
   );
+
+/**
+ * The flows of a workflow in the manual-entry queues of its steps (`manualPlaceOf`), as one range of the places index:
+ * every place from `manual:` up to `manual;`, the character after the colon, which holds exactly those.
+ */
+export const manualQueuesRange = (db: DatabaseReader, workflow: string) =>
+  db.query("flows").withIndex("by_workflow_place_entered", (q) => q.eq("workflow", workflow).gte("place", "manual:").lt("place", "manual;"));
+
+/** Every flow waiting in a manual-entry queue of a workflow. */
+export const flowsInManualQueues = (db: DatabaseReader, workflow: string) =>
+  everyRow(`the tasks of ${workflow} moved to a step by hand`, (most) => manualQueuesRange(db, workflow).take(most));
 
 /** The flows of an index range by retry time: Convex finds the ones without the field by its missing value, which sorts first. */
 const encodeNotBefore = Schema.encodeSync(Schema.Tuple([Schema.Literal("notBefore"), Schema.OptionFromUndefinedOr(Schema.Number)]));
@@ -1003,7 +1022,15 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       onNone: () => flow,
       onSome: (travelled) => ({ ...Struct.omit(flow, ["priorFailures"]), travelled: [...travelled] }),
     });
-    const moved: FlowRow = { ...counted, place: input.place, enteredAt: input.enteredAt, ...optionalField("notBefore", input.maybeNotBefore) };
+    // A flow in a step's manual-entry queue is bound to that step, as an interrupted one is, so every take finds it there.
+    const maybeBound = Option.map(manualStepOfPlace(input.place), (step) => ({ step, place: input.place }));
+    const moved: FlowRow = {
+      ...counted,
+      place: input.place,
+      enteredAt: input.enteredAt,
+      ...optionalField("notBefore", input.maybeNotBefore),
+      ...optionalField("resumeFrom", maybeBound),
+    };
     yield* Effect.promise(() => this.ctx.db.replace(input.flow, moved));
     if (previousPlace !== input.place) {
       const arrival = yield* this.isArrival(existing.workflow, existing.startedBy);
@@ -1043,6 +1070,20 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       for (const candidate of queue) if (this.mayBeTaken(candidate)) return Option.some(candidate);
       return Option.none();
     });
+  }
+
+  *boundHeadsOf(input: { readonly workflow: string; readonly step: string; readonly upTo: number }) {
+    return yield* Effect.promise(async () => {
+      const bound = await this.ctx.db
+        .query("flows")
+        .withIndex("by_resume", (q) => q.eq("workflow", input.workflow).eq("resumeFrom.step", input.step))
+        .take(256);
+      return bound.filter((flow) => this.mayBeTaken(flow)).slice(0, input.upTo);
+    });
+  }
+
+  *flowsInManualQueues(workflow: string) {
+    return yield* Effect.promise(() => flowsInManualQueues(this.ctx.db, workflow));
   }
 
   /** Whether a worker may take a flow now: it waits for no retry time, or its retry time has come. */

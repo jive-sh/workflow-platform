@@ -58,7 +58,12 @@ const Found = Schema.Array(
     fields: Schema.Unknown,
     files: Schema.Array(File),
     notes: Schema.Array(TaskNote),
-    at: Schema.Union([Schema.Struct({ line: Schema.String }), Schema.Struct({ step: Schema.String }), Schema.Struct({ end: Schema.String })]),
+    at: Schema.Union([
+      Schema.Struct({ line: Schema.String }),
+      Schema.Struct({ step: Schema.String }),
+      Schema.Struct({ end: Schema.String }),
+      Schema.Struct({ manual: Schema.String }),
+    ]),
   }),
 );
 const decodeFound = Schema.decodeUnknownEffect(Found);
