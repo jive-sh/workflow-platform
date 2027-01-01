@@ -21,13 +21,20 @@ import { isTrue, optionalField } from "./optional-field";
 type RunningTask = NonNullable<ActivityHistory["running"]>[number];
 type QueuedTask = NonNullable<ActivityHistory["queued"]>[number];
 
+/**
+ * A task that finished the workflow, and whether the attempts hold every run it had: its source read all of them, and
+ * retention can have deleted none. A task with this set and no attempt had no run, such as one withdrawn while it waited;
+ * without it, no attempt means its runs weren't read, and the figures its finish falls in are unknown.
+ */
+export type CompletionRead = ActivityCompletion & { readonly hasEveryRun: boolean };
+
 /** A workflow's history as its source could read it: none where it could not read something whole. */
 export interface HistoryRead {
   readonly workflow: ActivityWorkflow;
   readonly asOf: number;
   readonly maybeModelGroups: Option.Option<NonNullable<ActivityHistory["modelGroups"]>>;
   readonly maybeAttempts: Option.Option<readonly ActivityAttempt[]>;
-  readonly maybeCompletions: Option.Option<readonly ActivityCompletion[]>;
+  readonly maybeCompletions: Option.Option<readonly CompletionRead[]>;
   readonly maybeRunning: Option.Option<readonly RunningTask[]>;
   readonly maybeQueued: Option.Option<readonly QueuedTask[]>;
   /** First admission per workflow run, including unfinished runs. None when the source does not record arrivals. */
@@ -390,7 +397,7 @@ export const summarizeHistory = (history: HistoryRead, { metrics, localCounts }:
     ({ maybeEdge }) => Option.getOrElse(maybeEdge, () => ""),
   );
   const byFinish = metrics === "finished";
-  const finishes = new Map<string, ActivityCompletion>();
+  const finishes = new Map<string, CompletionRead>();
   const edgeOf = edgesOf(workflow);
   const steps = new Set(workflow.steps.map(({ id }) => id));
   const incoming = Map.groupBy(byFinish ? workflow.edges.filter((edge) => steps.has(edge.from)) : [], (edge) => edge.to);
@@ -415,7 +422,7 @@ export const summarizeHistory = (history: HistoryRead, { metrics, localCounts }:
         const maybeStartedAt = Option.fromUndefinedOr(completion.startedAt);
         const group = itemsOf(runs, runKey(completion));
         const visits = byFinish ? group.filter((visit) => visit.endedAt <= endedAt) : group;
-        let incomplete = byFinish && !visits.length;
+        let incomplete = byFinish && !visits.length && !completion.hasEveryRun;
         if (byFinish) {
           if (incomplete) missingAt = Math.max(missingAt, endedAt);
           const visited = new Set(visits.map((visit) => visit.step));

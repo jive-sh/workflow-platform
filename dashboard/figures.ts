@@ -70,6 +70,10 @@ export const linesInto = (graph: WorkflowGraph, step: string) => graph.lines.fil
 
 const tasksIn = (maybePlace: Option.Option<{ readonly tasks: number }>): number => Option.match(maybePlace, { onNone: () => 0, onSome: ({ tasks }) => tasks });
 export const tasksOnLine = (counts: WorkflowCounts, line: string): number => tasksIn(Arr.findFirst(counts.lines, (each) => each.line === line));
+/** Each step's tasks moved to it by hand, waiting in its own queue: none from a server that doesn't say. */
+const movedOf = (counts: WorkflowCounts) => Option.getOrElse(Option.fromUndefinedOr(counts.manual), () => []);
+export const tasksMovedTo = (counts: WorkflowCounts, step: string): number => tasksIn(Arr.findFirst(movedOf(counts), (each) => each.step === step));
+export const tasksMoved = (counts: WorkflowCounts): number => movedOf(counts).reduce((sum, each) => sum + each.tasks, 0);
 
 /** The median and longest of how long tasks have waited, given when each entered its queue; none for an empty queue. */
 export const findWaits = (entered: ReadonlyArray<number>, now: number): Option.Option<Waits> => {

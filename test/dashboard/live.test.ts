@@ -335,3 +335,50 @@ test("child inspection uses the child workflow for agent runs and the parent for
   expect(view.panel.hidden).toBe(true);
   view.destroy();
 });
+
+test("a step with tasks moved to it by hand says how many, and lists its queue in the order it takes them", async () => {
+  const view = liveInspection();
+  view.update({ ...counts(1), manual: [{ step: "review", tasks: 2 }] });
+  view.select(step);
+  await Bun.sleep(0);
+  expect(view.read).toHaveBeenCalledWith(queries.tasksAt, {
+    workflow: graph.name,
+    place: { inFrontOf: "review" },
+    paginationOpts: { numItems: 20, ...nulls("cursor") },
+  });
+  // Two moved by hand, and one waiting on the line back into the step.
+  for (const text of ["3 tasks waiting for this step, in the order it takes them", "2 tasks were moved here by hand and are waiting.", "1. First"]) {
+    expect(view.panel.innerHTML).toContain(text);
+  }
+  view.update({ ...counts(1), manual: [{ step: "review", tasks: 1 }] });
+  await Bun.sleep(0);
+  expect(view.panel.innerHTML).toContain("2 tasks waiting for this step, in the order it takes them");
+  expect(view.panel.innerHTML).toContain("1 task was moved here by hand and is waiting.");
+  view.destroy();
+});
+
+test("a step with no task moved to it by hand reads no queue and shows none, from a server that sends no count of them too", async () => {
+  // A server before 7.3.0 sends no `manual`; a newer one names only the steps that have such tasks.
+  for (const told of [counts(1), { ...counts(1), manual: [{ step: "elsewhere", tasks: 3 }] }]) {
+    const view = liveInspection();
+    view.update(told);
+    view.select(step);
+    await Bun.sleep(0);
+    expect(view.panel.innerHTML).toContain("1 task in this step");
+    expect(view.panel.innerHTML).not.toContain("by hand");
+    expect(view.panel.innerHTML).not.toContain("waiting for this step");
+    expect(view.read).not.toHaveBeenCalledWith(queries.tasksAt, expect.objectContaining({ place: { inFrontOf: "review" } }));
+    view.destroy();
+  }
+});
+
+test("the sentence about a sub-workflow counts the tasks moved to its steps by hand", async () => {
+  const view = liveInspection({ ...graph, name: "parent", steps: [{ id: "review", endStates: ["done"], kind: "workflow", workflow: { name: "review" } }] });
+  const answer = Option.getOrThrow(Option.fromUndefinedOr(view.read.getMockImplementation()));
+  view.read.mockImplementation(async (ref) => (ref === queries.counts ? { ...counts(2), manual: [{ step: "review", tasks: 2 }] } : answer(ref)));
+  view.update(counts(1));
+  view.select({ ...step, workflow: "parent" });
+  await Bun.sleep(0);
+  expect(view.panel.innerHTML).toContain("Inside the Review work workflow: 3 waiting, 2 of them moved to a step by hand, 2 being worked on in its steps.");
+  view.destroy();
+});

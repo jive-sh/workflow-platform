@@ -81,7 +81,8 @@ Select a count to open its task list. A partial list shows how many tasks it cov
 
 **Finished** shows tasks that finished the workflow in the last hour, 24 hours or 7 days. Each queue, step and
 end state shows how many of those tasks reached it and their percentage of the total. A task that retried a step
-counts once there. A dash means no tasks finished. Unavailable means the snapshot lacks the necessary history.
+counts once there. A dash means no tasks finished. Unavailable means the snapshot lacks the necessary history. A task
+that finished without any run, such as one withdrawn while it waited, counts as finished and changes no step or queue.
 
 Only **Finished** shows metrics and time controls. Switching views keeps your selections. Each step’s upper-right
 badge shows the count and share (for example, **12 ran · 30%**) above the selected metric. Choose **Average**
@@ -161,7 +162,8 @@ to inspect that step. Changes to the workforce’s counts refresh the chart and 
 than one read of `stepStats` counts is shown over its newest runs: the pie names it under the chart, and its panel
 says how far back its stats go.
 
-- Select a step to see its tasks, notes, access, model priority, statistics and latest finished runs.
+- Select a step to see its tasks, notes, access, model priority, statistics and latest finished runs. A step with
+  tasks moved to it by hand also says how many, and lists every task waiting for it in the order it takes them.
   A child workflow step includes the runs of its agent steps. Supply `findFileHref` to link to transcripts,
   `findTaskName` to label tasks from their fields and `serviceWords` to label custom services.
 - Select a line to see its endpoints, guard, limit and the tasks waiting on that line, oldest first.
