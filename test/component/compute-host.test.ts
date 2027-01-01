@@ -12,6 +12,7 @@ import {
 } from "convex/server";
 import { v } from "convex/values";
 import { convexTest } from "convex-test";
+import { cancelScheduledWhenTestEnds } from "../scheduled";
 import { Option, Record, Schema } from "effect";
 import {
   COMPUTE_PROVIDER,
@@ -272,6 +273,8 @@ describe("preparing compute", () => {
         });
       }
     });
+    // An activation schedules the launcher's wake, which would otherwise run a minute later inside another test.
+    cancelScheduledWhenTestEnds((handler) => app.run(handler));
     const rows = async (table: "computePreparation" | "resourceBindings" | "computeSchedules") =>
       await app.run(async ({ db }) => await db.query(table).withIndex("by_creation_time").take(256));
     return {

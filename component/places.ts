@@ -1,7 +1,7 @@
 import { paginationOptsValidator } from "convex/server";
 import { getDocumentSize, v } from "convex/values";
 import { Array as Arr, Option } from "effect";
-import { inputPlacesOf, placeAtStartOf, placeRefValidator, taskFileValidator } from "../src/graph";
+import { inputPlacesOf, manualPlaceOf, placeAtStartOf, placeRefValidator, taskFileValidator } from "../src/graph";
 import type { Doc } from "./_generated/dataModel";
 import { type QueryCtx, query } from "./_generated/server";
 import { optionalField } from "../src/optional-field";
@@ -99,7 +99,8 @@ const positionOf = (cursor: string): { readonly enteredAt: number; readonly crea
 };
 
 /**
- * One page of every task waiting in front of a step, across all the lines into it, in the order the step takes them.
+ * One page of every task waiting in front of a step, across all the lines into it and its manual-entry queue, in the
+ * order the step takes them.
  * The cursor is the queue position (`enteredAt` and creation time) of the last task of the page before.
  */
 const pageInFrontOf = async (
@@ -114,7 +115,8 @@ const pageInFrontOf = async (
   );
   const wanted = input.numItems + 1;
   const flows: Array<Doc<"flows">> = [];
-  for (const place of inputPlacesOf(input.workflow.graph, input.step)) {
+  // A task an operator moved to the step waits in its manual-entry queue, in the same queue order as its lines.
+  for (const place of [...inputPlacesOf(input.workflow.graph, input.step), manualPlaceOf(input.step)]) {
     if (Option.isNone(maybeAfter)) {
       flows.push(
         ...(await ctx.db

@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, jest, setSystemTime, spyOn, test } from "bun:test";
+import { AsyncResource } from "node:async_hooks";
 import { Array as Arr, Option, Record, Schema } from "effect";
 import { join } from "node:path";
 import { PLATFORM_VERSION } from "../../src/platform-version";
 import { type Entry } from "./backend";
-import { launcherScenarios } from "./launcher-scenarios";
+import { aMachineBeside, launcherScenarios } from "./launcher-scenarios";
 import { Transcript } from "./scenarios";
 
 /**
@@ -72,4 +73,18 @@ if (Option.contains(Option.fromUndefinedOr(process.env["WRITE_TRANSCRIPT"]), "tr
     },
     60_000,
   );
+
+  test("a job another test left behind asks for ids while a scenario plays, and moves none of the names it records", async () => {
+    const asked: Array<string> = [];
+    // It stands in for a launcher wake another test's cancelling could not catch: each time the clock moves it asks for an id,
+    // up to three times, from no scenario's context.
+    const leftBehind: () => void = AsyncResource.bind(() => {
+      asked.push(crypto.randomUUID());
+      if (asked.length < 3) setTimeout(leftBehind, 1);
+    });
+    const entries = (await aMachineBeside(() => setTimeout(leftBehind, 0))).map(withoutPlatformVersion);
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.some((id) => id.endsWith("-0000-4000-8000-000000000000"))).toBe(false);
+    expect(entries).toEqual([...Option.getOrElse(Record.get(transcript, "aMachine"), () => [])]);
+  });
 }

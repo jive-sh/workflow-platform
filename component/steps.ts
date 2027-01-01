@@ -5,13 +5,13 @@ import { getDocumentSize, v } from "convex/values";
 import { query, type QueryCtx } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
 import { defaultRetention, noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph";
-import { lineIdOf, type LineStart, placeAtStartOf } from "../src/graph";
+import { lineIdOf, type LineStart, manualStepOfPlace, placeAtStartOf } from "../src/graph";
 import { activityOfGraph } from "../src/activity-graph";
 import { summarizeHistory } from "../src/activity-summary";
 import type { ActivityAttempt, ActivityCompletion, ActivityHistory, ActivityTask } from "../src/activity";
 import { isTrue, optionalField } from "../src/optional-field";
 import { everyRow } from "../src/rows";
-import { findWorkflow } from "./store";
+import { findWorkflow, manualQueuesRange } from "./store";
 
 /** The runs that have ended: Convex sorts the ones without the field, given by its missing value, before every time. */
 const encodeEndedAt = Schema.encodeSync(Schema.Tuple([Schema.Literal("endedAt"), Schema.OptionFromUndefinedOr(Schema.Number)]));
@@ -136,7 +136,7 @@ export const activityRuntime = query({
       );
     const active = new Map(graph.steps.map(({ id }) => [`step:${id}`, id]));
     const running: NonNullable<ActivityHistory["running"]>[number][] = [];
-    const queued: (ActivityTask & { edge: string })[] = [];
+    const queued: (ActivityTask & ({ edge: string } | { step: string }))[] = [];
     const completions: ActivityCompletion[] = [];
     const arrivals: number[] = [];
     let completeArrivals = true;
@@ -164,6 +164,17 @@ export const activityRuntime = query({
         },
         { metrics: "finished", localCounts: "available" },
       );
+    // A task moved to a step by hand waits in the step's manual-entry queue, which is no line of the diagram: one range.
+    if (++ranges > 2048) return incompleteFlows();
+    const manualFlows = await manualQueuesRange(ctx.db, workflow).take(4096);
+    if (manualFlows.length === 4096) return incompleteFlows();
+    for (const flow of manualFlows) {
+      if (!fits(flow)) return incompleteFlows();
+      flowsInWindow.push(flow);
+      for (const step of Option.toArray(manualStepOfPlace(flow.place))) {
+        queued.push({ id: flow.task, runId: flow._id, title: flow.task, since: flow.enteredAt, details: flow.startedBy, step });
+      }
+    }
     for (const place of [...places.keys(), ...active.keys(), ...terminals.keys()]) {
       if (++ranges > 2048) return incompleteFlows();
       const isEnd = terminals.has(place);

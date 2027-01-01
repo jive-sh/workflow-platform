@@ -21,6 +21,8 @@ import {
   lineFrom,
   lineOutOfStep,
   type LineStart,
+  manualPlaceOf,
+  moveDestinationOf,
   type NoteWriter,
   type OutsideFailure,
   placeAtEndOf,
@@ -52,6 +54,7 @@ import {
   TaskWithdrawn,
   UnknownEndState,
   UnknownEvent,
+  UnknownStep,
   WorkflowNotRegistered,
 } from "./errors";
 import { AT_ONCE, type FlowRow, type StepRunRow, type TaskRow, type WorkflowRow, WorkflowStore } from "./store";
@@ -179,6 +182,7 @@ const admissionCheckOf = function* (workflow: WorkflowRow): Run<Option.Option<Ad
   const places = admissionPlaces(workflow.graph);
   const flows: FlowRow[] = [];
   for (const place of places.progressPlaces) flows.push(...(yield* store.flowsAt({ workflow: workflow.name, place })));
+  flows.push(...(yield* store.flowsInManualQueues(workflow.name)));
   const active = inProgressTasks(places, flows);
   const atWorkflowLimit = Option.exists(maybeLimit, (limit) => active.size >= limit);
   // Every task without the field shares one key, which no value's JSON is.
@@ -782,6 +786,11 @@ const checkReplacement = function* (previous: WorkflowGraph, graph: WorkflowGrap
     if (incompatible && Option.isSome(yield* store.firstAt({ workflow, place }))) {
       return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`step ${step.id} still has running work`] }));
     }
+    // A task moved to a step by hand waits for that step whatever its lines are, so only the step's removal strands it.
+    const manual = manualPlaceOf(step.id);
+    if (Option.isNone(maybeNext) && Option.isSome(yield* store.firstAt({ workflow, place: manual }))) {
+      return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`step ${step.id} still has queued work at ${manual}`] }));
+    }
     // A retained run can retry into the same step's sole new queue. Never guess between multiple queues.
     if (inputs.size !== 1 && (removed.length > 0 || inputs.size !== oldInputs.length)) {
       for (const flow of yield* store.flowsAt({ workflow, place })) {
@@ -789,7 +798,8 @@ const checkReplacement = function* (previous: WorkflowGraph, graph: WorkflowGrap
           Option.map(yield* store.runningStepRunOf(flow._id), (run) => run.takenFrom.place),
           () => Option.map(Option.fromUndefinedOr(flow.resumeFrom), (resumeFrom) => resumeFrom.place),
         );
-        if (Option.isSome(maybeRetry) && !inputs.has(maybeRetry.value)) {
+        // A step's manual-entry queue is no line, so it is there whatever lines the new graph has.
+        if (Option.isSome(maybeRetry) && !inputs.has(maybeRetry.value) && maybeRetry.value !== manualPlaceOf(step.id)) {
           return yield* Effect.fail(new InvalidGraph({ workflow, problems: [`step ${step.id} can still retry at ${maybeRetry.value}`] }));
         }
       }
@@ -1198,6 +1208,7 @@ export const moveToFront = function* (input: {
   const queues = new Set([
     ...workflow.graph.lines.filter((line) => "step" in line.to && !("end" in line.from)).map((line) => `line:${line.id}`),
     ...workflow.graph.endStates.filter((end) => Option.isSome(lineFrom(workflow.graph, { end }))).map((end) => `end:${end}`),
+    ...workflow.graph.steps.map((step) => manualPlaceOf(step.id)),
   ]);
   const waiting: Array<{ readonly id: string; readonly task: Id<"tasks">; readonly flows: ReadonlyArray<FlowRow> }> = [];
   const notWaiting: Array<string> = [];
@@ -1224,6 +1235,70 @@ export const moveToFront = function* (input: {
   }
   yield* advance(workflow.name);
   return { moved: waiting.map((entry) => entry.id), notWaiting };
+};
+
+/** What `moveTaskTo` did, as the operator who asked is told it. */
+export type TaskMove =
+  | { readonly status: "moved"; readonly step: string }
+  | { readonly status: "running"; readonly step: string }
+  | { readonly status: "notFound" }
+  | { readonly status: "refused"; readonly reason: string };
+
+/**
+ * AN OPERATOR'S MOVE: sets the next step of a task of `workflow`, without an event. In one transaction it reads every flow
+ * of the task, and a task in a step now (a run going, a run interrupted, or a sub-workflow step waiting on its tasks)
+ * is answered `running` with that step and left exactly as it was. Otherwise the flow that brought it in goes to the
+ * queue in front of `step`: its one line's, or its manual-entry queue when it has several (`moveDestinationOf`), at the
+ * back, taken in queue order with every line into the step. It goes there as it would arrive anew: its counts of
+ * limited lines start over, a retry delay it waited out and its failures in a row are dropped, and an end it had
+ * reached is left. A manual-entry queue counts the task in progress but never holds it for the in-progress limit. Its
+ * other flows, which change events started, stay where they are. A withdrawn task, a sub-workflow's task whose parent
+ * was told it ended, and a task with no flow that brought it in are refused, each with why. A task of another workflow
+ * is `notFound`, as a task that doesn't exist is. A task already waiting in front of `step` stays where it is.
+ */
+export const moveTaskTo = function* (input: {
+  readonly workflow: string;
+  readonly maybeTask: Option.Option<Id<"tasks">>;
+  readonly step: string;
+}): Run<TaskMove> {
+  const store = yield* WorkflowStore;
+  const workflow = yield* workflowNamed(input.workflow);
+  if (!workflow.graph.steps.some((candidate) => candidate.id === input.step)) {
+    return yield* Effect.fail(new UnknownStep({ workflow: workflow.name, step: input.step, steps: workflow.graph.steps.map(({ id }) => id) }));
+  }
+  const maybeTask = Option.isNone(input.maybeTask) ? Option.none() : yield* store.getTask(input.maybeTask.value);
+  if (Option.isNone(maybeTask) || maybeTask.value.workflow !== workflow.name) return { status: "notFound" };
+  const task = maybeTask.value;
+  const flows = yield* store.flowsOfTask(task._id);
+  const maybeRunning = Arr.findFirst(flows, (flow) => stepOfPlace(flow.place));
+  if (Option.isSome(maybeRunning)) return { status: "running", step: maybeRunning.value };
+  const maybeWithdrawn = Option.fromUndefinedOr(task.withdrawn);
+  if (Option.isSome(maybeWithdrawn)) {
+    return { status: "refused", reason: `it was withdrawn to ${maybeWithdrawn.value.endState}, and no step starts for a withdrawn task again` };
+  }
+  const maybeParent = Option.fromUndefinedOr(task.parent);
+  const maybeEndedAs = Option.fromUndefinedOr(task.endedAs);
+  if (Option.isSome(maybeParent) && Option.isSome(maybeEndedAs)) {
+    const { workflow: parent, step } = maybeParent.value;
+    return {
+      status: "refused",
+      reason: `it is a task of step ${step} of ${parent}, which was told it ended ${maybeEndedAs.value}, so no step waits for what it would do now`,
+    };
+  }
+  const arrivals = flows.filter((flow) => workflow.graph.events.some((event) => event.id === flow.startedBy && createsTasks(event)));
+  const maybeArrival = Option.filter(Arr.head(arrivals), () => arrivals.length === 1);
+  if (Option.isNone(maybeArrival)) {
+    return { status: "refused", reason: `it has ${arrivals.length} flows that brought it in, and a move takes the one it has` };
+  }
+  const arrival = maybeArrival.value;
+  const destination = moveDestinationOf(workflow.graph, input.step);
+  if ([...inputPlacesOf(workflow.graph, input.step), manualPlaceOf(input.step)].includes(arrival.place)) return { status: "moved", step: input.step };
+  if (Option.isSome(maybeEndedAs)) yield* store.markTaskResumed(task._id);
+  yield* store.insertTaskNote({ task: task._id, note: `moved by hand to step ${input.step}, from ${arrival.place}` });
+  const moved = yield* store.moveFlow({ flow: arrival._id, place: destination, enteredAt: store.now, ...AT_ONCE, maybeTravelled: Option.some([]) });
+  yield* afterArriving({ workflow, flow: moved });
+  yield* advance(workflow.name);
+  return { status: "moved", step: input.step };
 };
 
 /** Moves a flow to a withdrawn task's end state, which marks the task ended there when it is the task's arrival flow. */
@@ -1556,6 +1631,12 @@ export const machineDemand = function* (input: {
         const upTo = Option.isSome(maybeAdmits) ? pending + ADMISSION_DEPTH : Math.min(room[budget], pending + MACHINE_BATCH + 1);
         for (const flow of yield* store.headsOf({ workflow: workflow.name, place, upTo, retriesReleased: true }))
           candidates.push({ step, resource, flow, budget });
+      }
+      // A task interrupted in the step, or moved to it by hand, waits outside its lines and needs a machine as much.
+      if (!input.refreshOnly && !isPaused(workflow) && available.includes(step) && room[budget] > 0) {
+        const pending = input.live.filter((row) => Option.contains(row.maybeStep, step) && !row.draining && !busy.has(`compute:${row.worker}`)).length;
+        const upTo = Option.isSome(maybeAdmits) ? pending + ADMISSION_DEPTH : Math.min(room[budget], pending + MACHINE_BATCH + 1);
+        for (const flow of yield* store.boundHeadsOf({ workflow: workflow.name, step, upTo })) candidates.push({ step, resource, flow, budget });
       }
     }
   }

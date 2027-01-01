@@ -1,6 +1,6 @@
 import { ConvexError } from "convex/values";
 import { Option } from "effect";
-import { createsTasks, type WorkflowGraph } from "../src/graph";
+import { createsTasks, manualPlaceOf, type WorkflowGraph } from "../src/graph";
 import { admissionPlaces, inProgressTasks } from "./admission";
 import type { Doc } from "./_generated/dataModel";
 import type { DatabaseReader, DatabaseWriter } from "./_generated/server";
@@ -178,7 +178,10 @@ export const readWorkflowPlaceTotals = async (
     const byPlace = maybeCounts.value;
     return {
       tasksAt: (place) => countAtPlace(byPlace, place).count,
-      inProgress: [...places.progressPlaces].reduce((total, place) => total + countAtPlace(byPlace, place).arrivalCount, 0),
+      inProgress: [...places.progressPlaces, ...workflow.graph.steps.map((step) => manualPlaceOf(step.id))].reduce(
+        (total, place) => total + countAtPlace(byPlace, place).arrivalCount,
+        0,
+      ),
     };
   }
   const flows = await flowsToCount(db, workflow.name);
@@ -192,4 +195,11 @@ export const readWorkflowPlaceTotals = async (
     tasksAt: (place) => flows.filter((flow) => flow.place === place).length,
     inProgress: inProgressTasks(places, flows).size,
   };
+};
+
+/** The tasks an operator moved to each step that wait in its manual-entry queue, as `workflows.counts` gives them: no field while none do. */
+export const manualCountsOf = (graph: WorkflowGraph, tasksAt: (place: string) => number) => {
+  const counted = graph.steps.map((step) => ({ step: step.id, tasks: tasksAt(manualPlaceOf(step.id)) }));
+  const manual = counted.filter(({ tasks }) => tasks > 0);
+  return manual.length > 0 ? { manual } : {};
 };

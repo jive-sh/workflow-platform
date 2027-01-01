@@ -468,6 +468,46 @@ lines of ticks, since a tick of an earlier generation stops when it fires.
   - The dashboard's step panel then says its stats cover the runs that started in the last so long, and the pie names
     the steps that count only their newest runs.
 
+## A workflow's tasks, by hand (7.3.0)
+
+An organization's `workflowViewFunctions` give a person four more functions beside `counts` and `task`. Each takes
+`workflow` and `sessionToken` and reaches only that workflow's own component, so a task of another workflow is no task
+of it.
+
+| Function | Who | Takes | Answers |
+| --- | --- | --- | --- |
+| `tasks` (query) | member | `paginationOpts` | a page, newest first: `{ id, createdAt?, fields, endedAs?, at }`, where `at` is `{ step }`, `{ end }`, `{ line }` or `{ manual: <step> }` |
+| `taskNotes` (query) | member | `task`, `paginationOpts` | a page of every note, oldest first, or null for no such task |
+| `createTask` (mutation) | owner | `fields`, `event?` | `{ task }`, through the organization's own `createTask`, which checks the fields against the task schema; without `event`, the workflow's one task event, and with several an `EventNeeded` error naming them |
+| `moveTaskTo` (mutation) | owner | `task`, `step` | `{ status: "moved", step }`, `{ status: "running", step }`, `{ status: "notFound" }` or `{ status: "refused", reason }` |
+
+A page gives at most 100 tasks or notes, whatever it asks for. A task's place in the list is its place in the
+workflow's tasks, so tasks made while a reader pages come before the pages already read. Notes page in the order
+their records were made: a run's note where its run started, a note left on the task where it was left, each with the
+`at` it was said at. So a run's note can come before a note left while that run went on, though its `at` is later. The
+pages read the indexes every task already has, so 7.3.0 adds no index.
+
+**A move** sets the next step of a task without an event, in one transaction:
+
+- A task in a step now (a run going, a run interrupted, or a sub-workflow step waiting on its tasks) answers `running`
+  with that step, and nothing changes or is scheduled.
+- Otherwise the flow that brought the task in goes to the back of the queue in front of the step: its one line's, or,
+  for a step with several lines into it, the step's **manual-entry queue** (`manual:<step>`). That queue is a place of
+  the step, not a line, so the workflow's graph, version and registration don't change. The step takes from it in queue
+  order with its lines, the longest waiting first. The move is noted on the task.
+- The task starts there as it would arrive anew: its counts of limited lines start over, a retry delay and its failures
+  in a row are dropped, and an end it had reached is left, so retention keeps it. A task in a manual-entry queue counts
+  toward the in-progress limit, which never holds it back. Its other flows, which change events started, stay put.
+- A withdrawn task, a sub-workflow's task whose parent was told it ended, and a task with no single flow that brought it
+  in are refused, each with why. A task already waiting in front of the step stays where it is and answers `moved`.
+- An unknown step is an `UnknownStep` error naming the workflow's steps.
+
+Every reader knows the manual-entry queue: `counts` gives `manual: [{ step, tasks }]` only while one holds tasks,
+`tasksAt` in front of a step and `tasks.find` at `inFrontOf` include it, `find` says `at: { manual }` of a task there,
+the activity page shows it waiting in front of its step, and a laptop's wait, the launcher's wake and its machine demand
+all see it to take. A worker older than 7.3.0 can't read `at: { manual }` from `Tasks.find`, so upgrade the workers of
+workflows whose steps read other tasks before moving a task they may find.
+
 ## Importing tasks into a paused workflow
 
 Use `taskMigration` in deployment code for a one-time transfer. Register the destination paused, stop producers,
@@ -1340,8 +1380,9 @@ circular dependency on `jive-abstract-organization`:
 - **Admission & spending-limit storage:** `workflowAdmissionTables`, `workflowsPaused`, `writeWorkflowPause`,
   `spendingLimitTables`, `spendingReadArgs`, `readSpendingLimit`, `setSpendingLimit`, `recordSpendingReading`.
 - **Member views & owner controls:** `workflowViewFunctions` (`WORKFLOW_VIEW_DEFAULTS`) exposes `list`, `workflow`,
-  `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`, `workflowPause`, `spendingLimit`, and
-  owner-only `setWorkflowPause`, `setRunLimit`, `setBudgets`, and `setSpendingLimit`, decoupled from organization
+  `activityRuntime`, `counts`, `tasksAt`, `stepStats`, `stepRuns`, `task`, `tasks`, `taskNotes`, `workflowPause`,
+  `spendingLimit`, and owner-only `setWorkflowPause`, `setRunLimit`, `setBudgets`, `setSpendingLimit`, `createTask` and
+  `moveTaskTo` (7.3.0, see [A workflow's tasks, by hand](#a-workflows-tasks-by-hand-730)), decoupled from organization
   authentication via `authorizePerson: AuthorizeWorkflowPerson`. Each public function requires `sessionToken: string`.
   The internal `modelGroups({ workflow, sessionToken })` query uses only the account returned by the authorizer.
 - **Workflow proposals:** `proposalFunctions` requires a session for `list` and `get`. The deployment writes through

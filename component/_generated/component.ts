@@ -291,7 +291,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           workflow: string;
         },
         Array<{
-          at: { line: string } | { step: string } | { end: string };
+          at:
+            | { line: string }
+            | { step: string }
+            | { end: string }
+            | { manual: string };
           fields: any;
           files: Array<{ name: string; ref: string }>;
           notes: Array<{
@@ -401,11 +405,52 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         string,
         Name
       >;
+      list: FunctionReference<
+        "query",
+        "internal",
+        {
+          paginationOpts: {
+            cursor: string | null;
+            endCursor?: string | null;
+            id?: number;
+            maximumBytesRead?: number;
+            maximumRowsRead?: number;
+            numItems: number;
+          };
+          workflow: string;
+        },
+        {
+          continueCursor: string;
+          isDone: boolean;
+          page: Array<{
+            at:
+              | { line: string }
+              | { step: string }
+              | { end: string }
+              | { manual: string };
+            createdAt?: number;
+            endedAs?: string;
+            fields: any;
+            id: string;
+          }>;
+        },
+        Name
+      >;
       migrationOwner: FunctionReference<
         "query",
         "internal",
         { workflow: string },
         { generation: number; id: string; version: string; workflow: string },
+        Name
+      >;
+      moveTo: FunctionReference<
+        "mutation",
+        "internal",
+        { step: string; task: string; workflow: string },
+        | { status: "moved"; step: string }
+        | { status: "running"; step: string }
+        | { status: "notFound" }
+        | { status: "refused"; reason: string },
         Name
       >;
       moveToFront: FunctionReference<
@@ -426,6 +471,34 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           step?: string;
           workflow: string;
         }>,
+        Name
+      >;
+      notesPage: FunctionReference<
+        "query",
+        "internal",
+        {
+          paginationOpts: {
+            cursor: string | null;
+            endCursor?: string | null;
+            id?: number;
+            maximumBytesRead?: number;
+            maximumRowsRead?: number;
+            numItems: number;
+          };
+          task: string;
+          workflow: string;
+        },
+        {
+          continueCursor: string;
+          isDone: boolean;
+          page: Array<{
+            at: number;
+            by?: { step: string; task: string; workflow: string };
+            note: string;
+            step?: string;
+            workflow: string;
+          }>;
+        } | null,
         Name
       >;
       recordSubWorkflowTask: FunctionReference<
@@ -766,6 +839,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           };
           ends: Array<{ end: string; tasks: number }>;
           lines: Array<{ line: string; tasks: number }>;
+          manual?: Array<{ step: string; tasks: number }>;
           runLimit: {
             inProgress: number;
             limit: number | null;
@@ -969,6 +1043,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             };
             ends: Array<{ end: string; tasks: number }>;
             lines: Array<{ line: string; tasks: number }>;
+            manual?: Array<{ step: string; tasks: number }>;
             runLimit: {
               inProgress: number;
               limit: number | null;

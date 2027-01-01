@@ -13,6 +13,7 @@ import {
   stepMeasurementsValidator,
   stepSpendValidator,
   stepUsedValidator,
+  taskAtValidator,
   taskFileValidator,
   taskNoteValidator,
   withdrawalValidator,
@@ -55,6 +56,8 @@ export const workflowCountsResult = v.object({
     overridden: v.boolean(),
     per: v.union(v.object({ field: v.string(), limit: v.number() }), v.null()),
   }),
+  /** The tasks an operator moved to each step that wait in its manual-entry queue (`manualPlaceOf`); absent while none do. */
+  manual: v.optional(v.array(v.object({ step: v.string(), tasks: v.number() }))),
 });
 
 /**
@@ -247,8 +250,27 @@ export const taskFindResult = v.array(
     fields: v.any(),
     files: v.array(taskFileValidator),
     notes: v.array(taskNoteValidator),
-    at: v.union(v.object({ line: v.string() }), v.object({ step: v.string() }), v.object({ end: v.string() })),
+    at: taskAtValidator,
   }),
+);
+
+export const taskListArgs = v.object({ workflow: v.string(), paginationOpts: paginationOptsValidator });
+export const taskListResult = v.object({
+  page: v.array(v.object({ id: v.string(), createdAt: v.optional(v.number()), fields: v.any(), endedAs: v.optional(v.string()), at: taskAtValidator })),
+  isDone: v.boolean(),
+  continueCursor: v.string(),
+});
+
+export const taskNotesPageArgs = v.object({ workflow: v.string(), task: v.string(), paginationOpts: paginationOptsValidator });
+export const taskNotesPageResult = v.union(v.null(), v.object({ page: v.array(taskNoteValidator), isDone: v.boolean(), continueCursor: v.string() }));
+
+export const taskMoveArgs = v.object({ workflow: v.string(), task: v.string(), step: v.string() });
+/** What a move answers (`Engine.moveTaskTo`). */
+export const taskMoveResult = v.union(
+  v.object({ status: v.literal("moved"), step: v.string() }),
+  v.object({ status: v.literal("running"), step: v.string() }),
+  v.object({ status: v.literal("notFound") }),
+  v.object({ status: v.literal("refused"), reason: v.string() }),
 );
 
 export const moveToFrontArgs = v.object({ workflow: v.string(), tasks: v.array(v.string()), note: v.string() });

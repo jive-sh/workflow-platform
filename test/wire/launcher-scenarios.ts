@@ -2,7 +2,7 @@ import { Option, Record, Struct } from "effect";
 import { boundMachines } from "../../src/compute/bindings";
 import type { Launch } from "../../src/compute/tables";
 import { type Entry, MINUTE, SECOND } from "./backend";
-import { FIXTURE, type FixtureOptions, found, type Launching, launching, POOL } from "./launcher-fixture";
+import { FIXTURE, type FixtureOptions, found, inOwnContext, type Launching, launching, outsideEveryScenario, POOL } from "./launcher-fixture";
 import { jsonNull } from "../nulls";
 
 /**
@@ -446,11 +446,22 @@ const playEach = async (scenario: (change: (row: Launch, now: number) => object)
   for (const [what, change] of Object.entries(oneThingOff)) entries.push({ step: what, value: what }, ...(await play(scenario(change))));
   return entries;
 };
-const play = async (scenario: (org: Launching) => Promise<void>, options: FixtureOptions = FIXTURE): Promise<ReadonlyArray<Entry>> => {
-  const org = await launching(options);
-  await scenario(org);
-  return org.entries;
-};
+/**
+ * Plays a scenario in a context of its own, and `besides` once its fixture is up, as a call of no scenario: a job another
+ * test left behind. None of what `besides` asks for moves a name the transcript records.
+ */
+const playBeside = (scenario: (org: Launching) => Promise<void>, options: FixtureOptions, besides: () => void): Promise<ReadonlyArray<Entry>> =>
+  inOwnContext(async (own) => {
+    const org = await launching(options, own);
+    outsideEveryScenario(besides);
+    await scenario(org);
+    return org.entries;
+  });
+const play = (scenario: (org: Launching) => Promise<void>, options: FixtureOptions = FIXTURE): Promise<ReadonlyArray<Entry>> =>
+  playBeside(scenario, options, () => {});
+
+/** `aMachine`, with `besides` started as a job another test left behind would run (`playBeside`). */
+export const aMachineBeside = (besides: () => void): Promise<ReadonlyArray<Entry>> => playBeside(aMachine, FIXTURE, besides);
 export const launcherScenarios: Readonly<Record<string, () => Promise<ReadonlyArray<Entry>>>> = {
   aMachine: () => play(aMachine),
   everyStep: () => play(everyStep),

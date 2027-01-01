@@ -18,6 +18,16 @@ export class StepNotFound extends Data.TaggedError("StepNotFound")<{ readonly wo
   }
 }
 
+export class UnknownStep extends Data.TaggedError("UnknownStep")<{
+  readonly workflow: string;
+  readonly step: string;
+  readonly steps: ReadonlyArray<string>;
+}> {
+  override get message() {
+    return `workflow ${this.workflow} has no step ${this.step}; its steps are ${this.steps.join(", ")}`;
+  }
+}
+
 export class UnknownEndState extends Data.TaggedError("UnknownEndState")<{ readonly workflow: string; readonly step: string; readonly endState: string }> {
   override get message() {
     return `step ${this.step} of workflow ${this.workflow} has no end state ${this.endState}`;
@@ -88,6 +98,7 @@ export type EngineError =
   | WorkflowNotRegistered
   | InvalidGraph
   | StepNotFound
+  | UnknownStep
   | UnknownEndState
   | UnknownEvent
   | TaskNotFound

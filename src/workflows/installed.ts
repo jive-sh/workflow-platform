@@ -73,7 +73,9 @@ export const readInstalledOverview = async (ctx: Pick<GenericQueryCtx<GenericDat
         Option.map(maybeOverview, ({ counts, ...registered }) => ({
           version: registered.version,
           ...Record.getSomes({ package: Option.fromUndefinedOr(registered.package) }),
-          queued: counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0),
+          queued:
+            counts.lines.filter((line) => queuedLines.has(line.line)).reduce((sum, line) => sum + line.tasks, 0) +
+            Option.getOrElse(Option.fromUndefinedOr(counts.manual), () => []).reduce((sum, step) => sum + step.tasks, 0),
           inSteps: counts.steps.reduce((sum, step) => sum + step.tasks, 0),
           ends: counts.ends,
           budgets: counts.budgets,
