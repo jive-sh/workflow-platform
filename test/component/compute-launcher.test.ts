@@ -43,6 +43,7 @@ import schema from "../../component/schema";
 import { mutation } from "../../component/_generated/server";
 import { entryOf, found, itemOf, nth } from "../present";
 import { modules } from "./modules";
+import { cancelScheduledWhenTestEnds } from "../scheduled";
 import manifest from "../../package.json" with { type: "json" };
 
 const workflow = "reports";
@@ -344,6 +345,7 @@ async function fixture(
       }),
     }),
   });
+  cancelScheduledWhenTestEnds((handler) => t.run(handler));
   if (!isSeeded(component)) throw new Error("the workflow has no fixture");
   t.registerComponent(workflow, schema, {
     ...modules,
