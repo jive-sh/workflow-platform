@@ -140,8 +140,18 @@ const runsBlock = (input: StepRuns, now: number): string => {
   return `<h3>Latest finished runs</h3><p class="jive-sub">${escape(input.from)}</p><ul class="jive-runs">${rows}</ul>`;
 };
 
-/** `extra`: more lines in words under the heading, such as the step's access, or where a sub-workflow step's tasks are inside it. */
-export const stepPanel = (input: {
+/** The tasks waiting for a step, on its lines and in the queue of those moved to it by hand, and how many were moved. */
+export interface StepQueue {
+  readonly moved: number;
+  readonly place: PlaceTasks;
+}
+
+const queueBlock = ({ moved, place }: StepQueue, now: number): string =>
+  `<h3>${number(place.total)} ${place.total === 1 ? "task" : "tasks"} waiting for this step, in the order it takes them</h3>
+   <p class="jive-sub">${number(moved)} ${moved === 1 ? "task was" : "tasks were"} moved here by hand and ${moved === 1 ? "is" : "are"} waiting.</p>
+   ${taskList(place, now, true)}`;
+
+interface StepPanelInput {
   readonly name: string;
   readonly place: PlaceTasks;
   /** None says that no stats are recorded yet. */
@@ -150,13 +160,19 @@ export const stepPanel = (input: {
   readonly extra: ReadonlyArray<string>;
   /** With none, the panel says nothing of runs. */
   readonly maybeRuns: Option.Option<StepRuns>;
-}): string =>
+}
+
+/** A step's panel, and its queue when some of its tasks were moved to it by hand: with none, the panel says nothing of it. */
+export const stepPanelWithQueue = (input: StepPanelInput & { readonly maybeQueue: Option.Option<StepQueue> }): string =>
   `<h2>Step: ${escape(input.name)}</h2>
    <h3>${number(input.place.total)} ${input.place.total === 1 ? "task" : "tasks"} in this step</h3>
    ${extraLines(input.extra)}
-   ${taskList(input.place, input.now, false)}
+   ${taskList(input.place, input.now, false)}${Option.match(input.maybeQueue, { onNone: () => "", onSome: (queue) => queueBlock(queue, input.now) })}
    ${Option.match(input.maybeStats, { onNone: () => '<p class="jive-empty">No stats recorded for this step yet.</p>', onSome: statsBlock })}
    ${Option.match(input.maybeRuns, { onNone: () => "", onSome: (runs) => runsBlock(runs, input.now) })}`;
+
+/** `extra`: more lines in words under the heading, such as the step's access, or where a sub-workflow step's tasks are inside it. */
+export const stepPanel = (input: StepPanelInput): string => stepPanelWithQueue({ ...input, maybeQueue: Option.none() });
 
 /** `extra` describes the line's guard and any limit on how often a task can take it. */
 export const linePanel = (input: {

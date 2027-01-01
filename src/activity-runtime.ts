@@ -1,13 +1,16 @@
 import type { ActivityHistory, ActivityRuntime } from "./activity";
 import { Option } from "effect";
-import { summarizeHistory } from "./activity-summary";
+import { type HistoryRead, summarizeHistory } from "./activity-summary";
 
-const readHistory = (history: ActivityHistory) => ({
+/** A history as its source sent it, which doesn't say whether it read every run of a finished task. */
+const readHistory = (history: ActivityHistory): HistoryRead => ({
   workflow: history.workflow,
   asOf: history.asOf,
   maybeModelGroups: Option.fromUndefinedOr(history.modelGroups),
   maybeAttempts: Option.fromNullOr(history.attempts),
-  maybeCompletions: Option.fromNullOr(history.completions),
+  maybeCompletions: Option.map(Option.fromNullOr(history.completions), (completions) =>
+    completions.map((completion) => ({ ...completion, hasEveryRun: false })),
+  ),
   maybeRunning: Option.fromNullOr(history.running),
   maybeQueued: Option.fromNullOr(history.queued),
   maybeArrivals: Option.fromUndefinedOr(history.arrivals),

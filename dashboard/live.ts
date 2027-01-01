@@ -7,8 +7,21 @@ import { modelGroupOf } from "../src/graph-reads";
 import type { Immutable } from "../src/immutable";
 import type { ActivityData, ActivitySelection } from "./activity";
 import { differenceWords } from "./compare";
-import { countedSinceOf, figuresOf, METRICS, type Metric, spendsTokens, type StepStatsResult, tasksOnLine, tokensOf, type WorkflowCounts } from "./figures";
-import { escape, linePanel, type PlaceTasks, type StepRuns, stepPanel } from "./panel";
+import {
+  countedSinceOf,
+  figuresOf,
+  linesInto,
+  METRICS,
+  type Metric,
+  spendsTokens,
+  type StepStatsResult,
+  tasksMoved,
+  tasksMovedTo,
+  tasksOnLine,
+  tokensOf,
+  type WorkflowCounts,
+} from "./figures";
+import { escape, linePanel, type PlaceTasks, type StepRuns, stepPanelWithQueue } from "./panel";
 import type * as Wire from "./query-validators";
 import { accessWords, dollars, duration, workflowWords } from "./words";
 
@@ -260,8 +273,11 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
       <h3>End states</h3><ul class="jive-ends">${step.endStates.map((end) => `<li>${escape(end)}</li>`).join("")}</ul>
       ${extra.map((line) => `<p class="jive-sub">${escape(line)}</p>`).join("")}`;
   }
-  const { reader } = maybeLive.value;
-  const [page, stats] = yield* Effect.all([reader.tasks({ step: step.id }), reader.stats(step.id)], { concurrency: "unbounded" });
+  const { reader, counts } = maybeLive.value;
+  const moved = tasksMovedTo(counts, step.id);
+  // Only a step with tasks moved to it by hand reads its queue: they wait on no line, so no line's panel lists them.
+  const readQueue = moved === 0 ? Effect.succeed(Option.none<Page<TaskRow>>()) : Effect.map(reader.tasks({ inFrontOf: step.id }), Option.some);
+  const [page, stats, maybeQueue] = yield* Effect.all([reader.tasks({ step: step.id }), reader.stats(step.id), readQueue], { concurrency: "unbounded" });
   extra.unshift(
     ...Option.toArray(
       Option.map(
@@ -273,10 +289,12 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
   const notes: string[] = [];
   const maybeInner = Option.isSome(maybeSubWorkflow) ? yield* reader.child(maybeSubWorkflow.value) : Option.none();
   if (Option.isSome(maybeInner)) {
-    const counts = yield* reader.counts(maybeInner.value.name);
-    const waiting = counts.lines.reduce((sum, line) => sum + line.tasks, 0);
-    const working = counts.steps.reduce((sum, each) => sum + each.tasks, 0);
-    extra.push(`Inside the ${name} workflow: ${waiting} waiting on its lines, ${working} being worked on in its steps.`);
+    const inside = yield* reader.counts(maybeInner.value.name);
+    const movedInside = tasksMoved(inside);
+    const waiting = inside.lines.reduce((sum, line) => sum + line.tasks, 0) + movedInside;
+    const working = inside.steps.reduce((sum, each) => sum + each.tasks, 0);
+    const waitingWords = movedInside === 0 ? `${waiting} waiting on its lines` : `${waiting} waiting, ${movedInside} of them moved to a step by hand`;
+    extra.push(`Inside the ${name} workflow: ${waitingWords}, ${working} being worked on in its steps.`);
     notes.push(`Spend is the ${name} workflow's, for the tasks this step started there.`);
   }
   const spends = spendsTokens(step, reader.children);
@@ -284,7 +302,7 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
   const runs = yield* Effect.result(runsOf(options, reader, step, maybeInner));
   const now = Date.now();
   const maybeCountedSince = countedSinceOf(stats);
-  return stepPanel({
+  return stepPanelWithQueue({
     name,
     place: placeTasks(options, Option.match(maybeCount, { onNone: () => page.page.length, onSome: ({ tasks }) => tasks }), page.page),
     maybeStats: Option.some({
@@ -306,6 +324,10 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
     now,
     extra,
     maybeRuns: Option.some(Result.isSuccess(runs) ? runs.success : { runs: [], from: `Could not read the runs: ${runs.failure}` }),
+    maybeQueue: Option.map(maybeQueue, (queue) => {
+      const onLines = linesInto(options.graph, step.id).reduce((sum, line) => sum + tasksOnLine(counts, line.id), 0);
+      return { moved, place: placeTasks(options, onLines + moved, queue.page) };
+    }),
   });
 });
 

@@ -162,12 +162,18 @@ const generate = async (seed: number) => {
   };
   /** Refusals are part of the history: a task can't be withdrawn twice, nor moved while a step runs it. */
   const refused = (attempt: Promise<unknown>) => attempt.then(answerNothing, answerNothing);
-  /**
-   * Withdraws a task a step runs, so that it ends withdrawn as the run ends. A task withdrawn before any run finishes with
-   * no run to measure, which leaves every step's windows that hold its finish unavailable, in each answer alike.
-   */
+  /** Withdraws a task a step runs, so that it ends withdrawn as the run ends. */
   const withdraw = async () => {
     for (const { task } of Option.toArray(pick(running))) {
+      await refused(backend.mutation(api.tasks.withdraw, { task, endState: "retracted", note: "not needed" }));
+    }
+  };
+  /**
+   * Withdraws any task: one waiting ends withdrawn at once, and one no step has run yet finishes with no run, which leaves
+   * every step's figures as they are without it.
+   */
+  const withdrawAny = async () => {
+    for (const task of Option.toArray(pick(tasks))) {
       await refused(backend.mutation(api.tasks.withdraw, { task, endState: "retracted", note: "not needed" }));
     }
   };
@@ -185,7 +191,8 @@ const generate = async (seed: number) => {
   };
 
   // Every kind of history at least once, whatever the seed: a task that fails and retries, one rejected into Polish, one
-  // through the sub-workflow step, one withdrawn while Draft runs it, one moved by hand after it finished.
+  // through the sub-workflow step, one withdrawn while Draft runs it, one withdrawn while it waits for Draft, and one moved
+  // by hand after it finished.
   for (let index = 0; index < 4; index++) await create();
   for (const taken of Option.toArray(await takeOne("draft"))) {
     await backend.mutation(api.worker.fail, { run: taken.run, error: "broke", measurements: measured() });
@@ -207,12 +214,17 @@ const generate = async (seed: number) => {
     await refused(backend.mutation(api.tasks.withdraw, { task: taken.task, endState: "retracted", note: "not needed" }));
     await backend.mutation(api.worker.complete, { run: taken.run, workflow, endState: "drafted", measurements: measured() });
   }
+  await create();
+  later(HOUR);
+  for (const task of Option.toArray(Option.fromUndefinedOr(tasks[tasks.length - 1]))) {
+    await backend.mutation(api.tasks.withdraw, { task, endState: "retracted", note: "not needed" });
+  }
   for (const task of Option.toArray(Option.fromUndefinedOr(tasks[1]))) {
     await refused(backend.mutation(api.tasks.moveTo, { workflow, task, step: "review" }));
   }
 
   const polish = () => work("polish");
-  const actions = [create, create, () => work("draft"), () => work("draft"), () => work("review"), polish, endRunning, endChild, withdraw, move];
+  const actions = [create, create, () => work("draft"), () => work("draft"), () => work("review"), polish, endRunning, endChild, withdraw, withdrawAny, move];
   for (let index = 0; index < 220; index++) {
     if (index === 110) await retirePolish();
     const maybeAction = pick(index < 110 ? actions : actions.filter((action) => action !== polish));
@@ -304,11 +316,12 @@ describe("the live and the finished answers, put together, show what one answer 
         delegated: runs.some((run) => run.step === "delegate" && run.status === "ended"),
         retired: runs.some((run) => run.step === "polish" && run.status === "ended"),
         withdrawn: tasks.some((task) => Option.isSome(Option.fromUndefinedOr(task.withdrawn))),
+        withdrawnUnrun: tasks.some((task) => Option.isSome(Option.fromUndefinedOr(task.withdrawn)) && !runs.some((run) => run.task === task._id)),
         waiting: flows.some((flow) => flow.place.startsWith("line:") || flow.place.startsWith("manual:")),
         running: runs.some((run) => run.status === "running"),
       };
     });
-    expect(kinds).toEqual({ failed: true, delegated: true, retired: true, withdrawn: true, waiting: true, running: true });
+    expect(kinds).toEqual({ failed: true, delegated: true, retired: true, withdrawn: true, withdrawnUnrun: true, waiting: true, running: true });
     const notes = await backend.run(({ db }) => db.query("taskNotes").withIndex("by_creation_time").take(1_000));
     expect(notes.some((one) => one.note.startsWith("moved by hand"))).toBe(true);
 

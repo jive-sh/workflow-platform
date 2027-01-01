@@ -48,6 +48,8 @@ export const workflowCounts = v.object({
   lines: v.array(v.object({ line: v.string(), tasks: v.number() })),
   steps: v.array(v.object({ step: v.string(), tasks: v.number(), blockedReason: v.optional(v.string()), modelPriority: v.optional(v.array(v.string())) })),
   ends: v.array(v.object({ end: v.string(), tasks: v.number() })),
+  /** The tasks moved to each step by hand that wait in its own queue, which is no line: absent while none do, and from a server before 7.3.0. */
+  manual: v.optional(v.array(v.object({ step: v.string(), tasks: v.number() }))),
 });
 
 /** The parts of the workforce's `stepStats` the figures read. */

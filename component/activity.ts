@@ -2,9 +2,9 @@ import { Option, Schema } from "effect";
 import { getDocumentSize } from "convex/values";
 import type { DatabaseReader } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
-import { lineIdOf, type LineStart, manualStepOfPlace, placeAtStartOf } from "../src/graph";
+import { lineIdOf, type LineStart, manualStepOfPlace, placeAtStartOf, retentionOf } from "../src/graph";
 import { activityOfGraph } from "../src/activity-graph";
-import { summarizeHistory, summarizeLive } from "../src/activity-summary";
+import { type CompletionRead, summarizeHistory, summarizeLive } from "../src/activity-summary";
 import { activityFinishedOf } from "../src/activity-parts";
 import type { ActivityAttempt, ActivityCompletion, ActivityFinished, ActivityHistory, ActivityNow, ActivityRuntime, ActivityTask } from "../src/activity";
 import { isTrue, optionalField } from "../src/optional-field";
@@ -163,7 +163,10 @@ const readEndedFlows = async (db: DatabaseReader, input: PlacesRead & { readonly
   return Option.some<ReadonlyArray<Doc<"flows">>>(flows);
 };
 
-/** Prioritize whole finished runs. An unread run invalidates only windows containing its finish. */
+/**
+ * Prioritize whole finished runs. An unread run invalidates only windows containing its finish. `whole` holds the flows
+ * that finished by `asOf` whose runs are all in `runs`, so that one with none there had none.
+ */
 async function activityRuns(
   db: DatabaseReader,
   input: {
@@ -180,6 +183,7 @@ async function activityRuns(
   let remaining = input.ranges;
   const runs: Doc<"stepRuns">[] = [];
   const finished = flows.filter((flow) => completed.has(flow._id) && flow.enteredAt <= asOf);
+  const whole = new Set<string>();
   if (finished.length <= remaining) {
     const read = async (flow: Doc<"flows">) => {
       if (remaining-- <= 0) return false;
@@ -209,7 +213,8 @@ async function activityRuns(
     };
     finished.sort((a, b) => b.enteredAt - a.enteredAt);
     for (const flow of finished) {
-      if (!(await read(flow))) return { runs, local: false };
+      if (!(await read(flow))) return { runs, local: false, whole };
+      whole.add(flow._id);
     }
     // Local arrivals and completions also need unfinished work and finishes after asOf.
     const count = runs.length;
@@ -217,15 +222,15 @@ async function activityRuns(
       if (completed.has(flow._id) && flow.enteredAt <= asOf) continue;
       if (!(await read(flow))) {
         runs.length = count;
-        return { runs, local: false };
+        return { runs, local: false, whole };
       }
     }
-    return { runs, local: true };
+    return { runs, local: true, whole };
   }
 
   // Dense archives can contain more finished runs than index ranges. Keep the single
   // workflow scan for them, plus any histories that began before the seven-day window.
-  const unavailable = { runs: [], local: false };
+  const unavailable = { runs: [], local: false, whole };
   if (remaining-- <= 0) return unavailable;
   const windowRuns = await db
     .query("stepRuns")
@@ -254,12 +259,39 @@ async function activityRuns(
       runs.push(run);
     }
   }
-  return { runs, local: true };
+  // A finished flow's runs all ended by its finish: those since `from` are in the scan, and earlier ones were read above.
+  for (const flow of finished) whole.add(flow._id);
+  return { runs, local: true, whole };
 }
 
 /**
+ * Since when a workflow still holds every run: a retention pass deletes only runs that ended before its time less what
+ * the step keeps (`retention.ts`), and the last was at `lastPruned`. Every run when no pass has run or no step is pruned.
+ */
+const runsKeptSinceOf = (row: WorkflowRow): number => {
+  const days = row.graph.steps.filter((step) => step.kind !== "workflow").map((step) => retentionOf(row.graph, step.id).days);
+  return Option.match(Option.fromUndefinedOr(row.lastPruned), {
+    onNone: () => -Infinity,
+    onSome: ({ at }) => at - Math.min(...days) * 86_400_000,
+  });
+};
+
+/** The tasks imported into `workflow`, or none when they don't fit whole in the budget. */
+const readImportedTasks = async (db: DatabaseReader, input: { readonly workflow: string; readonly budget: ReadBudget }) => {
+  if (!input.budget.range()) return Option.none<ReadonlySet<string>>();
+  const sources = await db
+    .query("importSources")
+    .withIndex("by_source", (q) => q.eq("workflow", input.workflow))
+    .take(4096);
+  if (sources.length === 4096 || !sources.every(input.budget.fits)) return Option.none<ReadonlySet<string>>();
+  return Option.some<ReadonlySet<string>>(new Set(sources.map((source) => source.task)));
+};
+
+/**
  * The history of `flows` over the week to `asOf`: when each was admitted, how each that `ended` finished, and the
- * attempts of their runs, with whether the runs of the unfinished ones were read too (`local`).
+ * attempts of their runs, with whether the runs of the unfinished ones were read too (`local`). A finished flow has every
+ * run when they were read whole, it was created after the runs retention may have deleted, as their runs start later,
+ * and its task wasn't imported, as an imported task's earlier runs were elsewhere.
  */
 const readHistory = async (
   db: DatabaseReader,
@@ -280,26 +312,10 @@ const readHistory = async (
   let completeArrivals = true;
   // Native flows predating admittedAt were inserted at admission. Imports instead
   // preserve the source time on the task, or deliberately have no known admission.
-  const imported = new Set<string>();
   const needsImports = flows.some((flow) => Option.isNone(Option.fromUndefinedOr(flow.admittedAt)));
-  let importsComplete = !needsImports || budget.range();
-  if (needsImports && importsComplete) {
-    const sources = await db
-      .query("importSources")
-      .withIndex("by_source", (q) => q.eq("workflow", workflow))
-      .take(4096);
-    if (sources.length === 4096) {
-      importsComplete = false;
-    } else {
-      for (const source of sources) {
-        if (!budget.fits(source)) {
-          importsComplete = false;
-          break;
-        }
-        imported.add(source.task);
-      }
-    }
-  }
+  const maybeImported = needsImports ? await readImportedTasks(db, { workflow, budget }) : Option.none<ReadonlySet<string>>();
+  const imported = Option.getOrElse(maybeImported, () => new Set<string>());
+  let importsComplete = !needsImports || Option.isSome(maybeImported);
   const origins = new Map<string, { task: string; from: LineStart; at: number }>();
   for (const flow of flows) {
     let maybeQueuedAt = Option.fromUndefinedOr(flow.admittedAt);
@@ -325,7 +341,7 @@ const readHistory = async (
         end: maybeEnd.value,
       });
   }
-  const { runs, local } = await activityRuns(db, {
+  const { runs, local, whole } = await activityRuns(db, {
     workflow,
     from,
     asOf,
@@ -334,6 +350,21 @@ const readHistory = async (
     fits: budget.fits,
     ranges: importsComplete ? budget.rangesLeft() : 0,
   });
+  const keptSince = runsKeptSinceOf(row);
+  const created = new Map<string, number>(flows.map((flow) => [flow._id, flow._creationTime]));
+  const ran = new Set<string>(runs.map((run) => run.flow));
+  const isKeptWhole = (completion: ActivityCompletion) =>
+    whole.has(completion.runId) && Option.exists(Option.fromUndefinedOr(created.get(completion.runId)), (at) => at >= keptSince);
+  // A task imported into the workflow ran its earlier steps elsewhere. Which tasks were is read only when one may have had
+  // no run here, and a task is taken to have every run only when it is known not to be one.
+  const maybeBegunElsewhere =
+    Option.isSome(maybeImported) || !completions.some((completion) => isKeptWhole(completion) && !ran.has(completion.runId))
+      ? maybeImported
+      : await readImportedTasks(db, { workflow, budget });
+  const completionsRead: CompletionRead[] = completions.map((completion) => ({
+    ...completion,
+    hasEveryRun: isKeptWhole(completion) && Option.exists(maybeBegunElsewhere, (tasks) => !tasks.has(completion.taskId)),
+  }));
   // Replay in take order so retries keep the last successful origin.
   const inTakeOrder = [...runs].sort((a, b) => a._creationTime - b._creationTime);
   const attempts: ActivityAttempt[] = inTakeOrder.flatMap((run) => {
@@ -381,7 +412,7 @@ const readHistory = async (
       },
     ];
   });
-  return { attempts, completions, maybeArrivals: completeArrivals ? Option.some(arrivals) : Option.none(), local };
+  return { attempts, completions: completionsRead, maybeArrivals: completeArrivals ? Option.some(arrivals) : Option.none(), local };
 };
 
 /** The workflow's registered row, or the error the page has always had for a workflow that isn't registered. */
