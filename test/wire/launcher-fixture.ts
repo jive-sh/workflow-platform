@@ -14,6 +14,7 @@ import { workflowOf } from "../components";
 import { modulePaths } from "../component/modules";
 import { journal, START, thisVersion } from "./backend";
 import { jsonNull } from "../nulls";
+import { cancelScheduledWhenTestEnds } from "../scheduled";
 
 /**
  * An organization that starts machines: its launcher module and tables beside one installed workflow, and a compute connector
@@ -244,6 +245,7 @@ export const launching = async ({ groups, scope: maybeScope, answersChoices, reg
       activate: mutationGeneric({ args: {}, handler: (ctx: GenericMutationCtx<LauncherModel>) => activateComputeScheduler(ctx, { module: "launcher" }) }),
     }),
   });
+  cancelScheduledWhenTestEnds((handler) => backend.run(handler));
   backend.registerComponent(WORKFLOW, schema, Object.fromEntries(modulePaths().map((path) => [`./${path}`, () => thisVersion(path)])));
   backend.registerComponent(MOUNT, defineSchema({}), {
     "./_generated/api.ts": async () => ({}),

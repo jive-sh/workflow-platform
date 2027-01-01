@@ -22,6 +22,7 @@ import { RenewAnswer } from "../../worker/compute-worker";
 import { WaitingAnswer } from "../../worker/warm-machine";
 import { nth } from "../present";
 import { modules } from "./modules";
+import { cancelScheduledWhenTestEnds } from "../scheduled";
 
 /**
  * What the launcher does for a workflow that keeps its machines warm: what it asks the connector for, the session it
@@ -135,6 +136,7 @@ const fixture = async (keepWarm: KeepWarm) => {
     "./_generated/api.ts": async () => ({}),
     "./launcher.ts": async () => launcher,
   });
+  cancelScheduledWhenTestEnds((handler) => t.run(handler));
   t.registerComponent(workflow, schema, modules);
   const bound = { connection: v.string(), organization: v.string(), id: v.string(), owner: v.string() };
   const lookup = { ...bound, worker: v.string() };

@@ -299,9 +299,13 @@ lines of ticks, since a tick of an earlier generation stops when it fires.
   (`{ ...Workflow.EVENT_DEFAULTS, kind: "timer", everyMs, turnFields: Workflow.turnWith({ title }) }`, as
   stored), or from `{}` when it names none; so a workflow whose items arrive with required fields names its turn's
   values on the timer and its schema keeps refusing an item without them (2.1.0). A named field the schema lacks, or a
-  required one left out, refuses the workflow at registration. A timer's turn starts a task only when it can make
-  progress: not while the workflow is paused, its first step's budget is full, or an earlier turn of the same timer
-  still waits to be taken (2.1.0; before, a timer no worker took from added a waiting turn every period, 659 of them on
+  required one left out, refuses the workflow at registration. An organization gives a timer of a workflow it installs its
+  own turn with `Workflow.withTurnFields(workflow, eventId, fields)` (7.1.0), as it attaches a mapper with
+  `withEventMapper`: the fields go through the same check, and a wrong one, an unknown event or one that isn't a timer
+  throws, naming them, where the organization declares it. Nothing else of the graph changes. A timer's turn starts a
+  task only when it can make progress: not while the workflow is paused, its first step's budget is full, or an earlier
+  turn of the same timer still waits to be taken (2.1.0; before, a timer no worker took from added a waiting turn every
+  period, 659 of them on
   one 5-minute timer). A first step that is a sub-workflow takes its task off the line at once, so there the earlier
   turn waits on its sub-workflow tasks instead: the workforce starts no turn while the newest turn in that step still
   has its first sub-workflow task to be taken, which no step has run or ended (6.12.1; before, an hourly timer whose

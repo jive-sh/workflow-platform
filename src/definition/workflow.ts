@@ -710,6 +710,35 @@ export const withEventMapper = <W extends Pick<WorkflowDefinition, "name" | "gra
   };
 };
 
+/**
+ * Replaces the fields of the turn task a workflow's timer starts, as stored (encoded), without changing anything else of
+ * its graph: how an organization gives a workflow it installs its own values, such as the items an hourly turn checks.
+ * The fields go through the check `Workflow.make` gives a timer's `turnFields`: the task schema must decode them, with no
+ * field it doesn't have, and encode what it decoded. Where that fails, or `eventId` is no event or no timer of the
+ * workflow, it throws, naming both, so a wrong value fails where the organization declares it.
+ */
+export const withTurnFields = <W extends Pick<WorkflowDefinition, "name" | "graph" | "task">>(
+  workflow: W,
+  eventId: string,
+  fields: Readonly<Record<string, unknown>>,
+): W => {
+  const maybeEvent = Arr.findFirst(workflow.graph.events, (candidate) => candidate.id === eventId);
+  if (Option.isNone(maybeEvent)) {
+    throw new TypeError(`Cannot set the turn fields of unknown event ${eventId} of workflow ${workflow.name}`);
+  }
+  const event = maybeEvent.value;
+  if (event.kind !== "timer") {
+    throw new TypeError(`Cannot set the turn fields of ${event.kind} event ${eventId} of workflow ${workflow.name}; only a timer starts a turn task`);
+  }
+  const turn = turnFieldsOf(workflow.task.fields, fields);
+  if ("fieldsProblem" in turn) {
+    throw new TypeError(`Cannot set the turn fields of timer event ${eventId} of workflow ${workflow.name}: ${turn.fieldsProblem}`);
+  }
+  const timer: GraphEvent = { id: event.id, kind: "timer", everyMs: event.everyMs, fields: turn.fields };
+  const events = workflow.graph.events.map((candidate) => (candidate.id === eventId ? timer : candidate));
+  return { ...workflow, graph: { ...workflow.graph, events } };
+};
+
 /** The optional resource-event mapper attached to a workflow's start event, if any. */
 export const eventMapperOf = (workflow: Pick<WorkflowDefinition, "eventMappers">, eventId: string): Option.Option<ResourceEventMapper> =>
   Option.flatMap(Option.fromUndefinedOr(workflow.eventMappers), (mappers) => Record.get(mappers, eventId));

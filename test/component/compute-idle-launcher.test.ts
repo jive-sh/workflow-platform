@@ -11,6 +11,7 @@ import { providerMachineValidator } from "../../src/compute/machine";
 import schema from "../../component/schema";
 import { found, nth } from "../present";
 import { modules } from "./modules";
+import { cancelScheduledWhenTestEnds } from "../scheduled";
 
 /**
  * What the launcher's wake claims on a server with nothing to do, and on one where something comes to do: each minute it
@@ -142,6 +143,7 @@ const fixture = async () => {
       }),
     }),
   });
+  cancelScheduledWhenTestEnds((handler) => t.run(handler));
   for (const { name, graph } of [reports, kept]) {
     t.registerComponent(name, schema, modules);
     await t.mutation(workflowOf(components, name).workflows.register, { graph, package: { name, version: "1.0.0" } });
@@ -373,5 +375,27 @@ describe("a machine whose launch went wrong", () => {
     expect(await f.row()).toMatchObject({ state: "ended", result: "expired with connector cleanup unconfirmed" });
     // The task still waits, so each wake claims `reports`, and the organization still grants its machines nothing.
     expect(f.created).toHaveLength(1);
+  });
+});
+
+/** The wakes of a fixture's backend that are still to run. */
+const pendingWakes = (f: Fixture) =>
+  f.t.run(async (ctx) => {
+    const jobs = await ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(16_384);
+    return jobs.filter((job) => job.name === "launcher:wake" && job.state.kind === "pending").map((job) => job._id);
+  });
+
+// Each wake schedules the next on a timer convex-test starts with the real `setTimeout`, which nothing ends. One a test left
+// pending ran a minute later inside another test file, where it moved the names test/wire/launcher.test.ts counts.
+describe("a fixture's recurring wake", () => {
+  let maybeLeft = Option.none<Fixture>();
+  test("is pending while its test runs", async () => {
+    const f = await fixture();
+    await f.minute();
+    maybeLeft = Option.some(f);
+    expect(await pendingWakes(f)).toHaveLength(1);
+  });
+  test("is cancelled once that test has ended, so no wake of it runs in another test", async () => {
+    expect(await pendingWakes(Option.getOrThrow(maybeLeft))).toEqual([]);
   });
 });
