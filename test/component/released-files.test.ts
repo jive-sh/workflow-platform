@@ -10,11 +10,13 @@ import { type DeletedRun, RELEASED_FILES_PER_TRANSACTION, releaseTranscripts } f
 import schema from "../../component/schema";
 import { lineIdOf, noSpend, nothingUsed, type TaskFile, type WorkflowGraph, type WorkforceHooks } from "../../src/graph";
 import { type Read, recordReads } from "../reads";
+import { optionalField } from "../../src/optional-field";
+import { nth } from "../present";
 import { modules } from "./modules";
 
 /*
  * The transcripts of the runs retention or `remove` deletes go to the organization's `releaseFiles` hook, queued in the
- * component with the workflow and task of their run. Nothing is queued without the hook, and a deletion that releases
+ * component with the workflow, task and id of their run. Nothing is queued without the hook, and a deletion that releases
  * nothing reads nothing and schedules nothing.
  */
 
@@ -80,7 +82,7 @@ const ranWith = (ctx: MutationCtx, of: { readonly task: Id<"tasks">; readonly fl
 const queued = (backend: Backend) =>
   backend.run(async ({ db }) => {
     const rows = await db.query("releasedFiles").withIndex("by_creation_time").take(256);
-    return rows.map(({ workflow: of, task, ref }) => ({ workflow: of, task, ref }));
+    return rows.map((row) => ({ workflow: row.workflow, task: row.task, ref: row.ref, ...optionalField("run", Option.fromUndefinedOr(row.run)) }));
   });
 /** Every `releaseFiles` hook scheduled, run or not, with what it was scheduled with. */
 const releasesScheduled = (backend: Backend) =>
@@ -89,7 +91,7 @@ const releasesScheduled = (backend: Backend) =>
     return jobs.filter(({ name }) => name === RELEASE).map(({ args }) => args[0]);
   });
 
-test("retention queues a deleted run's transcripts with its workflow and task, and schedules the hook only while the queue was empty", async () => {
+test("retention queues a deleted run's transcripts with its workflow, task and id, and schedules the hook only while the queue was empty", async () => {
   const backend = await registered(WITH_RELEASE);
   const { task, runs } = await backend.run(async (ctx) => {
     const ended = await endedTask(ctx, "arrive");
@@ -97,8 +99,8 @@ test("retention queues a deleted run's transcripts with its workflow and task, a
   });
   expect(await backend.mutation(internal.retention.deleteRuns, { runs: runs.slice(0, 1), before: 10 })).toBe(1);
   expect(await queued(backend)).toEqual([
-    { workflow, task, ref: "a" },
-    { workflow, task, ref: "b" },
+    { workflow, task, ref: "a", run: nth(runs, 0) },
+    { workflow, task, ref: "b", run: nth(runs, 0) },
   ]);
   expect(await releasesScheduled(backend)).toEqual([{ workflow }]);
   expect(await backend.mutation(internal.retention.deleteRuns, { runs: runs.slice(1), before: 10 })).toBe(1);
@@ -116,28 +118,25 @@ test("a workflow registered without the hook queues nothing and schedules nothin
 
 test("retention queues the transcripts of a turn task's runs when it deletes the task", async () => {
   const backend = await registered(WITH_RELEASE);
-  const task = await backend.run(async (ctx) => {
+  const { task, run } = await backend.run(async (ctx) => {
     const ended = await endedTask(ctx, "tick");
-    await ranWith(ctx, ended, transcriptsOf("a"));
-    return ended.task;
+    return { task: ended.task, run: await ranWith(ctx, ended, transcriptsOf("a")) };
   });
   expect(await backend.mutation(internal.retention.deleteTurnTasks, { workflow, tasks: [task] })).toEqual({ tasks: 1, runs: 1 });
-  expect(await queued(backend)).toEqual([{ workflow, task, ref: "a" }]);
+  expect(await queued(backend)).toEqual([{ workflow, task, ref: "a", run }]);
   expect(await releasesScheduled(backend)).toEqual([{ workflow }]);
 });
 
 test("removing a workflow queues the transcripts of every run it deletes", async () => {
   const backend = await registered(WITH_RELEASE);
-  const task = await backend.run(async (ctx) => {
+  const { task, runs } = await backend.run(async (ctx) => {
     const ended = await endedTask(ctx, "arrive");
-    await ranWith(ctx, ended, transcriptsOf("a"));
-    await ranWith(ctx, ended, transcriptsOf("b"));
-    return ended.task;
+    return { task: ended.task, runs: [await ranWith(ctx, ended, transcriptsOf("a")), await ranWith(ctx, ended, transcriptsOf("b"))] };
   });
   await backend.mutation(api.workflows.remove, { workflow });
   expect(await queued(backend)).toEqual([
-    { workflow, task, ref: "a" },
-    { workflow, task, ref: "b" },
+    { workflow, task, ref: "a", run: nth(runs, 0) },
+    { workflow, task, ref: "b", run: nth(runs, 1) },
   ]);
   expect(await releasesScheduled(backend)).toEqual([{ workflow }]);
 });
@@ -146,13 +145,13 @@ test("the organization takes the oldest files a batch at a time, and hears when 
   const backend = await registered(WITH_RELEASE);
   const count = RELEASED_FILES_PER_TRANSACTION + 1;
   await backend.run(async ({ db }) => {
-    for (let index = 0; index < count; index += 1) await db.insert("releasedFiles", { workflow, task: "gone", ref: `ref-${index}` });
+    for (let index = 0; index < count; index += 1) await db.insert("releasedFiles", { workflow, task: "gone", ref: `ref-${index}`, run: "r1" });
   });
   const first = await backend.mutation(api.retention.takeReleasedFiles, {});
   expect(first.more).toBe(true);
   expect(first.files.map(({ ref }) => ref)).toEqual(Array.from({ length: RELEASED_FILES_PER_TRANSACTION }, (_, index) => `ref-${index}`));
   expect(await backend.mutation(api.retention.takeReleasedFiles, {})).toEqual({
-    files: [{ workflow, task: "gone", ref: `ref-${RELEASED_FILES_PER_TRANSACTION}` }],
+    files: [{ workflow, task: "gone", ref: `ref-${RELEASED_FILES_PER_TRANSACTION}`, run: "r1", taskGone: true }],
     more: false,
   });
   expect(await queued(backend)).toEqual([]);
@@ -165,11 +164,39 @@ test("a file its task still names is dropped from the queue and never handed ove
     return ended.task;
   });
   await backend.run(async ({ db }) => {
-    await db.insert("releasedFiles", { workflow, task, ref: "shared" });
-    await db.insert("releasedFiles", { workflow, task, ref: "own" });
+    await db.insert("releasedFiles", { workflow, task, ref: "shared", run: "r1" });
+    await db.insert("releasedFiles", { workflow, task, ref: "own", run: "r1" });
   });
-  expect(await backend.mutation(api.retention.takeReleasedFiles, {})).toEqual({ files: [{ workflow, task, ref: "own" }], more: false });
+  expect(await backend.mutation(api.retention.takeReleasedFiles, {})).toEqual({
+    files: [{ workflow, task, ref: "own", run: "r1", taskGone: false }],
+    more: false,
+  });
   expect(await queued(backend)).toEqual([]);
+});
+
+test("a file is handed over with whether its task is gone, with all its runs, and one 8.6.0 queued without a run", async () => {
+  const backend = await registered(WITH_RELEASE);
+  const task = await backend.run(async (ctx) => (await endedTask(ctx, "arrive")).task);
+  const gone = await backend.run(async (ctx) => {
+    const ended = await endedTask(ctx, "tick");
+    await ctx.db.delete(ended.task);
+    return ended.task;
+  });
+  await backend.run(async ({ db }) => {
+    await db.insert("releasedFiles", { workflow, task, ref: "a", run: "r1" });
+    await db.insert("releasedFiles", { workflow, task: gone, ref: "b", run: "r2" });
+    await db.insert("releasedFiles", { workflow, task, ref: "c" });
+    await db.insert("releasedFiles", { workflow, task: "not an id", ref: "d" });
+  });
+  expect(await backend.mutation(api.retention.takeReleasedFiles, {})).toEqual({
+    files: [
+      { workflow, task, ref: "a", run: "r1", taskGone: false },
+      { workflow, task: gone, ref: "b", run: "r2", taskGone: true },
+      { workflow, task, ref: "c", taskGone: false },
+      { workflow, task: "not an id", ref: "d", taskGone: true },
+    ],
+    more: false,
+  });
 });
 
 test("registering again starts the hook where files wait with none scheduled, and only then", async () => {
@@ -196,17 +223,17 @@ test("a retention pass that deletes runs with no transcripts queues nothing and 
 
 test.each([
   { name: "no runs", runs: [], hooks: WITH_RELEASE, asksHook: 0, reads: [] },
-  { name: "runs with no transcripts", runs: [{ task: "t1", transcripts: [] }], hooks: WITH_RELEASE, asksHook: 0, reads: [] },
+  { name: "runs with no transcripts", runs: [{ run: "r1", task: "t1", transcripts: [] }], hooks: WITH_RELEASE, asksHook: 0, reads: [] },
   {
     name: "transcripts of a workflow without the hook",
-    runs: [{ task: "t1", transcripts: transcriptsOf("a") }],
+    runs: [{ run: "r1", task: "t1", transcripts: transcriptsOf("a") }],
     hooks: WITHOUT_RELEASE,
     asksHook: 1,
     reads: [],
   },
   {
     name: "transcripts with the hook",
-    runs: [{ task: "t1", transcripts: transcriptsOf("a") }],
+    runs: [{ run: "r1", task: "t1", transcripts: transcriptsOf("a") }],
     hooks: WITH_RELEASE,
     asksHook: 1,
     reads: [{ table: "releasedFiles", documents: 0, bytes: 0 }],

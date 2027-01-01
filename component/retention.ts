@@ -1,8 +1,9 @@
 import { deleteReview } from "./review";
 import { paginationOptsValidator } from "convex/server";
-import { v } from "convex/values";
+import { type Infer, v } from "convex/values";
 import { Array as Arr, Option, Schema } from "effect";
 import { createsTasks, retentionOf, workflowRetentionOf } from "../src/graph";
+import { optionalField } from "../src/optional-field";
 import { takeReleasedFilesResult } from "../src/workflows/component-validators";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -103,7 +104,7 @@ export const deleteRuns = internalMutation({
         await ctx.db.insert("taskNotes", { task: maybeTask.value._id, note: maybeNote.value, at: maybeEndedAt.value, step: run.step });
       }
       await deleteRunRow(ctx, id);
-      released.push({ workflow: run.workflow, task: run.task, transcripts: run.transcripts });
+      released.push({ workflow: run.workflow, run: run._id, task: run.task, transcripts: run.transcripts });
     }
     await releaseTranscriptsOf(ctx, released);
     return released.length;
@@ -156,7 +157,7 @@ export const deleteTurnTasks = internalMutation({
         if (batch.length === 0) break;
         for (const run of batch) {
           await deleteRunRow(ctx, run._id);
-          released.push({ task: run.task, transcripts: run.transcripts });
+          released.push({ run: run._id, task: run.task, transcripts: run.transcripts });
         }
       }
       for (;;) {
@@ -197,7 +198,8 @@ export const recordPass = internalMutation({
  * Takes the oldest `RELEASED_FILES_PER_TRANSACTION` released files off the queue (`releasedFiles.ts`), for the
  * organization's `releaseFiles` to delete in the same transaction, and says whether more are queued. A file whose task is
  * still here and names it among its own files is dropped from the queue and left out: it is the task's file, whatever the
- * run's worker reported it as.
+ * run's worker reported it as. Each file handed over says whether its task is gone, with all its runs, which the task's
+ * one read already tells: then no run is left that could name the file.
  */
 export const takeReleasedFiles = mutation({
   args: {},
@@ -208,24 +210,26 @@ export const takeReleasedFiles = mutation({
       .withIndex("by_creation_time")
       .take(RELEASED_FILES_PER_TRANSACTION + 1);
     const taken = queued.slice(0, RELEASED_FILES_PER_TRANSACTION);
-    const refsOfTask = new Map<string, ReadonlySet<string>>();
+    const refsOfTask = new Map<string, Option.Option<ReadonlySet<string>>>();
     /** The refs of the files a task names, or none for a task that is gone; each task is read once. */
-    const refsOf = async (task: string): Promise<ReadonlySet<string>> => {
+    const findRefsOf = async (task: string): Promise<Option.Option<ReadonlySet<string>>> => {
       const maybeKnown = Option.fromUndefinedOr(refsOfTask.get(task));
       if (Option.isSome(maybeKnown)) return maybeKnown.value;
       const maybeRow = await Option.match(Option.fromNullOr(ctx.db.normalizeId("tasks", task)), {
         onNone: () => Promise.resolve(Option.none<Doc<"tasks">>()),
         onSome: async (id) => Option.fromNullOr(await ctx.db.get(id)),
       });
-      const refs = new Set(Option.match(maybeRow, { onNone: () => [], onSome: (row) => row.files.map(({ ref }) => ref) }));
-      refsOfTask.set(task, refs);
-      return refs;
+      const maybeRefs = Option.map(maybeRow, (row): ReadonlySet<string> => new Set(row.files.map(({ ref }) => ref)));
+      refsOfTask.set(task, maybeRefs);
+      return maybeRefs;
     };
-    const files: Array<{ readonly workflow: string; readonly task: string; readonly ref: string }> = [];
+    const files: Array<Infer<typeof takeReleasedFilesResult>["files"][number]> = [];
     for (const row of taken) {
       await ctx.db.delete(row._id);
-      if ((await refsOf(row.task)).has(row.ref)) continue;
-      files.push({ workflow: row.workflow, task: row.task, ref: row.ref });
+      const maybeRefs = await findRefsOf(row.task);
+      if (Option.exists(maybeRefs, (refs) => refs.has(row.ref))) continue;
+      const { workflow, task, ref } = row;
+      files.push({ workflow, task, ref, ...optionalField("run", Option.fromUndefinedOr(row.run)), taskGone: Option.isNone(maybeRefs) });
     }
     return { files, more: queued.length > taken.length };
   },

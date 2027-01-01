@@ -1,7 +1,7 @@
 import { authorizeWorkerFor, testCredential } from "../sessions";
 import { defineSchema, httpRouter, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, makeFunctionReference } from "convex/server";
 import { convexTest } from "convex-test";
-import { Array as Arr, Option } from "effect";
+import { Array as Arr, Option, Predicate } from "effect";
 import {
   WORKER_ACCESS_DEFAULTS,
   computeLauncherTables,
@@ -12,6 +12,7 @@ import {
   type WorkflowReferences,
 } from "../../src";
 import { jsonNull } from "../nulls";
+import type { TranscriptFileModel } from "../../src/workflows/transcripts";
 import { workflowReferences } from "./workflow-references";
 
 /**
@@ -114,6 +115,36 @@ export interface Call {
   readonly args: unknown;
 }
 
+/** How many times the worker functions looked up the organization's record of a stored file. */
+interface FileReads {
+  count: number;
+}
+/** A function's context whose `db` counts each query of `workerFiles` in `reads`; an action's, which has none, as it is. */
+const countingFileReads = (ctx: unknown, reads: FileReads): unknown => {
+  if (!Predicate.hasProperty(ctx, "db") || !Predicate.isObject(ctx.db)) return ctx;
+  const db = new Proxy(ctx.db, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") return value;
+      return (...args: ReadonlyArray<unknown>) => {
+        if (property === "query" && args[0] === "workerFiles") reads.count++;
+        return Reflect.apply(value, target, args);
+      };
+    },
+  });
+  return { ...ctx, db };
+};
+/** The worker functions with each one's reads of `workerFiles` counted. */
+const counted = (functions: Readonly<Record<string, object>>, reads: FileReads): Record<string, object> =>
+  Object.fromEntries(
+    Object.entries(functions).map(([name, registered]): readonly [string, object] => {
+      const handler: unknown = Reflect.get(registered, "_handler");
+      if (typeof handler !== "function") return [name, registered];
+      const countedHandler = (ctx: unknown, args: unknown): unknown => Reflect.apply(handler, registered, [countingFileReads(ctx, reads), args]);
+      return [name, { ...registered, _handler: countedHandler }];
+    }),
+  );
+
 export const start = async (server: Server, references: WorkflowReferences = workflowReferences) => {
   const calls: Array<Call> = [];
   const answering = (name: string, answer: unknown) => (_ctx: unknown, args: Readonly<Record<string, unknown>>) => {
@@ -127,6 +158,7 @@ export const start = async (server: Server, references: WorkflowReferences = wor
     workflows: { ...references, maybeCallResource: Option.filter(references.maybeCallResource, () => server.callsResources) },
   };
   const functions = workerFunctions(access);
+  const fileReads: FileReads = { count: 0 };
   const routes = workerHttp(access, functions.references);
   const router = httpRouter();
   router.route({ path: "/worker/files", method: "POST", handler: routes.storeFile });
@@ -135,7 +167,7 @@ export const start = async (server: Server, references: WorkflowReferences = wor
   const app = convexTest(defineSchema({ ...workerTables, ...computeLauncherTables }), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
     "./convex/http.ts": () => Promise.resolve({ default: router }),
-    "./convex/workers.ts": () => Promise.resolve(functions),
+    "./convex/workers.ts": () => Promise.resolve(counted(functions, fileReads)),
     "./convex/workflows.ts": () =>
       Promise.resolve({
         take: internalMutationGeneric(answering("take", server.taken)),
@@ -184,8 +216,8 @@ export const start = async (server: Server, references: WorkflowReferences = wor
       Object.fromEntries(Object.entries(row).filter(([name]) => !["_id", "_creationTime", "takenAt", "writtenAt", "addedAt"].includes(name))),
     );
   const storedFiles = async (): Promise<number> => (await app.run(({ db }) => db.system.query("_storage").withIndex("by_creation_time").take(256))).length;
-  /** Keeps a file of a task, as `POST /worker/files` does, and answers its name in storage. */
-  const keepFile = (file: { readonly workflow: string; readonly task: string }): Promise<string> =>
+  /** Keeps a file of a task, as `POST /worker/files` does, and answers its name in storage: of a run, or of none as 8.6.0 kept it. */
+  const keepFile = (file: Pick<TranscriptFileModel["workerFiles"]["document"], "workflow" | "task" | "run">): Promise<string> =>
     app.run(async ({ db, storage }) => {
       const ref = await storage.store(new Blob(["the draft"]));
       await db.insert("workerFiles", { ref, name: "draft.json", size: 9, device: "d9", writtenAt: 0, ...file });
@@ -197,5 +229,7 @@ export const start = async (server: Server, references: WorkflowReferences = wor
       Arr.findLast(calls, (one) => one.name === name),
       ({ args }) => args,
     );
-  return { app, functions, calls, findAsked, rowsOf, storedFiles, keepFile, as, machine: as(Option.some(machine)) };
+  /** How many times the worker functions have looked up the record of a stored file so far. */
+  const fileReadsSoFar = (): number => fileReads.count;
+  return { app, functions, calls, findAsked, rowsOf, storedFiles, keepFile, fileReadsSoFar, as, machine: as(Option.some(machine)) };
 };

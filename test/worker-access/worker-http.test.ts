@@ -23,7 +23,7 @@ describe("a file of a run", () => {
   const keep = "/worker/files?run=r1&name=draft.json";
   const post = (body: string | Uint8Array | ReadableStream, headers: Record<string, string> = {}): RequestInit => ({ method: "POST", body, headers });
 
-  test("is kept for the run's task, and read by it from then on", async () => {
+  test("is kept for the run and its task, and read by it from then on", async () => {
     const { machine: worker, rowsOf } = await start(SERVER);
     const kept = await worker.fetch(keep, post("the draft"));
     expect([headerOf(kept, "cache-control"), headerOf(kept, "content-type")]).toEqual(["no-store", "application/json"]);
@@ -31,7 +31,7 @@ describe("a file of a run", () => {
       onExcessProperty: "error",
     });
     expect(name).toBe("draft.json");
-    expect(await rowsOf("workerFiles")).toEqual([{ ref, name: "draft.json", size: 9, workflow: "review", task: "t1", device: "d1" }]);
+    expect(await rowsOf("workerFiles")).toEqual([{ ref, name: "draft.json", size: 9, workflow: "review", task: "t1", device: "d1", run: "r1" }]);
     const got = await worker.fetch(`/worker/files?run=r1&ref=${ref}`, {});
     expect([got.status, await got.text(), headerOf(got, "cache-control"), headerOf(got, "content-type")]).toEqual([
       200,
@@ -171,6 +171,7 @@ describe("a feedback item", () => {
     expect(await read(await adder.fetch(...add(ITEM)))).toEqual({ status: 200, body: { task: "made", added: true } });
     const file = nth(await rowsOf("workerFiles"), 0);
     expect(file).toMatchObject({ name: "item.md", size: 11, workflow: "review", task: "made", device: "d1" });
+    expect(file).not.toHaveProperty("run");
     expect(findAsked("createTask")).toEqual(
       Option.some({
         workflow: "review",

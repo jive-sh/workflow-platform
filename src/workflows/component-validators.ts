@@ -265,7 +265,7 @@ export const taskNotesPageArgs = v.object({ workflow: v.string(), task: v.string
 export const taskNotesPageResult = v.union(v.null(), v.object({ page: v.array(taskNoteValidator), isDone: v.boolean(), continueCursor: v.string() }));
 
 export const runTranscriptArgs = v.object({ workflow: v.string(), task: v.string(), step: v.string(), call: v.number(), transcript: v.number() });
-export const runTranscriptResult = v.union(v.null(), v.object({ task: v.string(), file: taskFileValidator }));
+export const runTranscriptResult = v.union(v.null(), v.object({ task: v.string(), file: taskFileValidator, run: v.string() }));
 
 export const taskMoveArgs = v.object({ workflow: v.string(), task: v.string(), step: v.string() });
 /** What a move answers (`Engine.moveTaskTo`). */
@@ -366,5 +366,12 @@ export const takeableStepsResult = v.union(v.null(), v.array(v.object({ step: v.
 
 export const pruneNowArgs = v.object({ workflow: v.string(), now: v.optional(v.number()) });
 export const pruneNowResult = v.object({ runs: v.number(), turnTasks: v.number() });
-/** What `retention.takeReleasedFiles` answers: the released files the organization may delete, and whether more are queued. */
-export const takeReleasedFilesResult = v.object({ files: v.array(v.object({ workflow: v.string(), task: v.string(), ref: v.string() })), more: v.boolean() });
+/**
+ * What `retention.takeReleasedFiles` answers: the released transcripts the organization may delete, each with the
+ * workflow, task and id of its deleted run (none for a file 8.6.0 queued) and whether its task is gone with all its runs,
+ * and whether more are queued.
+ */
+export const takeReleasedFilesResult = v.object({
+  files: v.array(v.object({ workflow: v.string(), task: v.string(), ref: v.string(), run: v.optional(v.string()), taskGone: v.boolean() })),
+  more: v.boolean(),
+});

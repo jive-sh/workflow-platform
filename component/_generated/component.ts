@@ -134,7 +134,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {},
         {
-          files: Array<{ ref: string; task: string; workflow: string }>;
+          files: Array<{
+            ref: string;
+            run?: string;
+            task: string;
+            taskGone: boolean;
+            workflow: string;
+          }>;
           more: boolean;
         },
         Name
@@ -549,7 +555,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           transcript: number;
           workflow: string;
         },
-        null | { file: { name: string; ref: string }; task: string },
+        null | { file: { name: string; ref: string }; run: string; task: string },
         Name
       >;
       setFields: FunctionReference<

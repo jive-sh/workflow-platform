@@ -1478,7 +1478,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         yield* Effect.promise(() => deleteReview(this.ctx, run._id));
         yield* this.deleteLease(run._id);
         yield* Effect.promise(() => this.ctx.db.delete(run._id));
-        released.push({ task: run.task, transcripts: run.transcripts });
+        released.push({ run: run._id, task: run.task, transcripts: run.transcripts });
       }
     }
     for (;;) {

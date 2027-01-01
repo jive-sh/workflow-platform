@@ -4,6 +4,7 @@ import { Option, Result } from "effect";
 import { optionalField } from "../optional-field";
 import type { workerTables } from "../worker-access/tables";
 import type { WorkflowComponentApi } from "./component-api";
+import type { takeReleasedFilesResult } from "./component-validators";
 
 /**
  * The most bytes of a transcript one `transcript` call answers. Convex storage reads a file only whole, so every part
@@ -45,10 +46,26 @@ export const noSuchTranscript = (): ConvexError<{ tag: string; message: string }
   new ConvexError({ tag: "TranscriptNotFound", message: "That run has no such transcript." });
 
 /**
+ * Whether the organization's record of a stored file says that run stored it: the record names the run, or, for a file
+ * stored before records named runs, its workflow and task are the run's. What a run may report as its transcript
+ * (`WorkerFunctions.complete`) and what a member may read as one (`findTranscriptPlace`). Pure.
+ */
+export const isStoredBy = (
+  stored: Pick<TranscriptFileModel["workerFiles"]["document"], "workflow" | "task" | "run">,
+  run: { readonly workflow: string; readonly task: string; readonly run: string },
+): boolean =>
+  stored.workflow === run.workflow &&
+  stored.task === run.task &&
+  Option.getOrElse(
+    Option.map(Option.fromUndefinedOr(stored.run), (storedBy) => storedBy === run.run),
+    () => true,
+  );
+
+/**
  * Where a run's transcript is, when the run's record lists it and, for a file stored on this server, the organization's
- * record says a worker stored it for that same workflow and task; none otherwise. The run's record holds what its worker
- * reported, so a reference there proves nothing by itself. A reference that is no file of this server's storage is one
- * the worker's own file store made, which keeps the file on the worker's machine.
+ * record says that run stored it (`isStoredBy`); none otherwise. The run's record holds what its worker reported, so a
+ * reference there proves nothing by itself. A reference that is no file of this server's storage is one the worker's own
+ * file store made, which keeps the file on the worker's machine.
  */
 export const findTranscriptPlace = async (
   ctx: GenericQueryCtx<TranscriptFileModel>,
@@ -57,7 +74,7 @@ export const findTranscriptPlace = async (
 ): Promise<Option.Option<TranscriptPlace>> => {
   const maybeListed = Option.fromNullOr(await ctx.runQuery(component.tasks.runTranscript, args));
   if (Option.isNone(maybeListed)) return Option.none();
-  const { task, file } = maybeListed.value;
+  const { task, file, run } = maybeListed.value;
   const maybeRef = Option.fromNullOr(ctx.db.system.normalizeId("_storage", file.ref));
   if (Option.isNone(maybeRef)) {
     const onWorker: TranscriptPlace = { at: "worker", name: file.name };
@@ -70,7 +87,7 @@ export const findTranscriptPlace = async (
       .withIndex("by_ref", (q) => q.eq("ref", ref))
       .first(),
   );
-  if (!Option.exists(maybeStored, (row) => row.workflow === args.workflow && row.task === task)) return Option.none();
+  if (!Option.exists(maybeStored, (row) => isStoredBy(row, { workflow: args.workflow, task, run }))) return Option.none();
   const stored: TranscriptPlace = { at: "stored", name: file.name, ref };
   return Option.some(stored);
 };
@@ -89,11 +106,35 @@ export interface ReleasedTranscripts {
 }
 
 /**
+ * Whether a released transcript is deleted by what the organization's records of it say (at most `RECORDS_OF_A_FILE`,
+ * all there are): each says the released run stored it. A transcript is its run's alone, since a run may report only
+ * transcripts it stored (`WorkerFunctions.complete`), so it goes with its run. A record from before records named runs
+ * doesn't say which run of its task stored it, and another run of the task could name the file: it is deleted only once
+ * the task is gone with all its runs, and kept otherwise, since keeping a file costs storage and deleting one still named
+ * loses a transcript. Pure.
+ */
+const isReleasedRunsAlone = (
+  records: ReadonlyArray<Pick<TranscriptFileModel["workerFiles"]["document"], "workflow" | "task" | "run">>,
+  released: Infer<typeof takeReleasedFilesResult>["files"][number],
+): boolean =>
+  records.length > 0 &&
+  records.length < RECORDS_OF_A_FILE &&
+  records.every(
+    (row) =>
+      row.workflow === released.workflow &&
+      row.task === released.task &&
+      Option.match(Option.fromUndefinedOr(row.run), {
+        onNone: () => released.taskGone,
+        onSome: (storedBy) => Option.contains(Option.fromUndefinedOr(released.run), storedBy),
+      }),
+  );
+
+/**
  * Takes a batch of the transcripts a workflow's component released when it deleted their runs (`takeReleasedFiles`), and
- * deletes each stored file, with the organization's records of it, when those records say a worker stored it for that run's
- * workflow and task; the component already left out a file the task still names. Every other reference stays where it is:
- * the run's record holds what its worker reported, which proves nothing of a file (`findTranscriptPlace`). A reference that
- * is no file of this server's storage is one a worker keeps on its own machine.
+ * deletes each stored file, with the organization's records of it, when those records say the released run stored it
+ * (`isReleasedRunsAlone`); the component already left out a file the task still names. Every other reference stays where
+ * it is: the run's record holds what its worker reported, which proves nothing of a file (`findTranscriptPlace`). A
+ * reference that is no file of this server's storage is one a worker keeps on its own machine.
  */
 export const deleteReleasedTranscripts = async (
   ctx: GenericMutationCtx<TranscriptFileModel>,
@@ -109,9 +150,7 @@ export const deleteReleasedTranscripts = async (
       .query("workerFiles")
       .withIndex("by_ref", (q) => q.eq("ref", ref))
       .take(RECORDS_OF_A_FILE);
-    const isTheRuns =
-      records.length > 0 && records.length < RECORDS_OF_A_FILE && records.every((row) => row.workflow === file.workflow && row.task === file.task);
-    if (!isTheRuns) continue;
+    if (!isReleasedRunsAlone(records, file)) continue;
     if (Option.isSome(Option.fromNullOr(await ctx.db.system.get(ref)))) await ctx.storage.delete(ref);
     for (const row of records) await ctx.db.delete(row._id);
     deleted += 1;
