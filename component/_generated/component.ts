@@ -129,6 +129,16 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         { runs: number; turnTasks: number },
         Name
       >;
+      takeReleasedFiles: FunctionReference<
+        "mutation",
+        "internal",
+        {},
+        {
+          files: Array<{ ref: string; task: string; workflow: string }>;
+          more: boolean;
+        },
+        Name
+      >;
     };
     steps: {
       activityFinished: FunctionReference<
@@ -1177,6 +1187,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             subWorkflowTaskEnded: string;
             timerTurnDue?: string;
             emitStepTelemetry?: string;
+            releaseFiles?: string;
           };
           package?: { name: string; repository?: string; version: string };
           review?: { step: string; revision: string; approval: string; rejection: string; failure: string };

@@ -4,6 +4,7 @@ import { budgetsValidator, graphValidator, reviewValidator, workforceHooksValida
 import { internal } from "./_generated/api";
 import { type DatabaseReader, internalMutation, mutation, query } from "./_generated/server";
 import * as Engine from "./engine";
+import { releaseHookOf, scheduleReleaseFiles } from "./releasedFiles";
 import { runEngine } from "./runEngine";
 import { runLimitsOf } from "./admission";
 import { optionalField } from "../src/optional-field";
@@ -45,6 +46,11 @@ export const register = mutation({
         maybePaused: Option.fromUndefinedOr(args.paused),
       }),
     );
+    // A hook that failed leaves files queued with nothing scheduled to take them: each registration, as each deploy makes, starts it again.
+    const maybeReleaseHook = releaseHookOf(args);
+    if (Option.isSome(maybeReleaseHook) && Option.isSome(Option.fromNullOr(await ctx.db.query("releasedFiles").withIndex("by_creation_time").first()))) {
+      await scheduleReleaseFiles(ctx, { hook: maybeReleaseHook.value, workflow: args.graph.name });
+    }
   },
 });
 

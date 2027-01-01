@@ -366,3 +366,5 @@ export const takeableStepsResult = v.union(v.null(), v.array(v.object({ step: v.
 
 export const pruneNowArgs = v.object({ workflow: v.string(), now: v.optional(v.number()) });
 export const pruneNowResult = v.object({ runs: v.number(), turnTasks: v.number() });
+/** What `retention.takeReleasedFiles` answers: the released files the organization may delete, and whether more are queued. */
+export const takeReleasedFilesResult = v.object({ files: v.array(v.object({ workflow: v.string(), task: v.string(), ref: v.string() })), more: v.boolean() });

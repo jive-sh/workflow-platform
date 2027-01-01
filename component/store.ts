@@ -1,5 +1,5 @@
 import { Array as Arr, Context, Effect, Option, pipe, Schema, Struct } from "effect";
-import { type FunctionHandle, getFunctionName, makeFunctionReference, type WithoutSystemFields } from "convex/server";
+import { getFunctionName, type WithoutSystemFields } from "convex/server";
 import { compareValues } from "convex/values";
 import {
   type Budgets,
@@ -34,6 +34,8 @@ import {
 } from "../src/registration-summary";
 import { internal } from "./_generated/api";
 import { decide, deleteReview, type Review } from "./review";
+import { actionHookReference, mutationHookReference } from "./hooks";
+import { type DeletedRun, releaseHookOf, releaseTranscripts } from "./releasedFiles";
 import { notesOfTask } from "./notes";
 import { everyRow, rowsUntilFound } from "../src/rows";
 import {
@@ -512,10 +514,6 @@ const GATE_RUNS = 256;
 /** How many of the tasks that ended last at each end state are looked at for an inputs gate's last settled turn. */
 const SETTLED_TASKS = 256;
 
-/** A hook is a function handle the workforce created at registration, which Convex stores as a plain string, or a function's name. */
-const isFunctionHandle = (hook: string): hook is FunctionHandle<"mutation"> => hook.startsWith("function://");
-const isActionFunctionHandle = (hook: string): hook is FunctionHandle<"action"> => hook.startsWith("function://");
-
 /**
  * How many of a workflow's newest scheduled functions `areTimersRunning` looks through for its timers' next ticks. A timer
  * whose tick is not among them starts again, as after a change: one write of the row, and never a second line of ticks,
@@ -993,14 +991,12 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *scheduleHook(input: { readonly hook: string; readonly args: Record<string, unknown> }) {
     const { hook, args } = input;
-    const reference = isFunctionHandle(hook) ? hook : makeFunctionReference<"mutation">(hook);
-    yield* Effect.promise(() => this.ctx.scheduler.runAfter(0, reference, args));
+    yield* Effect.promise(() => this.ctx.scheduler.runAfter(0, mutationHookReference(hook), args));
   }
 
   *scheduleActionHook(input: { readonly hook: string; readonly args: Record<string, unknown> }) {
     const { hook, args } = input;
-    const reference = isActionFunctionHandle(hook) ? hook : makeFunctionReference<"action">(hook);
-    yield* Effect.promise(() => this.ctx.scheduler.runAfter(0, reference, args));
+    yield* Effect.promise(() => this.ctx.scheduler.runAfter(0, actionHookReference(hook), args));
   }
 
   *insertFlow(input: { readonly workflow: string; readonly task: Id<"tasks">; readonly startedBy: string; readonly place: string }) {
@@ -1459,6 +1455,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     const name = workflow.name;
     this.workflowCache.delete(name);
     yield* Effect.promise(() => deleteWorkflowPlaceCounts(this.ctx.db, name));
+    const released: Array<DeletedRun> = [];
     for (;;) {
       const streaks = yield* Effect.promise(() =>
         this.ctx.db
@@ -1481,6 +1478,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
         yield* Effect.promise(() => deleteReview(this.ctx, run._id));
         yield* this.deleteLease(run._id);
         yield* Effect.promise(() => this.ctx.db.delete(run._id));
+        released.push({ task: run.task, transcripts: run.transcripts });
       }
     }
     for (;;) {
@@ -1558,6 +1556,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
       if (deliveries.length === 0) break;
       for (const row of deliveries) yield* Effect.promise(() => this.ctx.db.delete(row._id));
     }
+    yield* Effect.promise(() => releaseTranscripts(this.ctx, { workflow: name, runs: released, findHook: () => Promise.resolve(releaseHookOf(workflow)) }));
     yield* Effect.promise(() => writeWorkflowRow(this.ctx.db, { kind: "delete", row: workflow }));
   }
 }

@@ -48,12 +48,15 @@ import { modelReportArguments, modelReporter, takeArguments, taskTaker } from ".
 import { readTakeableSteps, takeableSteps, waitingArguments } from "./waiting";
 import { encodedTaskFields } from "./task-fields";
 import { buildStepTelemetryMetrics, stepTelemetryEventValidator, type EmitStepTelemetry } from "./telemetry";
+import { deleteReleasedTranscripts, type TranscriptFileModel } from "./transcripts";
 
 const query: QueryBuilder<WorkflowModel, "public"> = queryGeneric;
 const mutation: MutationBuilder<WorkflowModel, "public"> = mutationGeneric;
 const internalQuery: QueryBuilder<WorkflowModel, "internal"> = internalQueryGeneric;
 const internalMutation: MutationBuilder<WorkflowModel, "internal"> = internalMutationGeneric;
 const internalAction: ActionBuilder<WorkflowModel, "internal"> = internalActionGeneric;
+/** For `releaseFiles`, which deletes the organization's records of the files its workers stored. */
+const fileMutation: MutationBuilder<TranscriptFileModel, "internal"> = internalMutationGeneric;
 
 /** Convex sends null for a function that returns nothing. */
 const answerNull = (): void => {};
@@ -62,7 +65,7 @@ const answerNull = (): void => {};
 const SUB_WORKFLOW_TASKS_PER_TRANSACTION = 5;
 
 /** The hooks a workflow's component schedules in the organization's workflow functions module. */
-type WorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded" | "timerTurnDue";
+type WorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded" | "timerTurnDue" | "releaseFiles";
 const registerOneArguments = { workflow: v.string(), hooks: workforceHooksValidator };
 /** The provider and type a deploy's binding may name, to say which declaration it means. */
 const namedDeclaration = { provider: v.optional(v.string()), type: v.optional(v.string()) };
@@ -243,10 +246,15 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
               () => Option.none<string>(),
             )
           : Option.none<string>();
+        // An organization built before it exported `releaseFiles` has no such function: its runs' transcripts stay, and nothing is queued for them.
+        const maybeReleaseFilesHook = await createFunctionHandle(workflowHook("releaseFiles")).then(
+          (handle) => Option.some(handle),
+          () => Option.none<string>(),
+        );
         const hooks = {
           startSubWorkflowTasks: await createFunctionHandle(workflowHook("startSubWorkflowTasks")),
           subWorkflowTaskEnded: await createFunctionHandle(workflowHook("subWorkflowTaskEnded")),
-          ...Record.getSomes({ emitStepTelemetry: maybeTelemetryHook }),
+          ...Record.getSomes({ emitStepTelemetry: maybeTelemetryHook, releaseFiles: maybeReleaseFilesHook }),
         };
         const withTimer = list.some(({ definition }) => hasTimer(definition.graph))
           ? { ...hooks, timerTurnDue: await createFunctionHandle(workflowHook("timerTurnDue")) }
@@ -752,6 +760,19 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
         } of list)
           passes.push({ workflow: name, ...(await ctx.runAction(component.retention.pruneNow, { workflow: name, ...args })) });
         return passes;
+      },
+    }),
+    /**
+     * Scheduled by a workflow's component when retention or `remove` deleted runs whose transcripts it queued: deletes a
+     * batch of those stored files, each where the organization's records say a worker stored it for its run's workflow and
+     * task (`deleteReleasedTranscripts`), in one transaction, and schedules itself again while more are queued.
+     */
+    releaseFiles: fileMutation({
+      args: { workflow: v.string() },
+      handler: async (ctx, args) => {
+        const released = await deleteReleasedTranscripts(ctx, installed(args.workflow).component);
+        if (released.more) await ctx.scheduler.runAfter(0, workflowHook("releaseFiles"), args);
+        return released;
       },
     }),
     /** One step's runs, newest first, a page at a time, from `since` when given: each with its task, try, times, end, agent, spend and transcripts. */

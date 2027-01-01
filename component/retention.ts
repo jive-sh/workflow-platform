@@ -1,12 +1,14 @@
 import { deleteReview } from "./review";
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
-import { Option, Schema } from "effect";
+import { Array as Arr, Option, Schema } from "effect";
 import { createsTasks, retentionOf, workflowRetentionOf } from "../src/graph";
+import { takeReleasedFilesResult } from "../src/workflows/component-validators";
 import { internal } from "./_generated/api";
-import type { Id } from "./_generated/dataModel";
-import { action, type ActionCtx, internalAction, internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
+import type { Doc, Id } from "./_generated/dataModel";
+import { action, type ActionCtx, internalAction, internalMutation, internalQuery, mutation, type MutationCtx } from "./_generated/server";
 import { recordFlowDeleted } from "./placeCounts";
+import { type DeletedRun, RELEASED_FILES_PER_TRANSACTION, releaseHookOf, releaseTranscripts } from "./releasedFiles";
 import { everyFlowOf, findWorkflow, PRUNE_EVERY_MS, writeWorkflowRow } from "./store";
 
 /**
@@ -69,15 +71,23 @@ const deleteRunRow = async (ctx: MutationCtx, run: Id<"stepRuns">) => {
   await ctx.db.delete(run);
 };
 
+/** Queues the transcripts of the deleted runs of each workflow among them for its organization (`releaseTranscripts`). */
+const releaseTranscriptsOf = async (ctx: MutationCtx, runs: ReadonlyArray<DeletedRun & { readonly workflow: string }>) => {
+  for (const [workflow, ofWorkflow] of Object.entries(Arr.groupBy(runs, (run) => run.workflow))) {
+    await releaseTranscripts(ctx, { workflow, runs: ofWorkflow, findHook: async () => Option.flatMap(await findWorkflow(ctx.db, workflow), releaseHookOf) });
+  }
+};
+
 /**
  * Deletes these runs where each still qualifies: over, ended before `before`, and of a task that has ended. A run's
- * note stays on its task, as a task note at the time the run ended, so the task's history keeps what it said.
+ * note stays on its task, as a task note at the time the run ended, so the task's history keeps what it said, and its
+ * transcripts go to the organization to delete (`releaseTranscripts`).
  */
 export const deleteRuns = internalMutation({
   args: { runs: v.array(v.id("stepRuns")), before: v.number() },
   returns: v.number(),
   handler: async (ctx, args) => {
-    let deleted = 0;
+    const released: Array<DeletedRun & { readonly workflow: string }> = [];
     for (const id of args.runs) {
       const maybeRun = Option.filter(Option.fromNullOr(await ctx.db.get(id)), (run) => run.status !== "running");
       const maybeEndedAt = Option.filter(
@@ -93,22 +103,27 @@ export const deleteRuns = internalMutation({
         await ctx.db.insert("taskNotes", { task: maybeTask.value._id, note: maybeNote.value, at: maybeEndedAt.value, step: run.step });
       }
       await deleteRunRow(ctx, id);
-      deleted += 1;
+      released.push({ workflow: run.workflow, task: run.task, transcripts: run.transcripts });
     }
-    return deleted;
+    await releaseTranscriptsOf(ctx, released);
+    return released.length;
   },
 });
 
-/** Deletes these turn tasks where each still qualifies (ended, a timer made it), with their flows, runs and notes. */
+/**
+ * Deletes these turn tasks where each still qualifies (ended, a timer made it), with their flows, runs and notes, the runs'
+ * transcripts going to the organization to delete (`releaseTranscripts`).
+ */
 export const deleteTurnTasks = internalMutation({
   args: { workflow: v.string(), tasks: v.array(v.id("tasks")) },
   returns: v.object({ tasks: v.number(), runs: v.number() }),
   handler: async (ctx, args) => {
-    const events = Option.match(await findWorkflow(ctx.db, args.workflow), { onNone: () => [], onSome: ({ graph }) => graph.events });
+    const maybeWorkflow = await findWorkflow(ctx.db, args.workflow);
+    const events = Option.match(maybeWorkflow, { onNone: () => [], onSome: ({ graph }) => graph.events });
     const timers = new Set(events.filter((event) => event.kind === "timer").map((event) => event.id));
     const arrivalEvents = new Set(events.filter(createsTasks).map((event) => event.id));
     let tasks = 0;
-    let runs = 0;
+    const released: Array<DeletedRun> = [];
     for (const id of args.tasks) {
       const maybeTask = Option.fromNullOr(await ctx.db.get(id));
       if (!Option.exists(maybeTask, (task) => Option.isSome(Option.fromUndefinedOr(task.endedAs)))) continue;
@@ -141,7 +156,7 @@ export const deleteTurnTasks = internalMutation({
         if (batch.length === 0) break;
         for (const run of batch) {
           await deleteRunRow(ctx, run._id);
-          runs += 1;
+          released.push({ task: run.task, transcripts: run.transcripts });
         }
       }
       for (;;) {
@@ -155,7 +170,8 @@ export const deleteTurnTasks = internalMutation({
       await ctx.db.delete(id);
       tasks += 1;
     }
-    return { tasks, runs };
+    await releaseTranscripts(ctx, { workflow: args.workflow, runs: released, findHook: () => Promise.resolve(Option.flatMap(maybeWorkflow, releaseHookOf)) });
+    return { tasks, runs: released.length };
   },
 });
 
@@ -174,6 +190,44 @@ export const recordPass = internalMutation({
       id: maybeWorkflow.value._id,
       changes: { lastPruned: { at: args.at, runs: args.runs, turnTasks: args.turnTasks }, ...pruning },
     });
+  },
+});
+
+/**
+ * Takes the oldest `RELEASED_FILES_PER_TRANSACTION` released files off the queue (`releasedFiles.ts`), for the
+ * organization's `releaseFiles` to delete in the same transaction, and says whether more are queued. A file whose task is
+ * still here and names it among its own files is dropped from the queue and left out: it is the task's file, whatever the
+ * run's worker reported it as.
+ */
+export const takeReleasedFiles = mutation({
+  args: {},
+  returns: takeReleasedFilesResult,
+  handler: async (ctx) => {
+    const queued = await ctx.db
+      .query("releasedFiles")
+      .withIndex("by_creation_time")
+      .take(RELEASED_FILES_PER_TRANSACTION + 1);
+    const taken = queued.slice(0, RELEASED_FILES_PER_TRANSACTION);
+    const refsOfTask = new Map<string, ReadonlySet<string>>();
+    /** The refs of the files a task names, or none for a task that is gone; each task is read once. */
+    const refsOf = async (task: string): Promise<ReadonlySet<string>> => {
+      const maybeKnown = Option.fromUndefinedOr(refsOfTask.get(task));
+      if (Option.isSome(maybeKnown)) return maybeKnown.value;
+      const maybeRow = await Option.match(Option.fromNullOr(ctx.db.normalizeId("tasks", task)), {
+        onNone: () => Promise.resolve(Option.none<Doc<"tasks">>()),
+        onSome: async (id) => Option.fromNullOr(await ctx.db.get(id)),
+      });
+      const refs = new Set(Option.match(maybeRow, { onNone: () => [], onSome: (row) => row.files.map(({ ref }) => ref) }));
+      refsOfTask.set(task, refs);
+      return refs;
+    };
+    const files: Array<{ readonly workflow: string; readonly task: string; readonly ref: string }> = [];
+    for (const row of taken) {
+      await ctx.db.delete(row._id);
+      if ((await refsOf(row.task)).has(row.ref)) continue;
+      files.push({ workflow: row.workflow, task: row.task, ref: row.ref });
+    }
+    return { files, more: queued.length > taken.length };
   },
 });
 

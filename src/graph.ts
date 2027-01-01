@@ -725,6 +725,8 @@ export const workforceHooksValidator = v.object({
   subWorkflowTaskEnded: v.string(),
   timerTurnDue: v.optional(v.string()),
   emitStepTelemetry: v.optional(v.string()),
+  /** Deletes the stored transcripts of deleted runs the component queued (`releasedFiles`); absent where the organization exports none. */
+  releaseFiles: v.optional(v.string()),
 });
 export type WorkforceHooks = Infer<typeof workforceHooksValidator>;
 
