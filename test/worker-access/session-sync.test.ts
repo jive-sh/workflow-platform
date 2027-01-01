@@ -67,6 +67,8 @@ const TestSessionSchema = Schema.Struct({
   deviceName: Schema.OptionFromOptionalKey(Schema.String),
   purposes: Schema.Array(Schema.Literals(["work", "intake"])),
   revoked: Schema.Boolean,
+  /** When the session stops being good, for a token that expires. */
+  expiresAt: Schema.optionalKey(Schema.Finite),
 });
 type TestSessionSpec = typeof TestSessionSchema.Type;
 const encodeTestSession = Schema.encodeSync(Schema.fromJsonString(TestSessionSchema));
@@ -89,7 +91,8 @@ const authorizeTestSession: AuthorizeWorkerSession = async (_ctx, { organization
   const maybeSpec = decodeWorkerSession(sessionToken);
   if (Option.isNone(maybeSpec)) return { status: "refused", reason: "unknown session" };
   const spec = maybeSpec.value;
-  if (spec.revoked || spec.organization !== organization || !spec.purposes.includes(purpose)) {
+  const hasExpired = Option.exists(Option.fromUndefinedOr(spec.expiresAt), (expiresAt) => expiresAt <= Date.now());
+  if (spec.revoked || hasExpired || spec.organization !== organization || !spec.purposes.includes(purpose)) {
     return { status: "refused", reason: "session revoked or unauthorized" };
   }
   return {
@@ -136,6 +139,16 @@ const revokedIntakeToken = encodeWorkerSession({
   deviceName: Option.some("laptop"),
   purposes: ["intake"],
   revoked: true,
+});
+
+const expiredIntakeToken = encodeWorkerSession({
+  organization: ORGANIZATION,
+  accountId: "account-1",
+  deviceId: Option.some("d1"),
+  deviceName: Option.some("laptop"),
+  purposes: ["intake"],
+  revoked: false,
+  expiresAt: 0,
 });
 
 const wrongOrgWorkToken = encodeWorkerSession({
@@ -193,6 +206,7 @@ const startWorkerServer = async (options: SessionServerOptions = DEFAULT_SESSION
       ...workflowReferences,
       maybeCallResource: Option.filter(workflowReferences.maybeCallResource, () => server.callsResources),
       maybeWithdrawTask: options.withRetraction ? Option.some(makeFunctionReference<"mutation">("workflows:withdrawTask")) : Option.none(),
+      maybeTaskStatus: Option.some(makeFunctionReference<"query">("workflows:taskStatus")),
     },
   };
   const functions = workerFunctions(access);
@@ -202,6 +216,7 @@ const startWorkerServer = async (options: SessionServerOptions = DEFAULT_SESSION
   router.route({ path: "/worker/files", method: "GET", handler: routes.readFile });
   router.route({ path: "/worker/feedback", method: "POST", handler: routes.addFeedback });
   router.route({ path: "/worker/feedback/retract", method: "POST", handler: routes.retractFeedback });
+  router.route({ path: "/worker/feedback", method: "GET", handler: routes.feedbackStatus });
 
   const app = convexTest(defineSchema({ ...workerTables, ...computeLauncherTables }), {
     "./convex/_generated/api.ts": () => Promise.resolve({}),
@@ -215,6 +230,7 @@ const startWorkerServer = async (options: SessionServerOptions = DEFAULT_SESSION
         heartbeat: internalMutationGeneric(record("heartbeat", NULL)),
         createTask: internalMutationGeneric(record("createTask", "made")),
         withdrawTask: internalMutationGeneric(record("withdrawTask", { outcome: "withdrawn" })),
+        taskStatus: internalQueryGeneric(record("taskStatus", { state: "queued", step: "review" })),
         findTasks: internalQueryGeneric(record("findTasks", [{ id: "found" }])),
         budgets: internalQueryGeneric(
           record("budgets", [
@@ -531,8 +547,8 @@ describe("Synced session workerHttp", () => {
     }
   });
 
-  test("invalid or revoked X-Jive-Session-Token or Bearer jive_org_... is refused and NEVER falls back to JWT", async () => {
-    const { app, keepFile } = await startWorkerServer({
+  test("invalid, expired or revoked X-Jive-Session-Token or Bearer jive_org_... is refused and NEVER falls back to JWT", async () => {
+    const { app, keepFile, calls } = await startWorkerServer({
       ...DEFAULT_SESSION_OPTIONS,
       server: { ...SERVER, feedbackItems: [{ item: "fb-1" }] },
       withRetraction: true,
@@ -555,9 +571,12 @@ describe("Synced session workerHttp", () => {
 
     for (const headers of [
       { [ORG_SESSION_TOKEN_HEADER]: revokedIntakeToken },
+      { [ORG_SESSION_TOKEN_HEADER]: expiredIntakeToken },
       { [ORG_SESSION_TOKEN_HEADER]: validWorkToken },
       { authorization: `Bearer ${revokedIntakeToken}` },
+      { authorization: `Bearer ${expiredIntakeToken}` },
     ]) {
+      expect(await readJson(await app.withIdentity(intake).fetch("/worker/feedback?item=fb-1", { headers }))).toEqual(HTTP_REFUSED);
       expect(
         await readJson(
           await app.withIdentity(intake).fetch("/worker/feedback", {
@@ -577,6 +596,10 @@ describe("Synced session workerHttp", () => {
         ),
       ).toEqual(HTTP_REFUSED);
     }
+    // No refused credential reached a task's status; the valid intake token of the device that added the item does.
+    expect(calls.filter(({ name }) => name === "taskStatus")).toEqual([]);
+    const told = await app.withIdentity(intake).fetch("/worker/feedback?item=fb-1", { headers: { [ORG_SESSION_TOKEN_HEADER]: validIntakeToken } });
+    expect(await readJson(told)).toEqual({ status: 200, body: { outcome: "queued", task: "t0", step: "review" } });
   });
 
   test("rejects identity alone on HTTP routes", async () => {
@@ -588,6 +611,7 @@ describe("Synced session workerHttp", () => {
       body: JSON.stringify({ item: "fb-jwt", text: "from legacy intake jwt" }),
     });
     expect(await readJson(added)).toEqual(HTTP_REFUSED);
+    expect(await readJson(await app.withIdentity(intake).fetch("/worker/feedback?item=fb-1"))).toEqual(HTTP_REFUSED);
   });
 });
 

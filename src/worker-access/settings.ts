@@ -29,6 +29,11 @@ export interface WorkflowReferences {
    */
   readonly maybeWithdrawTask: Option.Option<WorkerFunctionReference<"mutation">>;
   /**
+   * Where one task of a workflow is now (`{ workflow, task }`, `workflowFunctions`' `taskStatus`), read from a fixed few
+   * rows. With none, `GET /worker/feedback?item=` refuses every item.
+   */
+  readonly maybeTaskStatus: Option.Option<WorkerFunctionReference<"query">>;
+  /**
    * Which of a long-lived worker's steps could hand out a task now (`workflowFunctions`' `waiting`). With none, the
    * worker query `waiting` refuses, and workers ask `take` on their own timer as before.
    */

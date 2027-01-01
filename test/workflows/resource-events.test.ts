@@ -19,6 +19,7 @@ import {
   type WorkflowConnectorInventory,
 } from "../../src";
 import { modules } from "../component/modules";
+import { jsonNull } from "../nulls";
 import { PROVIDERS } from "./providers";
 
 const noopStep = {
@@ -182,6 +183,7 @@ const startOrgServer = async (options: { readonly bindRepo: boolean; readonly re
       }),
     counts: (workflow: string) => app.query(makeFunctionReference<"query">("workflows:counts"), { workflow }),
     task: (workflow: string, task: string) => app.query(makeFunctionReference<"query">("workflows:task"), { workflow, task }),
+    taskStatus: (workflow: string, task: string) => app.query(makeFunctionReference<"query">("workflows:taskStatus"), { workflow, task }),
   };
 };
 
@@ -415,5 +417,28 @@ describe("workflowFunctions.deliverResourceEvent", () => {
       },
     });
     expect(result).toEqual({ status: "started", taskId: expect.any(String) });
+  });
+});
+
+describe("workflowFunctions.taskStatus", () => {
+  test("answers where a task is from its component's status, and null for an id that is no task", async () => {
+    const server = await startOrgServer();
+    const started = await server.deliver({
+      workflow: "direct",
+      event: "ticketCreated",
+      resourceEvent: {
+        provider: "support",
+        resourceType: "ticket",
+        instance: "helpdesk/main",
+        eventType: "ticket.created",
+        eventId: "status-evt-1",
+        occurredAt: 1_700_000_003_000,
+        payload: { title: "Where is it", priority: 1 },
+      },
+      maybeAffinityBranch: Option.none(),
+    });
+    if (started.status !== "started") throw new Error("expected started");
+    expect(await server.taskStatus("direct", started.taskId)).toEqual({ state: "queued", step: "handle" });
+    expect(await server.taskStatus("direct", "no-such-task")).toEqual(jsonNull);
   });
 });

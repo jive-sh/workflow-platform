@@ -35,6 +35,7 @@ import {
 import { readsOfStep, stepsActingOutside } from "./registered";
 import { attempt, findRefusalTag } from "./refusals";
 import { changesOf, RETRACTION_NOT_OFFERED, RETRACTION_RUNS_LEFT_OUT, TaskRead, Withdrawal, type FeedbackRetraction } from "./retraction";
+import { FEEDBACK_STATUS_NOT_OFFERED, feedbackStatusOf, TaskStatus, type FeedbackStatus } from "./status";
 import type { FeedbackSettings, WorkerAccessInput } from "./settings";
 import { modelReportKeeper, reportModelsArguments, takeArguments, taskFinder } from "./take";
 
@@ -82,8 +83,9 @@ const answerNull = (): void => {};
 /**
  * The functions an organization's workers call: `take`, `complete`, `fail`, `heartbeat`, `findTasks`, `budgets`,
  * `resourceCall`, and for a waiting machine `waiting` and `reportModels` (purpose `work`), plus the internal helpers for
- * `workerHttp` (`POST /worker/files`, `GET /worker/files`, `POST /worker/feedback`, `POST /worker/feedback/retract`). Local
- * workers reach these through `jive-daemon` with a derived per-organization `sessionToken` (`maybeAuthorizeSession`).
+ * `workerHttp` (`POST /worker/files`, `GET /worker/files`, `POST /worker/feedback`, `POST /worker/feedback/retract`,
+ * `GET /worker/feedback`). Local workers reach these through `jive-daemon` with a derived per-organization `sessionToken`
+ * (`maybeAuthorizeSession`).
  * Exported under their own names by the app module `input.module`; every other workflow function stays internal.
  */
 export const workerFunctions = (input: WorkerAccessInput) => {
@@ -103,12 +105,14 @@ export const workerFunctions = (input: WorkerAccessInput) => {
     sessionToken: v.string(),
   };
   const retractFeedbackArgs = { item: v.string(), sessionToken: v.string() };
+  const feedbackStatusArgs = { item: v.string(), sessionToken: v.string() };
   const references = {
     runAllowed: makeFunctionReference<"query", ObjectType<typeof runAllowedArgs>, { workflow: string; step: string }>(`${module}:runAllowed`),
     fileAllowed: makeFunctionReference<"query", ObjectType<typeof fileAllowedArgs>>(`${module}:fileAllowed`),
     recordFile: makeFunctionReference<"mutation", ObjectType<typeof recordFileArgs>>(`${module}:recordFile`),
     recordFeedback: makeFunctionReference<"mutation", ObjectType<typeof recordFeedbackArgs>>(`${module}:recordFeedback`),
     retractFeedback: makeFunctionReference<"mutation", ObjectType<typeof retractFeedbackArgs>>(`${module}:retractFeedback`),
+    feedbackStatus: makeFunctionReference<"query", ObjectType<typeof feedbackStatusArgs>>(`${module}:feedbackStatus`),
     forgetFile: makeFunctionReference<"mutation", { ref: string }>(`${module}:forgetFile`),
   };
 
@@ -137,6 +141,15 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         .withIndex("by_device_item", (q) => q.eq("device", device).eq("item", item))
         .unique(),
     );
+  /**
+   * The task of the feedback item this device added under that name, as retracting it and reading its status both find
+   * it: a name no machine gives an item is refused, and an item only another device added by that name is none, found by
+   * the same one read as an item never added.
+   */
+  const findOwnFeedbackTask = async (ctx: Reader, { who, item }: { readonly who: Worker; readonly item: string }): Promise<Option.Option<string>> => {
+    refuseFeedbackItemName(item);
+    return Option.map(await findFeedbackItem(ctx, { device: who.device, item }), ({ task }) => task);
+  };
 
   return {
     /** Takes the oldest task this worker may run, under its device's own name: the `worker` argument of the platform's call is not taken. */
@@ -397,10 +410,9 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         const notOffered = () => refusal(RETRACTION_NOT_OFFERED.tag, RETRACTION_NOT_OFFERED.message);
         const retraction = Option.getOrThrowWith(feedback.maybeRetraction, notOffered);
         const withdrawTask = Option.getOrThrowWith(workflows.maybeWithdrawTask, notOffered);
-        refuseFeedbackItemName(item);
-        const maybeAdded = await findFeedbackItem(ctx, { device: who.device, item });
-        if (Option.isNone(maybeAdded)) return { outcome: "notFound" };
-        const { task } = maybeAdded.value;
+        const maybeTask = await findOwnFeedbackTask(ctx, { who, item });
+        if (Option.isNone(maybeTask)) return { outcome: "notFound" };
+        const task = maybeTask.value;
         const read = Schema.decodeUnknownSync(TaskRead)(await ctx.runQuery(workflows.task, { workflow, task }));
         if (Option.isSome(read.olderStepRunsLeftOut)) throw refusal(RETRACTION_RUNS_LEFT_OUT.tag, RETRACTION_RUNS_LEFT_OUT.message);
         const acting = stepsActingOutside(await ctx.runQuery(workflows.workflow, { workflow }));
@@ -429,6 +441,27 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         if (done.outcome === "withdrawn") return { outcome: "retracted", task, changesThatStay };
         if (done.outcome === "whenStepEnds") return { outcome: "retractedWhenStepEnds", task, step: done.step, changesThatStay };
         return { outcome: "alreadyRetracted", task, at: done.at };
+      },
+    }),
+    /**
+     * Where one feedback item this device added is now, writing nothing: found as `retractFeedback` finds it
+     * (`findOwnFeedbackTask`), then read from the fixed few rows of the component's `tasks.status` through the
+     * organization's `taskStatus`, however many runs its task has had. An item no feedback row of this device names is not
+     * found, whoever else added one by that name, and neither is one whose task is gone.
+     */
+    feedbackStatus: internalQuery({
+      args: feedbackStatusArgs,
+      handler: async (ctx, args): Promise<FeedbackStatus> => {
+        const { who, feedback } = await intakeOf(ctx, args.sessionToken);
+        const taskStatus = Option.getOrThrowWith(workflows.maybeTaskStatus, () =>
+          refusal(FEEDBACK_STATUS_NOT_OFFERED.tag, FEEDBACK_STATUS_NOT_OFFERED.message),
+        );
+        const maybeTask = await findOwnFeedbackTask(ctx, { who, item: args.item });
+        if (Option.isNone(maybeTask)) return { outcome: "notFound" };
+        const task = maybeTask.value;
+        const maybeStatus = Option.fromNullOr(Schema.decodeUnknownSync(TaskStatus)(await ctx.runQuery(taskStatus, { workflow: feedback.workflow, task })));
+        if (Option.isNone(maybeStatus)) return { outcome: "notFound" };
+        return feedbackStatusOf({ task, status: maybeStatus.value });
       },
     }),
     /** Deletes a stored file that became no task's: the routes call it when a feedback item turned out to be added already. */

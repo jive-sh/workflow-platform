@@ -1401,6 +1401,22 @@ circular dependency on `jive-abstract-organization`:
   - Upgrading from 5.3: `FeedbackSettings.maybeRetraction` and `WorkflowReferences.maybeWithdrawTask` are required,
     so an organization that doesn't retract feedback sets both to `Option.none()`.
   - The note on a withdrawn task names the device that retracted it, by its name and ID.
+- **Reading what became of feedback (7.2.0):** `workerHttp`'s `feedbackStatus` serves `GET /worker/feedback?item=<id>`
+  under the same intake session credential and checks as adding and retracting one, and writes nothing. The internal
+  `feedbackStatus` query finds the task as `retractFeedback` does, by the credential's device and the item, then reads
+  it through `workflows.maybeTaskStatus` (`workflowFunctions`' `taskStatus`, which calls the component's
+  `tasks.status`):
+  - `tasks.status` reads the task's row, its workflow's registered graph and the one flow each task-creating event
+    started for it: never its step runs, so it reads as many rows however long the task's history is.
+  - Answers 200 with `queued` and the step it waits for, `inStep` with the step and `since`, `ended` with `endedAs`,
+    `at` and the task's `fields` (what an end means, such as what `installed` installed, is in the workflow's own
+    fields), or `retracted` with `at`, each with `task`. 404 `notFound` for an item this device never added, whoever
+    else added one by that name, which reads nothing of any task; a request naming no item is 400.
+  - An organization with no `maybeTaskStatus` answers 404 with a refusal and no outcome. The organization mounts the
+    route with `router.route({ path: "/worker/feedback", method: "GET", handler: routes.feedbackStatus })` and exports
+    `feedbackStatus` from its workers module.
+  - Upgrading from 7.1: `WorkflowReferences.maybeTaskStatus` is required, so an organization that doesn't tell feedback
+    status sets it to `Option.none()`.
 - **Workflow comments (`src/comments`):** `commentTables` (`workflowComments`, `workflowCommentReactions`),
   `workflowVersionValidator`, `commentAuthorValidator`, `reactorValidator`, `WORKFLOW_COMMENTS_SERVICE`,
   `WORKFLOW_COMMENTS_DEFAULTS`, `COMMENT_TASK_EVENT`, and `workflowCommentFunctions` (`list`, `add`, `react`, `edit`,
