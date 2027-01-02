@@ -10,6 +10,7 @@ import {
   graphValidator,
   reviewValidator,
   parentRefValidator,
+  stepReportedValidator,
   stepSpendValidator,
   stepUsedValidator,
   skippedOtherValidator,
@@ -174,6 +175,8 @@ export default defineSchema({
     spend: stepSpendValidator,
     usage: v.optional(v.array(activityUsageValidator)),
     usageIncomplete: v.optional(v.boolean()),
+    /** What the step reported beside what its worker measured; never in `spend` or `usage` (since 8.11.0). */
+    reported: v.optional(stepReportedValidator),
     metered: v.optional(v.boolean()),
     used: stepUsedValidator,
     agent: v.optional(v.string()),

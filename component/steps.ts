@@ -4,8 +4,8 @@ import { modelChoiceValidator } from "../src/model-selection";
 import { getDocumentSize, v } from "convex/values";
 import { query, type QueryCtx } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
-import { defaultRetention, noSpend, skippedOtherValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph";
-import { optionalField } from "../src/optional-field";
+import { defaultRetention, noSpend, skippedOtherValidator, stepReportedValidator, type StepSpend, stepSpendValidator, taskFileValidator } from "../src/graph";
+import { isTrue, optionalField } from "../src/optional-field";
 import { everyRow } from "../src/rows";
 import { readActivityFinished, readActivityNow, readActivityRuntime } from "./activity";
 
@@ -194,6 +194,11 @@ export const stepStats = query({
       costUsd: v.number(),
       compiles: v.number(),
     }),
+    /**
+     * The runs that used a model the worker could not fully measure (`usageIncomplete`): `spend` counts only what was
+     * measured of them. Present only when there are some. What steps reported is never in `spend` (`stepReportedValidator`).
+     */
+    usageIncompleteRuns: v.optional(v.number()),
     /** The wall time of the finished runs, added up, so it can be split across steps. */
     wallSeconds: v.number(),
     /**
@@ -221,6 +226,7 @@ export const stepStats = query({
     /** A run's started processes' CPU, where it is known. */
     const childCpuOf = (run: Doc<"stepRuns">) => Option.getOrElse(Option.fromUndefinedOr(run.used.childCpuSeconds), () => 0);
     const childUnknownRuns = runs.filter((run) => Option.isNone(Option.fromUndefinedOr(run.used.childCpuSeconds))).length;
+    const usageIncompleteRuns = runs.filter((run) => isTrue(Option.fromUndefinedOr(run.usageIncomplete))).length;
 
     const byTask = new Map<string, Array<Doc<"stepRuns">>>();
     for (const run of runs) byTask.set(run.task, [...Option.getOrElse(Option.fromUndefinedOr(byTask.get(run.task)), () => []), run]);
@@ -243,6 +249,7 @@ export const stepStats = query({
         costUsd: sum((run) => run.spend.costUsd),
         compiles: sum((run) => run.spend.compiles),
       },
+      ...(usageIncompleteRuns > 0 ? { usageIncompleteRuns } : {}),
       wallSeconds: sum((run) => wallMs(run) / 1000),
       cpuSeconds: { own: sum((run) => run.used.ownCpuSeconds), child: sum(childCpuOf), ...(childUnknownRuns > 0 ? { childUnknownRuns } : {}) },
       peakMemoryMb: runs.reduce((peak, run) => Math.max(peak, run.used.peakMemoryMb), 0),
@@ -351,6 +358,8 @@ export const stepRuns = query({
         startedAt: v.number(),
         agent: v.optional(v.string()),
         spend: stepSpendValidator,
+        /** What the step reported beside what was measured, where it reported any (`stepReportedValidator`). */
+        reported: v.optional(stepReportedValidator),
         transcripts: v.array(taskFileValidator),
         skippedOthers: v.optional(v.array(skippedOtherValidator)),
       }),
@@ -375,6 +384,7 @@ export const stepRuns = query({
         startedAt: run.startedAt,
         ...optionalField("agent", Option.fromUndefinedOr(run.agent)),
         spend: run.spend,
+        ...optionalField("reported", Option.fromUndefinedOr(run.reported)),
         transcripts: run.transcripts,
         ...optionalField("skippedOthers", Option.fromUndefinedOr(run.skippedOthers)),
       })),

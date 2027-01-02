@@ -767,10 +767,34 @@ export const activityUsageValidator = v.union(
   v.object({ provider: v.string(), model: v.string(), unit: v.literal("percent"), subscription: v.string(), window: v.string(), value: v.number() }),
 );
 
-/** A worker's measurements of one step run, sent with its end state or its failure. */
+/**
+ * What a step said it used beyond what its worker measured (`Workflow.withUsed`): compiles outside the metered
+ * `ProgramBuild` and usage it paid for. It is kept beside the measured figures and never added to them, so a step that
+ * reports nothing, reports a measured charge again or reports too much leaves the measured totals as they are. Each
+ * field is present only when the step reported some.
+ */
+export const stepReportedValidator = v.object({
+  compiles: v.optional(v.number()),
+  usage: v.optional(v.array(activityUsageValidator)),
+});
+export type StepReported = Infer<typeof stepReportedValidator>;
+
+/**
+ * A worker's measurements of one step run, sent with its end state or its failure. `spend` and `usage` hold only what
+ * the worker measured (since 8.11.0; a step that reported compiles or usage before it had them added in, and no
+ * workflow package did).
+ */
 export const stepMeasurementsValidator = v.object({
+  /**
+   * The run used a model the worker could not fully measure, so its `usage` (and, for a model call the step made
+   * through its own `Resources`, its `spend`) leaves that out: unknown, not 0. Set where an agent run gave no charges,
+   * and since 8.11.0 where the step called a generation or classification resource itself rather than through the
+   * metered `AgentRunner`.
+   */
   usageIncomplete: v.optional(v.boolean()),
   usage: v.optional(v.array(activityUsageValidator)),
+  /** What the step reported, kept apart from what was measured; absent when it reported nothing (since 8.11.0). */
+  reported: v.optional(stepReportedValidator),
   spend: stepSpendValidator,
   used: stepUsedValidator,
   /** The agent (provider and model) that ran an agent step; absent for a step that ran no agent. */

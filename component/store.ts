@@ -1301,6 +1301,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
             metered: true,
             ...(Option.contains(Option.fromUndefinedOr(measurements.usageIncomplete), true) ? { usageIncomplete: true } : {}),
             ...optionalField("usage", Option.fromUndefinedOr(measurements.usage)),
+            ...optionalField("reported", Option.fromUndefinedOr(measurements.reported)),
             used: measurements.used,
             files: measurements.files,
             transcripts: measurements.transcripts,

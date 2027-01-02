@@ -207,6 +207,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             endedAt?: number;
             error?: string;
             modelChoice?: { connector: string; model: string; resource: string };
+            reported?: {
+              compiles?: number;
+              usage?: Array<import("../../src/activity").ActivityUsage>;
+            };
             skippedOthers?: Array<{
               reason: string;
               task: string;
@@ -258,6 +262,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             requests: number;
           };
           tasks: number;
+          usageIncompleteRuns?: number;
           wallSeconds: number;
         },
         Name
@@ -389,6 +394,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             files: Array<string>;
             modelChoice?: { connector: string; model: string; resource: string };
             note?: string;
+            reported?: {
+              compiles?: number;
+              usage?: Array<import("../../src/activity").ActivityUsage>;
+            };
             skippedOthers?: Array<{
               reason: string;
               task: string;
@@ -691,6 +700,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           measurements?: {
             usageIncomplete?: boolean;
             usage?: Array<import("../../src/activity").ActivityUsage>;
+            reported?: {
+              compiles?: number;
+              usage?: Array<import("../../src/activity").ActivityUsage>;
+            };
             agent?: string;
             files: Array<string>;
             fingerprint?: string;
@@ -731,6 +744,10 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           measurements?: {
             usageIncomplete?: boolean;
             usage?: Array<import("../../src/activity").ActivityUsage>;
+            reported?: {
+              compiles?: number;
+              usage?: Array<import("../../src/activity").ActivityUsage>;
+            };
             agent?: string;
             files: Array<string>;
             fingerprint?: string;

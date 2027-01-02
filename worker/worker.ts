@@ -10,6 +10,8 @@ import { Tasks } from "../src/definition/tasks";
 import type { AnyWorkflow } from "../src/definition/workflow";
 import { WorkflowComments } from "../src/definition/workflow-comments";
 import { budgetOfStepKind, generativeResourceNames, nothingUsed, noSpend, type OutsideFailure, type StepMeasurements, type TaskFile } from "../src/graph";
+import { declaredResource } from "../src/graph-reads";
+import { isModelResource } from "../src/model-groups";
 import { optionalField } from "../src/optional-field";
 import {
   completeRun,
@@ -317,7 +319,9 @@ const runOnce = function* <Services>(input: {
   }
   const names = scopedResourceNames({ graph: workflow.graph, step: graphStep, taken }).filter((name) => listed.includes(name));
   if (usesResources && Option.isSome(maybeResourceCalls)) {
-    granted = Context.add(granted, Resources, new RunResources(maybeResourceCalls, taken, names));
+    // A model call the step makes itself is seen by the meter, not measured by it: it leaves the run's usage incomplete.
+    const isModel = (resource: string) => Option.exists(declaredResource(workflow.graph, resource), isModelResource);
+    granted = Context.add(granted, Resources, meter.meteredResources(new RunResources(maybeResourceCalls, taken, names), isModel));
   }
   const stepContext = granted;
 

@@ -418,6 +418,32 @@ describe("stepStats", () => {
     LONG,
   );
 
+  test(
+    "of 100 small runs with reported figures and unknown usage still reads one index range, and counts only what was measured",
+    async () => {
+      const { backend, flow } = await withFlow(readingAtMost(1));
+      const charge = { provider: "p", model: "m", unit: "usd", value: 1000 } as const;
+      await seed(backend, 100, (db, n) =>
+        db.insert("stepRuns", {
+          ...runOf(flow, n),
+          step: "check",
+          status: "ended",
+          reported: { compiles: 1000, usage: [charge] },
+          ...(n % 2 === 0 ? { usageIncomplete: true } : {}),
+        }),
+      );
+      const stats = await statsOf(backend, Number.MAX_SAFE_INTEGER);
+      const maybeUnknown = Option.fromUndefinedOr(stats.usageIncompleteRuns);
+      expect({ calls: stats.calls, costUsd: stats.spend.costUsd, compiles: stats.spend.compiles, maybeUnknown }).toEqual({
+        calls: 100,
+        costUsd: 100,
+        compiles: 0,
+        maybeUnknown: Option.some(50),
+      });
+    },
+    LONG,
+  );
+
   test.each([
     { runs: 5000, covered: 5000, maybeCountedSince: Option.none() },
     { runs: 10_000, covered: 10_000, maybeCountedSince: Option.none() },
