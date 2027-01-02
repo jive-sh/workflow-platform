@@ -7,7 +7,7 @@
  * - `moved`: starts the watchdog for 400 ms from now, moves it to 1,500 ms from now at once, and holds the main thread.
  * - `failedRenewal`: runs a warm machine's loop on a session ending in 1,000 ms whose every renewal fails.
  */
-import { Effect, Option, pipe, Schema } from "effect";
+import { Console, Effect, Option, pipe, Schema } from "effect";
 import { FileStore, FileStoreError } from "../../src/definition/file-store";
 import * as TaskSchema from "../../src/definition/task-schema";
 import * as Workflow from "../../src/definition/workflow";
@@ -32,14 +32,14 @@ if (mode === "blocked" || mode === "moved") {
   const watchdog = startSessionWatchdog(first);
   const deadline = mode === "moved" ? now + 1500 : first;
   if (mode === "moved") Effect.runSync(Effect.gen(() => watchdog.move(deadline)));
-  console.log(String(deadline));
+  Effect.runSync(Console.log(String(deadline)));
   // The thread gets its messages while this one is held.
   await new Promise((resolve) => setTimeout(resolve, 50));
   holdMainThread(10_000);
-  console.log("the main thread let go, and the process was still running");
+  Effect.runSync(Console.log("the main thread let go, and the process was still running"));
 } else if (mode === "failedRenewal") {
   const expiresAt = now + 1000;
-  console.log(String(expiresAt));
+  Effect.runSync(Console.log(String(expiresAt)));
   const machine = Workflow.make({
     ...Workflow.WORKFLOW_DEFAULTS,
     name: "warm",
@@ -98,5 +98,5 @@ if (mode === "blocked" || mode === "moved") {
       Effect.provideService(FileStore, noFiles),
     ),
   );
-  console.log("the loop ended on its own");
+  Effect.runSync(Console.log("the loop ended on its own"));
 }

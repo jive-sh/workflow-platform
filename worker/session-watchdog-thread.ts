@@ -14,7 +14,7 @@
  * Messages in: `deadline` (milliseconds since the epoch), each one replacing the one before.
  */
 import { dlopen } from "bun:ffi";
-import { Option } from "effect";
+import { Effect, Option, pipe, References } from "effect";
 import { LINUX_C_LIBRARIES } from "./c-libraries";
 
 export interface ToSessionWatchdog {
@@ -30,7 +30,17 @@ const ENDED_WITHOUT_RENEWAL = 1;
 const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 const endProcess = (): never => {
-  console.error("jive: this machine's session passed its deadline without a renewal, so its worker ends");
+  // On stderr, as before, and synchronously: the process ends next. A line that can't be written never stops that.
+  try {
+    Effect.runSync(
+      pipe(
+        Effect.logError("jive: this machine's session passed its deadline without a renewal, so its worker ends"),
+        Effect.provideService(References.LogToStderr, true),
+      ),
+    );
+  } catch {
+    // The process ends without its last line.
+  }
   for (const path of LINUX_C_LIBRARIES) {
     try {
       dlopen(path, { _exit: { args: ["i32"], returns: "void" } }).symbols._exit(ENDED_WITHOUT_RENEWAL);

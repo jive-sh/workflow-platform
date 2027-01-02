@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
-import { Effect } from "effect";
+import { Effect, Result } from "effect";
 import { currentEnvironment } from "jive-abstract-library";
 import { startThreadedHeartbeats } from "../../worker/heartbeats";
 
@@ -19,6 +19,17 @@ test("a process whose only work is one run with threaded heartbeats finishes tha
     deployment.terminate();
   }
 }, 20_000);
+
+test("heartbeats that can't start, as for a malformed deployment address, are lost at once instead of never", async () => {
+  const heartbeats = await Effect.runPromise(
+    startThreadedHeartbeats({ url: "not-an-address", heartbeat: "workers:heartbeat", workflow: "w", run: "run with no address", leaseMs: 60_000 }),
+  );
+  const ended = await Effect.runPromise(Effect.result(heartbeats.withdrawnOrLost));
+  await Effect.runPromise(heartbeats.stop);
+  expect(Result.match(ended, { onSuccess: () => "withdrawn", onFailure: (failure) => `${failure.call}: ${String(failure.cause)}` })).toStartWith(
+    "heartbeat: heartbeats could not start: ",
+  );
+});
 
 test.each([
   { name: "the worker's session token", credentials: { sessionToken: "jive_org_machine" }, by: "jive_org_machine" },

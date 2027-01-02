@@ -115,11 +115,13 @@ export function activityLegend(maybeOverlay: Option.Option<{ signal: AbortSignal
     const { signal, visibleRange } = maybeSizing.value;
     // The native page may show only the top of this WebView. Scroll the key within that slice.
     key.style.removeProperty("--key-room");
-    visibleRange(innerHeight).then((maybeRange) => {
+    const fit = (maybeRange: Option.Option<{ readonly bottom: number }>) => {
       if (Option.isNone(maybeRange) || key.hidden || signal.aborted) return;
       const room = maybeRange.value.bottom - key.getBoundingClientRect().top;
       key.style.setProperty("--key-room", Math.max(0, room) + "px");
-    });
+    };
+    // A host that fails to answer says no more than one with no answer: the key keeps its own height.
+    visibleRange(innerHeight).then(fit, () => fit(Option.none()));
   }
   function show(open: boolean) {
     key.hidden = !open;

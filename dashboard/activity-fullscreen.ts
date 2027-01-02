@@ -47,7 +47,8 @@ export function activityFullscreen({ host, editor, toolbar, signal, startsFullsc
 
   let expanded = false;
   const tellHost = () => {
-    if (Option.isSome(maybeOnFullscreenChange)) maybeOnFullscreenChange.value(expanded);
+    // The diagram is already in or out of fullscreen; a host that fails to follow leaves it so.
+    if (Option.isSome(maybeOnFullscreenChange)) maybeOnFullscreenChange.value(expanded).catch(() => {});
   };
 
   function enterFullscreen() {

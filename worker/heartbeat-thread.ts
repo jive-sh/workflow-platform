@@ -87,7 +87,11 @@ self.onmessage = (event) => {
   if (message.kind === "start") {
     const state = { stopped: false };
     running.set(message.run, state);
-    keepAlive(message, state);
+    // keepAlive reports each failed heartbeat itself; what fails before its loop (a client for a malformed address) is
+    // reported here the same way, so the run's step is stopped instead of working on without heartbeats.
+    keepAlive(message, state).catch((cause: unknown) => {
+      self.postMessage({ kind: "lost", run: message.run, error: `heartbeats could not start: ${String(cause)}` });
+    });
   } else {
     const maybeState = Option.fromUndefinedOr(running.get(message.run));
     if (Option.isSome(maybeState)) maybeState.value.stopped = true;

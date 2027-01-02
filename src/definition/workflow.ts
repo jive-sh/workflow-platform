@@ -464,7 +464,8 @@ const graphEvent = (id: string, event: EventDefinition<Readonly<Record<string, s
       return { id, kind: "change", field: event.field, ...optionalField("resumes", event.maybeResumes) };
     case "list":
       return { id, kind: "list", key: event.key, leftAs: event.leftAs };
-    default:
+    case "task":
+    case "request":
       return {
         id,
         kind: event.kind,
