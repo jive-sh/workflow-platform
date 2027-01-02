@@ -121,3 +121,50 @@ export function zoomView({ view, requested, from, to }: { view: View; requested:
     followStart: false,
   };
 }
+
+/**
+ * What Next start or Next end still does for the symbol last pressed. A press asks the host which part of the page shows and centers
+ * the symbol when the answer comes. Steps laid out again can move it, so each layout asks again until the reader moves the view.
+ * Only the newest question's answer counts, and the view's own moves (following the start, holding a tooltip) don't stop it.
+ */
+export type Destination<Target> =
+  | { readonly kind: "none" }
+  | { readonly kind: "asking"; readonly target: Target; readonly question: number }
+  | { readonly kind: "centered"; readonly target: Target };
+
+/** Who moved the view: the reader (a pan, zoom, reset or a revealed tooltip, here or in a linked diagram), or the view itself. */
+export type Mover = "reader" | "view";
+
+export type DestinationEvent<Target> =
+  | { readonly kind: "press"; readonly target: Target; readonly question: number }
+  | { readonly kind: "move"; readonly mover: Mover }
+  | { readonly kind: "layout"; readonly question: number }
+  | { readonly kind: "answer"; readonly question: number };
+
+export type DestinationAction<Target> =
+  | { readonly kind: "none" }
+  | { readonly kind: "ask"; readonly target: Target; readonly question: number }
+  | { readonly kind: "center"; readonly target: Target };
+
+export function steerDestination<Target>({ destination, event }: { destination: Destination<Target>; event: DestinationEvent<Target> }): {
+  destination: Destination<Target>;
+  action: DestinationAction<Target>;
+} {
+  const ask = (target: Target, question: number) => ({
+    destination: { kind: "asking", target, question } as const,
+    action: { kind: "ask", target, question } as const,
+  });
+  const none = { kind: "none" } as const;
+  switch (event.kind) {
+    case "press":
+      return ask(event.target, event.question);
+    case "move":
+      return event.mover === "reader" ? { destination: none, action: none } : { destination, action: none };
+    case "layout":
+      return destination.kind === "none" ? { destination, action: none } : ask(destination.target, event.question);
+    case "answer":
+      return destination.kind === "asking" && destination.question === event.question
+        ? { destination: { kind: "centered", target: destination.target }, action: { kind: "center", target: destination.target } }
+        : { destination, action: none };
+  }
+}

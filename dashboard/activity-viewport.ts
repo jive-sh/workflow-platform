@@ -10,8 +10,13 @@ import {
   minScale,
   panView,
   revealBox,
+  steerDestination,
   visibleCanvas,
   zoomView,
+  type Destination,
+  type DestinationAction,
+  type DestinationEvent,
+  type Mover,
   type Point,
   type Span,
 } from "./activity-transform";
@@ -65,7 +70,12 @@ export function activityViewport({
   let maybeEntryCard = Option.none<Span>();
   let stageTop = 0;
   let view = entryView({ width: 0, entry, maybeCard: maybeEntryCard, maybePrevious: Option.none() });
-  let revision = 0;
+  /** Counts the reader's moves and requests to move, so that the newest one wins over a reveal still waiting for the host. */
+  let moves = 0;
+  /** Counts the requests to measure the part in view, so that only the newest one is used. */
+  let measures = 0;
+  let questions = 0;
+  let centering: Destination<Element> = { kind: "none" };
   let notify = () => {};
   showScale(view.scale);
 
@@ -91,8 +101,9 @@ export function activityViewport({
     plus.disabled = scale >= maxScale;
   }
 
-  function apply(next: typeof view) {
-    revision++;
+  function apply(next: typeof view, mover: Mover) {
+    if (mover === "reader") moves++;
+    steer({ kind: "move", mover });
     const { x, y, scale } = next;
     const grid = gridOrigin({ x, y: y + stageTop, scale });
     stage.style.transform = "translate(" + x + "px," + y + "px) scale(" + scale + ")";
@@ -103,12 +114,24 @@ export function activityViewport({
   }
 
   function pan({ dx, dy }: { dx: number; dy: number }) {
-    if (stage.isConnected) apply(panView({ view, dx, dy }));
+    if (stage.isConnected) apply(panView({ view, dx, dy }), "reader");
   }
 
   function start() {
     for (const destination of destinations) destination.next = 0;
-    link.locally(() => apply(entryView({ width: canvas.clientWidth, entry, maybeCard: maybeEntryCard, maybePrevious: Option.none() })));
+    link.locally(() => apply(entryView({ width: canvas.clientWidth, entry, maybeCard: maybeEntryCard, maybePrevious: Option.none() }), "reader"));
+  }
+
+  /** Next start and Next end: asks the host for the part of the page in view, and centers the symbol with the newest answer. */
+  function steer(event: DestinationEvent<Element>): DestinationAction<Element>["kind"] {
+    const { destination, action } = steerDestination({ destination: centering, event });
+    centering = destination;
+    if (action.kind === "ask")
+      whenVisible(action.target, ({ target, ...boxes }) => {
+        if (steer({ kind: "answer", question: action.question }) === "center")
+          link.locally(() => apply(centerOnSymbol({ view, symbol: target, ...boxes }), "view"));
+      });
+    return action.kind;
   }
 
   const isChild = (child: Element, parent: Element) => isSame(Option.fromNullOr(child.parentElement), parent);
@@ -141,7 +164,8 @@ export function activityViewport({
     if (!isChild(stage, canvas)) canvas.replaceChildren(stage);
     stageTop = stage.offsetTop;
     const next = entryView({ width: canvas.clientWidth, entry, maybeCard: maybeEntryCard, maybePrevious: Option.some(view) });
-    if (next.x !== view.x || next.y !== view.y || !stage.style.transform) link.locally(() => apply(next));
+    if (next.x !== view.x || next.y !== view.y || !stage.style.transform) link.locally(() => apply(next, "view"));
+    steer({ kind: "layout", question: ++questions });
   }
 
   /** Change the layout around an element, which stays where it is on the canvas. */
@@ -157,10 +181,8 @@ export function activityViewport({
     const { target, before } = maybeHeld.value;
     const after = place(target);
     if (Math.hypot(before.x - after.x, before.y - after.y) < 0.5) return;
-    const current = revision;
-    link.locally(() => apply(panView({ view, dx: before.x - after.x, dy: before.y - after.y })));
-    // A pan that is about to reveal the tooltip still applies.
-    revision = current;
+    // The view's own move: a reveal or a press still waiting for the host applies after it.
+    link.locally(() => apply(panView({ view, dx: before.x - after.x, dy: before.y - after.y }), "view"));
   }
 
   /** The part of the canvas in view, in the diagram's own coordinates. */
@@ -196,7 +218,7 @@ export function activityViewport({
     const bounds = canvas.getBoundingClientRect();
     const top = bounds.top + stageTop;
     const local = (point: Point) => ({ x: point.x - bounds.left, y: point.y - top });
-    link.locally(() => apply(zoomView({ view, requested, from: local(from), to: local(to) })));
+    link.locally(() => apply(zoomView({ view, requested, from: local(from), to: local(to) }), "reader"));
   }
   const zoomAt = (requested: number, point: Point) => zoom({ requested, from: point, to: point });
   const centre = () => {
@@ -208,11 +230,10 @@ export function activityViewport({
   plus.onclick = zoomIn;
   out.onclick = zoomOut;
   reset.onclick = start;
-  /** A new request or a manual pan supersedes a pending measurement from the host. */
+  /** Measures the target once the host says which part of the page shows. Each caller drops an answer a newer request supersedes. */
   function whenVisible(target: Element, use: (boxes: { canvas: DOMRect; target: DOMRect; visible: Visible }) => void) {
-    const request = ++revision;
     const settle = (visible: Visible) => {
-      if (signal.aborted || request !== revision || !target.isConnected) return;
+      if (signal.aborted || !target.isConnected) return;
       use({ canvas: canvas.getBoundingClientRect(), target: target.getBoundingClientRect(), visible });
     };
     if (Option.isSome(maybeVisibleRange)) {
@@ -231,17 +252,23 @@ export function activityViewport({
     });
     observer.observe(canvas);
   }
+  /** Only a newer measurement supersedes one: the region is worked out from the view when the answer comes. */
   function inspectRegion(use: (box: Box) => void) {
+    const request = ++measures;
     whenVisible(stage, (boxes) => {
+      if (request !== measures) return;
       const { left, top, right, bottom } = visibleCanvas(boxes);
       use(region({ left, top, width: right - left, height: bottom - top }));
     });
   }
+  /** The reader's move or request to move in the meantime supersedes it, and it stops Next start or Next end from following its symbol. */
   function reveal(target: Element) {
+    const request = ++moves;
+    steer({ kind: "move", mover: "reader" });
     whenVisible(target, ({ target: box, ...boxes }) => {
-      if (!box.width) return;
+      if (request !== moves || !box.width) return;
       const next = revealBox({ view, box, margin: tooltipMargin, ...boxes });
-      if (next !== view) link.locally(() => apply(next));
+      if (next !== view) link.locally(() => apply(next, "reader"));
     });
   }
   for (const destination of destinations) {
@@ -251,9 +278,9 @@ export function activityViewport({
       if (symbols.length === 0) return;
       const index = destination.next % symbols.length;
       destination.next = index + 1;
-      whenVisible(Option.getOrThrow(Arr.get(symbols, index)), ({ target, ...boxes }) =>
-        link.locally(() => apply(centerOnSymbol({ view, symbol: target, ...boxes }))),
-      );
+      // It supersedes a reveal still waiting for the host.
+      moves++;
+      steer({ kind: "press", target: Option.getOrThrow(Arr.get(symbols, index)), question: ++questions });
     };
   }
   function scrollsUsage(event: Event) {

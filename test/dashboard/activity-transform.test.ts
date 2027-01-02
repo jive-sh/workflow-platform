@@ -1,6 +1,18 @@
 import { expect, test } from "bun:test";
 import { Option } from "effect";
-import { centerOnSymbol, entryView, gridOrigin, gridSpacing, panView, revealBox, zoomView } from "../../dashboard/activity-transform";
+import {
+  centerOnSymbol,
+  entryView,
+  gridOrigin,
+  gridSpacing,
+  panView,
+  revealBox,
+  steerDestination,
+  zoomView,
+  type Destination,
+  type DestinationAction,
+  type DestinationEvent,
+} from "../../dashboard/activity-transform";
 
 const initial = entryView({ width: 390, entry: 510.25, maybeCard: Option.none(), maybePrevious: Option.none() });
 
@@ -131,4 +143,64 @@ test("the grid stays aligned with the graph after panning across fractional tile
       expect(tiles).toBeCloseTo(Math.round(tiles), 8);
     }
   }
+});
+
+const press = (target: string, question: number): DestinationEvent<string> => ({ kind: "press", target, question });
+const layout = (question: number): DestinationEvent<string> => ({ kind: "layout", question });
+const answer = (question: number): DestinationEvent<string> => ({ kind: "answer", question });
+const readerMove: DestinationEvent<string> = { kind: "move", mover: "reader" };
+/** Following the start on a new layout, or holding an open tooltip in place. */
+const viewMove: DestinationEvent<string> = { kind: "move", mover: "view" };
+const said = (action: DestinationAction<string>) =>
+  action.kind === "none" ? "-" : action.kind === "ask" ? "ask " + action.question : "center " + action.target;
+
+// The app answers a while after it is asked. A new width lays the steps out again, which shows the new layout and then refits an open model box.
+test.each([
+  { name: "a press centers its symbol when the answer comes", events: [press("start", 1), answer(1)], said: ["ask 1", "center start"] },
+  {
+    name: "the move back to the start on a new width keeps a waiting press",
+    events: [press("start", 1), viewMove, layout(2), answer(1), answer(2)],
+    said: ["ask 1", "-", "ask 2", "-", "center start"],
+  },
+  {
+    name: "answers that come in the other order still end with the newest",
+    events: [press("end", 1), layout(2), answer(2), answer(1)],
+    said: ["ask 1", "ask 2", "center end", "-"],
+  },
+  {
+    name: "a new width just after the answer centers the symbol again",
+    events: [press("start", 1), answer(1), viewMove, layout(2), answer(2)],
+    said: ["ask 1", "center start", "-", "ask 2", "center start"],
+  },
+  {
+    name: "a tooltip held in place during the new layout keeps a waiting press",
+    events: [press("start", 1), layout(2), viewMove, answer(2)],
+    said: ["ask 1", "ask 2", "-", "center start"],
+  },
+  { name: "the reader's move before the answer wins", events: [press("start", 1), readerMove, answer(1)], said: ["ask 1", "-", "-"] },
+  {
+    name: "the reader's move after a new width wins over both answers",
+    events: [press("start", 1), layout(2), readerMove, answer(1), answer(2)],
+    said: ["ask 1", "ask 2", "-", "-", "-"],
+  },
+  {
+    name: "after the reader moves, a new width leaves the view alone",
+    events: [press("start", 1), answer(1), readerMove, layout(2)],
+    said: ["ask 1", "center start", "-", "-"],
+  },
+  {
+    name: "a second press wins over the first one's answer",
+    events: [press("start", 1), press("end", 2), answer(1), answer(2)],
+    said: ["ask 1", "ask 2", "-", "center end"],
+  },
+  { name: "a new width before any press asks nothing", events: [layout(1), viewMove, answer(1)], said: ["-", "-", "-"] },
+])("$name", ({ events, said: expected }) => {
+  let destination: Destination<string> = { kind: "none" };
+  const actions: string[] = [];
+  for (const event of events) {
+    const steered: { destination: Destination<string>; action: DestinationAction<string> } = steerDestination({ destination, event });
+    destination = steered.destination;
+    actions.push(said(steered.action));
+  }
+  expect(actions).toEqual([...expected]);
 });
