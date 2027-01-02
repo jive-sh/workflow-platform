@@ -13,6 +13,7 @@ import {
   visibleCanvas,
   zoomView,
   type Point,
+  type Span,
 } from "./activity-transform";
 import { element } from "./activity-legend";
 import { findIn, isOn, isSame, targetOf } from "./dom";
@@ -60,8 +61,10 @@ export function activityViewport({
     "Drag or use arrow keys to pan. Scroll or pinch to zoom. Next start and Next end center each symbol at the current zoom. Press Home or 0 to return to the start at 100% zoom.",
   );
   let entry = 0;
+  /** The first step's card, with the icons and buttons that stand out past its sides. */
+  let maybeEntryCard = Option.none<Span>();
   let stageTop = 0;
-  let view = entryView({ width: 0, entry, maybePrevious: Option.none() });
+  let view = entryView({ width: 0, entry, maybeCard: maybeEntryCard, maybePrevious: Option.none() });
   let revision = 0;
   let notify = () => {};
   showScale(view.scale);
@@ -105,7 +108,7 @@ export function activityViewport({
 
   function start() {
     for (const destination of destinations) destination.next = 0;
-    link.locally(() => apply(entryView({ width: canvas.clientWidth, entry, maybePrevious: Option.none() })));
+    link.locally(() => apply(entryView({ width: canvas.clientWidth, entry, maybeCard: maybeEntryCard, maybePrevious: Option.none() })));
   }
 
   const isChild = (child: Element, parent: Element) => isSame(Option.fromNullOr(child.parentElement), parent);
@@ -121,6 +124,15 @@ export function activityViewport({
     const maybeDot = Option.map(findIn(flow, ".start"), (start) => start.getBoundingClientRect());
     for (const { button, selector } of destinations) button.disabled = Option.isNone(findIn(flow, selector));
     entry = Option.match(maybeDot, { onNone: () => bounds.width / 2, onSome: (dot) => dot.left + dot.width / 2 - bounds.left }) / scale;
+    // The kind icon, model stack and comment button sit half outside the card, and its count past its right side.
+    maybeEntryCard = Option.map(findIn(flow, ".activity"), (card) => {
+      const box = card.getBoundingClientRect();
+      const parts = Array.from(card.querySelectorAll(":scope > .badges, :scope > .comment, :scope > .step-count"), (part) => part.getBoundingClientRect());
+      return {
+        left: (parts.reduce((left, part) => Math.min(left, part.left), box.left) - bounds.left) / scale,
+        right: (parts.reduce((right, part) => Math.max(right, part.right), box.right) - bounds.left) / scale,
+      };
+    });
     if (!isChild(flow, stage)) {
       removeFlow();
       stage.prepend(flow);
@@ -128,7 +140,7 @@ export function activityViewport({
     flow.classList.remove("measuring");
     if (!isChild(stage, canvas)) canvas.replaceChildren(stage);
     stageTop = stage.offsetTop;
-    const next = entryView({ width: canvas.clientWidth, entry, maybePrevious: Option.some(view) });
+    const next = entryView({ width: canvas.clientWidth, entry, maybeCard: maybeEntryCard, maybePrevious: Option.some(view) });
     if (next.x !== view.x || next.y !== view.y || !stage.style.transform) link.locally(() => apply(next));
   }
 
@@ -174,6 +186,7 @@ export function activityViewport({
     removeFlow();
     canvas.replaceChildren();
     entry = 0;
+    maybeEntryCard = Option.none();
     start();
   }
 

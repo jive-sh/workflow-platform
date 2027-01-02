@@ -1,6 +1,7 @@
 // Every figure and name the workflow views show, in words with its unit. No meaning rests on colour
 // alone, so each badge, slice and panel line says what it means in words.
-import { Option, Record } from "effect";
+import { Array as Arr, Option, Record } from "effect";
+import type { ActivityModel } from "../src/activity";
 import type { GraphStep } from "../src/graph";
 
 const number = (value: number): string => value.toLocaleString("en-US");
@@ -67,4 +68,30 @@ export const accessWords = (step: GraphStep, serviceWords: Readonly<Record<strin
     `Can read tasks of: ${list(tasks.read.map(workflowWords))}.`,
     `Can change tasks of: ${list(tasks.write.map(workflowWords))}.`,
   ];
+};
+
+/**
+ * A model group's choices in priority order, each named as a finished run names its model ("claude-opus-5-5 via First account"):
+ * with the account the diagram's latest readings show for that choice, and alone where they show none. Readings of other
+ * choices than the declared ones, such as a report from before a change to the group, name no account. Pure.
+ */
+export const modelChoiceWords = ({
+  choices,
+  maybeReadings,
+}: {
+  readonly choices: ReadonlyArray<{ readonly model: string }>;
+  readonly maybeReadings: Option.Option<ReadonlyArray<Pick<ActivityModel, "name" | "connector">>>;
+}): ReadonlyArray<string> => {
+  const maybeSame = Option.filter(
+    maybeReadings,
+    (readings) => readings.length === choices.length && Arr.zip(readings, choices).every(([reading, { model }]) => reading.name === model),
+  );
+  return choices.map(({ model }, index) => {
+    const maybeReading = Option.flatMap(maybeSame, (readings) => Arr.get(readings, index));
+    const maybeAccount = Option.filter(
+      Option.flatMap(maybeReading, (reading) => Option.fromUndefinedOr(reading.connector)),
+      (account) => account.length > 0,
+    );
+    return Option.match(maybeAccount, { onNone: () => model, onSome: (account) => `${model} via ${account}` });
+  });
 };

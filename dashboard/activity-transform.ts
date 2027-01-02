@@ -21,11 +21,43 @@ export function gridOrigin({ x, y, scale }: Point & { scale: number }): Point {
   return { x: offset(x), y: offset(y) };
 }
 
-/** Layout may move the entry when the first snapshot arrives. Only follow it until the reader moves. */
-export function entryView({ width, entry, maybePrevious }: { width: number; entry: number; maybePrevious: Option.Option<View> }): View {
+/** How far the first step's card stays from the canvas's sides when the opening view moves it into sight. */
+export const entryMargin = 8;
+
+/** Where a box starts and ends across the diagram, at its natural size. */
+export interface Span {
+  readonly left: number;
+  readonly right: number;
+}
+
+/**
+ * Layout may move the entry when the first snapshot arrives. Only follow it until the reader moves.
+ * The start is centered unless that cuts off the first step's card: one that fits is moved just into view,
+ * and one wider than the canvas shows its left edge, and the reader pans to read the rest.
+ */
+export function entryView({
+  width,
+  entry,
+  maybeCard,
+  maybePrevious,
+}: {
+  width: number;
+  entry: number;
+  maybeCard: Option.Option<Span>;
+  maybePrevious: Option.Option<View>;
+}): View {
+  const centered = width / 2 - entry;
+  const x = Option.match(maybeCard, {
+    onNone: () => centered,
+    onSome: ({ left, right }) => {
+      const showsLeft = entryMargin - left;
+      if (right - left > width - 2 * entryMargin) return showsLeft;
+      return Math.min(width - entryMargin - right, Math.max(showsLeft, centered));
+    },
+  });
   return Option.getOrElse(
     Option.filter(maybePrevious, (previous) => !previous.followStart),
-    () => ({ x: width / 2 - entry, y: 0, scale: 1, followStart: true }),
+    () => ({ x, y: 0, scale: 1, followStart: true }),
   );
 }
 

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Option } from "effect";
 import { placeTooltip, positionStackTooltip, positionTooltip } from "../../dashboard/activity-tooltip";
 
 const view = { x: 0, y: 0, width: 390, height: 600 };
@@ -30,7 +31,7 @@ test.each([
   { edge: "bottom left", x: 10, y: 560, side: "right", left: 52, top: 512 },
 ])("the model panel fits at the $edge edge and points at the inspected model", ({ x, y, side, left, top }) => {
   const stack = { x, y, width: 32, height: 32 };
-  const panel = positionStackTooltip({ stack, labelTop: y - 25, chip: stack, size, view, openingHeight: size.height });
+  const panel = positionStackTooltip({ stack, labelTop: y - 25, chip: stack, size, view, openingHeight: size.height, maybeSide: Option.none() });
   expect(panel).toMatchObject({ side, x: left, y: top });
   expect(panel.y + panel.pointer).toBe(y + 16);
 });
@@ -43,7 +44,7 @@ test.each([
   const size = { width: 320, height: 240 };
   for (const offset of [2, 17, 38, 53]) {
     const chip = { x: stack.x + 6, y: y + offset, width: 20, height: 20 };
-    const panel = positionStackTooltip({ stack, labelTop: y - 25, chip, view, size, openingHeight: size.height });
+    const panel = positionStackTooltip({ stack, labelTop: y - 25, chip, view, size, openingHeight: size.height, maybeSide: Option.none() });
     expect(panel).toMatchObject({ side, x: 8, y: top, pointer: 56 });
     expect(panel.maxHeight).toBeGreaterThanOrEqual(size.height);
   }
@@ -51,7 +52,7 @@ test.each([
 
 test("keyboard focus on a model outside the canvas keeps its tooltip inside the visible area", () => {
   const stack = { x: 760, y: 820, width: 32, height: 75 };
-  const panel = positionStackTooltip({ stack, labelTop: stack.y - 25, chip: stack, size, view, openingHeight: size.height });
+  const panel = positionStackTooltip({ stack, labelTop: stack.y - 25, chip: stack, size, view, openingHeight: size.height, maybeSide: Option.none() });
   expect(panel).toMatchObject({ side: "left", x: 182, y: 512, pointer: 66 });
 });
 
@@ -59,15 +60,35 @@ test("a tall subscription is limited to the visible slice of a panned diagram", 
   const view = { x: -140, y: 500, width: 320, height: 360 };
   const stack = { x: 40, y: 600, width: 32, height: 75 };
   const size = { width: 304, height: 410 };
-  const panel = positionStackTooltip({ stack, labelTop: stack.y - 25, chip: stack, size, view, openingHeight: size.height });
+  const panel = positionStackTooltip({ stack, labelTop: stack.y - 25, chip: stack, size, view, openingHeight: size.height, maybeSide: Option.none() });
   expect(panel).toEqual({ side: "below", x: -132, y: 685, maxHeight: 167, pointer: 188 });
   expect(panel.y + panel.maxHeight).toBe(852);
+});
+
+// App 0.94.0 on a phone 412 wide, in CSS pixels: comment answering's four-model stack, and a model box whose lines need 250.
+const phone = { stack: { x: 172, y: 332, width: 34, height: 77 }, labelTop: 298, size: { width: 320, height: 250 } };
+test.each([
+  { name: "in the slice of the page shown scrolls above", top: 57, height: 590, kept: Option.none(), side: "above", y: 65, room: 223 },
+  { name: "in fullscreen then moves below and fits", top: 57, height: 790, kept: Option.some("above" as const), side: "below", y: 419, room: 420 },
+  { name: "stays below where it fits", top: -200, height: 1100, kept: Option.some("below" as const), side: "below", y: 419, room: 473 },
+  { name: "opens on the larger side", top: -200, height: 1100, kept: Option.none(), side: "above", y: 38, room: 480 },
+  { name: "with room for neither scrolls on the larger", top: 250, height: 250, kept: Option.some("above" as const), side: "below", y: 419, room: 73 },
+])("a model box $name", ({ top, height, kept, side, y, room }) => {
+  const { stack, labelTop, size } = phone;
+  const view = { x: 0, y: top, width: 412, height };
+  const panel = positionStackTooltip({ stack, labelTop, chip: stack, size, view, openingHeight: size.height, maybeSide: kept });
+  expect(panel).toMatchObject({ side, x: 29, y, maxHeight: room });
+  // The box is as tall as its lines or its room, and stays inside the room it was given.
+  const shown = Math.min(size.height, panel.maxHeight);
+  expect(panel.y).toBeGreaterThanOrEqual(top + 8);
+  expect(panel.y + shown).toBeLessThanOrEqual(top + height - 8);
+  expect(side === "above" ? panel.y + shown + 10 <= labelTop : panel.y >= stack.y + stack.height + 10).toBe(true);
 });
 
 test("switching subscriptions keeps the panel still and points to the inspected chip", () => {
   const stack = { x: 300, y: 250, width: 32, height: 45 };
   const at = (chip: typeof stack, height: number) =>
-    positionStackTooltip({ stack, labelTop: stack.y - 25, chip, size: { ...size, height }, view, openingHeight: size.height });
+    positionStackTooltip({ stack, labelTop: stack.y - 25, chip, size: { ...size, height }, view, openingHeight: size.height, maybeSide: Option.none() });
   const first = at({ x: 306, y: 252, width: 20, height: 20 }, 80);
   const second = at({ x: 303, y: 267, width: 26, height: 26 }, 120);
   expect(second).toMatchObject({ x: first.x, y: first.y });

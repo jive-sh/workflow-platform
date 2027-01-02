@@ -1,10 +1,12 @@
 import type { ConvexClient } from "convex/browser";
 import type { DefaultFunctionArgs, FunctionArgs, FunctionReference, FunctionReturnType } from "convex/server";
 import type { Infer } from "convex/values";
-import { Array as Arr, Effect, Option, Predicate, Result, Schedule, Schema } from "effect";
-import { generativeResourceNames, type GraphLine, type GraphStep, type TaskFile, type WorkflowGraph } from "../src/graph";
+import { Array as Arr, Effect, Option, Predicate, Record, Result, Schedule, Schema } from "effect";
+import { generativeResourceNames, type GraphLine, type GraphStep, type LineLimit, type TaskFile, type WorkflowGraph } from "../src/graph";
 import { modelGroupOf } from "../src/graph-reads";
+import { idWords, outcomeLabel } from "../src/outcome-labels";
 import type { Immutable } from "../src/immutable";
+import type { ActivityRuntime } from "../src/activity";
 import type { ActivityData, ActivitySelection } from "./activity";
 import { differenceWords } from "./compare";
 import {
@@ -23,7 +25,7 @@ import {
 } from "./figures";
 import { escape, linePanel, type PlaceTasks, type StepRuns, stepPanelWithQueue } from "./panel";
 import type * as Wire from "./query-validators";
-import { accessWords, dollars, duration, workflowWords } from "./words";
+import { accessWords, dollars, duration, modelChoiceWords, workflowWords } from "./words";
 
 type Query<Args extends DefaultFunctionArgs, Result> = FunctionReference<"query", "public", Args, Result>;
 
@@ -70,6 +72,11 @@ export interface WorkflowInspectionOptions {
   readonly findFileHref: (file: TaskFile) => Option.Option<string>;
   /** The organization's own worker services in words, beside the platform's. */
   readonly serviceWords: Readonly<Record<string, string>>;
+  /**
+   * The latest readings the activity diagram beside the panel shows (its `maybeRuntime`), so a step's model priority names
+   * each choice's account as the diagram's model box does. With none, the panel names the models alone.
+   */
+  readonly findDiagramReadings: () => Option.Option<ActivityRuntime>;
 }
 /** Inspects a definition alone, in light colours, and shows tasks by their ids. */
 export const INSPECTION_DEFAULTS = {
@@ -79,6 +86,7 @@ export const INSPECTION_DEFAULTS = {
   findTaskName: () => Option.none<string>(),
   findFileHref: () => Option.none<string>(),
   serviceWords: {},
+  findDiagramReadings: () => Option.none<ActivityRuntime>(),
 } as const;
 
 export interface WorkflowInspection {
@@ -186,21 +194,21 @@ const placeTasks = (options: WorkflowInspectionOptions, total: number, rows: Rea
   })),
 });
 
-const finishedRuns = Effect.fn(function* (options: WorkflowInspectionOptions, reader: Readings, workflow: string, step: GraphStep) {
+const finishedRuns = Effect.fn(function* (options: WorkflowInspectionOptions, reader: Readings, graph: WorkflowGraph, step: GraphStep) {
   // The query gives newest starts first, including runs that haven't finished.
-  const page = yield* reader.runs(workflow, step.id);
+  const page = yield* reader.runs(graph.name, step.id);
   const finished = page.page
     .flatMap((run) => Option.toArray(Option.map(Option.fromUndefinedOr(run.endedAt), (endedAt) => ({ ...run, endedAt }))))
     .slice(0, RUNS);
   return yield* Effect.forEach(finished, (run) =>
     Effect.gen(function* () {
-      const maybeRecord = Option.fromNullOr(yield* reader.task(workflow, run.task));
+      const maybeRecord = Option.fromNullOr(yield* reader.task(graph.name, run.task));
       const maybeSpend = step.kind === "agent" ? Option.some(run.spend) : Option.none();
       return {
         taskName: Option.match(maybeRecord, { onNone: () => run.task, onSome: ({ fields }) => taskName(options, fields, run.task) }),
         call: run.call,
         endedAt: run.endedAt,
-        maybeEndState: Option.fromUndefinedOr(run.endState),
+        maybeEndState: Option.map(Option.fromUndefinedOr(run.endState), (endState) => outcomeLabel({ graph, step: step.id, endState })),
         maybeError: Option.fromUndefinedOr(run.error),
         maybeAgent: Option.fromUndefinedOr(run.agent),
         maybeTokens: Option.map(maybeSpend, tokensOf),
@@ -221,14 +229,14 @@ const runsOf = Effect.fn(function* (
   const maybeSubWorkflow = subWorkflowOf(step);
   if (Option.isNone(maybeSubWorkflow))
     return {
-      runs: yield* finishedRuns(options, reader, options.graph.name, step),
+      runs: yield* finishedRuns(options, reader, options.graph, step),
       from: "The step's latest runs that have finished, newest first.",
     };
   const name = workflowWords(maybeSubWorkflow.value);
   if (Option.isNone(maybeInner)) return { runs: [], from: `The ${name} workflow is not registered.` };
   const inner = maybeInner.value;
   const agents = inner.steps.filter((each) => each.kind === "agent");
-  const runs = yield* Effect.forEach(agents, (agent) => finishedRuns(options, reader, inner.name, agent), { concurrency: "unbounded" });
+  const runs = yield* Effect.forEach(agents, (agent) => finishedRuns(options, reader, inner, agent), { concurrency: "unbounded" });
   return {
     runs: runs
       .flat()
@@ -252,9 +260,16 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
     () => [],
   );
   const ungrouped = Option.isSome(maybeLive) ? priority : generativeResourceNames(options.graph, step);
+  // A group's choices name their accounts where the diagram's latest readings show them.
+  const maybeReadings = Option.flatMap(Option.fromUndefinedOr(step.modelGroup), (group) =>
+    Option.flatMap(
+      Option.flatMap(options.findDiagramReadings(), (runtime) => Option.fromUndefinedOr(runtime.modelGroups)),
+      (groups) => Option.map(Record.get(groups, group), ({ choices }) => choices),
+    ),
+  );
   const models = Option.isNone(Option.fromUndefinedOr(step.modelGroup))
     ? ungrouped
-    : Option.match(modelGroupOf(options.graph, step), { onNone: () => [], onSome: ({ choices }) => choices.map((choice) => choice.model) });
+    : Option.match(modelGroupOf(options.graph, step), { onNone: () => [], onSome: ({ choices }) => modelChoiceWords({ choices, maybeReadings }) });
   if (models.length) extra.push(`Model priority: ${models.join(" → ")}`);
   extra.unshift(
     ...Option.toArray(
@@ -268,9 +283,10 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
   if (Option.isNone(maybeLive)) {
     const own = step.kind === "agent" ? "An agent step" : "A code step";
     const kind = Option.match(maybeSubWorkflow, { onNone: () => own, onSome: (workflow) => `Runs the ${workflowWords(workflow)} workflow` });
+    const ends = step.endStates.map((endState) => `<li>${escape(outcomeLabel({ graph: options.graph, step: step.id, endState }))}</li>`).join("");
     return `<h2>Step: ${escape(name)}</h2>
       <p class="jive-sub">${escape(kind)}. This version isn't running, so it has no tasks or runs.</p>
-      <h3>End states</h3><ul class="jive-ends">${step.endStates.map((end) => `<li>${escape(end)}</li>`).join("")}</ul>
+      <h3>End states</h3><ul class="jive-ends">${ends}</ul>
       ${extra.map((line) => `<p class="jive-sub">${escape(line)}</p>`).join("")}`;
   }
   const { reader, counts } = maybeLive.value;
@@ -309,7 +325,7 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
       calls: stats.calls,
       maybeTokens: spends ? Option.some({ input: spend.fresh + spend.cacheWrite + spend.cacheRead, output: spend.output }) : Option.none(),
       timePerTaskMs: { median: stats.perTask.wallSeconds.median * 1000, p90: stats.perTask.wallSeconds.p90 * 1000 },
-      endStates: stats.endStates.map((end) => ({ end: end.endState, runs: end.runs })),
+      endStates: stats.endStates.map((end) => ({ end: outcomeLabel({ graph: options.graph, step: step.id, endState: end.endState }), runs: end.runs })),
       over: Option.match(maybeCountedSince, {
         onNone: () => "all runs so far",
         onSome: (countedSince) => `runs that started in the last ${duration(now - countedSince)}`,
@@ -333,16 +349,19 @@ const inspectStep = Effect.fn(function* (options: WorkflowInspectionOptions, ste
 
 const inspectLine = Effect.fn(function* (options: WorkflowInspectionOptions, line: GraphLine, maybeLive: Option.Option<Live>) {
   const { graph } = options;
+  // Outcomes and end states as the diagram names them.
   const from =
     "event" in line.from
       ? `the event ${line.from.event}`
       : "step" in line.from
-        ? `${nameOf(graph, line.from.step)} ending "${line.from.endState}"`
-        : `the end state "${line.from.end}"`;
-  const into = "step" in line.to ? nameOf(graph, line.to.step) : `the end state "${line.to.end}"`;
+        ? `${nameOf(graph, line.from.step)} ending "${outcomeLabel({ graph, step: line.from.step, endState: line.from.endState })}"`
+        : `the end state "${idWords(line.from.end)}"`;
+  const into = "step" in line.to ? nameOf(graph, line.to.step) : `the end state "${idWords(line.to.end)}"`;
+  const limitWords = ({ times, giveUp }: LineLimit) =>
+    `At most ${times} times, then "${"step" in line.from ? outcomeLabel({ graph, step: line.from.step, endState: giveUp }) : giveUp}".`;
   const extra = [
     ...Option.toArray(Option.filter(Option.fromUndefinedOr(line.guard), (guard) => guard.length > 0)),
-    ...Option.toArray(Option.map(Option.fromUndefinedOr(line.limit), ({ times, giveUp }) => `At most ${times} times, then "${giveUp}".`)),
+    ...Option.toArray(Option.map(Option.fromUndefinedOr(line.limit), limitWords)),
   ];
   if (Option.isNone(maybeLive) || "end" in line.to) {
     if (Option.isNone(maybeLive)) extra.push("This version isn't running, so nothing waits on it.");

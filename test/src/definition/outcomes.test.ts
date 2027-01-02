@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { Option, pipe, Schema } from "effect";
 import { activityOfGraph } from "../../../src/activity-graph";
 import { activityInputTitle } from "../../../src/activity";
-import { inputPlacesOf, problemsOf } from "../../../src/graph";
+import { inputPlacesOf, problemsOf, type WorkflowGraph } from "../../../src/graph";
+import { outcomeLabel } from "../../../src/outcome-labels";
 import * as TaskSchema from "../../../src/definition/task-schema";
 import * as Workflow from "../../../src/definition/workflow";
 import { itemOf, nth } from "../../present";
@@ -71,6 +72,32 @@ test("each outcome names its own queue, including converging paths, retries and 
     ["step.check.failed>end.stopped", "failed"],
     ["step.publish.sent>end.published", "sent"],
   ]);
+});
+
+const unlabelled: WorkflowGraph = {
+  ...graph,
+  steps: [...graph.steps, { id: "reply", kind: "code", endStates: ["givenUp", "drafted"] }],
+  lines: [...graph.lines, { id: "reply.givenUp", from: { step: "reply", endState: "givenUp" }, to: { end: "stopped" } }],
+};
+test.each([
+  { step: "check", endState: "yes", label: "Tests passed" },
+  { step: "check", endState: "skip", label: "Already checked" },
+  { step: "check", endState: "retry", label: "retry" },
+  { step: "reply", endState: "givenUp", label: "given Up" },
+  { step: "reply", endState: "drafted", label: "drafted" },
+  { step: "publish", endState: "yes", label: "yes" },
+])("the panel names $step ending $endState as the diagram does: $label", ({ step, endState, label }) => {
+  expect(outcomeLabel({ graph: unlabelled, step, endState })).toBe(label);
+});
+
+test("every outcome a line leaves from has the words of that line in the diagram", () => {
+  const edges = new Map(activityOfGraph(unlabelled).edges.map((edge) => [edge.id, itemOf(edge, "guard")]));
+  for (const line of unlabelled.lines) {
+    if (!("step" in line.from)) continue;
+    expect(Option.some(outcomeLabel({ graph: unlabelled, step: line.from.step, endState: line.from.endState }))).toEqual(
+      Option.fromUndefinedOr(edges.get(line.id)),
+    );
+  }
 });
 
 test("legacy activity inputs and stored guards keep their names without a second queue definition", () => {
