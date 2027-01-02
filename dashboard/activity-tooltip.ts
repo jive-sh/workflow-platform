@@ -90,6 +90,35 @@ export function positionStackTooltip({
   return { side, x, y, pointer: clamp(center - x, corner, size.width - corner), maxHeight };
 }
 
+/**
+ * When the canvas changes size, update an open model panel's vertical view only while its stack and inspected chip
+ * sit inside the visible area. If the reader panned away from the stack, keep its opening view so the panel stays
+ * anchored to its stack instead of clamping into the off-stack viewport.
+ */
+export function refitStackView({
+  relativeView,
+  stack,
+  labelTop,
+  chip,
+  view,
+}: {
+  readonly relativeView: Box;
+  readonly stack: Box;
+  readonly labelTop: number;
+  readonly chip: Box;
+  readonly view: Box;
+}): Box {
+  const top = view.y + tooltipMargin;
+  const bottom = view.y + view.height - tooltipMargin;
+  const chipCenter = chip.y + chip.height / 2;
+  const inViewX = view.width > 0 && stack.x + stack.width > view.x && stack.x < view.x + view.width;
+  const stackInViewY = labelTop >= view.y && stack.y + stack.height <= view.y + view.height;
+  const chipInViewY = chipCenter >= top + corner && chipCenter <= bottom - corner;
+  const hasRoomY = labelTop - gap >= top || stack.y + stack.height + gap <= bottom;
+  if (!inViewX || !stackInViewY || !chipInViewY || !hasRoomY) return relativeView;
+  return { ...relativeView, y: view.y - stack.y, height: view.height };
+}
+
 /** Choose once, on opening, from the part of the diagram in view. */
 export function placeTooltip({ target, size, view }: { target: Box; size: Size; view: Box }): TooltipPlacement {
   const shift = slide({ center: target.x + target.width / 2, length: size.width, from: view.x, to: view.x + view.width });
