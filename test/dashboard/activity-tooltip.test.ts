@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Option } from "effect";
-import { placeTooltip, positionStackTooltip, positionTooltip } from "../../dashboard/activity-tooltip";
+import { placeTooltip, positionStackTooltip, positionTooltip, refitStackView } from "../../dashboard/activity-tooltip";
 
 const view = { x: 0, y: 0, width: 390, height: 600 };
 const size = { width: 200, height: 80 };
@@ -109,4 +109,118 @@ test("new readings can resize an open tooltip without changing its side or losin
   expect(next.y + 200 + 10).toBe(target.y);
   expect(next.x + next.pointer).toBe(36);
   expect(next.pointer).toBeGreaterThanOrEqual(14);
+});
+
+test.each([
+  { name: "far below the viewport", currentView: { x: 0, y: 0, width: 390, height: 760 } },
+  { name: "far above the viewport", currentView: { x: 0, y: 2400, width: 390, height: 760 } },
+  { name: "far right of the viewport", currentView: { x: -900, y: 1200, width: 390, height: 760 } },
+  { name: "far left of the viewport", currentView: { x: 900, y: 1200, width: 390, height: 760 } },
+  { name: "partially clipped at the bottom edge", currentView: { x: 0, y: 980, width: 390, height: 550 } },
+  { name: "in a hidden zero-size viewport", currentView: { x: 0, y: 1200, width: 0, height: 0 } },
+])("refit on a narrow canvas keeps an off-screen stack anchored when $name", ({ currentView }) => {
+  const stack = { x: 172, y: 1500, width: 34, height: 77 };
+  const labelTop = stack.y - 25;
+  const chip = { x: stack.x + 4, y: stack.y + 24, width: 26, height: 26 };
+  const panelSize = { width: 320, height: 180 };
+  const openingView = { x: 0, y: 1200, width: 390, height: 600 };
+  const openingRelative = { ...openingView, x: openingView.x - stack.x, y: openingView.y - stack.y };
+  const at = (box: typeof openingView, maybeSide: Option.Option<"above" | "below">) =>
+    positionStackTooltip({ stack, labelTop, chip, size: panelSize, view: box, openingHeight: panelSize.height, maybeSide });
+  const before = at(openingView, Option.none());
+  expect(before.side).toBe("above");
+
+  const refittedRelative = refitStackView({ relativeView: openingRelative, stack, labelTop, chip, view: currentView });
+  expect(refittedRelative).toBe(openingRelative);
+  const afterView = { ...refittedRelative, x: refittedRelative.x + stack.x, y: refittedRelative.y + stack.y };
+  const after = at(afterView, Option.some("above"));
+
+  expect(after).toEqual(before);
+  const shown = Math.min(panelSize.height, after.maxHeight);
+  const panelGap = after.side === "above" ? labelTop - (after.y + shown) : after.y - (stack.y + stack.height);
+  expect(panelGap).toBe(10);
+});
+
+test.each([
+  { name: "far below the viewport", currentView: { x: 0, y: 0, width: 1280, height: 760 } },
+  { name: "far above the viewport", currentView: { x: 0, y: 2400, width: 1280, height: 760 } },
+  { name: "far right of the viewport", currentView: { x: -1600, y: 1200, width: 1280, height: 760 } },
+  { name: "far left of the viewport", currentView: { x: 1600, y: 1200, width: 1280, height: 760 } },
+])("refit on a wide canvas keeps an off-screen stack aligned with its chip when $name", ({ currentView }) => {
+  const stack = { x: 520, y: 1560, width: 34, height: 77 };
+  const labelTop = stack.y - 25;
+  const chip = { x: stack.x + 4, y: stack.y + 24, width: 26, height: 26 };
+  const panelSize = { width: 320, height: 180 };
+  const openingView = { x: 0, y: 1200, width: 1280, height: 800 };
+  const openingRelative = { ...openingView, x: openingView.x - stack.x, y: openingView.y - stack.y };
+  const at = (box: typeof openingView) =>
+    positionStackTooltip({ stack, labelTop, chip, size: panelSize, view: box, openingHeight: panelSize.height, maybeSide: Option.none() });
+  const before = at(openingView);
+  expect(before.side).toBe("left");
+
+  const refittedRelative = refitStackView({ relativeView: openingRelative, stack, labelTop, chip, view: currentView });
+  expect(refittedRelative).toBe(openingRelative);
+  const afterView = { ...refittedRelative, x: refittedRelative.x + stack.x, y: refittedRelative.y + stack.y };
+  const after = at(afterView);
+
+  expect(after).toEqual(before);
+  expect(stack.x - (after.x + panelSize.width)).toBe(10);
+  expect(after.y + after.pointer).toBe(chip.y + chip.height / 2);
+});
+
+test("refit expands an on-screen scrolling model panel in fullscreen and shrinks it back on exit", () => {
+  const { stack, labelTop, size: panelSize } = phone;
+  const chip = { x: stack.x + 4, y: stack.y + 24, width: 26, height: 26 };
+  const embeddedView = { x: 0, y: 57, width: 412, height: 590 };
+  const fullscreenView = { x: 0, y: 57, width: 412, height: 790 };
+  const openingRelative = { ...embeddedView, x: embeddedView.x - stack.x, y: embeddedView.y - stack.y };
+  const at = (relative: typeof embeddedView, maybeSide: Option.Option<"above" | "below">) =>
+    positionStackTooltip({
+      stack,
+      labelTop,
+      chip,
+      size: panelSize,
+      view: { ...relative, x: relative.x + stack.x, y: relative.y + stack.y },
+      openingHeight: panelSize.height,
+      maybeSide,
+    });
+
+  const embedded = at(openingRelative, Option.none());
+  expect(embedded).toMatchObject({ side: "above", y: 65, maxHeight: 223 });
+
+  const expandedRelative = refitStackView({ relativeView: openingRelative, stack, labelTop, chip, view: fullscreenView });
+  expect(expandedRelative).toEqual({ ...openingRelative, y: fullscreenView.y - stack.y, height: fullscreenView.height });
+  expect(at(expandedRelative, Option.some("above"))).toMatchObject({ side: "below", y: 419, maxHeight: 420 });
+
+  const restoredRelative = refitStackView({ relativeView: expandedRelative, stack, labelTop, chip, view: embeddedView });
+  expect(restoredRelative).toEqual({ ...openingRelative, y: embeddedView.y - stack.y, height: embeddedView.height });
+  expect(at(restoredRelative, Option.some("below"))).toMatchObject({ side: "above", y: 65, maxHeight: 223 });
+});
+
+test("refit keeps an on-screen model panel in place when fullscreen widens a canvas where it already fits", () => {
+  const stack = { x: 172, y: 332, width: 34, height: 77 };
+  const labelTop = 298;
+  const chip = { x: stack.x + 4, y: stack.y + 24, width: 26, height: 26 };
+  const panelSize = { width: 320, height: 180 };
+  const embeddedView = { x: 0, y: 57, width: 380, height: 590 };
+  const fullscreenView = { x: 0, y: 57, width: 412, height: 790 };
+  const openingRelative = { ...embeddedView, x: embeddedView.x - stack.x, y: embeddedView.y - stack.y };
+  const at = (relative: typeof embeddedView, maybeSide: Option.Option<"above" | "below">) =>
+    positionStackTooltip({
+      stack,
+      labelTop,
+      chip,
+      size: panelSize,
+      view: { ...relative, x: relative.x + stack.x, y: relative.y + stack.y },
+      openingHeight: panelSize.height,
+      maybeSide,
+    });
+
+  const embedded = at(openingRelative, Option.none());
+  expect(embedded).toMatchObject({ side: "above", y: 108 });
+
+  const refittedRelative = refitStackView({ relativeView: openingRelative, stack, labelTop, chip, view: fullscreenView });
+  expect(refittedRelative.width).toBe(embeddedView.width);
+  const expanded = at(refittedRelative, Option.some("above"));
+  expect(expanded).toMatchObject({ side: embedded.side, x: embedded.x, y: embedded.y, pointer: embedded.pointer });
 });

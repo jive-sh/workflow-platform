@@ -6,7 +6,7 @@ import { durationText, findTaskCount, taskCountText, taskStatusLabel, type TaskS
 import { icon, type SymbolName } from "./activity-icons";
 import { subscriptionUsageHtml } from "./activity-usage-table";
 import { adoptNothing, reconcileChildren } from "./activity-reconcile";
-import { placeTooltip, positionStackTooltip, positionTooltip, tooltipMargin, type Box, type TooltipPlacement } from "./activity-tooltip";
+import { placeTooltip, positionStackTooltip, positionTooltip, refitStackView, tooltipMargin, type Box, type TooltipPlacement } from "./activity-tooltip";
 import type { activityViewport } from "./activity-viewport";
 import { findIn, isOn, isSame, parentOf } from "./dom";
 
@@ -62,6 +62,11 @@ export function activityDetails({
   const isActive = (element: Element) => isSame(maybeActive, element);
   const tooltipOf = (element: Element) => Option.getOrThrow(Option.fromUndefinedOr(tooltips.get(element)));
   const tasksOf = (element: Element) => Option.getOrThrow(Option.fromUndefinedOr(taskLists.get(element)));
+  const stackGeometry = (element: HTMLElement) => {
+    const stack = viewport.region(element.getBoundingClientRect());
+    const label = Option.getOrThrow(findIn(parentOf(element), ".model-group-label"));
+    return { stack, labelTop: viewport.region(label.getBoundingClientRect()).y };
+  };
 
   /** Close the tooltip. The result says whether one was open. */
   function dismiss() {
@@ -91,9 +96,7 @@ export function activityDetails({
     if (Option.isSome(maybeStackPlacement)) {
       const placement = maybeStackPlacement.value;
       const { element, relativeView, openingHeight, maybeSide } = placement;
-      const stack = viewport.region(element.getBoundingClientRect());
-      const label = Option.getOrThrow(findIn(parentOf(element), ".model-group-label"));
-      const labelTop = viewport.region(label.getBoundingClientRect()).y;
+      const { stack, labelTop } = stackGeometry(element);
       const view = { ...relativeView, x: relativeView.x + stack.x, y: relativeView.y + stack.y };
       const panel = positionStackTooltip({ stack, labelTop, chip: target, size, view, openingHeight, maybeSide });
       if (panel.side === "above" || panel.side === "below") maybeStackPlacement = Option.some({ ...placement, maybeSide: Option.some(panel.side) });
@@ -149,15 +152,18 @@ export function activityDetails({
     place();
   }
 
-  /** The canvas changed size: an open model panel takes the room it now has above and below, at the width it opened with. */
+  /** The canvas changed size: an open model panel takes the room it now has above and below while its stack is in view. */
   function refit() {
     if (Option.isNone(maybeActive) || Option.isNone(maybeStackPlacement)) return;
     const button = maybeActive.value;
     viewport.inspectRegion((view) => {
       if (!isActive(button) || Option.isNone(maybeStackPlacement)) return;
       const opened = maybeStackPlacement.value;
-      const stack = viewport.region(opened.element.getBoundingClientRect());
-      maybeStackPlacement = Option.some({ ...opened, relativeView: { ...opened.relativeView, y: view.y - stack.y, height: view.height } });
+      const { stack, labelTop } = stackGeometry(opened.element);
+      const chip = viewport.region(button.getBoundingClientRect());
+      const relativeView = refitStackView({ relativeView: opened.relativeView, stack, labelTop, chip, view });
+      if (relativeView === opened.relativeView) return;
+      maybeStackPlacement = Option.some({ ...opened, relativeView });
       place();
     });
   }
