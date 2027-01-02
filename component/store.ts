@@ -36,6 +36,7 @@ import { internal } from "./_generated/api";
 import { decide, deleteReview, type Review } from "./review";
 import { actionHookReference, mutationHookReference } from "./hooks";
 import { type DeletedRun, releaseHookOf, releaseTranscripts } from "./releasedFiles";
+import { deleteKeyClaimsOfWorkflow } from "./keyClaims";
 import { notesOfTask } from "./notes";
 import { everyRow, rowsUntilFound } from "../src/rows";
 import {
@@ -1455,6 +1456,7 @@ export class ConvexWorkflowStore implements IWorkflowStore {
     const name = workflow.name;
     this.workflowCache.delete(name);
     yield* Effect.promise(() => deleteWorkflowPlaceCounts(this.ctx.db, name));
+    yield* Effect.promise(() => deleteKeyClaimsOfWorkflow(this.ctx.db, name));
     const released: Array<DeletedRun> = [];
     for (;;) {
       const streaks = yield* Effect.promise(() =>

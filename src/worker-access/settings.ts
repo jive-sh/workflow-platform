@@ -43,6 +43,11 @@ export interface WorkflowReferences {
    * none, `reportModels` refuses, and a worker's report lasts only as long after its last take.
    */
   readonly maybeReportModels: Option.Option<WorkerFunctionReference<"mutation">>;
+  /**
+   * Claims a key for a running run's task (`workflowFunctions`' `claimKey`). With none, the worker mutation
+   * `claimKey` refuses, and a step's `Tasks.claimKey` fails saying so.
+   */
+  readonly maybeClaimKey: Option.Option<WorkerFunctionReference<"mutation">>;
 }
 
 /**

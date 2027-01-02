@@ -4,7 +4,7 @@ import type { Infer } from "convex/values";
 import { Context, Data, Effect, Option, Schema } from "effect";
 import { AffinityBranchSchema } from "../src/affinity-branch";
 import { ResourceCallRefused } from "../src/definition/resources";
-import type { FoundTask } from "../src/definition/tasks";
+import type { FoundTask, KeyClaim } from "../src/definition/tasks";
 import type { StepMeasurements } from "../src/graph";
 import type { Immutable } from "../src/immutable";
 import { optionalField } from "../src/optional-field";
@@ -52,6 +52,13 @@ export const TakenStep = Schema.Struct({
 export type TakenStep = typeof TakenStep.Type;
 const decodeTaken = Schema.decodeUnknownEffect(Schema.OptionFromNullOr(TakenStep));
 
+/** Where a task is now (`TaskPlace`). */
+const TaskPlace = Schema.Union([
+  Schema.Struct({ line: Schema.String }),
+  Schema.Struct({ step: Schema.String }),
+  Schema.Struct({ end: Schema.String }),
+  Schema.Struct({ manual: Schema.String }),
+]);
 const Found = Schema.Array(
   Schema.Struct({
     taskId: Schema.String,
@@ -59,15 +66,18 @@ const Found = Schema.Array(
     fields: Schema.Unknown,
     files: Schema.Array(File),
     notes: Schema.Array(TaskNote),
-    at: Schema.Union([
-      Schema.Struct({ line: Schema.String }),
-      Schema.Struct({ step: Schema.String }),
-      Schema.Struct({ end: Schema.String }),
-      Schema.Struct({ manual: Schema.String }),
-    ]),
+    at: TaskPlace,
   }),
 );
 const decodeFound = Schema.decodeUnknownEffect(Found);
+
+const Claimed = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("held") }),
+  Schema.Struct({ kind: Schema.Literal("heldByOther"), taskId: Schema.String, at: TaskPlace }),
+]);
+const decodeClaimed = Schema.decodeUnknownEffect(Claimed);
+/** Why a claim fails on a server that has no `claimKey`. */
+const CLAIM_NOT_OFFERED = "the organization's server offers no claim of a key";
 
 /** That the task of a run was withdrawn while its step ran (`tasks.withdraw`), and the end state it went to instead. */
 export interface TaskWithdrawal {
@@ -112,6 +122,7 @@ const decodeBudgets = Schema.decodeUnknownEffect(WorkflowBudgets);
 export type WorkerModelOffer = Immutable<Infer<typeof Wire.modelOffer>>;
 export type TakeInput = Immutable<Infer<typeof Wire.taking>>;
 export type FindTasksInput = Immutable<Infer<typeof Wire.findingTasks>>;
+export type ClaimKeyInput = Immutable<Infer<typeof Wire.claimingKey>>;
 
 /**
  * A take with the platform version `version` stated among its `packageVersions` (`STATED_PLATFORM_VERSION_KEY`), so a
@@ -160,6 +171,11 @@ export interface IWorkflowPlatformClient<Completion extends Option.Option<TaskWi
   heartbeatTarget(): Option.Option<HeartbeatTarget>;
   /** Tasks of `in` that the run `run` of `workflow` asks for; Convex refuses a workflow its step may not read. */
   findTasks(input: FindTasksInput): Effect.fn.Return<ReadonlyArray<FoundTask>, PlatformCallFailed>;
+  /**
+   * Claims a key for the task of the run `run` of `workflow` (`Tasks.claimKey`). It fails when the organization's server
+   * has no such function, or Convex refuses the claim, such as for a step whose access doesn't list its own workflow to write.
+   */
+  claimKey(input: ClaimKeyInput): Effect.fn.Return<KeyClaim, PlatformCallFailed>;
   /**
    * The organization's comment functions, called as a run (`WorkflowComments`); none when its server has none, and a
    * worker then refuses to start for a step that uses them.
@@ -255,10 +271,17 @@ export interface WorkerFunctions {
   readonly maybeComments: Option.Option<CommentFunctions>;
   /** The organization's resource call (`IWorkflowPlatformClient.resourceCalls`); with none, no step may use `Resources`. */
   readonly maybeResourceCall: Option.Option<FunctionReference<"action">>;
+  /** The organization's claim of a key (`IWorkflowPlatformClient.claimKey`); with none, every claim fails saying so. */
+  readonly maybeClaimKey: Option.Option<FunctionReference<"mutation">>;
 }
 
 /** A workforce that has only the functions every one has. */
-export const WORKER_FUNCTION_DEFAULTS = { maybeBudgets: Option.none(), maybeComments: Option.none(), maybeResourceCall: Option.none() } as const;
+export const WORKER_FUNCTION_DEFAULTS = {
+  maybeBudgets: Option.none(),
+  maybeComments: Option.none(),
+  maybeResourceCall: Option.none(),
+  maybeClaimKey: Option.none(),
+} as const;
 
 class ConvexClient implements IWorkflowPlatformClient {
   constructor(
@@ -330,6 +353,16 @@ class ConvexClient implements IWorkflowPlatformClient {
       catch: (cause) => new PlatformCallFailed({ call: "findTasks", cause }),
     });
     return yield* Effect.mapError(decodeFound(found), (cause) => new PlatformCallFailed({ call: "findTasks", cause }));
+  }
+
+  *claimKey(input: ClaimKeyInput) {
+    const { maybeClaimKey } = this.functions;
+    if (Option.isNone(maybeClaimKey)) return yield* Effect.fail(new PlatformCallFailed({ call: "claimKey", cause: CLAIM_NOT_OFFERED }));
+    const claimed = yield* Effect.tryPromise({
+      try: (): Promise<unknown> => this.client.mutation(maybeClaimKey.value, { ...input, takeOverFrom: [...input.takeOverFrom], ...this.session }),
+      catch: (cause) => new PlatformCallFailed({ call: "claimKey", cause }),
+    });
+    return yield* Effect.mapError(decodeClaimed(claimed), (cause) => new PlatformCallFailed({ call: "claimKey", cause }));
   }
 
   commentCalls(): Option.Option<ICommentCalls> {

@@ -48,6 +48,7 @@ export interface WorkflowComponentApi {
     readonly requeue: FunctionReference<"mutation", "internal", Infer<typeof Wire.requeueArgs>, NullValue>;
     readonly setFields: FunctionReference<"mutation", "internal", Infer<typeof Wire.setFieldsArgs>, NullValue>;
     readonly writeOther: FunctionReference<"mutation", "internal", Infer<typeof Wire.writeOtherArgs>, Infer<typeof Wire.writeOtherResult>>;
+    readonly claimKey: FunctionReference<"mutation", "internal", Infer<typeof Wire.keyClaimArgs>, Infer<typeof Wire.keyClaimResult>>;
     readonly subWorkflowTaskOf: FunctionReference<"query", "internal", Infer<typeof Wire.subWorkflowTaskOfArgs>, Infer<typeof Wire.subWorkflowTaskOfResult>>;
     readonly unendedFirstSubWorkflowTaskOfNewestFlow: FunctionReference<
       "query",

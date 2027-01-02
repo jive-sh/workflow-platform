@@ -76,6 +76,9 @@ export const findingTasks = v.object({
   limit: v.number(),
 });
 
+/** A run's claim of a key for its task, and the end states it takes a holder's claim over from. */
+export const claimingKey = v.object({ workflow: v.string(), run: v.string(), key: v.string(), takeOverFrom: v.array(v.string()) });
+
 /** At most one is there: the deployment's admin key where the functions are internal, or the worker's synced session. */
 const credentialFields = { adminKey: v.optional(v.string()), sessionToken: v.optional(v.string()) };
 export const credentials = v.object(credentialFields);

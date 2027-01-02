@@ -14,6 +14,7 @@ import {
 import { ConvexError, v, type GenericId, type ObjectType } from "convex/values";
 import { Array as Arr, Option, Result, Schema, Struct } from "effect";
 import { outsideFailureValidator, stepOfPlace } from "../graph";
+import { MAX_CLAIM_KEY } from "../definition/tasks";
 import { isStoredBy } from "../workflows/transcripts";
 import { waitingArguments } from "../workflows/waiting";
 import { isComputeWorker, workerChecks, type WorkerCtx, type WorkerModel, type WorkerRun } from "./checks";
@@ -49,6 +50,8 @@ const internalMutation: MutationBuilder<WorkerModel, "internal"> = internalMutat
 const refusal = (tag: string, message: string) => new ConvexError({ tag, message });
 /** What a worker is told by an organization whose workflow functions answer no `waiting`. */
 const WAITING_NOT_OFFERED = "this organization offers no live wait for tasks";
+/** What a worker is told by an organization whose workflow functions answer no `claimKey`. */
+const CLAIM_NOT_OFFERED = "this organization offers no claim of a key";
 const FOREIGN_FILE = "a file the run reports wasn't stored for its task";
 
 /** A write to another task, as a run reports it: the platform reads the rest of it. */
@@ -99,7 +102,7 @@ const refuseTranscriptsOfOthers = async (ctx: Reader, input: { readonly run: Wor
 const answerNull = (): void => {};
 
 /**
- * The functions an organization's workers call: `take`, `complete`, `fail`, `heartbeat`, `findTasks`, `budgets`,
+ * The functions an organization's workers call: `take`, `complete`, `fail`, `heartbeat`, `findTasks`, `claimKey`, `budgets`,
  * `resourceCall`, and for a waiting machine `waiting` and `reportModels` (purpose `work`), plus the internal helpers for
  * `workerHttp` (`POST /worker/files`, `GET /worker/files`, `POST /worker/feedback`, `POST /worker/feedback/retract`,
  * `GET /worker/feedback`). Local workers reach these through `jive-daemon` with a derived per-organization `sessionToken`
@@ -272,6 +275,21 @@ export const workerFunctions = (input: WorkerAccessInput) => {
         refuseOver("the filter", args.where, MAX_FILTER_BYTES);
         if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 500) throw refusal("WorkerRefused", "a limit is from 1 to 500");
         return ctx.runQuery(workflows.findTasks, Struct.omit(args, ["sessionToken"]));
+      },
+    }),
+    /**
+     * Claims a key for the task of one of this machine's running runs, among its own workflow's keys (`Tasks.claimKey`), in
+     * this one transaction. The key is 1 to `MAX_CLAIM_KEY` characters; the step's access is checked by the workflow function.
+     */
+    claimKey: mutation({
+      args: { sessionToken: v.string(), workflow: v.string(), run: v.string(), key: v.string(), takeOverFrom: v.array(v.string()) },
+      handler: async (ctx, args) => {
+        const who = await workerOfRun(ctx, { workflow: args.workflow, run: args.run, sessionToken: args.sessionToken });
+        refuseWorkflow(who, args.workflow);
+        if (args.key.length === 0 || [...args.key].length > MAX_CLAIM_KEY) throw refusal("WorkerRefused", `a key is 1 to ${MAX_CLAIM_KEY} characters`);
+        refuseOver("the end states to take over from", args.takeOverFrom, MAX_FILTER_BYTES);
+        const claimKey = Option.getOrThrowWith(workflows.maybeClaimKey, () => refusal("WorkerRefused", CLAIM_NOT_OFFERED));
+        return await ctx.runMutation(claimKey, Struct.omit(args, ["sessionToken"]));
       },
     }),
     /**

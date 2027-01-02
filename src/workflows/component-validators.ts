@@ -293,6 +293,14 @@ export const writeOtherArgs = v.object({
 /** Why a write to another task was skipped, or null for one that was made. */
 export const writeOtherResult = v.union(v.null(), v.string());
 
+/** A running run's claim of a key for its task (`tasks.claimKey`): the task, and the end states a holder's claim is taken over from. */
+export const keyClaimArgs = v.object({ workflow: v.string(), task: v.string(), key: v.string(), takeOverFrom: v.array(v.string()) });
+/** The asking task holds the key, or another does and is there (`KeyClaim`). */
+export const keyClaimResult = v.union(
+  v.object({ kind: v.literal("held") }),
+  v.object({ kind: v.literal("heldByOther"), taskId: v.string(), at: taskAtValidator }),
+);
+
 export const subWorkflowTaskOfArgs = v.object({ flow: v.string(), entryIndex: v.number() });
 export const subWorkflowTaskOfResult = v.union(v.null(), v.object({ task: v.optional(v.string()) }));
 export const unendedFirstSubWorkflowTaskOfNewestFlowArgs = v.object({ workflow: v.string(), step: v.string(), startedBy: v.string() });

@@ -176,6 +176,7 @@ export const start = async (server: Server, references: WorkflowReferences = wor
         heartbeat: internalMutationGeneric(answering("heartbeat", server.runAnswer)),
         createTask: internalMutationGeneric(answering("createTask", "made")),
         findTasks: internalQueryGeneric(answering("findTasks", [{ id: "found" }])),
+        claimKey: internalMutationGeneric(answering("claimKey", { kind: "held" })),
         waiting: internalQueryGeneric(answering("waiting", [{ workflow: "review", step: "write", heads: ["f1"] }])),
         reportModels: internalMutationGeneric(answering("reportModels", NULL)),
         budgets: internalQueryGeneric(

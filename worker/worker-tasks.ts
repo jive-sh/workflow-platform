@@ -25,4 +25,11 @@ export class RunTasks implements ITasks {
       (cause) => new TasksCallFailed({ cause }),
     );
   }
+
+  *claimKey(input: Parameters<ITasks["claimKey"]>[0]) {
+    return yield* Effect.mapError(
+      Effect.gen(() => this.client.claimKey({ workflow: this.taken.workflow, run: this.taken.run, key: input.key, takeOverFrom: input.takeOverFrom })),
+      (cause) => new TasksCallFailed({ cause }),
+    );
+  }
 }

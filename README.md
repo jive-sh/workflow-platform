@@ -473,6 +473,49 @@ lines of ticks, since a tick of an earlier generation stops when it fires.
   - The dashboard's step panel then says its stats cover the runs that started in the last so long, and the pie names
     the steps that count only their newest runs.
 
+## Doing work once: claiming a key
+
+Some work must happen once however many tasks carry it. When two people approve the same plan at the same moment, two
+tasks run side by side, and only one of them may carry the plan out. Each asks to claim the plan's key for itself, and
+the platform answers which task holds it:
+
+```ts
+const tasks = yield* Tasks.Tasks
+const claimed = yield* tasks.claimKey({ key: `ack:${plan}`, takeOverFrom: ["failed"] })
+if (claimed.kind === "heldByOther")
+  return pipe(Workflow.outcome("alreadyApproved"), Workflow.withNote(`the plan ${plan} was taken up by task ${claimed.taskId}`))
+// This task holds the plan's key: it carries the plan out.
+```
+
+- The first task to ask holds the key. Convex runs the claim as one transaction, so of two tasks asking at once, one
+  holds it and the other is told so.
+- The same task asking again still holds it, from the same run or a later one, so a run that failed, or whose report
+  was lost, is tried again and goes on.
+- Every other task is answered `{ kind: "heldByOther", taskId, at }`: which task holds the key, and where that task is
+  now, as `Tasks.find` says it.
+- Keys belong to the step's own workflow. Another workflow can use the same words for its own keys.
+- `takeOverFrom` names end states of the workflow. A holder that ended at one of them gives the key up to the task
+  asking now, so one failed approval doesn't block its plan forever. A holder anywhere else keeps it: while it runs or
+  waits, once it was moved by hand or sent back in front of a step, and once it ended at another end. A task withdrawn
+  while its step runs keeps the key until that run ends, at the end it was withdrawn to. A holder that no longer exists
+  gives it up. Of two tasks taking a key over at once, one holds it. A name that is no end state of the workflow is
+  refused (`NotAnEndState`).
+- A claim goes with its task, when retention deletes a timer's turn task, and with its workflow, when `remove` deletes
+  it. Nothing else gives a key up: a claim never expires, and no task waits for one.
+- Importing tasks into a paused workflow brings no claims along, so a claim made before the import doesn't hold after it.
+- A claim reads a fixed few rows however many tasks the workflow has: its registration, the asking task, the key's
+  row, and, when another task holds the key, that task and the flow that brought it in. Deleting a task that holds no
+  key reads nothing more than before; one that holds some reads one row per key.
+- A key is 1 to `Tasks.MAX_CLAIM_KEY` (200) characters, and a task holds at most `Tasks.MOST_CLAIMS_PER_TASK` (16) keys;
+  one more is refused (`TooManyClaims`).
+- The step's access lists its own workflow in `tasks.write`, since a claim decides which task does the work:
+  `access: { ...Workflow.NO_ACCESS, tasks: { read: [], write: ["commentAnswering"] } }`. A step without it is refused
+  (`AccessRefused`), and so is a run that isn't running, of another workflow or of another machine.
+- An organization offers it through the workflow function `claimKey` and the worker mutation `claimKey`, which
+  `WorkflowReferences.maybeClaimKey` connects; on a worker, `WorkerFunctions.maybeClaimKey` names the worker mutation.
+  With none, a claim fails saying so, and the run fails. Workers of earlier versions never call it, and the component
+  keeps the claims in a table of their own (`keyClaims`) and on each task that holds one (`claimedKeys`).
+
 ## A workflow's tasks, by hand (7.3.0)
 
 An organization's `workflowViewFunctions` give a person four more functions beside `counts` and `task`. Each takes
@@ -1519,7 +1562,7 @@ circular dependency on `jive-abstract-organization`:
   `WorkflowFunctionsInput`) makes every Convex function the app exports from its `workflows` module. A member may call
   `list`, `requirements` and `checkNeeds`; an owner may call `bind` and `unbind`; everything else is internal: registering
   (`register`, `registerOne`, `remove`), giving out and ending work (`take`, `waiting`, `reportModels`, `complete`, `fail`,
-  `heartbeat`, `findTasks`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
+  `heartbeat`, `findTasks`, `claimKey`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
   workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`, `sweepSubWorkflowTasks`), step timing telemetry
   (`emitStepTelemetry`), deleting the transcripts of deleted runs (`releaseFiles`, see
   [What retention deletes](#what-retention-deletes)), resources (`bindResources`, `bindResource`,

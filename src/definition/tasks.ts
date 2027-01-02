@@ -3,7 +3,7 @@ import type { TaskFile, TaskNote } from "../graph";
 
 export class TasksCallFailed extends Data.TaggedError("TasksCallFailed")<{ readonly cause: unknown }> {
   override get message() {
-    return `reading tasks failed: ${String(this.cause)}`;
+    return `a call about tasks failed: ${String(this.cause)}`;
   }
 }
 
@@ -32,6 +32,17 @@ export interface FoundTask {
 /** A search for tasks of the step's own workflow, whatever their fields and wherever they are. */
 export const FIND_DEFAULTS = { maybeWorkflow: Option.none(), maybeWhere: Option.none(), maybeAt: Option.none() } as const;
 
+/** The longest key a task may claim, in characters. */
+export const MAX_CLAIM_KEY = 200;
+/** The most keys one task may hold at once. */
+export const MOST_CLAIMS_PER_TASK = 16;
+
+/**
+ * What a claim of a key answers (`ITasks.claimKey`): the asking task holds the key, or another task of the workflow does,
+ * and it is there now.
+ */
+export type KeyClaim = { readonly kind: "held" } | { readonly kind: "heldByOther"; readonly taskId: string; readonly at: TaskPlace };
+
 /**
  * Other tasks a step's run can read, of the workflows its `access.tasks.read` lists. It writes to them through its
  * outcome's `others`, which Convex applies with the run's own result.
@@ -47,6 +58,14 @@ export interface ITasks {
     readonly maybeAt: Option.Option<TasksAt>;
     readonly limit: number;
   }): Effect.fn.Return<ReadonlyArray<FoundTask>, TasksCallFailed>;
+  /**
+   * Claims `key` for the run's own task, among the keys of the step's own workflow, in one transaction: the first task to
+   * ask holds it, and keeps holding it however often it asks again, from this run or a later one. Every other task is
+   * told which task holds it and where that task is. A holder that ended at one of `takeOverFrom`, end states of the
+   * workflow, gives the key up to the task asking now; one that no longer exists gives it up too. A claim goes when its
+   * task is deleted and when the workflow is removed. The step's access has to list its own workflow in `tasks.write`.
+   */
+  claimKey(input: { readonly key: string; readonly takeOverFrom: ReadonlyArray<string> }): Effect.fn.Return<KeyClaim, TasksCallFailed>;
 }
 
 export class Tasks extends Context.Service<Tasks, ITasks>()("Tasks") {}

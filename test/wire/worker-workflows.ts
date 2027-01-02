@@ -118,6 +118,9 @@ export const working = (server: Organization) =>
               yield* tried(server, "tasks of one it may not read", () =>
                 tasks.find({ ...FIND_DEFAULTS, maybeWorkflow: Option.some("secret"), maybeAt: Option.some({ inFrontOf: "s" }), limit: 3 }),
               );
+              yield* tried(server, "a key it holds", () => tasks.claimKey({ key: "mine", takeOverFrom: [] }));
+              yield* tried(server, "a key another task holds", () => tasks.claimKey({ key: "theirs", takeOverFrom: ["finished"] }));
+              yield* tried(server, "a key it may not claim", () => tasks.claimKey({ key: "refused", takeOverFrom: [] }));
               return Workflow.outcome("done");
             }
             case "comments": {

@@ -26,9 +26,9 @@ import {
   type WorkflowGraph,
 } from "../src/graph";
 import type { Doc, Id } from "./_generated/dataModel";
-import { type DatabaseReader, internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
+import { type DatabaseReader, type DatabaseWriter, internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
 import { withdrawalValidator } from "./schema";
-import { taskStatus, taskStatusResult } from "../src/workflows/component-validators";
+import { keyClaimArgs, keyClaimResult, taskStatus, taskStatusResult } from "../src/workflows/component-validators";
 import * as Engine from "./engine";
 import { runEngine } from "./runEngine";
 import { notesOfTask, notesPageOf } from "./notes";
@@ -36,6 +36,8 @@ import { recordFlowInserted } from "./placeCounts";
 import { optionalField } from "../src/optional-field";
 import { everyRow, rowsUntilFound } from "../src/rows";
 import { findWorkflow } from "./store";
+import { claimedKeysOf, dropClaimedKey, findKeyClaim, recordKeyClaim } from "./keyClaims";
+import { MOST_CLAIMS_PER_TASK } from "../src/definition/tasks";
 
 /** A task arrives: through the workflow's task event, or through a named request event. Fields are already encoded by the task schema. */
 export const create = mutation({
@@ -438,12 +440,12 @@ const FIND_BY_ID = 2048;
 
 /** The flow that brought a task in, looked up by each event that can, whatever other flows the task has. */
 const arrivalOf = async (
-  ctx: QueryCtx,
+  db: DatabaseReader,
   input: { readonly task: Id<"tasks">; readonly arrivalEvents: ReadonlySet<string> },
 ): Promise<Option.Option<Doc<"flows">>> => {
   for (const event of [...input.arrivalEvents].sort()) {
     const maybeFlow = Option.fromNullOr(
-      await ctx.db
+      await db
         .query("flows")
         .withIndex("by_task_started_by", (q) => q.eq("task", input.task).eq("startedBy", event))
         .first(),
@@ -537,7 +539,7 @@ export const find = query({
     for await (const task of candidates) {
       const fields: unknown = task.fields;
       if (!matches(fields)) continue;
-      const maybeArrival = await arrivalOf(ctx, { task: task._id, arrivalEvents });
+      const maybeArrival = await arrivalOf(ctx.db, { task: task._id, arrivalEvents });
       if (Option.isNone(maybeArrival)) continue;
       const { place } = maybeArrival.value;
       found.push({
@@ -624,13 +626,13 @@ const listedTaskValidator = v.object({
 
 /** Where a task is: where the flow that brought it in is, or, for a task with none, its first flow; none for a task with no flow. */
 const placeOfTask = async (
-  ctx: QueryCtx,
+  db: DatabaseReader,
   input: { readonly task: Id<"tasks">; readonly arrivalEvents: ReadonlySet<string> },
 ): Promise<Option.Option<string>> => {
-  const maybeArrival = await arrivalOf(ctx, input);
+  const maybeArrival = await arrivalOf(db, input);
   if (Option.isSome(maybeArrival)) return Option.some(maybeArrival.value.place);
   const maybeFirst = Option.fromNullOr(
-    await ctx.db
+    await db
       .query("flows")
       .withIndex("by_task_started_by", (q) => q.eq("task", input.task))
       .first(),
@@ -657,7 +659,7 @@ export const list = query({
       .paginate({ ...args.paginationOpts, numItems: pageSizeOf(args.paginationOpts.numItems) });
     const page = [];
     for (const task of result.page) {
-      const maybePlace = await placeOfTask(ctx, { task: task._id, arrivalEvents });
+      const maybePlace = await placeOfTask(ctx.db, { task: task._id, arrivalEvents });
       if (Option.isNone(maybePlace)) continue;
       const fields: unknown = task.fields;
       page.push({
@@ -670,6 +672,49 @@ export const list = query({
     }
     return { page, isDone: result.isDone, continueCursor: result.continueCursor };
   },
+});
+
+const refusedClaim = (tag: string, message: string) => new ConvexError({ tag, message });
+
+/**
+ * Claims `key` of the workflow for `task`, the task of a running run (`ITasks.claimKey`), and answers who holds it now.
+ * The task holds it when it held it already, when no task does, or when the one that does ended at one of
+ * `takeOverFrom` or has no flow left; otherwise the holder is answered with where it is, as `find` says it. A task that
+ * takes the key over takes it off the old holder's `claimedKeys` too.
+ *
+ * It reads a fixed few rows, however many tasks and claims the workflow has: its registration, the task, the key's row,
+ * and, for a key another task holds, that task and its flows by the events that bring tasks in. Convex runs it as one
+ * transaction, so of two tasks claiming one key at once, one holds it and the other is told so.
+ */
+export const claimKeyFor = async (db: DatabaseWriter, input: Infer<typeof keyClaimArgs>): Promise<Infer<typeof keyClaimResult>> => {
+  const { workflow, key } = input;
+  const maybeWorkflow = await findWorkflow(db, workflow);
+  const { graph } = Option.getOrThrowWith(maybeWorkflow, () => refusedClaim("WorkflowNotRegistered", `workflow ${workflow} is not registered`));
+  const notEnds = input.takeOverFrom.filter((end) => !graph.endStates.includes(end));
+  if (notEnds.length > 0) throw refusedClaim("NotAnEndState", `a claim is taken over from end states of ${workflow}, and ${notEnds.join(", ")} is none`);
+  const maybeTask = await findTaskOf(db, { workflow, task: input.task });
+  const task = Option.getOrThrowWith(maybeTask, () => refusedClaim("TaskNotFound", `there is no task ${input.task} in ${workflow}`));
+  const maybeClaim = await findKeyClaim(db, { workflow, key });
+  if (Option.exists(maybeClaim, (claim) => claim.task === task._id)) return { kind: "held" };
+  if (claimedKeysOf(task).length >= MOST_CLAIMS_PER_TASK) throw refusedClaim("TooManyClaims", `a task holds at most ${MOST_CLAIMS_PER_TASK} keys`);
+  const maybeHolder = Option.isSome(maybeClaim) ? Option.fromNullOr(await db.get(maybeClaim.value.task)) : Option.none<Doc<"tasks">>();
+  if (Option.isSome(maybeHolder)) {
+    const holder = maybeHolder.value;
+    const hasGivenUp = Option.exists(Option.fromUndefinedOr(holder.endedAs), (end) => input.takeOverFrom.includes(end));
+    const arrivalEvents = new Set(graph.events.filter(createsTasks).map((event) => event.id));
+    const maybePlace = hasGivenUp ? Option.none<string>() : await placeOfTask(db, { task: holder._id, arrivalEvents });
+    if (Option.isSome(maybePlace)) return { kind: "heldByOther", taskId: holder._id, at: taskAtOf(maybePlace.value) };
+    await dropClaimedKey(db, { task: holder, key });
+  }
+  await recordKeyClaim(db, { task, key, maybeClaim });
+  return { kind: "held" };
+};
+
+/** Claims a key for a running run's task (`claimKeyFor`). The workforce checks that the run's step may write its own workflow's tasks. */
+export const claimKey = mutation({
+  args: keyClaimArgs,
+  returns: keyClaimResult,
+  handler: (ctx, args) => claimKeyFor(ctx.db, args),
 });
 
 /** Every note of one of the workflow's tasks, oldest first, a page at a time (`notesPageOf`); null for no such task of it. */
