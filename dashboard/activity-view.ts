@@ -294,7 +294,7 @@ export function renderActivity({
         // A wider canvas spreads the lanes. Keep an open tooltip in place while they move.
         viewport.hold({ maybeTarget: details.openedBy(), change: showLayout });
         details.refresh();
-        // After the layout, whose move to the start would otherwise drop the measurement.
+        // After the layout, which it measures.
         refitToCanvas();
       })
       .catch(() => {
