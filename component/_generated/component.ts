@@ -689,6 +689,38 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     worker: {
+      admissiblePoolTasks: FunctionReference<
+        "query",
+        "internal",
+        {
+          admittedSoFar?: { agents: number; arrivals: number; cpu: number };
+          after?: {
+            creationTime: number;
+            enteredAt: number;
+            flowId: string;
+            sameEnteredAtSkip: number;
+          };
+          limit: number;
+          steps: Array<string>;
+          workflow: string;
+        },
+        {
+          more: boolean;
+          tasks: Array<{
+            affinityKey?: string;
+            budget: "agents" | "cpu";
+            creationTime: number;
+            dedupKey: string;
+            enteredAt: number;
+            flowId: string;
+            isArrival: boolean;
+            step: string;
+            taskId: string;
+            workflow: string;
+          }>;
+        },
+        Name
+      >;
       complete: FunctionReference<
         "mutation",
         "internal",
@@ -973,6 +1005,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           affinityKey?: string;
           claimTimeoutMs?: number;
+          dedupKey?: string;
           leaseMs?: number;
           payload?: any;
           runnerGroup: string;
@@ -985,7 +1018,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           assignedOwner?: string;
           claimDeadlineAt?: number;
           poolTaskId: string;
-          status: "queued" | "assigned";
+          status: "queued" | "assigned" | "claimed";
         },
         Name
       >;
@@ -1398,6 +1431,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             timerTurnDue?: string;
             emitStepTelemetry?: string;
             releaseFiles?: string;
+            admitPoolWork?: string;
           };
           package?: { name: string; repository?: string; version: string };
           review?: { step: string; revision: string; approval: string; rejection: string; failure: string };

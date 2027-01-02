@@ -15,6 +15,8 @@ import { compareValues, ConvexError, v, type ObjectType } from "convex/values";
 import { Array as Arr, Option, Record, Result, Schema, Struct } from "effect";
 import { affinityBranchValidator } from "../affinity-branch";
 import { eventMapperOf } from "../definition/workflow";
+import type { BoundRunnerGroup } from "../runner-groups";
+import type { WorkerFunctionReference } from "../worker-access/settings";
 import {
   budgetsValidator,
   findEntryStep,
@@ -41,6 +43,7 @@ import { groupsOf, permittedOffers } from "./model-offers";
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs";
 import { keyClaimResult } from "./component-validators";
 import { keyClaimArguments, otherTasks, otherWriteValidator } from "./other-tasks";
+import { admitPoolWorkArgs, admitPoolWorkResult, admitWorkflowPoolTasks, runnerGroupLookupOf } from "./pool-admission";
 import { resourceBindingArgs, resourceBindingValidator, resourceRequirementWithUseValidator, unboundResourceValidator } from "./resources";
 import { callResourceArguments, resourceOfRunArguments, runResourceCaller, runResourceReader, type FindConnectorResourceFunction } from "./run-resources";
 import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit";
@@ -66,7 +69,7 @@ const answerNull = (): void => {};
 const SUB_WORKFLOW_TASKS_PER_TRANSACTION = 5;
 
 /** The hooks a workflow's component schedules in the organization's workflow functions module. */
-type WorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded" | "timerTurnDue" | "releaseFiles";
+type WorkflowHook = "startSubWorkflowTasks" | "subWorkflowTaskEnded" | "timerTurnDue" | "releaseFiles" | "admitPoolWork";
 const registerOneArguments = { workflow: v.string(), hooks: workforceHooksValidator };
 /** The provider and type a deploy's binding may name, to say which declaration it means. */
 const namedDeclaration = { provider: v.optional(v.string()), type: v.optional(v.string()) };
@@ -108,12 +111,18 @@ const hasTimer = (graph: WorkflowGraph): boolean => graph.events.some(({ kind })
 const runsSubWorkflows = (graph: WorkflowGraph): boolean => graph.steps.some((step) => Option.isSome(Option.fromUndefinedOr(step.workflow)));
 
 /**
- * What an organization that says nothing else gives its workflow functions: the `workflows` module, and no step
- * telemetry. Spread it first: `{ ...WORKFLOW_FUNCTIONS_DEFAULTS, … }`.
+ * What an organization that says nothing else gives its workflow functions: the `workflows` module, no step
+ * telemetry, no worker pool enqueue reference, and no runner group bindings. Spread it first:
+ * `{ ...WORKFLOW_FUNCTIONS_DEFAULTS, … }`.
  */
-export const WORKFLOW_FUNCTIONS_DEFAULTS: Pick<WorkflowFunctionsInput, "workflowModule" | "maybeEmitStepTelemetry"> = {
+export const WORKFLOW_FUNCTIONS_DEFAULTS: Pick<
+  WorkflowFunctionsInput,
+  "workflowModule" | "maybeEmitStepTelemetry" | "maybeWorkerPoolEnqueue" | "runnerGroupBindings"
+> = {
   workflowModule: WORKFLOW_FUNCTIONS_MODULE,
   maybeEmitStepTelemetry: Option.none(),
+  maybeWorkerPoolEnqueue: Option.none(),
+  runnerGroupBindings: [],
 };
 
 export interface WorkflowFunctionsInput extends WorkflowInstallation {
@@ -125,6 +134,18 @@ export interface WorkflowFunctionsInput extends WorkflowInstallation {
   readonly workflowModule: string;
   /** Optional fail-open observability sink for step wait-time and execution-time metrics. */
   readonly maybeEmitStepTelemetry: Option.Option<EmitStepTelemetry>;
+  /**
+   * Optional internal mutation reference to `workerPool:enqueueTask` (e.g.
+   * `makeFunctionReference<"mutation">("workerPool:enqueueTask")`). With `Option.none()`, no pool tasks are enqueued
+   * and the classic `take`/`complete` path is unchanged.
+   */
+  readonly maybeWorkerPoolEnqueue: Option.Option<WorkerFunctionReference<"mutation">>;
+  /**
+   * Verified `(workflow, step) -> runnerGroup` bindings produced by `bindWorkflowRunnerGroups` / `bindRunnerGroup`.
+   * Bound steps are admitted to `maybeWorkerPoolEnqueue` once engine pause, spending-hold, budget, in-progress, and
+   * retry-delay gates permit execution.
+   */
+  readonly runnerGroupBindings: ReadonlyArray<BoundRunnerGroup>;
 }
 
 /**
@@ -147,6 +168,7 @@ export interface WorkflowFunctionsInput extends WorkflowInstallation {
  */
 export const workflowFunctions = (input: WorkflowFunctionsInput) => {
   const installation = workflowInstallation(input);
+  const runnerGroups = runnerGroupLookupOf(input.runnerGroupBindings);
   const { organization, list, installed, inventory, declarations, resources, models, checkedFields } = installation;
   const { refuseReading, write, claimKey } = otherTasks(installation);
   const take = taskTaker(installation);
@@ -252,6 +274,13 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
           (handle) => Option.some(handle),
           () => Option.none<string>(),
         );
+        const maybeAdmitPoolHook =
+          Option.isSome(input.maybeWorkerPoolEnqueue) && runnerGroups.workflows().length > 0
+            ? await createFunctionHandle(workflowHook("admitPoolWork")).then(
+                (handle) => Option.some(handle),
+                () => Option.none<string>(),
+              )
+            : Option.none<string>();
         const hooks = {
           startSubWorkflowTasks: await createFunctionHandle(workflowHook("startSubWorkflowTasks")),
           subWorkflowTaskEnded: await createFunctionHandle(workflowHook("subWorkflowTaskEnded")),
@@ -264,8 +293,14 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
         for (const {
           definition: { graph },
         } of list) {
+          const workflowHooks = {
+            ...(hasTimer(graph) ? withTimer : hooks),
+            ...Record.getSomes({
+              admitPoolWork: Option.filter(maybeAdmitPoolHook, () => runnerGroups.hasWorkflow(graph.name)),
+            }),
+          };
           try {
-            await ctx.runMutation(registerOne, { workflow: graph.name, hooks: hasTimer(graph) ? withTimer : hooks });
+            await ctx.runMutation(registerOne, { workflow: graph.name, hooks: workflowHooks });
           } catch (error) {
             // Each registration is its own transaction: a refused one wrote nothing, and the ones after it still register.
             refusals.push(`${graph.name} (${describeRefusal(error)})`);
@@ -664,9 +699,37 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
       args: spendingReadArgs,
       returns: v.null(),
       handler: async (ctx, args) => {
+        const wasHeld = (await readSpendingLimit(ctx)).holds;
         await recordSpendingReading(ctx, args);
+        if (wasHeld && !(await readSpendingLimit(ctx)).holds && Option.isSome(input.maybeWorkerPoolEnqueue)) {
+          for (const { definition } of list) {
+            const hasBoundAgentStep = runnerGroups
+              .stepsOf(definition.name)
+              .some(({ step }) => Option.exists(declarations.findStep(definition.name, step), ({ kind }) => kind === "agent"));
+            if (hasBoundAgentStep) {
+              await ctx.scheduler.runAfter(0, workflowHook("admitPoolWork"), { workflow: definition.name });
+            }
+          }
+        }
         return answerNull();
       },
+    }),
+    /**
+     * Scheduled by a workflow's component (and on spending-hold clearance) to admit runnable tasks of bound runner-group
+     * steps into `maybeWorkerPoolEnqueue` in bounded batches while enforcing pause, spending-hold, budget, in-progress,
+     * and retry-delay gates.
+     */
+    admitPoolWork: internalMutation({
+      args: admitPoolWorkArgs,
+      returns: admitPoolWorkResult,
+      handler: (ctx, args) =>
+        admitWorkflowPoolTasks(ctx, {
+          installation,
+          runnerGroups,
+          maybeWorkerPoolEnqueue: input.maybeWorkerPoolEnqueue,
+          admitPoolWorkRef: workflowHook("admitPoolWork"),
+          args,
+        }),
     }),
     /**
      * Gives a worker the task that has waited longest in front of any of its steps, across every installed workflow: each

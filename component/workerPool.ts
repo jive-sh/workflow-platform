@@ -1,4 +1,4 @@
-import { ConvexError, v } from "convex/values";
+import { ConvexError, type Infer, v } from "convex/values";
 import { Array as Arr, Option } from "effect";
 import { MAX_AFFINITY_KEY_LEN } from "../src/affinity-branch";
 import { isTrue, optionalField } from "../src/optional-field";
@@ -231,6 +231,7 @@ const resetTaskToQueued = async (ctx: MutationCtx, input: { readonly task: PoolT
     claimTimeoutMs: task.claimTimeoutMs,
     leaseMs: task.leaseMs,
     claimTimeouts: task.claimTimeouts + (input.incrementClaimTimeouts ? 1 : 0),
+    ...optionalField("dedupKey", Option.fromUndefinedOr(task.dedupKey)),
   };
   await ctx.db.replace(task._id, nextDoc);
   return { ...task, ...nextDoc };
@@ -767,13 +768,53 @@ export const assignedTasks = query({
 });
 
 /**
+ * Finds an active (`queued`, `assigned`, or `claimed`) pool task for `(workflow, taskId, step)` in O(1) indexed lookups
+ * so repeated admission checks never create duplicate pool tasks.
+ */
+const findActivePoolTask = async (
+  db: DatabaseReader,
+  input: { readonly workflow: string; readonly taskId: string; readonly step: string; readonly maybeDedupKey: Option.Option<string> },
+): Promise<Option.Option<PoolTaskDoc>> => {
+  for (const status of ["queued", "assigned"] as const) {
+    const maybeWaiting = Option.fromNullOr(
+      await db
+        .query("workerPoolTasks")
+        .withIndex("by_workflow_task_step_status", (q) =>
+          q.eq("workflow", input.workflow).eq("taskId", input.taskId).eq("step", input.step).eq("status", status),
+        )
+        .first(),
+    );
+    if (Option.isSome(maybeWaiting)) return maybeWaiting;
+  }
+  const maybeClaimed = Option.fromNullOr(
+    await db
+      .query("workerPoolTasks")
+      .withIndex("by_workflow_task_step_status", (q) =>
+        q.eq("workflow", input.workflow).eq("taskId", input.taskId).eq("step", input.step).eq("status", "claimed"),
+      )
+      .first(),
+  );
+  if (Option.isNone(maybeClaimed)) return Option.none();
+  const claimed = maybeClaimed.value;
+  const maybeExistingKey = Option.fromUndefinedOr(claimed.dedupKey);
+  if (Option.isSome(input.maybeDedupKey) && Option.isSome(maybeExistingKey) && input.maybeDedupKey.value !== maybeExistingKey.value) {
+    // Distinct engine attempt key (e.g. self-loop or 0ms retry while the prior attempt's completeTask/failTask is still in flight).
+    return Option.none();
+  }
+  return maybeClaimed;
+};
+
+/**
  * Enqueues a task for `(runnerGroup, workflow, step)` and performs O(1) indexed eligible-worker matching (warm first,
  * cold fallback), scheduling 20-second automatic claim-timeout failover when assigned.
+ *
+ * Idempotent on active `(workflow, taskId, step)` tasks (`queued`, `assigned`, or same-attempt `claimed`) so repeated
+ * admission checks never create duplicate pool tasks.
  */
 export const enqueueTask = mutation({
   args: workerPoolEnqueueTaskArgs.fields,
   returns: workerPoolEnqueueTaskResult,
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<Infer<typeof workerPoolEnqueueTaskResult>> => {
     const runnerGroup = requireIdentifier("runnerGroup", args.runnerGroup);
     const workflow = requireIdentifier("workflow", args.workflow);
     const step = requireIdentifier("step", args.step);
@@ -784,10 +825,34 @@ export const enqueueTask = mutation({
       }
       return key;
     });
+    const maybeDedupKey = Option.map(Option.fromUndefinedOr(args.dedupKey), (key) => requireIdentifier("dedupKey", key));
     const claimTimeoutMs = normalizePositiveDuration("claimTimeoutMs", Option.fromUndefinedOr(args.claimTimeoutMs), DEFAULT_CLAIM_TIMEOUT_MS);
     const leaseMs = normalizePositiveDuration("leaseMs", Option.fromUndefinedOr(args.leaseMs), DEFAULT_POOL_LEASE_MS);
-    const now = Date.now();
 
+    const maybeExisting = await findActivePoolTask(ctx.db, { workflow, taskId, step, maybeDedupKey });
+    if (Option.isSome(maybeExisting)) {
+      const existing = maybeExisting.value;
+      if (existing.status === "assigned") {
+        return {
+          poolTaskId: existing._id,
+          status: "assigned" as const,
+          ...optionalField("assignedOwner", Option.fromUndefinedOr(existing.assignedOwner)),
+          ...optionalField("assignedDeviceId", Option.fromUndefinedOr(existing.assignedDeviceId)),
+          ...optionalField("claimDeadlineAt", Option.fromUndefinedOr(existing.claimDeadlineAt)),
+        };
+      }
+      if (existing.status === "claimed") {
+        return {
+          poolTaskId: existing._id,
+          status: "claimed" as const,
+          ...optionalField("assignedOwner", Option.fromUndefinedOr(existing.assignedOwner)),
+          ...optionalField("assignedDeviceId", Option.fromUndefinedOr(existing.assignedDeviceId)),
+        };
+      }
+      return { poolTaskId: existing._id, status: "queued" as const };
+    }
+
+    const now = Date.now();
     const payload: unknown = args.payload;
     const doc = {
       runnerGroup,
@@ -802,6 +867,7 @@ export const enqueueTask = mutation({
       claimTimeoutMs,
       leaseMs,
       claimTimeouts: 0,
+      ...optionalField("dedupKey", maybeDedupKey),
     };
     const id = await ctx.db.insert("workerPoolTasks", doc);
     const inserted: PoolTaskDoc = { _id: id, _creationTime: now, ...doc };

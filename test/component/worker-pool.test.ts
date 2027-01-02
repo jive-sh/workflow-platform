@@ -601,4 +601,91 @@ describe("20s claim-timeout failover, 60s warmKeys starvation guard, and stale w
     const healthyAssigned = await backend.query(api.workerPool.assignedTasks, { owner: "account:healthy", deviceId: "healthy-1" });
     expect(healthyAssigned.map((t) => t.taskId)).toEqual(["orphan-1"]);
   });
+
+  test("enqueueTask is idempotent across queued, assigned, and claimed active tasks and permits new tasks after completion or new dedupKey", async () => {
+    setSystemTime(new Date(START));
+    const backend = makeBackend();
+
+    // No worker registered yet -> first enqueue is queued; repeated enqueues return the exact same poolTaskId.
+    const q1 = await backend.mutation(api.workerPool.enqueueTask, {
+      runnerGroup: "default",
+      workflow: "review",
+      step: "check",
+      taskId: "t-dup",
+      dedupKey: "f1:check:0",
+    });
+    const q2 = await backend.mutation(api.workerPool.enqueueTask, {
+      runnerGroup: "default",
+      workflow: "review",
+      step: "check",
+      taskId: "t-dup",
+      dedupKey: "f1:check:0",
+    });
+    expect(q1.status).toBe("queued");
+    expect(q2).toEqual(q1);
+
+    // Register a worker -> task transitions to assigned; repeated enqueue returns the assigned poolTaskId without duplicating.
+    await backend.mutation(api.workerPool.register, { owner: "account:alice", deviceId: "d1", runnerGroup: "default" });
+    const a1 = await backend.mutation(api.workerPool.enqueueTask, {
+      runnerGroup: "default",
+      workflow: "review",
+      step: "check",
+      taskId: "t-dup",
+      dedupKey: "f1:check:0",
+    });
+    expect(a1.poolTaskId).toBe(q1.poolTaskId);
+    expect(a1.status).toBe("assigned");
+
+    // Claim task -> same dedupKey (or omitted dedupKey) returns claimed without creating a duplicate.
+    await backend.mutation(api.workerPool.claimTask, { owner: "account:alice", deviceId: "d1", poolTaskId: q1.poolTaskId });
+    const c1 = await backend.mutation(api.workerPool.enqueueTask, {
+      runnerGroup: "default",
+      workflow: "review",
+      step: "check",
+      taskId: "t-dup",
+      dedupKey: "f1:check:0",
+    });
+    const c2 = await backend.mutation(api.workerPool.enqueueTask, {
+      runnerGroup: "default",
+      workflow: "review",
+      step: "check",
+      taskId: "t-dup",
+    });
+    expect(c1.poolTaskId).toBe(q1.poolTaskId);
+    expect(c1.status).toBe("claimed");
+    expect(c2.poolTaskId).toBe(q1.poolTaskId);
+    expect(c2.status).toBe("claimed");
+
+    // Complete task -> subsequent enqueue for the same (workflow, taskId, step) creates a fresh pool task.
+    await backend.mutation(api.workerPool.completeTask, { owner: "account:alice", deviceId: "d1", poolTaskId: q1.poolTaskId });
+    const next = await backend.mutation(api.workerPool.enqueueTask, {
+      runnerGroup: "default",
+      workflow: "review",
+      step: "check",
+      taskId: "t-dup",
+      dedupKey: "f1:check:1",
+    });
+    expect(next.poolTaskId).not.toBe(q1.poolTaskId);
+    expect(next.status).toBe("assigned");
+
+    // Claim attempt 1 and verify a distinct dedupKey ("f1:check:2", e.g. self-loop while completeTask is in flight) is admitted.
+    await backend.mutation(api.workerPool.claimTask, { owner: "account:alice", deviceId: "d1", poolTaskId: next.poolTaskId });
+    const nextLoop = await backend.mutation(api.workerPool.enqueueTask, {
+      runnerGroup: "default",
+      workflow: "review",
+      step: "check",
+      taskId: "t-dup",
+      dedupKey: "f1:check:2",
+    });
+    expect(nextLoop.poolTaskId).not.toBe(next.poolTaskId);
+    expect(nextLoop.status).toBe("queued");
+
+    const allRows = await backend.run(({ db }) =>
+      db
+        .query("workerPoolTasks")
+        .withIndex("by_workflow_task", (q) => q.eq("workflow", "review").eq("taskId", "t-dup"))
+        .take(32),
+    );
+    expect(allRows).toHaveLength(3);
+  });
 });

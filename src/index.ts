@@ -48,6 +48,7 @@ export * from "./workflows/installed";
 export * from "./workflows/model-offers";
 export * from "./workflows/models";
 export * from "./workflows/organization-resources";
+export * from "./workflows/pool-admission";
 export * from "./workflows/proposals";
 export * from "./workflows/resource-call";
 export * from "./workflows/resource-uses";
