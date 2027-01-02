@@ -1,5 +1,5 @@
 import type { GenericMutationCtx, GenericQueryCtx } from "convex/server";
-import { ConvexError, v, type Infer } from "convex/values";
+import { ConvexError, v, type Infer, type ObjectType } from "convex/values";
 import { Array as Arr, Option, Record } from "effect";
 import { taskFileValidator } from "../graph";
 import type { Installation, WorkflowModel } from "./installation";
@@ -14,6 +14,8 @@ export const otherWriteValidator = v.object({
   requeue: v.optional(v.object({ event: v.string() })),
 });
 type OtherWrite = Infer<typeof otherWriteValidator>;
+/** A running run's claim of a key for its task (`ITasks.claimKey`), as its worker sends it. */
+export const keyClaimArguments = { workflow: v.string(), run: v.string(), key: v.string(), takeOverFrom: v.array(v.string()) };
 type Reads = Pick<GenericQueryCtx<WorkflowModel>, "runQuery">;
 type Writes = Pick<GenericMutationCtx<WorkflowModel>, "runQuery" | "runMutation">;
 
@@ -105,6 +107,16 @@ export const otherTasks = ({ installed, declarations, checkedFields }: Installat
         if (Option.isSome(maybeReason)) skipped.push({ workflow: other.workflow, task: other.task, reason: maybeReason.value });
       }
       return skipped;
+    },
+    /**
+     * Claims a key for a running run's task among its own workflow's keys (`tasks.claimKey`). Refused unless the run's step lists
+     * its own workflow in `access.tasks.write`: a claim decides which of the workflow's tasks does a piece of work.
+     */
+    claimKey: async (ctx: Writes, input: ObjectType<typeof keyClaimArguments>) => {
+      const run = await runningStep(ctx, input);
+      refuseOutsideAccess(run, "write", run.workflow);
+      const { workflow, task } = run;
+      return ctx.runMutation(installed(workflow).component.tasks.claimKey, { workflow, task, key: input.key, takeOverFrom: input.takeOverFrom });
     },
   };
 };

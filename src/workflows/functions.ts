@@ -39,7 +39,8 @@ import { workflowInstallation, type WorkflowInstallation, type WorkflowModel } f
 import { findPackage, readInstalledOverview, type OrganizationWorkflow } from "./installed";
 import { groupsOf, permittedOffers } from "./model-offers";
 import { checkWorkflowNeeds, workflowNeedsInput, workflowNeedsResult } from "./needs";
-import { otherTasks, otherWriteValidator } from "./other-tasks";
+import { keyClaimResult } from "./component-validators";
+import { keyClaimArguments, otherTasks, otherWriteValidator } from "./other-tasks";
 import { resourceBindingArgs, resourceBindingValidator, resourceRequirementWithUseValidator, unboundResourceValidator } from "./resources";
 import { callResourceArguments, resourceOfRunArguments, runResourceCaller, runResourceReader, type FindConnectorResourceFunction } from "./run-resources";
 import { readSpendingLimit, recordSpendingReading, spendingReadArgs } from "./spending-limit";
@@ -147,7 +148,7 @@ export interface WorkflowFunctionsInput extends WorkflowInstallation {
 export const workflowFunctions = (input: WorkflowFunctionsInput) => {
   const installation = workflowInstallation(input);
   const { organization, list, installed, inventory, declarations, resources, models, checkedFields } = installation;
-  const { refuseReading, write } = otherTasks(installation);
+  const { refuseReading, write, claimKey } = otherTasks(installation);
   const take = taskTaker(installation);
   const reportModels = modelReporter(installation);
   const readResourceOfRun = runResourceReader(installation);
@@ -745,6 +746,16 @@ export const workflowFunctions = (input: WorkflowFunctionsInput) => {
         const found = await ctx.runQuery(installed(of).component.tasks.find, { workflow: of, ...wanted });
         return found.map((task) => ({ ...task, workflow: of }));
       },
+    }),
+    /**
+     * Claims a key of a running run's own workflow for its task (`Tasks.claimKey`), in the transaction of the worker's call:
+     * the task holds it, or another task does and is there. Refused unless the step's access lists its own workflow in
+     * `tasks.write`. A worker reaches it through `workerFunctions`' `claimKey` when the organization exports it.
+     */
+    claimKey: internalMutation({
+      args: keyClaimArguments,
+      returns: keyClaimResult,
+      handler: (ctx, args) => claimKey(ctx, args),
     }),
     /**
      * A retention pass over every workflow now, or as if at `now` (unix milliseconds): each deletes the records it no

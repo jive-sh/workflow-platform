@@ -125,6 +125,11 @@ const whole: Answers = {
       { taskId: "t6", workflow: "next", fields: jsonNull, files: [], notes: [], at: { end: "e" } },
     ];
   },
+  claimKey: (args) => {
+    const sent = JSON.stringify(args);
+    if (sent.includes("refused")) throw new Error("step act of working may not write tasks of working");
+    return sent.includes("theirs") ? { kind: "heldByOther", taskId: "t7", at: { step: "s" } } : { kind: "held" };
+  },
   commentGet: (args) =>
     JSON.stringify(args).includes("gone")
       ? jsonNull

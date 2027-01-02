@@ -19,6 +19,7 @@ const CALLS: ReadonlyArray<{ readonly name: string; readonly args: Readonly<Reco
   { name: "fail", args: { ...ofRun, error: "boom" } },
   { name: "heartbeat", args: { ...ofRun, leaseMs: 60_000 } },
   { name: "findTasks", args: { ...ofRun, in: "tally", limit: 1 } },
+  { name: "claimKey", args: { ...ofRun, key: "ack:plan", takeOverFrom: ["failed"] } },
   { name: "budgets", args: {} },
   { name: "waiting", args: { steps: [{ workflow: "review", step: "write" }] } },
   { name: "resourceCall", args: { run: "r1", resource: "code", module: "repositories", function: "get" } },
@@ -506,7 +507,7 @@ test("a worker reaches the functions made for it, and the routes' own functions 
           ),
       )
       .map(([name]) => name);
-  expect(namesOf("isPublic")).toEqual(["take", "complete", "fail", "heartbeat", "findTasks", "waiting", "reportModels", "budgets", "resourceCall"]);
+  expect(namesOf("isPublic")).toEqual(["take", "complete", "fail", "heartbeat", "findTasks", "claimKey", "waiting", "reportModels", "budgets", "resourceCall"]);
   expect(namesOf("isInternal")).toEqual(["runAllowed", "fileAllowed", "recordFile", "recordFeedback", "retractFeedback", "feedbackStatus", "forgetFile"]);
   // The routes find them in the module that exports them, so no client can point a route elsewhere.
   expect(Object.values(functions.references).map((reference) => getFunctionName(reference))).toEqual(namesOf("isInternal").map((name) => `workers:${name}`));

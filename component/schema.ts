@@ -109,6 +109,11 @@ export default defineSchema({
      * while a step runs it reaches that end when the run ends; no step starts for it after this is set.
      */
     withdrawn: v.optional(withdrawalValidator),
+    /**
+     * The keys the task holds (`keyClaims`), written in the transaction that claims or gives one up, so deleting a task
+     * that holds none reads nothing more. Absent on a task that never held one.
+     */
+    claimedKeys: v.optional(v.array(v.string())),
   })
     .index("by_workflow", ["workflow"])
     .index("by_listed", ["workflow", "listedAs.event", "listedAs.key"])
@@ -284,4 +289,10 @@ export default defineSchema({
    * registered with that hook. A file 8.6.0 queued has no run.
    */
   releasedFiles: defineTable({ workflow: v.string(), task: v.string(), ref: v.string(), run: v.optional(v.string()) }),
+
+  /**
+   * The task that holds each key a step claimed (`keyClaims.ts`), one row per key of a workflow. The task's
+   * `claimedKeys` lists the same keys, written in the same transaction.
+   */
+  keyClaims: defineTable({ workflow: v.string(), key: v.string(), task: v.id("tasks") }).index("by_key", ["workflow", "key"]),
 });

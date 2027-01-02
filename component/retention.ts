@@ -8,6 +8,7 @@ import { takeReleasedFilesResult } from "../src/workflows/component-validators";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { action, type ActionCtx, internalAction, internalMutation, internalQuery, mutation, type MutationCtx } from "./_generated/server";
+import { deleteKeyClaimsOf } from "./keyClaims";
 import { recordFlowDeleted } from "./placeCounts";
 import { type DeletedRun, RELEASED_FILES_PER_TRANSACTION, releaseHookOf, releaseTranscripts } from "./releasedFiles";
 import { everyFlowOf, findWorkflow, PRUNE_EVERY_MS, writeWorkflowRow } from "./store";
@@ -112,8 +113,9 @@ export const deleteRuns = internalMutation({
 });
 
 /**
- * Deletes these turn tasks where each still qualifies (ended, a timer made it), with their flows, runs and notes, the runs'
- * transcripts going to the organization to delete (`releaseTranscripts`).
+ * Deletes these turn tasks where each still qualifies (ended, a timer made it), with their flows, runs, notes and key
+ * claims (`deleteKeyClaimsOf`, which reads nothing for a task that holds none), the runs' transcripts going to the
+ * organization to delete (`releaseTranscripts`).
  */
 export const deleteTurnTasks = internalMutation({
   args: { workflow: v.string(), tasks: v.array(v.id("tasks")) },
@@ -126,8 +128,8 @@ export const deleteTurnTasks = internalMutation({
     let tasks = 0;
     const released: Array<DeletedRun> = [];
     for (const id of args.tasks) {
-      const maybeTask = Option.fromNullOr(await ctx.db.get(id));
-      if (!Option.exists(maybeTask, (task) => Option.isSome(Option.fromUndefinedOr(task.endedAs)))) continue;
+      const maybeEnded = Option.filter(Option.fromNullOr(await ctx.db.get(id)), (task) => Option.isSome(Option.fromUndefinedOr(task.endedAs)));
+      if (Option.isNone(maybeEnded)) continue;
       const flows = await everyFlowOf(ctx.db, id);
       if (!flows.some((flow) => timers.has(flow.startedBy))) continue;
       for (const flow of flows) {
@@ -168,6 +170,7 @@ export const deleteTurnTasks = internalMutation({
         if (notes.length === 0) break;
         for (const note of notes) await ctx.db.delete(note._id);
       }
+      await deleteKeyClaimsOf(ctx.db, maybeEnded.value);
       await ctx.db.delete(id);
       tasks += 1;
     }

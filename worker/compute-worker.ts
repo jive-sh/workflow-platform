@@ -191,6 +191,7 @@ export const organizationWorkerPlatform = (env: ComputeWorkerEnvironment): Conve
         edit: functionOf<"mutation">("commentEdit"),
       }),
       maybeResourceCall: Option.some(functionOf<"action">("resourceCall")),
+      maybeClaimKey: Option.some(functionOf<"mutation">("claimKey")),
     },
     { sessionToken: env.JIVE_ORG_SESSION_TOKEN },
   );

@@ -107,6 +107,7 @@ export const wholeClient = () =>
       maybeBudgets: Option.some(query("budgets")),
       maybeComments: Option.some({ get: query("commentGet"), react: mutation("commentReact"), reply: mutation("commentReply"), edit: mutation("commentEdit") }),
       maybeResourceCall: Option.some(makeFunctionReference<"action">("workers:resourceCall")),
+      maybeClaimKey: Option.some(mutation("claimKey")),
     },
     { sessionToken: TOKEN },
   );

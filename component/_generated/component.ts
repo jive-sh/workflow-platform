@@ -287,6 +287,27 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     tasks: {
+      claimKey: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          key: string;
+          takeOverFrom: Array<string>;
+          task: string;
+          workflow: string;
+        },
+        | { kind: "held" }
+        | {
+            at:
+              | { line: string }
+              | { step: string }
+              | { end: string }
+              | { manual: string };
+            kind: "heldByOther";
+            taskId: string;
+          },
+        Name
+      >;
       create: FunctionReference<
         "mutation",
         "internal",

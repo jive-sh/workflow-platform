@@ -21,4 +21,5 @@ export const workflowReferences: WorkflowReferences = {
   maybeTaskStatus: Option.none(),
   maybeWaiting: Option.some(query("waiting")),
   maybeReportModels: Option.some(mutation("reportModels")),
+  maybeClaimKey: Option.some(mutation("claimKey")),
 };
