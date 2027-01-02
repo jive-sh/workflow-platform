@@ -137,7 +137,7 @@ export const fixture = async () => {
     },
     /** The organization's view of the workflow's failed machines, as a member reads it. */
     failure: () => t.run((ctx) => findLatestMachineLaunchUse(ctx.db, { workflow: "reports", resource: "machines" })),
-    files: () => t.run(async (ctx) => (await ctx.db.system.query("_storage").take(64)).length),
+    files: () => t.run(async (ctx) => (await ctx.db.system.query("_storage").withIndex("by_creation_time").take(64)).length),
     /** A launch the bound contract started before 8.0.0, as 7.2.0 wrote it, with its machine running. */
     legacy: async () => {
       const { workers } = connectorOf(components, "computeDigitalOcean");

@@ -51,10 +51,11 @@ const noFiles = {
   },
 };
 
-Effect.runPromise(
+const result = await Effect.runPromise(
   pipe(
     Effect.gen(() => workOnce({ ...WORKER_DEFAULTS, worker: "lone", workflows: [lone], leaseMs: 3000 })),
     Effect.provideService(WorkflowPlatformClient, new OneRun()),
     Effect.provideService(FileStore, noFiles),
   ),
-).then((result) => process.stdout.write(`ran: ${result._tag === "Ran" ? result.outcome : result._tag}\n`));
+);
+process.stdout.write(`ran: ${result._tag === "Ran" ? result.outcome : result._tag}\n`);

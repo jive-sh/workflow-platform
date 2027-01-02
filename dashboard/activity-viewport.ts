@@ -203,11 +203,12 @@ export function activityViewport({
       use({ canvas: canvas.getBoundingClientRect(), target: target.getBoundingClientRect(), visible });
     };
     if (Option.isSome(maybeVisibleRange)) {
-      maybeVisibleRange.value(window.innerHeight).then((maybeRange) => {
+      const settleIn = (maybeRange: Option.Option<{ readonly top: number; readonly bottom: number }>) =>
         settle(
           Option.match(maybeRange, { onNone: () => canvas.getBoundingClientRect(), onSome: (range) => ({ ...range, left: 0, right: window.innerWidth }) }),
         );
-      });
+      // A host that fails to answer says no more than one with no answer: the canvas's own box is what shows.
+      maybeVisibleRange.value(window.innerHeight).then(settleIn, () => settleIn(Option.none()));
       return;
     }
     // The page may clip the canvas inside a nested scroll container.

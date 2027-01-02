@@ -130,7 +130,7 @@ describe("a compute worker", () => {
       expect(platform.notes).toEqual([Option.some("stored run-1/result.txt"), Option.some("stored run-2/result.txt")]);
       expect(new TextDecoder().decode(entryOf(site.kept, "run-2/result.txt"))).toBe("n=2");
     } finally {
-      site.stop();
+      await site.stop();
     }
   });
 
@@ -246,7 +246,7 @@ describe("WorkerRouteFileStore", () => {
       );
       expect(both).toEqual({ file: { name: "a.txt", ref: "run-a/a.txt" }, read: "hello", otherFailed: true });
     } finally {
-      site.stop();
+      await site.stop();
     }
   });
 });

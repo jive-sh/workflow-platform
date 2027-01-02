@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConvexClient, ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
-import { Array as Arr, Cause, Clock, Data, Duration, Effect, Option, pipe, Predicate, Record, Schema } from "effect";
+import { Array as Arr, Cause, Clock, Data, Duration, Effect, Exit, Option, pipe, Predicate, Record, Schema } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { FileStore, FileStoreError, type IFileStore } from "../src/definition/file-store";
 import type { AnyWorkflow } from "../src/definition/workflow";
@@ -386,6 +386,13 @@ if (import.meta.main) {
     Effect.tapCause((cause) => Effect.logError(Cause.pretty(cause))),
     Effect.provide(FetchHttpClient.layer),
   );
-  // The machine's exit code is the worker's result: 0 once no task is left, 1 when it could not work.
-  Effect.runPromiseExit(program).then((exit) => process.exit(exit._tag === "Success" ? 0 : 1));
+  // The machine's exit code is the worker's result: 0 once no task is left, 1 when it could not work. process.exit ends it
+  // even while a client it opened is still open. Not BunRuntime.runMain: it would also add a SIGTERM handler that interrupts
+  // the program, where today SIGTERM ends the worker at once, or does nothing to one that is its container's first process.
+  Effect.runFork(
+    pipe(
+      Effect.exit(program),
+      Effect.flatMap((exit) => Effect.sync(() => process.exit(Exit.isSuccess(exit) ? 0 : 1))),
+    ),
+  );
 }

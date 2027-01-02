@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
-import { Array as Arr, Option, Schema } from "effect";
+import { Array as Arr, Effect, Option, Schema } from "effect";
 import ts from "typescript";
 
 /**
@@ -70,7 +70,7 @@ try {
   run(["tar", "-xzf", "package.tgz"], folder);
   const { count, problems } = await problemsOf(join(folder, "package"));
   if (problems.length > 0) throw new Error(`the package can't be published as it is:\n${problems.map((problem) => `  ${problem}`).join("\n")}`);
-  console.log(`The package holds ${count} files, and every relative path in them leads to one`);
+  Effect.runSync(Effect.log(`The package holds ${count} files, and every relative path in them leads to one`));
 } finally {
   rmSync(folder, { recursive: true, force: true });
 }
