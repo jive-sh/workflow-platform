@@ -2,11 +2,11 @@ import { expect, test } from "bun:test";
 import { Option } from "effect";
 import { centerOnSymbol, entryView, gridOrigin, gridSpacing, panView, revealBox, zoomView } from "../../dashboard/activity-transform";
 
-const initial = entryView({ width: 390, entry: 510.25, maybePrevious: Option.none() });
+const initial = entryView({ width: 390, entry: 510.25, maybeCard: Option.none(), maybePrevious: Option.none() });
 
 test("redraws follow the start until a pan on either axis or a zoom", () => {
   expect(initial.x).toBe(-315.25);
-  const layout = { width: 390, entry: 50 };
+  const layout = { width: 390, entry: 50, maybeCard: Option.none() };
   expect(entryView({ ...layout, maybePrevious: Option.some(initial) }).x).toBe(145);
   for (const previous of [
     panView({ view: initial, dx: 0, dy: 0.25 }),
@@ -21,12 +21,28 @@ test("redraws follow the start until a pan on either axis or a zoom", () => {
 test("reset uses the latest entry at 100% and resumes following layout changes", () => {
   const panned = panView({ view: initial, dx: -10_000, dy: 10_000 });
   const zoomed = zoomView({ view: panned, requested: 2, from: { x: 80, y: 120 }, to: { x: 80, y: 120 } });
-  const snapshot = { width: 320, entry: 580.5 };
+  const snapshot = { width: 320, entry: 580.5, maybeCard: Option.none() };
   expect(entryView({ ...snapshot, maybePrevious: Option.some(zoomed) })).toEqual(zoomed);
 
   const centered = entryView({ ...snapshot, maybePrevious: Option.none() });
   expect(centered).toMatchObject({ x: -420.5, y: 0, scale: 1 });
-  expect(entryView({ width: 320, entry: 110, maybePrevious: Option.some(centered) })).toMatchObject({ x: 50, y: 0, scale: 1 });
+  expect(entryView({ width: 320, entry: 110, maybeCard: Option.none(), maybePrevious: Option.some(centered) })).toMatchObject({ x: 50, y: 0, scale: 1 });
+});
+
+// The phone's first card, as app 0.94.0 drew comment answering: four outcomes in one row make it 453 wide with its icons.
+test.each([
+  { name: "a card wider than the phone shows its left edge", width: 378, entry: 226, card: { left: -5, right: 448 }, x: 13 },
+  { name: "a card as wide as the room fits exactly", width: 378, entry: 181, card: { left: 0, right: 362 }, x: 8 },
+  { name: "a card the centred start cuts on the right moves left", width: 390, entry: 100, card: { left: 0, right: 300 }, x: 82 },
+  { name: "a card the centred start cuts on the left moves right", width: 390, entry: 300, card: { left: 60, right: 340 }, x: -52 },
+  { name: "a card in view keeps the start centred", width: 390, entry: 150, card: { left: 20, right: 280 }, x: 45 },
+])("$name", ({ width, entry, card, x }) => {
+  const opened = entryView({ width, entry, maybeCard: Option.some(card), maybePrevious: Option.none() });
+  expect(opened).toEqual({ x, y: 0, scale: 1, followStart: true });
+  expect(x + card.left).toBeGreaterThanOrEqual(8);
+  // A reader who pans keeps that view when the layout changes.
+  const panned = panView({ view: opened, dx: -40, dy: 0 });
+  expect(entryView({ width, entry, maybeCard: Option.some(card), maybePrevious: Option.some(panned) })).toEqual(panned);
 });
 
 test("start and end symbols land at the visible center without changing zoom after a pan", () => {
@@ -44,7 +60,7 @@ test("start and end symbols land at the visible center without changing zoom aft
       expect(next.scale).toBe(scale);
       expect(left + next.x + symbol.width / 2).toBeCloseTo(208);
       expect(top + next.y + symbol.height / 2).toBeCloseTo(375);
-      expect(entryView({ width: 390, entry: 42, maybePrevious: Option.some(next) })).toEqual(next);
+      expect(entryView({ width: 390, entry: 42, maybeCard: Option.none(), maybePrevious: Option.some(next) })).toEqual(next);
     }
   }
 });

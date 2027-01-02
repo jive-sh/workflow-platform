@@ -39,6 +39,8 @@ Drag the canvas in any direction, even past the edges of the diagram. Scroll or 
 around the pointer or the midpoint between your fingers. Select the filled circle to center the next start
 in the visible part of the canvas, or the ringed circle to center the next end. Each button cycles through
 its symbols in workflow order and keeps the current zoom. Select the zoom percentage to return to the first start at 100%.
+The diagram opens there too, with the start centered unless that would cut off the first step's card. A card that fits
+moves just inside the canvas, and one wider than the canvas opens at its left edge, so you drag it to the left to read the rest.
 With the canvas focused, use the arrow keys to pan, `+` and `-` to zoom, and `Home` or `0` to reset.
 If a native page scrolls around a WebView, pass `maybeGetVisibleRange` to `mountActivity` so the buttons center
 their targets in the part of the WebView that the page shows.
@@ -109,7 +111,9 @@ the order or the active choice. Click or tap an icon to keep its tooltip open. S
 subscriptions, or tap the same icon again or press **Escape** to close the tooltip.
 
 Inspecting a model keeps the diagram still. The tooltip opens beside the icons, or above or below them when space
-is tight. It shows the model count and the selected model’s subscription. Each limit has its own line.
+is tight. Above or below, it stays on its side while all its lines fit there. Otherwise it takes the side with more room
+and scrolls. When the canvas changes size, for example in fullscreen, it takes the room the canvas now has.
+It shows the model count and the selected model’s subscription. Each limit has its own line.
 The fill and percentage show how much of the limit the subscription has used. For a fixed window with a known
 reset time, a marker shows how much time has elapsed. For example, **Now: day 4 of 7** marks the fourth day of
 a weekly window. The reset time appears below the line in local time.
@@ -166,7 +170,13 @@ says how far back its stats go.
   tasks moved to it by hand also says how many, and lists every task waiting for it in the order it takes them.
   A child workflow step includes the runs of its agent steps. Supply `findFileHref` to link to transcripts,
   `findTaskName` to label tasks from their fields and `serviceWords` to label custom services.
+- For a step in a model group, model priority names each choice's account as the diagram's model box does, such as
+  **claude-opus-5-5 via First account**, when you supply `findDiagramReadings`: a function that returns the readings
+  the diagram beside the panel shows, the `maybeRuntime` you last gave it. Without it, or where the readings show no
+  account for a choice, the panel names the model alone. The panel reads nothing more for it.
 - Select a line to see its endpoints, guard, limit and the tasks waiting on that line, oldest first.
+- The panel names each outcome by the label on its line, as the diagram does. It uses the end state's id only when
+  no line leaves that end state.
 - Leave `maybeLive` at its default to inspect a definition without live data. The panel describes the
   selected step or line and the metric controls stay hidden. To compare versions, pass the same
   `maybeCompare` to both mounts, an `Option` of an object with `differences: graphDifferences({ current, proposed })` and

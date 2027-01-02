@@ -1,3 +1,4 @@
+import { Option } from "effect";
 import type { Point } from "./activity-transform";
 
 export interface Size {
@@ -36,7 +37,10 @@ export function positionTooltip({ target, size, placement }: { target: Box; size
   return { x: start, y: placement.side === "above" ? target.y - gap - size.height : target.y + target.height + gap, pointer };
 }
 
-/** Prefer the side of the stack that leaves every choice exposed. On a narrow canvas use the space above or below. */
+/**
+ * Prefer the side of the stack that leaves every choice exposed. On a narrow canvas use the space above or below:
+ * the side the panel is on while it fits there whole, or else the side with more room, where it scrolls.
+ */
 export function positionStackTooltip({
   stack,
   labelTop,
@@ -44,6 +48,7 @@ export function positionStackTooltip({
   size,
   openingHeight,
   view,
+  maybeSide,
 }: {
   stack: Box;
   labelTop: number;
@@ -51,6 +56,7 @@ export function positionStackTooltip({
   size: Size;
   openingHeight: number;
   view: Box;
+  maybeSide: Option.Option<"above" | "below">;
 }) {
   const left = view.x + tooltipMargin;
   const right = view.x + view.width - tooltipMargin;
@@ -73,8 +79,10 @@ export function positionStackTooltip({
   }
   const above = labelTop - gap - top;
   const below = bottom - stack.y - stack.height - gap;
-  const side = above >= below ? "above" : "below";
-  const maxHeight = clamp(Math.max(above, below), 0, bottom - top);
+  const roomOn = (one: "above" | "below") => (one === "above" ? above : below);
+  const maybeKept = Option.filter(maybeSide, (kept) => roomOn(kept) >= size.height);
+  const side = Option.match(maybeKept, { onNone: (): "above" | "below" => (above >= below ? "above" : "below"), onSome: (kept) => kept });
+  const maxHeight = clamp(roomOn(side), 0, bottom - top);
   const center = chip.x + chip.width / 2;
   const x = clamp(center - size.width / 2, left, right - size.width);
   const height = Math.min(size.height, maxHeight);

@@ -4,10 +4,9 @@ import { declaredModelGroups, displayModel } from "./activity-models";
 import { generativeResourceNames, type GraphEvent, type GraphStep, type LineEnd, type LineStart, type WorkflowGraph } from "./graph";
 import { declaredResource, resourcesOf } from "./graph-reads";
 import { optionalField } from "./optional-field";
+import { idWords as words } from "./outcome-labels";
 
 export { activityModelGroups, type ActivityModelBinding, type AvailableModel, MODEL_BINDING_DEFAULTS, type ResolveModel, selectModel } from "./activity-models";
-
-const words = (id: string) => id.replace(/[-_]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2");
 
 const inputOf = (event: GraphEvent, id: string): ActivityInput => {
   switch (event.kind) {

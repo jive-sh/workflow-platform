@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Array as Arr, Option } from "effect";
 import type { GraphStep } from "../../src/graph";
-import { accessWords, dollars, duration, tokenWords, workflowWords } from "../../dashboard/words";
+import { accessWords, dollars, duration, modelChoiceWords, tokenWords, workflowWords } from "../../dashboard/words";
 import { nth } from "../present";
 
 describe("figures in words", () => {
@@ -62,4 +62,34 @@ describe("a step's access in words", () => {
     );
     expect(accessWords({ id: "old", kind: "code", endStates: ["done"] })).toEqual(["Access: not declared."]);
   });
+});
+
+const opus = { model: "claude-opus-5-5" };
+const gpt = { model: "gpt-6.2-sol" };
+const first = { name: "claude-opus-5-5", connector: "First account" };
+const second = { name: "claude-opus-5-5", connector: "Second account" };
+const unbound = { name: "gpt-6.2-sol" };
+test.each([
+  {
+    name: "each choice with the account the readings show, and alone where they show none",
+    maybeReadings: Option.some([first, second, unbound]),
+    words: ["claude-opus-5-5 via First account", "claude-opus-5-5 via Second account", "gpt-6.2-sol"],
+  },
+  {
+    name: "the models alone without readings",
+    maybeReadings: Option.none(),
+    words: ["claude-opus-5-5", "claude-opus-5-5", "gpt-6.2-sol"],
+  },
+  {
+    name: "no account from readings of other choices",
+    maybeReadings: Option.some([{ ...first, name: "gpt-6.2-sol" }, second, unbound]),
+    words: ["claude-opus-5-5", "claude-opus-5-5", "gpt-6.2-sol"],
+  },
+  {
+    name: "no account from an empty account name",
+    maybeReadings: Option.some([{ ...first, connector: "" }, { name: "claude-opus-5-5" }, unbound]),
+    words: ["claude-opus-5-5", "claude-opus-5-5", "gpt-6.2-sol"],
+  },
+])("model priority names $name", ({ maybeReadings, words }) => {
+  expect(modelChoiceWords({ choices: [opus, opus, gpt], maybeReadings })).toEqual(words);
 });

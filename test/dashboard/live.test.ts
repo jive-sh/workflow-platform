@@ -3,6 +3,8 @@ import { Option } from "effect";
 import { ConvexClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import type { WorkflowGraph } from "../../src/graph";
+import type { ActivityRuntime } from "../../src/activity";
+import { activityRuntimeOf } from "../../src/activity-parts";
 import { graphDifferences, INSPECTION_DEFAULTS, mountWorkflowInspection, type WorkforceQueries } from "../../dashboard/index";
 import { jsonNull, nulls } from "../nulls";
 import { standIn } from "../stand-in";
@@ -121,7 +123,7 @@ const answerOf = async (ref: WorkforceQueries[keyof WorkforceQueries]): Promise<
   throw new Error("Unexpected query");
 };
 
-const liveInspection = (definition = graph) => {
+const liveInspection = (definition = graph, findDiagramReadings: () => Option.Option<ActivityRuntime> = () => Option.none()) => {
   const client = new ConvexClient("https://test.convex.cloud", { disabled: true });
   const stop = mock(() => {});
   // Nobody asks the subscription for what it holds: the page keeps what it was told.
@@ -140,6 +142,7 @@ const liveInspection = (definition = graph) => {
     findTaskName: (fields) => Option.some(String(fields["title"])),
     findFileHref: (file) => Option.some("/files/" + file.ref),
     serviceWords: { Reports: "reports" },
+    findDiagramReadings,
   });
   const [ref, args, update, ...told] = nth(updates.mock.calls, 0);
   expect(ref).toBe(queries.counts);
@@ -216,6 +219,23 @@ test("a step with more runs than one read counts says, in words, that its stats 
   view.destroy();
 });
 
+test("the panel names a step's outcomes by the labels on its lines, as the diagram does", async () => {
+  const labelled = { ...graph, lines: graph.lines.map((each) => (each.id === "finish" ? { ...each, guard: "Review passed" } : each)) };
+  const view = liveInspection(labelled);
+  view.select(step);
+  view.update(counts(1));
+  await Bun.sleep(0);
+  expect(view.panel.innerHTML).toContain("<li>Review passed: 2 runs</li>");
+  expect(view.panel.innerHTML).toContain('ended "Review passed"');
+  expect(view.panel.innerHTML).not.toContain("done:");
+  expect(view.panel.innerHTML).not.toContain('"done"');
+  view.select(line);
+  await Bun.sleep(0);
+  expect(view.panel.innerHTML).toContain("At most 2 times, then &quot;Review passed&quot;.");
+  expect(view.panel.innerHTML).toContain("Review work ending &quot;again&quot;");
+  view.destroy();
+});
+
 test("a newer selection wins and disposal prevents reads and late writes to reused elements", async () => {
   const view = liveInspection();
   view.update(counts(1));
@@ -280,6 +300,52 @@ test("a slice that stands for no step opens nothing", async () => {
     expect(view.panel.innerHTML).toBe("");
   }
   view.destroy();
+});
+
+test("a group's model priority names each choice's account from the diagram's readings, and the models alone without them", async () => {
+  const grouped: WorkflowGraph = {
+    ...graph,
+    resources: { model: { provider: "agentic", type: "generative-inference" }, spare: { provider: "agentic", type: "generative-inference" } },
+    modelGroups: {
+      writers: {
+        kind: "agent",
+        choices: [
+          { resource: "model", model: "claude-opus-5-5" },
+          { resource: "spare", model: "claude-opus-5-5" },
+        ],
+      },
+    },
+    steps: [{ ...nth(graph.steps, 0), modelGroup: "writers" }],
+  };
+  const readings = activityRuntimeOf({
+    asOf: 0,
+    now: {
+      modelGroups: {
+        writers: {
+          choices: [
+            { icon: "claude", name: "claude-opus-5-5", connector: "First account" },
+            { icon: "claude", name: "claude-opus-5-5" },
+          ],
+          active: 0,
+        },
+      },
+      workflow: nulls("running", "queued"),
+      steps: {},
+      edges: {},
+    },
+    maybeFinished: Option.none(),
+  });
+  for (const { maybeReadings, words } of [
+    { maybeReadings: Option.some(readings), words: "Model priority: claude-opus-5-5 via First account → claude-opus-5-5<" },
+    { maybeReadings: Option.none(), words: "Model priority: claude-opus-5-5 → claude-opus-5-5<" },
+  ]) {
+    const view = liveInspection(grouped, () => maybeReadings);
+    view.update(counts(1));
+    view.select(step);
+    await Bun.sleep(0);
+    expect(view.panel.innerHTML).toContain(words);
+    view.destroy();
+  }
 });
 
 test("a code step in a group shows its group's models, no cost, and the id of a task that is gone", async () => {

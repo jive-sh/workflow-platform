@@ -81,6 +81,15 @@ export function renderActivity({
   let selected = "";
   let sequence = 0;
   let width = 0;
+  /** The canvas size an open model panel last took its room from. */
+  let fittedSize = "";
+  /** Once the layout stands after a resize, such as entering fullscreen, an open model panel takes the room the canvas now has. */
+  function refitToCanvas() {
+    const size = canvas.clientWidth + " by " + canvas.clientHeight;
+    if (size === fittedSize) return;
+    fittedSize = size;
+    details.refit();
+  }
   /** The diagram on screen. Later readings update these elements in place. */
   let maybeShown = Option.none<Shown>();
   /** The finished figures, read while they show when the host gives a reader. */
@@ -251,6 +260,7 @@ export function renderActivity({
       updateBoxes(maybeSame.value, boxes);
       flow.remove();
       details.refresh();
+      refitToCanvas();
       return;
     }
     layoutActivity({ boxes: measured, connections })
@@ -284,6 +294,8 @@ export function renderActivity({
         // A wider canvas spreads the lanes. Keep an open tooltip in place while they move.
         viewport.hold({ maybeTarget: details.openedBy(), change: showLayout });
         details.refresh();
+        // After the layout, whose move to the start would otherwise drop the measurement.
+        refitToCanvas();
       })
       .catch(() => {
         if (signal.aborted || generation !== sequence) return;
@@ -332,7 +344,9 @@ export function renderActivity({
   controls("mode", "Diagram counts", ["now", "finished"], (value) => (value === "now" ? "In progress" : "Finished"));
   context.append(units);
   const resize = new ResizeObserver(() => {
+    // A new width lays the diagram out again, which refits an open model panel when it is done.
     if (width !== canvas.clientWidth) draw();
+    else refitToCanvas();
   });
   resize.observe(canvas);
   draw();

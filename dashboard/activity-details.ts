@@ -55,7 +55,7 @@ export function activityDetails({
   /** The element whose tooltip is open, and where the tooltip went when it opened. */
   let maybeActive = Option.none<HTMLElement>();
   let maybePlacement = Option.none<TooltipPlacement>();
-  let maybeStackPlacement = Option.none<{ element: HTMLElement; relativeView: Box; openingHeight: number }>();
+  let maybeStackPlacement = Option.none<{ element: HTMLElement; relativeView: Box; openingHeight: number; maybeSide: Option.Option<"above" | "below"> }>();
   let maybePinned = Option.none<HTMLElement>();
   /** The element whose tasks are listed. */
   let maybeListed = Option.none<HTMLElement>();
@@ -82,15 +82,21 @@ export function activityDetails({
   function place() {
     if (Option.isNone(maybeActive)) return;
     // offsetWidth rounds to whole pixels, which would shift the triangle off its element.
-    const size = viewport.region(hint.getBoundingClientRect());
+    const shown = viewport.region(hint.getBoundingClientRect());
+    // A model panel is as tall as all its lines, with those the room it last had hid, so it grows when it has more room.
+    // Measuring them in place keeps where the reader scrolled it to.
+    const hidden = Option.match(findIn(hint, ".subscription-usage"), { onNone: () => 0, onSome: (usage) => usage.scrollHeight - usage.clientHeight });
+    const size = { width: shown.width, height: shown.height + hidden };
     const target = viewport.region(maybeActive.value.getBoundingClientRect());
     if (Option.isSome(maybeStackPlacement)) {
-      const { element, relativeView, openingHeight } = maybeStackPlacement.value;
+      const placement = maybeStackPlacement.value;
+      const { element, relativeView, openingHeight, maybeSide } = placement;
       const stack = viewport.region(element.getBoundingClientRect());
       const label = Option.getOrThrow(findIn(parentOf(element), ".model-group-label"));
       const labelTop = viewport.region(label.getBoundingClientRect()).y;
       const view = { ...relativeView, x: relativeView.x + stack.x, y: relativeView.y + stack.y };
-      const panel = positionStackTooltip({ stack, labelTop, chip: target, size, view, openingHeight });
+      const panel = positionStackTooltip({ stack, labelTop, chip: target, size, view, openingHeight, maybeSide });
+      if (panel.side === "above" || panel.side === "below") maybeStackPlacement = Option.some({ ...placement, maybeSide: Option.some(panel.side) });
       hint.style.maxHeight = panel.maxHeight + "px";
       position(panel);
       return;
@@ -127,10 +133,11 @@ export function activityDetails({
           onNone: () => viewport.region(hint.getBoundingClientRect()).height,
           onSome: (previous) => previous.openingHeight,
         });
+        const maybeSide = Option.flatMap(maybeStackPlacement, (previous) => previous.maybeSide);
         // The layout can move the whole stack when the diagram enters fullscreen.
         const stack = viewport.region(maybeStack.value.getBoundingClientRect());
         const relativeView = { ...view, x: view.x - stack.x, y: view.y - stack.y };
-        maybeStackPlacement = Option.some({ element: maybeStack.value, relativeView, openingHeight });
+        maybeStackPlacement = Option.some({ element: maybeStack.value, relativeView, openingHeight, maybeSide });
         place();
       };
       fit(viewport.canvasRegion());
@@ -140,6 +147,19 @@ export function activityDetails({
     // Preserve the opening width when entering fullscreen.
     hint.style.maxWidth = getComputedStyle(hint).maxWidth;
     place();
+  }
+
+  /** The canvas changed size: an open model panel takes the room it now has above and below, at the width it opened with. */
+  function refit() {
+    if (Option.isNone(maybeActive) || Option.isNone(maybeStackPlacement)) return;
+    const button = maybeActive.value;
+    viewport.inspectRegion((view) => {
+      if (!isActive(button) || Option.isNone(maybeStackPlacement)) return;
+      const opened = maybeStackPlacement.value;
+      const stack = viewport.region(opened.element.getBoundingClientRect());
+      maybeStackPlacement = Option.some({ ...opened, relativeView: { ...opened.relativeView, y: view.y - stack.y, height: view.height } });
+      place();
+    });
   }
 
   function inspect(button: HTMLElement) {
@@ -363,5 +383,5 @@ export function activityDetails({
   );
   /** The element whose tooltip the reader opened. */
   const openedBy = () => Option.map(maybePinned, (button) => Option.getOrElse(stackOf(button), () => button));
-  return { badge, modelStack, count, dismiss, clearTasks, adopt, refresh, openedBy };
+  return { badge, modelStack, count, dismiss, clearTasks, adopt, refresh, refit, openedBy };
 }
