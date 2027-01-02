@@ -89,14 +89,20 @@ export interface StepActivity {
  * of its CPU budget. `Services` are what its `run` requires, which its `access` declares, and `Group` the model group it
  * names, or `never` for a step without one.
  */
-export interface RunnableStep<Fields, EndState extends string, Services = never, Group extends string = string> {
+export interface RunnableStep<
+  Fields,
+  EndState extends string,
+  Services = never,
+  Group extends string = string,
+  MaybeMachine extends Option.Option<MachineSpec> = Option.Option<MachineSpec>,
+> {
   /** Display names for the step's outcomes, projected onto their queues when building the graph. */
   readonly outcomeLabels: ReadonlyMap<string, string>;
   readonly maybeActivity: Option.Option<StepActivity>;
   /** The name of this step's ordered connector and model preferences in the workflow. */
   readonly maybeModelGroup: Option.Option<Group>;
   readonly kind: "code" | "agent";
-  readonly maybeMachine: Option.Option<MachineSpec>;
+  readonly maybeMachine: MaybeMachine;
   /** Optional static git repository and branch affinity for this step, mapped to `<repo>#<branch>` on workpool dispatch. */
   readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
   readonly endStates: ReadonlyArray<EndState>;
@@ -133,3 +139,22 @@ export interface AnyRunnableStep<out Services = unknown> extends Omit<RunnableSt
 export type ServicesOfSteps<Steps> = {
   [K in keyof Steps]: Steps[K] extends AnyRunnableStep<infer Services> ? Services : never;
 }[keyof Steps];
+
+/** Extracts the required container image of a single step, or `never` when the step declares no machine (`Option.none()`). */
+export type StepMachineImage<Step> = Step extends { readonly maybeMachine: Option.Option<infer Spec> }
+  ? [Spec] extends [never]
+    ? never
+    : Spec extends { readonly image: infer Image extends string }
+      ? Image
+      : never
+  : never;
+
+/**
+ * Pure map of each machine-declaring step ID in `Steps` to `{ readonly image: Image }`, preserving literal image
+ * types while excluding steps without a machine (`maybeMachine: Option.none()`).
+ */
+export type StepImagesOfSteps<Steps> = {
+  readonly [K in keyof Steps & string as [StepMachineImage<Steps[K]>] extends [never] ? never : K]: {
+    readonly image: StepMachineImage<Steps[K]>;
+  };
+};

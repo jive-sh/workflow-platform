@@ -102,6 +102,12 @@ export type CompatibleRunnerGroup<StepImage extends string, Group extends Runner
 /** Pure map of step IDs to their literal container image requirements, import-free for `src/index.ts`. */
 export type WorkflowStepImages = Readonly<Record<string, ImageRequirement>>;
 
+/**
+ * Extracts the compile-time `WorkflowStepImages` map from any workflow definition carrying a `stepImages` contract
+ * (such as a workflow built with `Workflow.make`), keeping this module 100% pure and import-free.
+ */
+export type WorkflowStepImagesOf<Workflow> = Workflow extends { readonly stepImages: infer StepImages extends WorkflowStepImages } ? StepImages : never;
+
 /** Verified binding of one workflow step to a runner group with a matching literal container image. */
 export interface BoundRunnerGroup<
   WorkflowName extends string = string,
@@ -124,6 +130,25 @@ export type BoundWorkflowRunnerGroups<
 > = {
   readonly [StepId in keyof Steps & string]: BoundRunnerGroup<WorkflowName, StepId, Bindings[StepId]["name"], Steps[StepId]["image"]>;
 };
+
+/**
+ * Union of verified `BoundRunnerGroup` entries returned by `bindWorkflowRunnerGroups`, preserving literal `workflow`,
+ * `step`, `runnerGroup` (`Bindings[StepId]["name"]`), and `image` types so organization manifests can reject undeclared
+ * runner group names at compile time.
+ */
+export type BoundWorkflowRunnerGroup<
+  WorkflowName extends string,
+  Steps extends WorkflowStepImages,
+  Bindings extends Readonly<Record<string, RunnerGroupDeclaration>>,
+> = {
+  [StepId in keyof Steps & string]: StepId extends keyof Bindings
+    ? BoundRunnerGroup<WorkflowName, StepId, Bindings[StepId]["name"], Steps[StepId]["image"]>
+    : never;
+}[keyof Steps & string];
+
+const isBoundWorkflowGroup = <WorkflowName extends string, Steps extends WorkflowStepImages, Bindings extends Readonly<Record<string, RunnerGroupDeclaration>>>(
+  value: BoundRunnerGroup<WorkflowName>,
+): value is BoundWorkflowRunnerGroup<WorkflowName, Steps, Bindings> & BoundRunnerGroup<WorkflowName> => value.runnerGroup.length > 0;
 
 const isNonEmpty = (value: string): boolean => value.trim().length > 0 && value.trim() === value;
 
@@ -210,15 +235,19 @@ export const bindRunnerGroup = <
 export const bindWorkflowRunnerGroups = <
   const WorkflowName extends string,
   const Steps extends WorkflowStepImages,
-  const Bindings extends { readonly [StepId in keyof Steps]: RunnerGroupDeclaration },
+  const Bindings extends Readonly<Record<string, RunnerGroupDeclaration>>,
 >(input: {
   readonly workflow: WorkflowName;
   readonly steps: Steps;
-  readonly bindings: Bindings & { readonly [StepId in keyof Steps]: CompatibleRunnerGroup<NoInfer<Steps[StepId]["image"]>, NoInfer<Bindings[StepId]>> };
-}): ReadonlyArray<BoundRunnerGroup<WorkflowName>> => {
+  readonly bindings: Bindings & {
+    readonly [StepId in keyof Steps]: StepId extends keyof Bindings
+      ? CompatibleRunnerGroup<NoInfer<Steps[StepId]["image"]>, NoInfer<Bindings[StepId]>>
+      : RunnerGroupDeclaration<string, NoInfer<Steps[StepId]["image"]>>;
+  };
+}): ReadonlyArray<BoundWorkflowRunnerGroup<WorkflowName, Steps, Bindings>> => {
   if (!isNonEmpty(input.workflow)) throw new TypeError("Workflow name must be a non-empty trimmed string");
   const bindingEntries = Object.entries<RunnerGroupDeclaration | RunnerGroupImageMismatch<string, string>>(input.bindings);
-  const results: Array<BoundRunnerGroup<WorkflowName>> = [];
+  const results: Array<BoundWorkflowRunnerGroup<WorkflowName, Steps, Bindings>> = [];
   for (const [stepId, requirement] of Object.entries<ImageRequirement>(input.steps)) {
     let found = false;
     for (const [boundStep, candidate] of bindingEntries) {
@@ -226,18 +255,24 @@ export const bindWorkflowRunnerGroups = <
       if (!("image" in candidate && "name" in candidate && "compute" in candidate)) {
         throw new TypeError(`Invalid runner group binding for step ${input.workflow}.${stepId}`);
       }
+      if (!isNonEmpty(candidate.name)) {
+        throw new TypeError(`Runner group name for step ${input.workflow}.${stepId} must be a non-empty trimmed string`);
+      }
       if (candidate.image !== requirement.image) {
         throw new TypeError(
           `Runner group "${candidate.name}" image "${candidate.image}" does not match step ${input.workflow}.${stepId} image "${requirement.image}"`,
         );
       }
-      results.push({
+      const entry: BoundRunnerGroup<WorkflowName> = {
         workflow: input.workflow,
         step: stepId,
         runnerGroup: candidate.name,
         compute: candidate.compute,
         image: requirement.image,
-      });
+      };
+      if (isBoundWorkflowGroup<WorkflowName, Steps, Bindings>(entry)) {
+        results.push(entry);
+      }
       found = true;
       break;
     }

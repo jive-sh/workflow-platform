@@ -128,7 +128,7 @@ export type WorkResult =
  * and `Resources` the worker makes per run, from its platform client's comment and resource calls, so a client without
  * them lacks them.
  */
-const checkServices = function* (input: {
+export const verifyWorkerServices = function* (input: {
   readonly options: WorkerOptions;
   readonly context: Context.Context<WorkflowPlatformClient>;
 }): Effect.fn.Return<void, WorkerLacksService> {
@@ -197,7 +197,7 @@ export const workOnce = function* <const Workflows extends ReadonlyArray<AnyWork
   options: WorkerOptions<Workflows>,
 ): Effect.fn.Return<WorkResult, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
   const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>();
-  yield* checkServices({ options, context });
+  yield* verifyWorkerServices({ options, context });
   return yield* runOnce({ options, context });
 };
 
@@ -529,7 +529,7 @@ export const workUntilIdle = function* <const Workflows extends ReadonlyArray<An
   options: WorkerOptions<Workflows>,
 ): Effect.fn.Return<ReadonlyArray<WorkResult>, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
   const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>();
-  yield* checkServices({ options, context });
+  yield* verifyWorkerServices({ options, context });
   const results: Array<WorkResult> = [];
   while (true) {
     const result = yield* runOnce({ options, context });
@@ -543,7 +543,7 @@ export const workForever = function* <const Workflows extends ReadonlyArray<AnyW
   options: WorkerOptions<Workflows> & { readonly idleMs: number },
 ): Effect.fn.Return<never, unknown, WorkerServices<ServicesOfWorkflows<Workflows>>> {
   const context = yield* Effect.context<WorkerServices<ServicesOfWorkflows<Workflows>>>();
-  yield* checkServices({ options, context });
+  yield* verifyWorkerServices({ options, context });
   while (true) {
     // Convex unreachable even after `take`'s retries: the loop waits and asks again rather than ending.
     const attempt = yield* Effect.result(Effect.gen(() => runOnce({ options, context })));

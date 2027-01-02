@@ -43,9 +43,18 @@ export const machineValidator = v.object({
 /** The fields of a machine that only the platform reads, left out of what a connector is asked to create. */
 export const PLATFORM_MACHINE_FIELDS = ["module", "most", "gitMirrors"] as const;
 
-/** A workflow names declared filesystem resources here. The provider receives the bound IDs. */
-export type MachineSpec = Immutable<Infer<typeof machineValidator>>;
+type BaseMachineSpec = Immutable<Infer<typeof machineValidator>>;
+
+/**
+ * A workflow names declared filesystem resources here. The provider receives the bound IDs.
+ * Preserves the literal container `Image` type when narrowed (via `as const`, `machineSpec`, or `Workflow.machine`),
+ * defaulting to `string` for callers that do not narrow.
+ */
+export type MachineSpec<Image extends string = string> = Omit<BaseMachineSpec, "image"> & { readonly image: Image };
 export type MachineNetwork = MachineSpec["network"];
+
+/** Constructs a `MachineSpec` while preserving the literal `image` string type without requiring `as const`. */
+export const machineSpec = <const Image extends string>(spec: MachineSpec<Image>): MachineSpec<Image> => spec;
 
 /** Maximum starts and maximum refreshes in one launcher mutation, independent of workflow limits. */
 export const MACHINE_BATCH = 32;

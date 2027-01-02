@@ -20,9 +20,12 @@ import { gitMirrorMountOf } from "../src/compute/git-mirrors";
 import { WARM_RETAKE_AFTER_MS } from "../src/compute/machine";
 import { PLATFORM_VERSION } from "../src/platform-version";
 import { computeResourcesOf, warmKeepingOf } from "../src/graph";
+import { DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_HEARTBEAT_TTL_MS } from "../src/worker-pool/validators";
 import { CLOSED_PROCESS_DEFAULTS, closeToOtherProcesses } from "./closed-process";
 import { createGitMirrorWorkspace, GIT_MIRROR_WORKSPACE_DEFAULTS, type GitMirrorWorkspace } from "./git-workspace";
 import { ConvexWorkflowPlatformClient, PlatformCallFailed, type TakenStep, WorkflowPlatformClient } from "./platform-client";
+import { organizationWorkerPoolClient, WorkerPoolClient } from "./pool-client";
+import { type PoolWorkerSummary, workInPool } from "./pool-worker";
 import { readSessionDescriptor } from "./session-descriptor";
 import { SessionDeadline, startSessionWatchdog } from "./session-watchdog";
 import { type IMachineLaunch, isSameAnswer, logRun, MachineLaunch, type MachineSession, WaitingAnswer, workWhileWarm } from "./warm-machine";
@@ -58,6 +61,17 @@ export const WarmMachineEnvironment = Schema.Struct({
   /** When its first session ends, in milliseconds since the epoch, unless it renews it. */
   JIVE_SESSION_EXPIRES_AT: Schema.OptionFromOptionalKey(Schema.NumberFromString),
 });
+
+/** What the launcher or CLI adds when a compute machine runs in first-party reactive worker pool mode. */
+export const PoolMachineEnvironment = Schema.Struct({
+  /** The organization module exporting `workerPoolFunctions`, such as `workerPool`. */
+  JIVE_WORKER_POOL_MODULE: Schema.OptionFromOptionalKey(Schema.String),
+  /** The organization-declared runner group name this machine registers under. */
+  JIVE_RUNNER_GROUP: Schema.OptionFromOptionalKey(Schema.String),
+  /** Optional max concurrent tasks for this pool worker (defaults to 1). */
+  JIVE_RUNNER_GROUP_MAX_CONCURRENCY: Schema.OptionFromOptionalKey(Schema.NumberFromString),
+});
+export type PoolMachineEnvironment = typeof PoolMachineEnvironment.Type;
 export type ComputeWorkerEnvironment = typeof ComputeWorkerEnvironment.Type;
 
 export class ComputeWorkerMisconfigured extends Data.TaggedError("ComputeWorkerMisconfigured")<{ readonly reason: string }> {
@@ -264,13 +278,8 @@ export const organizationMachineLaunch = (env: ComputeWorkerEnvironment & { read
   };
 };
 
-/**
- * Works the workflow's steps on its compute resource and returns how many runs it took: until none has a task this
- * worker may take, or, for a workflow that keeps its machines warm, as `workWhileWarm` says, with the `MachineLaunch` and
- * `SessionDeadline` it is given. The workflow's module is imported here, so the machine needs it installed beside this
- * package.
- */
-export const runComputeWorker = function* (input: {
+/** Validates version, imports the workflow module, computes eligible steps, and checks any git mirror workspace. */
+const prepareComputeWorker = function* (input: {
   readonly environment: ComputeWorkerEnvironment;
   readonly importWorkflowModule: (specifier: string) => Promise<Readonly<Record<string, unknown>>>;
 }) {
@@ -306,6 +315,21 @@ export const runComputeWorker = function* (input: {
   });
   if (Option.isSome(maybeGitProblem))
     return yield* Effect.fail(new ComputeWorkerMisconfigured({ reason: `its step keeps git mirrors (gitMirrors), but ${maybeGitProblem.value}` }));
+  return { workflow, steps, maybeGitWorkspace };
+};
+
+/**
+ * Works the workflow's steps on its compute resource and returns how many runs it took: until none has a task this
+ * worker may take, or, for a workflow that keeps its machines warm, as `workWhileWarm` says, with the `MachineLaunch` and
+ * `SessionDeadline` it is given. The workflow's module is imported here, so the machine needs it installed beside this
+ * package.
+ */
+export const runComputeWorker = function* (input: {
+  readonly environment: ComputeWorkerEnvironment;
+  readonly importWorkflowModule: (specifier: string) => Promise<Readonly<Record<string, unknown>>>;
+}) {
+  const env = input.environment;
+  const { workflow, steps, maybeGitWorkspace } = yield* prepareComputeWorker(input);
   const http = yield* HttpClient.HttpClient;
   /** What the worker loop does with a session's token: every run's files go through the organization's routes with it. */
   const optionsWith = (token: string) => ({
@@ -361,6 +385,78 @@ export const runComputeWorker = function* (input: {
   return runs;
 };
 
+/** Defaults for `runComputePoolWorker`. */
+export const COMPUTE_POOL_WORKER_DEFAULTS = {
+  maxConcurrency: 1,
+  heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
+  heartbeatTtlMs: DEFAULT_HEARTBEAT_TTL_MS,
+  shutdown: Effect.never,
+} as const;
+
+/**
+ * Runs a cloud compute machine in first-party reactive worker pool mode using its existing launch-bound
+ * `JIVE_ORG_SESSION_TOKEN` (zero `POST /worker/token`), isolated ~60s heartbeats, reactive `assignedTasks`
+ * subscription, and graceful `drain` -> finish in-flight -> `unregister` shutdown.
+ */
+export const runComputePoolWorker = function* (input: {
+  readonly environment: ComputeWorkerEnvironment;
+  readonly runnerGroup: string;
+  readonly maxConcurrency: number;
+  readonly heartbeatIntervalMs: number;
+  readonly heartbeatTtlMs: number;
+  readonly shutdown: Effect.Effect<void>;
+  readonly importWorkflowModule: (specifier: string) => Promise<Readonly<Record<string, unknown>>>;
+}): Effect.fn.Return<PoolWorkerSummary, unknown, WorkflowPlatformClient | WorkerPoolClient | HttpClient.HttpClient> {
+  const env = input.environment;
+  const { workflow, steps, maybeGitWorkspace } = yield* prepareComputeWorker({
+    environment: env,
+    importWorkflowModule: input.importWorkflowModule,
+  });
+  const http = yield* HttpClient.HttpClient;
+  const maybeImage = pipe(
+    Option.flatMap(env.JIVE_COMPUTE_STEP, (step) => Record.get(workflow.runnableSteps, step)),
+    Option.flatMap((step) => step.maybeMachine),
+    Option.map((machine) => machine.image),
+  );
+  const summary = yield* pipe(
+    Effect.gen(() =>
+      workInPool({
+        runnerGroup: input.runnerGroup,
+        maybeImage,
+        maxConcurrency: input.maxConcurrency,
+        heartbeatIntervalMs: input.heartbeatIntervalMs,
+        heartbeatTtlMs: input.heartbeatTtlMs,
+        maybeLeaseMs: Option.some(LEASE_MS),
+        worker: {
+          ...WORKER_DEFAULTS,
+          worker: env.JIVE_WORKER_ID,
+          workflows: [workflow],
+          maybeSteps: Option.some(steps),
+          leaseMs: LEASE_MS,
+          maybeFileStoreOf: Option.some(
+            (taken: TakenStep) => new WorkerRouteFileStore(http, env.JIVE_ORGANIZATION_SITE_URL, env.JIVE_ORG_SESSION_TOKEN, taken.run),
+          ),
+          maybeGitWorkspace,
+        },
+        shutdown: input.shutdown,
+      }),
+    ),
+    Effect.provideService(FileStore, noSharedFileStore),
+  );
+  yield* Effect.log(`compute pool worker ${env.JIVE_WORKER_ID} (${input.runnerGroup}) stopped after ${summary.completed} completed, ${summary.failed} failed`);
+  return summary;
+};
+
+const awaitShutdownSignal = Effect.callback<void>((resume) => {
+  const onSignal = () => resume(Effect.void);
+  process.once("SIGTERM", onSignal);
+  process.once("SIGINT", onSignal);
+  return Effect.sync(() => {
+    process.off("SIGTERM", onSignal);
+    process.off("SIGINT", onSignal);
+  });
+});
+
 if (import.meta.main) {
   const program = pipe(
     // First, before it reads the session: no other process of the machine's user may read its environment or memory.
@@ -384,15 +480,46 @@ if (import.meta.main) {
         Effect.all({
           environment: Schema.decodeUnknownEffect(ComputeWorkerEnvironment)(launched),
           warm: Schema.decodeUnknownEffect(WarmMachineEnvironment)(launched),
+          pool: Schema.decodeUnknownEffect(PoolMachineEnvironment)(launched),
         }),
         Effect.mapError(() => new ComputeWorkerMisconfigured({ reason: "its environment lacks a JIVE_ variable the launcher sets" })),
       );
     }),
     // A session that came in the variable leaves the worker's process.env, which a step may hand on to a program it starts.
     Effect.tap(() => Effect.sync(() => delete process.env["JIVE_ORG_SESSION_TOKEN"])),
-    Effect.flatMap(({ environment, warm }) =>
-      pipe(
+    Effect.flatMap(({ environment, warm, pool }) => {
+      const maybePoolConfig = Option.all({
+        poolModule: pool.JIVE_WORKER_POOL_MODULE,
+        runnerGroup: pool.JIVE_RUNNER_GROUP,
+      });
+      if (Option.isSome(maybePoolConfig)) {
+        const { poolModule, runnerGroup } = maybePoolConfig.value;
+        const maxConcurrency = Option.getOrElse(pool.JIVE_RUNNER_GROUP_MAX_CONCURRENCY, () => COMPUTE_POOL_WORKER_DEFAULTS.maxConcurrency);
+        const poolConnection = organizationWorkerPoolClient({
+          url: environment.JIVE_ORGANIZATION_URL,
+          module: poolModule,
+          sessionToken: environment.JIVE_ORG_SESSION_TOKEN,
+        });
+        return pipe(
+          Effect.gen(() =>
+            runComputePoolWorker({
+              ...COMPUTE_POOL_WORKER_DEFAULTS,
+              environment,
+              runnerGroup,
+              maxConcurrency,
+              shutdown: awaitShutdownSignal,
+              importWorkflowModule: (specifier) => import(specifier),
+            }),
+          ),
+          Effect.map(() => {}),
+          Effect.ensuring(poolConnection.close),
+          Effect.provideService(WorkerPoolClient, poolConnection.client),
+          Effect.provideService(WorkflowPlatformClient, organizationWorkerPlatform(environment)),
+        );
+      }
+      return pipe(
         Effect.gen(() => runComputeWorker({ environment, importWorkflowModule: (specifier) => import(specifier) })),
+        Effect.map(() => {}),
         Effect.provideService(WorkflowPlatformClient, organizationWorkerPlatform(environment)),
         // A warm machine's launcher renews its session and tells it of tasks; its watchdog ends it once the session does.
         (work) =>
@@ -405,8 +532,8 @@ if (import.meta.main) {
                 Effect.provideService(SessionDeadline, startSessionWatchdog(expiresAt)),
               ),
           }),
-      ),
-    ),
+      );
+    }),
     Effect.tapCause((cause) => Effect.logError(Cause.pretty(cause))),
     Effect.provide(FetchHttpClient.layer),
   );
