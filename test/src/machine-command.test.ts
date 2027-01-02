@@ -22,7 +22,9 @@ const scriptOf = (command: ReadonlyArray<string>): string => Option.getOrThrow(A
 test("a machine installs the platform its organization runs, whatever version a workflow package still names", () => {
   const script = scriptOf(machineCommand(["@jive-sh/workflow-platform@5.0.0", "convex@1.51.0", "reports@1.0.0"]));
   expect(script).not.toContain("workflow-platform@5.0.0");
-  expect(script).toContain('bun add --no-progress "@jive-sh/workflow-platform@$JIVE_PLATFORM_VERSION" convex@1.51.0 reports@1.0.0 > /dev/null');
+  expect(script).toContain(
+    'bun add --ignore-scripts --no-progress "@jive-sh/workflow-platform@$JIVE_PLATFORM_VERSION" convex@1.51.0 reports@1.0.0 > /dev/null',
+  );
 });
 
 test("a workflow package names only its own packages, and no platform version reaches the graph through the command", () => {
@@ -33,7 +35,7 @@ test("a workflow package names only its own packages, and no platform version re
 /** What the command's install step would hand Bun, one argument a line, run by a real shell with `environment`. */
 const installedBy = (command: ReadonlyArray<string>, environment: Record<string, string>): ReadonlyArray<string> => {
   const install = Option.getOrThrow(Arr.findFirst(scriptOf(command).split("; "), (part) => part.startsWith("bun add ")));
-  const shown = install.replace("bun add --no-progress", "printf '%s\\n'").replace(" > /dev/null", "");
+  const shown = install.replace("bun add --ignore-scripts --no-progress", "printf '%s\\n'").replace(" > /dev/null", "");
   const run = Bun.spawnSync(["sh", "-c", shown], { env: environment });
   return run.stdout.toString().trimEnd().split("\n");
 };

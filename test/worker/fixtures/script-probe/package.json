@@ -1,0 +1,9 @@
+{
+  "name": "jive-script-probe",
+  "version": "1.0.0",
+  "description": "A package closed-process.test.ts installs on a machine: its install script would write to $SCRIPT_PROBE_REPORT that it ran and any session it found in its environment or in that of the process that started the install.",
+  "private": true,
+  "scripts": {
+    "postinstall": "echo ran > \"$SCRIPT_PROBE_REPORT\"; env | grep JIVE_ORG_SESSION_TOKEN >> \"$SCRIPT_PROBE_REPORT\"; for pid in $PPID 1; do tr '\\000' '\\n' < /proc/$pid/environ | grep JIVE_ORG_SESSION_TOKEN >> \"$SCRIPT_PROBE_REPORT\"; done; true"
+  }
+}

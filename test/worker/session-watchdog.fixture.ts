@@ -5,12 +5,14 @@
  *
  * - `blocked`: starts the watchdog for 400 ms from now, and holds the main thread for 10 seconds, as a step that blocks it does.
  * - `moved`: starts the watchdog for 400 ms from now, moves it to 1,500 ms from now at once, and holds the main thread.
+ * - `closedBlocked`: `blocked`, in a process closed to the other processes of its user first, as a compute worker is.
  * - `failedRenewal`: runs a warm machine's loop on a session ending in 1,000 ms whose every renewal fails.
  */
 import { Console, Effect, Option, pipe, Schema } from "effect";
 import { FileStore, FileStoreError } from "../../src/definition/file-store";
 import * as TaskSchema from "../../src/definition/task-schema";
 import * as Workflow from "../../src/definition/workflow";
+import { CLOSED_PROCESS_DEFAULTS, closeToOtherProcesses } from "../../worker/closed-process";
 import { PlatformCallFailed } from "../../worker/platform-client";
 import { SessionDeadline, startSessionWatchdog } from "../../worker/session-watchdog";
 import { type IMachineLaunch, MachineLaunch, type MachineSession, type WaitingAnswer, workWhileWarm } from "../../worker/warm-machine";
@@ -27,7 +29,12 @@ const holdMainThread = (ms: number) => {
 const mode = Option.getOrElse(Option.fromUndefinedOr(process.argv[2]), () => "");
 const now = Date.now();
 
-if (mode === "blocked" || mode === "moved") {
+if (mode === "closedBlocked") {
+  const maybeProblem = closeToOtherProcesses(CLOSED_PROCESS_DEFAULTS);
+  if (Option.isSome(maybeProblem)) throw new Error(maybeProblem.value);
+}
+
+if (mode === "blocked" || mode === "moved" || mode === "closedBlocked") {
   const first = now + 400;
   const watchdog = startSessionWatchdog(first);
   const deadline = mode === "moved" ? now + 1500 : first;

@@ -69,13 +69,37 @@ const REQUIRE_BUN =
 const ENTER_INSTALL_DIRECTORY =
   'if mkdir -p /work 2> /dev/null && [ -w /work ]; then cd /work; else work=$(mktemp -d "${TMPDIR:-/tmp}/jive-work.XXXXXX"); cd "$work"; [ -w "${HOME:-/}" ] || export BUN_INSTALL_CACHE_DIR="$work/.bun-install-cache"; fi';
 
+/** The installed platform's module that reads the session from a descriptor: a platform that has it is handed it there. */
+const SESSION_DESCRIPTOR_MODULE = "node_modules/@jive-sh/workflow-platform/worker/session-descriptor.ts";
+
+/**
+ * The shell steps that keep the session out of every environment once package code can run. First the session moves
+ * from `JIVE_ORG_SESSION_TOKEN` into a shell variable of its own, which no program the shell starts gets (it is unset
+ * first, so an image can't have exported it). The install then runs no package's scripts, so no package code runs while
+ * the shell holds the session.
+ */
+const TAKE_SESSION = ["unset jive_session", 'jive_session="$JIVE_ORG_SESSION_TOKEN"', "unset JIVE_ORG_SESSION_TOKEN"];
+
+/**
+ * How the shell starts the worker: with `exec`, so the worker takes the shell's place, the session on descriptor 3, fed by
+ * a here-document, which dash, busybox's ash and bash feed through a pipe for a text this short, and no session in any
+ * environment. A platform without `SESSION_DESCRIPTOR_MODULE`, which reads only `JIVE_ORG_SESSION_TOKEN`, gets the
+ * variable back. The last statement stays `exec bun <the worker>`, which `runsBundledWorker` reads.
+ */
+const START_WORKER = [
+  `if [ -f ${SESSION_DESCRIPTOR_MODULE} ]; then export JIVE_ORG_SESSION_FD=3; exec bun ${COMPUTE_WORKER_ENTRY} 3<<JIVE_SESSION\n$jive_session\nJIVE_SESSION\nfi`,
+  'export JIVE_ORG_SESSION_TOKEN="$jive_session"',
+  `exec bun ${COMPUTE_WORKER_ENTRY}`,
+];
+
 /**
  * The machine's command: install the platform at the version its organization's server runs, which the launcher puts in
- * `JIVE_PLATFORM_VERSION`, and `packages` beside it, with Bun into an empty directory (`ENTER_INSTALL_DIRECTORY`), then
- * run the platform's compute worker, which exits once no task is left. It runs as whatever user the image runs as, root
- * or not, and stops the machine before the install, naming Bun, on an image without Bun (`REQUIRE_BUN`). A workflow
- * package names only its own packages: a platform version among them is left out, so a package published before 6.3.0
- * installs its organization's platform too. Refuses a package spec that is not plainly a name and a version.
+ * `JIVE_PLATFORM_VERSION`, and `packages` beside it, with Bun into an empty directory (`ENTER_INSTALL_DIRECTORY`) and
+ * without their install scripts, then run the platform's compute worker, which exits once no task is left, with the
+ * session on a descriptor (`TAKE_SESSION`, `START_WORKER`). It runs as whatever user the image runs as, root or not, and
+ * stops the machine before the install, naming Bun, on an image without Bun (`REQUIRE_BUN`). A workflow package names
+ * only its own packages: a platform version among them is left out, so a package published before 6.3.0 installs its
+ * organization's platform too. Refuses a package spec that is not plainly a name and a version.
  */
 export const machineCommand = (packages: ReadonlyArray<string>): ReadonlyArray<string> => {
   const maybeBad = Arr.findFirst(packages, (one) => !PACKAGE_SPEC.test(one));
@@ -86,8 +110,9 @@ export const machineCommand = (packages: ReadonlyArray<string>): ReadonlyArray<s
     REQUIRE_BUN,
     ENTER_INSTALL_DIRECTORY,
     `echo '{"private":true}' > package.json`,
-    `bun add --no-progress ${installed.join(" ")} > /dev/null`,
-    `exec bun ${COMPUTE_WORKER_ENTRY}`,
+    ...TAKE_SESSION,
+    `bun add --ignore-scripts --no-progress ${installed.join(" ")} > /dev/null`,
+    ...START_WORKER,
   ].join("; ");
   return ["sh", "-c", script];
 };

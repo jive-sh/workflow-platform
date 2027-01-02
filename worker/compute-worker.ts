@@ -20,8 +20,10 @@ import { gitMirrorMountOf } from "../src/compute/git-mirrors";
 import { WARM_RETAKE_AFTER_MS } from "../src/compute/machine";
 import { PLATFORM_VERSION } from "../src/platform-version";
 import { computeResourcesOf, warmKeepingOf } from "../src/graph";
+import { CLOSED_PROCESS_DEFAULTS, closeToOtherProcesses } from "./closed-process";
 import { createGitMirrorWorkspace, GIT_MIRROR_WORKSPACE_DEFAULTS, type GitMirrorWorkspace } from "./git-workspace";
 import { ConvexWorkflowPlatformClient, PlatformCallFailed, type TakenStep, WorkflowPlatformClient } from "./platform-client";
+import { readSessionDescriptor } from "./session-descriptor";
 import { SessionDeadline, startSessionWatchdog } from "./session-watchdog";
 import { type IMachineLaunch, isSameAnswer, logRun, MachineLaunch, type MachineSession, WaitingAnswer, workWhileWarm } from "./warm-machine";
 import { WORKER_DEFAULTS, workUntilIdle } from "./worker";
@@ -361,11 +363,33 @@ export const runComputeWorker = function* (input: {
 
 if (import.meta.main) {
   const program = pipe(
-    Effect.all({
-      environment: Schema.decodeUnknownEffect(ComputeWorkerEnvironment)(process.env),
-      warm: Schema.decodeUnknownEffect(WarmMachineEnvironment)(process.env),
+    // First, before it reads the session: no other process of the machine's user may read its environment or memory.
+    Effect.suspend(() =>
+      Option.match(closeToOtherProcesses(CLOSED_PROCESS_DEFAULTS), {
+        onNone: () => Effect.void,
+        onSome: (reason) => Effect.fail(new ComputeWorkerMisconfigured({ reason })),
+      }),
+    ),
+    // Then the session, from the descriptor machineCommand hands it over on, or else from the launcher's variable.
+    Effect.andThen(
+      pipe(
+        readSessionDescriptor(Option.fromUndefinedOr(process.env["JIVE_ORG_SESSION_FD"])),
+        Effect.mapError((reason) => new ComputeWorkerMisconfigured({ reason })),
+      ),
+    ),
+    Effect.flatMap((maybeSession) => {
+      const present = Record.getSomes(Record.map(process.env, Option.fromUndefinedOr));
+      const launched = Option.match(maybeSession, { onNone: () => present, onSome: (session) => ({ ...present, JIVE_ORG_SESSION_TOKEN: session }) });
+      return pipe(
+        Effect.all({
+          environment: Schema.decodeUnknownEffect(ComputeWorkerEnvironment)(launched),
+          warm: Schema.decodeUnknownEffect(WarmMachineEnvironment)(launched),
+        }),
+        Effect.mapError(() => new ComputeWorkerMisconfigured({ reason: "its environment lacks a JIVE_ variable the launcher sets" })),
+      );
     }),
-    Effect.mapError(() => new ComputeWorkerMisconfigured({ reason: "its environment lacks a JIVE_ variable the launcher sets" })),
+    // A session that came in the variable leaves the worker's process.env, which a step may hand on to a program it starts.
+    Effect.tap(() => Effect.sync(() => delete process.env["JIVE_ORG_SESSION_TOKEN"])),
     Effect.flatMap(({ environment, warm }) =>
       pipe(
         Effect.gen(() => runComputeWorker({ environment, importWorkflowModule: (specifier) => import(specifier) })),

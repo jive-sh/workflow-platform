@@ -1,4 +1,5 @@
 import { Clock, Data, Duration, Effect, Option, type Scope } from "effect";
+import { programEnvironment } from "./program-environment";
 
 /** Why a mirror's lock could not be held: another writer kept it past the wait, or this machine cannot lock at all. */
 export class MirrorLockError extends Data.TaggedError("MirrorLockError")<{ readonly lockPath: string; readonly cause: string }> {
@@ -30,7 +31,12 @@ interface HeldLock {
  * the holder's lease and releases when a dead client's lease expires (flock(2); RFC 8881 §8.4.1).
  */
 const tryFlock = async (lockPath: string): Promise<Option.Option<HeldLock>> => {
-  const proc = Bun.spawn(["flock", "-x", "-n", lockPath, "sh", "-c", "echo held; exec cat"], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn(["flock", "-x", "-n", lockPath, "sh", "-c", "echo held; exec cat"], {
+    env: programEnvironment(),
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const reader = proc.stdout.getReader();
   const first = await reader.read();
   reader.releaseLock();
