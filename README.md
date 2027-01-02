@@ -229,7 +229,7 @@ A step ends in one of its end states with `Workflow.outcome("ok")`. Each of thes
 | `withNote(note)` | What the step has to say about the task, for its record and for later steps |
 | `withFiles([{ name, bytes }])` | Files of the task. One of a name it has takes its place |
 | `withFingerprint(text)` | What the step read of its inputs, given to its next run as `lastFingerprint` |
-| `withUsed({ ...Workflow.NOTHING_USED, compiles })` | What it used that the worker can't see: compiles outside the metered `ProgramBuild`, and usage it paid for. The worker measures the CPU of the processes it starts, and ignores a `childCpuSeconds` given here |
+| `withUsed({ ...Workflow.NOTHING_USED, compiles })` | What it says it used that the worker can't see: compiles outside the metered `ProgramBuild`, and usage it paid for. The run keeps it as `reported`, apart from what was measured, and never adds it to a total. The worker measures the CPU of the processes it starts, and ignores a `childCpuSeconds` given here |
 | `withListed(items)` | Every item of a declared list. `step.syncList` does this itself |
 | `withOthers([write])` | Writes to other tasks, applied with the step's own result |
 
@@ -389,6 +389,15 @@ lines of ticks, since a tick of an earlier generation stops when it fires.
   `getrusage(RUSAGE_CHILDREN)` on Linux and macOS. Where its system can't say, a run has no `childCpuSeconds`, its
   activity has no CPU figure, and `stepStats` counts it in `cpuSeconds.childUnknownRuns`. Both figures are the whole
   worker process's, so a process that runs two worker loops at once mixes their steps'.
+  Spend, usage and compiles are what the worker measured (8.11.0): the agent runs of the metered `AgentRunner` and the
+  builds of the metered `ProgramBuild`. What a step reports of itself with `withUsed` is kept on its run as `reported`
+  and listed by `stepRuns` and `task`, but never added to its spend, its usage or `stepStats`, so a step that reports
+  nothing, repeats a measured charge or overstates one leaves the totals as they are. A model call the step makes
+  through its own `Resources` (a generation or classification resource) is one the worker sees but can't measure: the
+  run's usage is incomplete (`usageIncomplete`), its activity has no usage figure, and `stepStats` counts it in
+  `usageIncompleteRuns`, so an unknown amount never reads as 0. A call refused before it reached a connector counts as
+  no use. Runs an older worker recorded have no `reported`: no published workflow reported anything. A worker of
+  this version sends `reported` only for a step that reports, and an organization before 8.11.0 refuses that report.
 - **Bounded Convex reads and OCC hygiene (5.6.0):** `workflows.counts` reads maintained per-place counters
   (`placeCounts`, backfilled atomically on registration for pre-existing workflows) instead of scanning every `flows`
   row; `worker.take` and `worker.fail` read `stepRuns` through tight indexed lookups (`by_task_step`, `by_task_note`,

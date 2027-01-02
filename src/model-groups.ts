@@ -12,6 +12,10 @@ const interfaces = {
 
 export type ModelGroupKind = keyof typeof interfaces;
 
+/** Whether a resource is a model of either kind: its calls spend on a model, as a generation or a classification. Pure. */
+export const isModelResource = (resource: Pick<ResourceDeclaration, "provider" | "type">): boolean =>
+  Object.values(interfaces).some((model) => model.provider === resource.provider && model.type === resource.type);
+
 /** A resource is a workflow-local declaration. Its organization supplies the connector account. */
 export interface ModelChoice<Resource extends string = string> {
   readonly resource: Resource;

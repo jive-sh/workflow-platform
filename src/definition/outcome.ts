@@ -13,7 +13,11 @@ export interface NewFile {
   readonly bytes: Uint8Array;
 }
 
-/** What a step used that the worker cannot see: compiles outside the metered `ProgramBuild`, and usage it paid for. */
+/**
+ * What a step says it used that the worker cannot see: compiles outside the metered `ProgramBuild`, and usage it paid for.
+ * The run keeps it as reported (`reported` on its record), apart from what the worker measured, and never adds it to the
+ * run's spend, usage or statistics: a report that leaves out, repeats or overstates a measured charge changes no total.
+ */
 export interface StepUse {
   /**
    * @deprecated Ignored: the worker measures the CPU of the processes a step starts itself (`StepMeter`). It is still taken,
@@ -109,7 +113,10 @@ export const withFingerprint =
     maybeFingerprint: Option.some(fingerprint),
   });
 
-/** What the step used that the worker cannot see: `withUsed({ ...Workflow.NOTHING_USED, compiles })`. */
+/**
+ * What the step says it used that the worker cannot see, kept as reported beside the measured figures and never added to
+ * them (`StepUse`): `withUsed({ ...Workflow.NOTHING_USED, compiles })`.
+ */
 export const withUsed =
   (used: StepUse) =>
   <EndState extends string, Changes, Listed>(outcome: StepReport<EndState, Changes, Listed>): StepReport<EndState, Changes, Listed> => ({
