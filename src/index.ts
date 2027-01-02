@@ -59,5 +59,7 @@ export * from "./workflows/telemetry";
 export { TRANSCRIPT_PART_BYTES, textPartOf, transcriptPartValidator, type TranscriptPart } from "./workflows/transcripts";
 export * from "./workflows/view";
 export * from "./worker-access/index";
+export * from "./worker-pool/index";
+export * from "./runner-groups";
 export * from "./comments/index";
 export { taskMigration, type MigrationOwner, type TaskSnapshot } from "./migration";

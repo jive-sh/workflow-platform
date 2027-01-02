@@ -908,6 +908,172 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    workerPool: {
+      assignedTasks: FunctionReference<
+        "query",
+        "internal",
+        { deviceId: string; owner: string; runnerGroup?: string },
+        Array<{
+          affinityKey?: string;
+          assignedAt: number;
+          assignmentGeneration: number;
+          claimDeadlineAt: number;
+          enqueuedAt: number;
+          payload?: any;
+          poolTaskId: string;
+          runnerGroup: string;
+          status: "assigned";
+          step: string;
+          taskId: string;
+          workflow: string;
+        }>,
+        Name
+      >;
+      claimTask: FunctionReference<
+        "mutation",
+        "internal",
+        { deviceId: string; leaseMs?: number; owner: string; poolTaskId: string },
+        | {
+            affinityKey?: string;
+            leaseExpiresAt: number;
+            payload?: any;
+            poolTaskId: string;
+            status: "claimed";
+            step: string;
+            taskId: string;
+            workflow: string;
+          }
+        | { status: "notFound" | "notAssigned" | "expired" },
+        Name
+      >;
+      completeTask: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          deviceId: string;
+          owner: string;
+          poolTaskId: string;
+          warmKeys?: Array<string>;
+        },
+        | { nextAssignedTaskId?: string; status: "completed" }
+        | { status: "notFound" | "notOwned" },
+        Name
+      >;
+      drain: FunctionReference<
+        "mutation",
+        "internal",
+        { deviceId: string; owner: string },
+        | { activeCount: number; status: "draining" }
+        | { status: "notFound" },
+        Name
+      >;
+      enqueueTask: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          affinityKey?: string;
+          claimTimeoutMs?: number;
+          leaseMs?: number;
+          payload?: any;
+          runnerGroup: string;
+          step: string;
+          taskId: string;
+          workflow: string;
+        },
+        {
+          assignedDeviceId?: string;
+          assignedOwner?: string;
+          claimDeadlineAt?: number;
+          poolTaskId: string;
+          status: "queued" | "assigned";
+        },
+        Name
+      >;
+      failTask: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          deviceId: string;
+          error: string;
+          owner: string;
+          poolTaskId: string;
+          requeue?: boolean;
+        },
+        | { nextAssignedTaskId?: string; status: "failed" | "requeued" }
+        | { status: "notFound" | "notOwned" },
+        Name
+      >;
+      getWorker: FunctionReference<
+        "query",
+        "internal",
+        { deviceId: string; owner: string },
+        null | {
+          activeCount: number;
+          available: boolean;
+          deviceId: string;
+          deviceName?: string;
+          expiresAt: number;
+          heartbeatAt: number;
+          image?: string;
+          lastAssignedAt: number;
+          maxConcurrency: number;
+          owner: string;
+          runnerGroup: string;
+          state: "online" | "draining" | "offline";
+          steps: Array<{ step: string; workflow: string }>;
+          warmKeys: Array<string>;
+        },
+        Name
+      >;
+      heartbeat: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          deviceId: string;
+          owner: string;
+          ttlMs?: number;
+          warmKeys?: Array<string>;
+        },
+        | { expiresAt: number; heartbeatAt: number; status: "online" | "draining" }
+        | { status: "offline" | "notRegistered" },
+        Name
+      >;
+      register: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          deviceId: string;
+          deviceName?: string;
+          image?: string;
+          maxConcurrency?: number;
+          owner: string;
+          runnerGroup: string;
+          steps?: Array<{ step: string; workflow: string }>;
+          ttlMs?: number;
+          warmKeys?: Array<string>;
+        },
+        {
+          activeCount: number;
+          assignedTaskIds: Array<string>;
+          deviceId: string;
+          expiresAt: number;
+          heartbeatAt: number;
+          maxConcurrency: number;
+          owner: string;
+          runnerGroup: string;
+          state: "online" | "draining" | "offline";
+        },
+        Name
+      >;
+      unregister: FunctionReference<
+        "mutation",
+        "internal",
+        { deviceId: string; owner: string },
+        | { releasedTasks: number; status: "unregistered" }
+        | { releasedTasks: number; status: "notFound" },
+        Name
+      >;
+    };
     workflows: {
       counts: FunctionReference<
         "query",

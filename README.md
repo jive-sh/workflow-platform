@@ -1751,6 +1751,37 @@ circular dependency on `jive-abstract-organization`:
     `feedbackStatus` from its workers module.
   - Upgrading from 7.1: `WorkflowReferences.maybeTaskStatus` is required, so an organization that doesn't tell feedback
     status sets it to `Option.none()`.
+- **First-party worker pool (`component/workerPool.ts`, `src/worker-pool/`):**
+  - Direct engine-owned worker coordination with explicit caller identity (`owner` and `deviceId`, derived server-side from
+    the authenticated organization or launch-bound session — never trusted from client arguments).
+  - Component operations (`component.workerPool.*`):
+    - `register`: registers or updates `(owner, deviceId)` in a `runnerGroup` with optional explicit `steps`, `maxConcurrency`,
+      bounded `warmKeys` (up to `MAX_POOL_WARM_KEYS = 32`), and heartbeat `ttlMs` (default 180s for ~60s cadence), immediately
+      dispatching eligible queued tasks. Refuses hijacking an active `deviceId` owned by another owner (`DeviceOwnedByOther`).
+    - `heartbeat`: isolated per-device heartbeat touching only `workerPoolHeartbeats` (1 indexed read + 1 patch when `warmKeys`
+      is omitted), giving 50+ concurrent idle workers zero OCC retries against each other or active pool/task writes.
+    - `drain`: marks the worker draining so active runs finish while no new tasks are assigned.
+    - `unregister`: safely removes the worker and returns assigned/claimed tasks to the queue in bounded reads
+      (`MAX_UNREGISTER_TASKS = 64`), refusing cleanly with `UnregisterTooManyTasks` if an active device exceeds the bound.
+    - `assignedTasks`: reactive per-device live query indexed by `(assignedOwner, assignedDeviceId, status)` — strictly scoped
+      to the authenticated caller's `(owner, deviceId)`, eliminating 5s polling and cross-device thundering-herd races.
+    - `enqueueTask`, `claimTask`, `completeTask`, `failTask`, `getWorker`: O(1) indexed matching via `workerPoolWarmKeys`
+      (`by_group_key_available_assigned`) and `workerPoolEligibility` (`by_group_step_available_assigned`) with zero Convex
+      table scans (`lint-scans` clean) and no `take(16)`/`take(32)` stranding; 20-second automatic claim-timeout failover
+      (`DEFAULT_CLAIM_TIMEOUT_MS = 20_000` via scheduled `expireClaim`); soft `warmKeys` preference with a 60-second FIFO
+      starvation guard (`WARM_AFFINITY_STARVATION_GUARD_MS = 60_000`); and per-device scheduled + on-demand stale worker expiry
+      (`expireWorker`).
+  - Organization factory hook: `workerPoolFunctions({ ...WORKER_POOL_DEFAULTS, organization, maybeAuthorizeSession, maybeWorkerWorkflows, pool })`
+    exposes `register`, `heartbeat`, `drain`, `unregister`, `assignedTasks`, `claimTask`, `completeTask`, `failTask`, and internal
+    `enqueueTask` using the same session/launch-bound auth hooks as `workerFunctions` (zero `POST /worker/token`).
+- **Typed Runner Groups (`src/runner-groups.ts`):**
+  - Pure, import-free TypeScript contract (`defineRunnerGroup`, `RUNNER_GROUP_DEFAULTS`, `bindRunnerGroup`,
+    `bindWorkflowRunnerGroups`, `RunnerGroupDeclaration`, `WorkflowStepImages`, `CompatibleRunnerGroup`, `IsExactLiteralImage`)
+    so `src/index.ts` compile-time checking never pulls runtime step code into `convex.config.ts`.
+  - Organizations declare runner groups backed by stateless compute connectors and pinned to a literal container image
+    (`image: "ghcr.io/..." as const`) plus mounts, resources, and network policy. Binding a runner group whose literal image
+    differs from a workflow step's literal image (or uses a widened `string`) fails TypeScript compilation (`RunnerGroupImageMismatch`)
+    and fails closed at runtime.
 - **Workflow comments (`src/comments`):** `commentTables` (`workflowComments`, `workflowCommentReactions`),
   `workflowVersionValidator`, `commentAuthorValidator`, `reactorValidator`, `WORKFLOW_COMMENTS_SERVICE`,
   `WORKFLOW_COMMENTS_DEFAULTS`, `COMMENT_TASK_EVENT`, and `workflowCommentFunctions` (`list`, `add`, `react`, `edit`,

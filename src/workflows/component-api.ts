@@ -3,6 +3,7 @@ import type { Infer } from "convex/values";
 import type { ActivityFinished, ActivityNow, ActivityRuntime } from "../activity";
 import type { budgetsValidator } from "../graph";
 import type * as ComputeWire from "../compute/component-validators";
+import type * as PoolWire from "../worker-pool/validators";
 import type * as Wire from "./component-validators";
 
 type NullValue = Infer<typeof Wire.nullValue>;
@@ -85,6 +86,63 @@ export interface WorkflowComponentApi {
     readonly heartbeat: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerHeartbeatArgs>, Infer<typeof Wire.workerRunAnswer>>;
     readonly waiting: FunctionReference<"query", "internal", Infer<typeof ComputeWire.waitingFor>, Infer<typeof ComputeWire.waitingAnswer>>;
     readonly takeableSteps: FunctionReference<"query", "internal", Infer<typeof Wire.takeableStepsArgs>, Infer<typeof Wire.takeableStepsResult>>;
+  };
+  readonly workerPool: {
+    readonly register: FunctionReference<
+      "mutation",
+      "internal",
+      Infer<typeof PoolWire.workerPoolRegisterArgs>,
+      Infer<typeof PoolWire.workerPoolRegisterResult>
+    >;
+    readonly heartbeat: FunctionReference<
+      "mutation",
+      "internal",
+      Infer<typeof PoolWire.workerPoolHeartbeatArgs>,
+      Infer<typeof PoolWire.workerPoolHeartbeatResult>
+    >;
+    readonly drain: FunctionReference<"mutation", "internal", Infer<typeof PoolWire.workerPoolDrainArgs>, Infer<typeof PoolWire.workerPoolDrainResult>>;
+    readonly unregister: FunctionReference<
+      "mutation",
+      "internal",
+      Infer<typeof PoolWire.workerPoolUnregisterArgs>,
+      Infer<typeof PoolWire.workerPoolUnregisterResult>
+    >;
+    readonly assignedTasks: FunctionReference<
+      "query",
+      "internal",
+      Infer<typeof PoolWire.workerPoolAssignedTasksArgs>,
+      Infer<typeof PoolWire.workerPoolAssignedTasksResult>
+    >;
+    readonly enqueueTask: FunctionReference<
+      "mutation",
+      "internal",
+      Infer<typeof PoolWire.workerPoolEnqueueTaskArgs>,
+      Infer<typeof PoolWire.workerPoolEnqueueTaskResult>
+    >;
+    readonly claimTask: FunctionReference<
+      "mutation",
+      "internal",
+      Infer<typeof PoolWire.workerPoolClaimTaskArgs>,
+      Infer<typeof PoolWire.workerPoolClaimTaskResult>
+    >;
+    readonly completeTask: FunctionReference<
+      "mutation",
+      "internal",
+      Infer<typeof PoolWire.workerPoolCompleteTaskArgs>,
+      Infer<typeof PoolWire.workerPoolCompleteTaskResult>
+    >;
+    readonly failTask: FunctionReference<
+      "mutation",
+      "internal",
+      Infer<typeof PoolWire.workerPoolFailTaskArgs>,
+      Infer<typeof PoolWire.workerPoolFailTaskResult>
+    >;
+    readonly getWorker: FunctionReference<
+      "query",
+      "internal",
+      Infer<typeof PoolWire.workerPoolGetWorkerArgs>,
+      Infer<typeof PoolWire.workerPoolGetWorkerResult>
+    >;
   };
   readonly retention: {
     readonly pruneNow: FunctionReference<"action", "internal", Infer<typeof Wire.pruneNowArgs>, Infer<typeof Wire.pruneNowResult>>;

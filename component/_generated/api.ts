@@ -20,6 +20,7 @@ import type * as steps from "../steps.js";
 import type * as store from "../store.js";
 import type * as tasks from "../tasks.js";
 import type * as worker from "../worker.js";
+import type * as workerPool from "../workerPool.js";
 import type * as workflows from "../workflows.js";
 
 import type {
@@ -42,6 +43,7 @@ const fullApi: ApiFromModules<{
   store: typeof store;
   tasks: typeof tasks;
   worker: typeof worker;
+  workerPool: typeof workerPool;
   workflows: typeof workflows;
 }> = anyApi as any;
 

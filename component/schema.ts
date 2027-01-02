@@ -3,6 +3,7 @@ import { v } from "convex/values";
 import { affinityBranchValidator } from "../src/affinity-branch";
 import { modelChoiceValidator } from "../src/model-selection";
 import { registrationOverviewValidator, registrationSummaryValidator, registrationTimersValidator } from "../src/registration-summary";
+import { workerPoolStateValidator, workerPoolStepValidator, workerPoolTaskStatusValidator } from "../src/worker-pool/validators";
 import {
   activityUsageValidator,
   budgetNameValidator,
@@ -298,4 +299,106 @@ export default defineSchema({
    * `claimedKeys` lists the same keys, written in the same transaction.
    */
   keyClaims: defineTable({ workflow: v.string(), key: v.string(), task: v.id("tasks") }).index("by_key", ["workflow", "key"]),
+
+  /**
+   * First-party worker pool device registry (`workerPool.ts`). One row per registered `(owner, deviceId)` with
+   * explicit caller identity supplied by the trusted org/platform wrapper.
+   */
+  workerPoolDevices: defineTable({
+    owner: v.string(),
+    deviceId: v.string(),
+    runnerGroup: v.string(),
+    image: v.optional(v.string()),
+    steps: v.array(workerPoolStepValidator),
+    maxConcurrency: v.number(),
+    activeCount: v.number(),
+    state: workerPoolStateValidator,
+    available: v.boolean(),
+    warmKeys: v.array(v.string()),
+    ttlMs: v.number(),
+    lastAssignedAt: v.number(),
+    registeredAt: v.number(),
+    deviceName: v.optional(v.string()),
+  })
+    .index("by_owner_device", ["owner", "deviceId"])
+    .index("by_device", ["deviceId"])
+    .index("by_group_available_assigned", ["runnerGroup", "available", "lastAssignedAt"])
+    .index("by_group_state", ["runnerGroup", "state"]),
+
+  /**
+   * Isolated per-device heartbeat rows (`workerPool.ts`). Kept separate from `workerPoolDevices` and `workerPoolTasks`
+   * so ~60s idle heartbeats across 50+ workers touch only their own row with zero OCC retries against pool/task writes.
+   */
+  workerPoolHeartbeats: defineTable({
+    owner: v.string(),
+    deviceId: v.string(),
+    state: workerPoolStateValidator,
+    ttlMs: v.number(),
+    heartbeatAt: v.number(),
+    expiresAt: v.number(),
+    expiryScheduled: v.boolean(),
+  })
+    .index("by_owner_device", ["owner", "deviceId"])
+    .index("by_expires_at", ["expiresAt"]),
+
+  /**
+   * O(1) indexed eligible-worker lookup per `(runnerGroup, stepKey)` where `stepKey` is `"*"` for a wildcard worker or
+   * `"<workflow>\0<step>"` for an explicit step allowlist. Prevents stranding capable workers behind scan caps.
+   */
+  workerPoolEligibility: defineTable({
+    runnerGroup: v.string(),
+    stepKey: v.string(),
+    available: v.boolean(),
+    lastAssignedAt: v.number(),
+    owner: v.string(),
+    deviceId: v.string(),
+  })
+    .index("by_group_step_available_assigned", ["runnerGroup", "stepKey", "available", "lastAssignedAt"])
+    .index("by_owner_device", ["owner", "deviceId"]),
+
+  /**
+   * O(1) indexed warm-key affinity lookup per `(runnerGroup, warmKey)` (at most `MAX_WARM_KEYS = 32` rows per device).
+   */
+  workerPoolWarmKeys: defineTable({
+    runnerGroup: v.string(),
+    warmKey: v.string(),
+    available: v.boolean(),
+    lastAssignedAt: v.number(),
+    owner: v.string(),
+    deviceId: v.string(),
+  })
+    .index("by_group_key_available_assigned", ["runnerGroup", "warmKey", "available", "lastAssignedAt"])
+    .index("by_owner_device", ["owner", "deviceId"]),
+
+  /**
+   * First-party worker pool task assignments and queue (`workerPool.ts`), indexed for O(1) FIFO dispatch, O(1) warm-key
+   * preference with 60s starvation guard, reactive per-device `assignedTasks` queries, and 20s claim-timeout failover.
+   */
+  workerPoolTasks: defineTable({
+    runnerGroup: v.string(),
+    workflow: v.string(),
+    step: v.string(),
+    taskId: v.string(),
+    affinityKey: v.optional(v.string()),
+    payload: v.optional(v.any()),
+    status: workerPoolTaskStatusValidator,
+    enqueuedAt: v.number(),
+    assignmentGeneration: v.number(),
+    claimTimeoutMs: v.number(),
+    leaseMs: v.number(),
+    assignedOwner: v.optional(v.string()),
+    assignedDeviceId: v.optional(v.string()),
+    assignedAt: v.optional(v.number()),
+    claimDeadlineAt: v.optional(v.number()),
+    claimedAt: v.optional(v.number()),
+    leaseExpiresAt: v.optional(v.number()),
+    completedAt: v.optional(v.number()),
+    error: v.optional(v.string()),
+    claimTimeouts: v.number(),
+  })
+    .index("by_group_status_enqueued", ["runnerGroup", "status", "enqueuedAt"])
+    .index("by_group_status_step_enqueued", ["runnerGroup", "status", "workflow", "step", "enqueuedAt"])
+    .index("by_group_status_affinity_enqueued", ["runnerGroup", "status", "affinityKey", "enqueuedAt"])
+    .index("by_assigned_owner_device_status", ["assignedOwner", "assignedDeviceId", "status"])
+    .index("by_workflow_task", ["workflow", "taskId"]),
 });
