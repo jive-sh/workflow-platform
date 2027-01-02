@@ -78,6 +78,12 @@ export interface WorkflowComponentApi {
     >;
   };
   readonly worker: {
+    readonly admissiblePoolTasks: FunctionReference<
+      "query",
+      "internal",
+      Infer<typeof Wire.admissiblePoolTasksArgs>,
+      Infer<typeof Wire.admissiblePoolTasksResult>
+    >;
     readonly runOf: FunctionReference<"query", "internal", { run: string }, Infer<typeof Wire.workerRunOfResult>>;
     readonly take: FunctionReference<"mutation", "internal", Infer<typeof Wire.workerTakeArgs>, Infer<typeof Wire.workerTakeResult>>;
     readonly oldestTakeable: FunctionReference<"mutation", "internal", Infer<typeof Wire.oldestTakeableArgs>, Infer<typeof Wire.oldestTakeableResult>>;

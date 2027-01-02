@@ -245,6 +245,8 @@ export interface IWorkflowStore {
   extendLeaseAndFindWithdrawal(input: { readonly run: Id<"stepRuns">; readonly leaseMs: number }): Effect.fn.Return<Option.Option<string>>;
   leaseExpiryOf(run: Id<"stepRuns">): Effect.fn.Return<Option.Option<number>>;
   scheduleLeaseCheck(input: { readonly run: Id<"stepRuns">; readonly at: number }): Effect.fn.Return<void>;
+  /** Schedules `internal.worker.releaseRetries` at `at` so delayed retries wake pool admission once due. */
+  scheduleRetryRelease(input: { readonly workflow: string; readonly at: number }): Effect.fn.Return<void>;
   stepRunsOfTask(task: Id<"tasks">): Effect.fn.Return<ReadonlyArray<StepRunRow>>;
   /** Newest runs of one flow in one step, up to `upTo`, used to seed failure streaks for pre-upgrade flows without scanning all history. */
   recentStepRunsOfFlowStep(input: { readonly flow: Id<"flows">; readonly step: string; readonly upTo: number }): Effect.fn.Return<ReadonlyArray<StepRunRow>>;
@@ -1347,6 +1349,10 @@ export class ConvexWorkflowStore implements IWorkflowStore {
 
   *scheduleLeaseCheck(input: { readonly run: Id<"stepRuns">; readonly at: number }) {
     yield* Effect.promise(() => this.ctx.scheduler.runAt(input.at, internal.worker.expireLease, { run: input.run }));
+  }
+
+  *scheduleRetryRelease(input: { readonly workflow: string; readonly at: number }) {
+    yield* Effect.promise(() => this.ctx.scheduler.runAt(input.at, internal.worker.releaseRetries, { workflow: input.workflow }));
   }
 
   *stepRunsOfTask(task: Id<"tasks">) {

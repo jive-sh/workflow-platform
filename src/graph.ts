@@ -727,6 +727,8 @@ export const workforceHooksValidator = v.object({
   emitStepTelemetry: v.optional(v.string()),
   /** Deletes the stored transcripts of deleted runs the component queued (`releasedFiles`); absent where the organization exports none. */
   releaseFiles: v.optional(v.string()),
+  /** Admits runnable tasks for steps bound to first-party runner groups (`admitPoolWork`); absent when no worker pool is wired. */
+  admitPoolWork: v.optional(v.string()),
 });
 export type WorkforceHooks = Infer<typeof workforceHooksValidator>;
 

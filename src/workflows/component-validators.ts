@@ -376,6 +376,49 @@ export const takeableStepsArgs = v.object({
 /** Those of them that could hand out a task now, each with the flows at the head of its queues; null for a workflow not registered. */
 export const takeableStepsResult = v.union(v.null(), v.array(v.object({ step: v.string(), heads: v.array(v.string()) })));
 
+/** Pagination cursor for bounded engine-to-pool admission batches (`worker.admissiblePoolTasks`). */
+export const poolAdmissionCursorValidator = v.object({
+  enteredAt: v.number(),
+  creationTime: v.number(),
+  flowId: v.string(),
+  sameEnteredAtSkip: v.number(),
+});
+
+/** Budget and arrival slots already admitted by earlier batches in the same pool-admission wakeup. */
+export const poolAdmissionAdmittedValidator = v.object({
+  agents: v.number(),
+  cpu: v.number(),
+  arrivals: v.number(),
+});
+
+/** Arguments for `worker.admissiblePoolTasks`, selecting bounded runnable tasks for bound steps under engine gates. */
+export const admissiblePoolTasksArgs = v.object({
+  workflow: v.string(),
+  steps: v.array(v.string()),
+  limit: v.number(),
+  after: v.optional(poolAdmissionCursorValidator),
+  admittedSoFar: v.optional(poolAdmissionAdmittedValidator),
+});
+
+/** One runnable task the engine permits admitting into the first-party worker pool. */
+export const admissiblePoolTaskValidator = v.object({
+  workflow: v.string(),
+  step: v.string(),
+  taskId: v.string(),
+  flowId: v.string(),
+  enteredAt: v.number(),
+  creationTime: v.number(),
+  budget: v.union(v.literal("agents"), v.literal("cpu")),
+  isArrival: v.boolean(),
+  dedupKey: v.string(),
+  affinityKey: v.optional(v.string()),
+});
+
+export const admissiblePoolTasksResult = v.object({
+  tasks: v.array(admissiblePoolTaskValidator),
+  more: v.boolean(),
+});
+
 export const pruneNowArgs = v.object({ workflow: v.string(), now: v.optional(v.number()) });
 export const pruneNowResult = v.object({ runs: v.number(), turnTasks: v.number() });
 /**

@@ -1635,17 +1635,19 @@ circular dependency on `jive-abstract-organization`:
   `WorkflowFunctionsInput`) makes every Convex function the app exports from its `workflows` module. A member may call
   `list`, `requirements` and `checkNeeds`; an owner may call `bind` and `unbind`; everything else is internal: registering
   (`register`, `registerOne`, `remove`), giving out and ending work (`take`, `waiting`, `reportModels`, `complete`, `fail`,
-  `heartbeat`, `findTasks`, `claimKey`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`), carrying tasks between
-  workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`, `sweepSubWorkflowTasks`), step timing telemetry
-  (`emitStepTelemetry`), deleting the transcripts of deleted runs (`releaseFiles`, see
-  [What retention deletes](#what-retention-deletes)), resources (`bindResources`, `bindResource`,
+  `heartbeat`, `findTasks`, `claimKey`, `createTask`, `requeueTask`, `setTaskFields`, `moveToFront`, `timerTurnDue`,
+  `admitPoolWork`), carrying tasks between workflows (`startSubWorkflowTasks`, `subWorkflowTaskEnded`,
+  `sweepSubWorkflowTasks`), step timing telemetry (`emitStepTelemetry`), deleting the transcripts of deleted runs
+  (`releaseFiles`, see [What retention deletes](#what-retention-deletes)), resources (`bindResources`, `bindResource`,
   `unbindResource`, `moveBindings`, `unboundResources`, `resourceRequirements`, `resourceOfRun`, `callResource`), and
   readings (`counts`, `modelGroups`, `installedWorkflows`, `tasksAt`, `stepStats`, `stepRuns`,
   `workflow`, `task`, `budgets`, `spendingLimit`, `recordSpendingReading`, `prune`). The organization supplies who a person
   is (`authorizePerson: AuthorizeWorkflowPerson`), its connectors (`inventory: WorkflowConnectorInventory`), the resource
   providers a run's call is checked against (`boundCalls: BoundCallProviders`), its own rule for which connector
-  function any caller may reach (`findResourceFunction`, answering a `ConnectorResourceFunction`), and an optional
-  fail-open step telemetry sink (`maybeEmitStepTelemetry: Option.Option<EmitStepTelemetry>`). `register` registers
+  function any caller may reach (`findResourceFunction`, answering a `ConnectorResourceFunction`), an optional
+  fail-open step telemetry sink (`maybeEmitStepTelemetry: Option.Option<EmitStepTelemetry>`), and optional first-party
+  worker pool admission settings (`maybeWorkerPoolEnqueue: Option.Option<WorkerFunctionReference<"mutation">>` defaulting
+  to `Option.none()`, and `runnerGroupBindings: ReadonlyArray<BoundRunnerGroup>` defaulting to `[]`). `register` registers
   every workflow, each in a transaction of its own: one whose registration is refused (by the organization's own
   `registerOne` guard or by its component) keeps its old registration and stops no other, and once every other workflow
   is registered, `register` fails with `WorkflowRegistrationRefused`, naming each refused workflow with its refusal's tag
@@ -1774,6 +1776,18 @@ circular dependency on `jive-abstract-organization`:
   - Organization factory hook: `workerPoolFunctions({ ...WORKER_POOL_DEFAULTS, organization, maybeAuthorizeSession, maybeWorkerWorkflows, pool })`
     exposes `register`, `heartbeat`, `drain`, `unregister`, `assignedTasks`, `claimTask`, `completeTask`, `failTask`, and internal
     `enqueueTask` using the same session/launch-bound auth hooks as `workerFunctions` (zero `POST /worker/token`).
+  - Engine-to-pool admission (`src/workflows/pool-admission.ts`, `workflowFunctions`): pass
+    `maybeWorkerPoolEnqueue: Option.some(makeFunctionReference<"mutation">("workerPool:enqueueTask"))` and
+    `runnerGroupBindings` (from `bindWorkflowRunnerGroups` / `bindRunnerGroup`) into `workflowFunctions(...)` and export
+    `admitPoolWork` from the app's `workflows` module. `register` attaches an `admitPoolWork` `FunctionHandle` only to
+    workflows with bound steps (preserving zero overhead for unbound workflows and `Option.none()`). The engine keeps
+    one authoritative queue and admits runnable bound tasks in bounded batches (`POOL_ADMISSION_BATCH = 16`, indexed
+    queries with zero scans) across `createTask`, `deliverResourceEvent`, `startTimerTurn`, step completion, `moveTaskTo`,
+    `requeue`, `moveToFront`, `setTaskFields`, `setBudgets`, `setRunLimit`, unpause (`setWorkflowPause(false)`),
+    spending-hold clearance (`recordSpendingReading` and `setSpendingLimit`), and scheduled retry wakeups (`notBefore`
+    delays are never enqueued early). `enqueueTask` deduplicates active `(workflow, taskId, step)` pool tasks in O(1)
+    via `by_workflow_task_step_status` so repeated admission checks never create duplicate pool tasks, while preserving
+    task/step `affinityKey` (`<repo>#<branch>`).
   - Reactive worker pool client and loop (`worker/pool-client.ts`, `worker/pool-worker.ts`, `worker/compute-worker.ts`):
     - `ConvexWorkerPoolClient` / `organizationWorkerPoolClient` (`WorkerPoolClient` service) calls `workerPoolFunctions`
       directly with an existing organization or launch-bound `sessionToken` (`jive_org_...`, zero `POST /worker/token`),

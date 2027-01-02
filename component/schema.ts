@@ -395,10 +395,12 @@ export default defineSchema({
     completedAt: v.optional(v.number()),
     error: v.optional(v.string()),
     claimTimeouts: v.number(),
+    dedupKey: v.optional(v.string()),
   })
     .index("by_group_status_enqueued", ["runnerGroup", "status", "enqueuedAt"])
     .index("by_group_status_step_enqueued", ["runnerGroup", "status", "workflow", "step", "enqueuedAt"])
     .index("by_group_status_affinity_enqueued", ["runnerGroup", "status", "affinityKey", "enqueuedAt"])
     .index("by_assigned_owner_device_status", ["assignedOwner", "assignedDeviceId", "status"])
-    .index("by_workflow_task", ["workflow", "taskId"]),
+    .index("by_workflow_task", ["workflow", "taskId"])
+    .index("by_workflow_task_step_status", ["workflow", "taskId", "step", "status"]),
 });

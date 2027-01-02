@@ -1,11 +1,13 @@
 import {
   actionGeneric,
+  createFunctionHandle,
   internalQueryGeneric,
   makeFunctionReference,
   mutationGeneric,
   paginationOptsValidator,
   queryGeneric,
   type ActionBuilder,
+  type FunctionHandle,
   type FunctionReturnType,
   type GenericDataModel,
   type GenericQueryCtx,
@@ -88,6 +90,7 @@ export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
   const owner = (ctx: WorkflowAuthCtx, sessionToken: string) => requireWorkflowPerson(ctx, input.authorizePerson, { ownerOnly: true, sessionToken });
   /** The organization's own readings of a workflow, which know the accounts its connectors have. */
   const own = {
+    admitPoolWork: makeFunctionReference<"mutation", { workflow: string }, unknown>(`${input.workflowModule}:admitPoolWork`),
     counts: makeFunctionReference<"query", { workflow: string }, Counts>(`${input.workflowModule}:counts`),
     createTask: makeFunctionReference<"mutation", { workflow: string; event: string; fields: unknown }, string>(`${input.workflowModule}:createTask`),
     modelGroups: makeFunctionReference<
@@ -269,7 +272,21 @@ export const workflowViewFunctions = (input: WorkflowViewFunctionsInput) => {
         if (!SpendingLimit.isValidSpendingLimit(args.limit)) {
           throw new ConvexError({ tag: "InvalidSpendingLimit", message: "The spending limit is a number, 0 or more." });
         }
+        const wasHeld = (await readSpendingLimit(ctx)).holds;
         await setSpendingLimit(ctx, { limit: args.limit, at: Date.now() });
+        if (wasHeld && !(await readSpendingLimit(ctx)).holds) {
+          const maybeAdmitHandle = await createFunctionHandle(own.admitPoolWork).then(
+            (handle) => Option.some(handle),
+            () => Option.none<FunctionHandle<"mutation", { workflow: string }, unknown>>(),
+          );
+          if (Option.isSome(maybeAdmitHandle)) {
+            for (const { definition } of list) {
+              if (definition.graph.steps.some((step) => step.kind === "agent")) {
+                await ctx.scheduler.runAfter(0, maybeAdmitHandle.value, { workflow: definition.name });
+              }
+            }
+          }
+        }
         return answerNull();
       },
     }),

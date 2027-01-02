@@ -163,11 +163,13 @@ export const workerPoolEnqueueTaskArgs = v.object({
   payload: v.optional(v.any()),
   claimTimeoutMs: v.optional(v.number()),
   leaseMs: v.optional(v.number()),
+  /** Optional engine attempt key distinguishing a new step visit from an in-flight claimed run of the same `(workflow, taskId, step)`. */
+  dedupKey: v.optional(v.string()),
 });
 
 export const workerPoolEnqueueTaskResult = v.object({
   poolTaskId: v.string(),
-  status: v.union(v.literal("queued"), v.literal("assigned")),
+  status: v.union(v.literal("queued"), v.literal("assigned"), v.literal("claimed")),
   assignedOwner: v.optional(v.string()),
   assignedDeviceId: v.optional(v.string()),
   claimDeadlineAt: v.optional(v.number()),

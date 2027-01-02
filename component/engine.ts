@@ -546,6 +546,19 @@ const changeTask = function* (input: {
 /** Whether the organization holds the workflow. Registrations made before pause was supported say nothing, and run. */
 const isPaused = (workflow: WorkflowRow): boolean => Option.contains(Option.fromUndefinedOr(workflow.paused), true);
 
+/** The optional workforce hook that admits runnable bound steps into the first-party worker pool. */
+const admitPoolWorkHookOf = (workflow: WorkflowRow): Option.Option<string> =>
+  Option.flatMap(Option.fromUndefinedOr(workflow.hooks), (hooks) => Option.fromUndefinedOr(hooks.admitPoolWork));
+
+/** Schedules host pool admission right after this transaction commits when the workflow is active and bound to a pool. */
+const schedulePoolAdmission = function* (workflow: WorkflowRow): Run<void> {
+  if (isPaused(workflow)) return;
+  const maybeHook = admitPoolWorkHookOf(workflow);
+  if (Option.isNone(maybeHook)) return;
+  const store = yield* WorkflowStore;
+  yield* store.scheduleHook({ hook: maybeHook.value, args: { workflow: workflow.name } });
+};
+
 /** Moves every task waiting in front of a sub-workflow step into it, creating its sub-workflow tasks. */
 export const advance = function* (workflowName: string): Run<void> {
   const workflow = yield* workflowNamed(workflowName);
@@ -559,6 +572,7 @@ export const advance = function* (workflowName: string): Run<void> {
       yield* enterSubWorkflowStep({ workflow, step, subWorkflow: maybeSubWorkflow.value, flow: maybeHead.value });
     }
   }
+  yield* schedulePoolAdmission(workflow);
 };
 
 const enterSubWorkflowStep = function* (input: {
@@ -854,6 +868,7 @@ export const setBudgets = function* (input: { readonly workflow: string; readonl
   const store = yield* WorkflowStore;
   const workflow = yield* workflowNamed(input.workflow);
   yield* store.setBudgets({ workflow, budgets: input.budgets });
+  yield* schedulePoolAdmission({ ...workflow, budgets: input.budgets });
 };
 
 export const setRunLimit = function* (input: { readonly workflow: string; readonly maybeLimit: Option.Option<number> }): Run<void> {
@@ -1411,6 +1426,7 @@ export const withdraw = function* (input: { readonly task: Id<"tasks">; readonly
     }
   }
   if (Option.isSome(maybeRunning)) return { outcome: "whenStepEnds", step: maybeRunning.value.step.id };
+  yield* schedulePoolAdmission(workflow);
   return { outcome: "withdrawn" };
 };
 
@@ -1993,6 +2009,7 @@ const syncListFrom = function* (
       yield* startFlow({ workflow: input.workflow, task, event: event.id });
       made += 1;
     }
+    if (made > 0) yield* schedulePoolAdmission(input.workflow);
     // The empty key comes before every other, so the tasks already listed are gone through from the first.
     yield* next(until < items.length ? { from: until, maybeAfterKey: Option.none() } : { from: items.length, maybeAfterKey: Option.some("") });
     return `${listed.size} listed: ${made} new in its first batch; the rest sync in batches of ${LIST_POSITIONS_PER_TRANSACTION}`;
@@ -2147,8 +2164,12 @@ const failRun = function* (input: {
     Option.filter(Arr.head(inputs), () => inputs.length === 1),
     () => run.takenFrom.place,
   );
-  const backAtItsPlace = (notBefore: number) =>
-    store.moveFlow({ flow: run.flow, place: retryPlace, enteredAt: run.takenFrom.enteredAt, ...AT_ONCE, maybeNotBefore: Option.some(notBefore) });
+  const backAtItsPlace = function* (notBefore: number) {
+    yield* store.moveFlow({ flow: run.flow, place: retryPlace, enteredAt: run.takenFrom.enteredAt, ...AT_ONCE, maybeNotBefore: Option.some(notBefore) });
+    if (notBefore > store.now && Option.isSome(admitPoolWorkHookOf(workflow))) {
+      yield* store.scheduleRetryRelease({ workflow: workflow.name, at: notBefore });
+    }
+  };
   if (Option.isSome(input.maybeOutside)) {
     yield* store.setFailureStreak({ workflow: run.workflow, flow: run.flow, step: run.step, own, outside });
     const maybeRetryAt = Option.filter(Option.fromUndefinedOr(input.maybeOutside.value.retryAt), (retryAt) => retryAt > store.now);
