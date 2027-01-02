@@ -13,6 +13,7 @@ import {
 import type { GitWorkspaceCheckout } from "../src/definition/step";
 import { flockMirrorLocks, type IMirrorLocks } from "./mirror-lock";
 import { GitWorkspaceError } from "./git-workspace-error";
+import { programEnvironment } from "./program-environment";
 
 export { GitWorkspaceError };
 
@@ -78,12 +79,9 @@ const DEFAULT_LOCK_TIMEOUT_MS = 300_000;
  */
 const REMOTE_SAFETY = ["-c", "protocol.ext.allow=never", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"] as const;
 
-/** Variables the platform gives its own processes, such as the run's session token: git never needs them. */
-const isPlatformVariable = (name: string): boolean => name.startsWith("JIVE_");
-
 /** The process environment for git, without the platform's own variables, keeping auth settings such as `GIT_SSH_COMMAND`. */
 const mergedGitEnv = (maybeExtra: Option.Option<Readonly<Record<string, string>>>): Readonly<Record<string, string>> => ({
-  ...Record.filter(Record.getSomes(Record.map(process.env, Option.fromUndefinedOr)), (_value, name) => !isPlatformVariable(name)),
+  ...programEnvironment(),
   GIT_TERMINAL_PROMPT: "0",
   ...Option.getOrElse(maybeExtra, () => ({})),
 });

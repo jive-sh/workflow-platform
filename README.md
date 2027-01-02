@@ -900,8 +900,9 @@ can name an image whose default user isn't root, unchanged:
   makes so that only that user may read or write it (mode 700). Where that user's home can't be written, as for a user
   the image has no account for, Bun keeps its install cache in that directory too. The worker, the step and the step's
   checkouts all run as that user.
-- The machine's session token is only in the worker's environment. No file the platform writes holds it, another user of
-  the machine can read neither the worker's environment nor the install directory, and git never gets it.
+- The machine's session token reaches the worker on a descriptor, in no environment. No file the platform writes holds
+  it, another user of the machine can read neither the worker nor the install directory, and git never gets it.
+  Programs of the same user are kept out too: see [A step's programs and the machine's session](#a-steps-programs-and-the-machines-session-8100).
 - An image without Bun stops before the install, saying `machineCommand: this image has no bun, which installs and runs
   the platform's worker: use an image with Bun`. An image without `sh` can't run the command at all: Docker says
   `exec: "sh": executable file not found in $PATH` and exits with 127. The launcher keeps the end of either on the launch
@@ -922,6 +923,69 @@ CI runs `machineCommand` in `oven/bun:1` as root, and in an image built on `oven
 10001, with no home, to see where each installs. In the second, it checks that another user reads neither the session
 nor the install, that git mirrors work on a volume the user may write, and that they fail at once, naming the path, on a
 volume or a repository folder the user may not write. It also runs the command on images without Bun and without `sh`.
+
+### A step's programs and the machine's session (8.10.0)
+
+A program a step starts runs as the same user as the worker, and on Linux a process may read the environment and the
+memory of any other process of its own user. So the session reaches the worker in no environment, and the worker is
+unreadable to every other process:
+
+- `machineCommand` moves the session from `JIVE_ORG_SESSION_TOKEN` into a variable of its shell, which no program gets,
+  before it installs anything. The install runs no package's install script (`bun add --ignore-scripts`), so no package
+  code runs while the shell holds the session.
+- The shell then starts the worker with `exec`, so the worker takes its place, with the session on descriptor 3, fed by
+  a here-document through a pipe, and `JIVE_ORG_SESSION_FD=3` saying so. Neither the worker's environment nor the one
+  Bun gives every program it starts holds the session.
+- Before it reads the session, the worker makes itself unreadable to every other process, with Linux's
+  `prctl(PR_SET_DUMPABLE, 0)` ([prctl(2)](https://man7.org/linux/man-pages/man2/prctl.2.html)). It then reads the
+  descriptor to its end and closes it.
+- git and `flock`, which the worker starts itself, get its environment without any `JIVE_` variable.
+
+What this protects:
+
+- A program a step starts, such as a build, gets no session in its environment, and can't read the worker's environment
+  (`/proc/<pid>/environ`) or its memory (`/proc/<pid>/mem`). The worker still reads its own, so measurements, heartbeats
+  and the session watchdog work as before. It writes no core dump.
+- This holds for a worker that runs as root in its container, as on `oven/bun` images: root reads it only with the
+  `CAP_SYS_PTRACE` capability, which Docker doesn't give a container unless asked, and `jive-connector-digitalocean` never
+  asks for it. Even then, the worker's environment holds no session.
+- A machine where the call fails takes no task and ends saying why, for example `this compute worker can't start:
+  prctl(PR_SET_DUMPABLE, 0) failed, returning -1, so other processes of its user could read its environment and memory,
+  its session among them`. The launcher keeps that line on the launch (`endedBeforeTask`).
+
+What it doesn't protect:
+
+- A program that has `CAP_SYS_PTRACE`, such as one in a container started with `--cap-add SYS_PTRACE` or `--privileged`,
+  or root on the machine outside the container.
+- Code that runs inside the worker: the workflow's own module, the packages it imports, and the step's code. It holds
+  what the worker holds.
+- What a step hands over itself: a value it passes to a program in its arguments, its environment or a file, such as a
+  result of a resource call.
+- A worker started another way than by `machineCommand`, such as an image that starts it with its own command: it takes
+  the session from `JIVE_ORG_SESSION_TOKEN`, where the programs it starts with Bun's default environment get it too. The
+  worker still makes itself unreadable, and git and `flock` still get no `JIVE_` variable.
+- Other systems than Linux: the worker does nothing there.
+
+A package whose install script a step needs, such as one that downloads a binary, can get it two ways: on an image that
+has the package installed with its script already run, or from the step, whose programs get no session, for example
+with `bun pm trust <package>`, which runs that package's scripts. Neither the platform nor the `jive-agentic-workflow-*`
+packages need an install script on a machine: of what they install, only esbuild, which `convex` depends on, has one
+that Bun runs by default, and the worker never uses esbuild.
+
+A platform without `worker/session-descriptor.ts` reads the session only from `JIVE_ORG_SESSION_TOKEN`, so
+`machineCommand` hands it over on a descriptor only to a platform that has that file, and puts it back in
+`JIVE_ORG_SESSION_TOKEN` for any other. A worker started by a command that names no descriptor takes the session from
+`JIVE_ORG_SESSION_TOKEN`. The command's text is part of each step's machine, so each workflow that uses `machineCommand`
+gets a new graph and version once, when its organization upgrades to this release: the launcher drains the machines
+started for the old one, each finishing the run it holds, and starts machines of the new one for the tasks that wait.
+No task is lost.
+
+CI runs `machineCommand` with this repository installed as the platform, beside a package whose install script would
+write what it found of the session, on the runner and in `oven/bun:1` as root. A step starts programs that try to read
+the session. CI checks that they find it neither in their own environment nor in the worker's, nor in its memory, that
+root with `CAP_SYS_PTRACE` finds no session in process 1's environment, that the install script never runs, and that a
+machine whose call fails takes no task. It checks that dash, busybox's ash as a user other than root, and bash feed the
+session's descriptor through a pipe.
 
 ### Bind the launcher in the organization
 
