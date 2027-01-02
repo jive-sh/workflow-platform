@@ -1774,14 +1774,27 @@ circular dependency on `jive-abstract-organization`:
   - Organization factory hook: `workerPoolFunctions({ ...WORKER_POOL_DEFAULTS, organization, maybeAuthorizeSession, maybeWorkerWorkflows, pool })`
     exposes `register`, `heartbeat`, `drain`, `unregister`, `assignedTasks`, `claimTask`, `completeTask`, `failTask`, and internal
     `enqueueTask` using the same session/launch-bound auth hooks as `workerFunctions` (zero `POST /worker/token`).
-- **Typed Runner Groups (`src/runner-groups.ts`):**
+  - Reactive worker pool client and loop (`worker/pool-client.ts`, `worker/pool-worker.ts`, `worker/compute-worker.ts`):
+    - `ConvexWorkerPoolClient` / `organizationWorkerPoolClient` (`WorkerPoolClient` service) calls `workerPoolFunctions`
+      directly with an existing organization or launch-bound `sessionToken` (`jive_org_...`, zero `POST /worker/token`),
+      subscribing reactively to `workerPool:assignedTasks` via `ConvexClient.onUpdate` with zero 5s HTTP polling.
+    - `runPoolWorker` / `workInPool` (and `runComputePoolWorker` when `JIVE_WORKER_POOL_MODULE` and `JIVE_RUNNER_GROUP` are
+      set on a compute machine) registers on startup with `(runnerGroup, image, steps, maxConcurrency, warmKeys)`, runs
+      isolated ~60s heartbeats omitting unchanged `warmKeys`, claims assigned tasks immediately inside the 20s claim
+      timeout, executes up to `maxConcurrency`, reports `completeTask` / `failTask` (with `PoolTaskRequeue` for requeues),
+      and performs graceful shutdown (`drain` -> finish in-flight runs -> `unregister`). Existing `take` / `complete` /
+      `watch` (`workOnce`, `workUntilIdle`, `workForever`, `workWhileWarm`) paths remain unchanged.
+- **Typed Runner Groups (`src/runner-groups.ts`) & `Workflow.make` literal image extraction:**
   - Pure, import-free TypeScript contract (`defineRunnerGroup`, `RUNNER_GROUP_DEFAULTS`, `bindRunnerGroup`,
-    `bindWorkflowRunnerGroups`, `RunnerGroupDeclaration`, `WorkflowStepImages`, `CompatibleRunnerGroup`, `IsExactLiteralImage`)
-    so `src/index.ts` compile-time checking never pulls runtime step code into `convex.config.ts`.
-  - Organizations declare runner groups backed by stateless compute connectors and pinned to a literal container image
-    (`image: "ghcr.io/..." as const`) plus mounts, resources, and network policy. Binding a runner group whose literal image
-    differs from a workflow step's literal image (or uses a widened `string`) fails TypeScript compilation (`RunnerGroupImageMismatch`)
-    and fails closed at runtime.
+    `bindWorkflowRunnerGroups`, `RunnerGroupDeclaration`, `WorkflowStepImages`, `WorkflowStepImagesOf`,
+    `CompatibleRunnerGroup`, `IsExactLiteralImage`) so `src/index.ts` compile-time checking never pulls runtime step code
+    into `convex.config.ts`.
+  - `MachineSpec<Image>`, `machineSpec`, `Workflow.machine`, `StepBuilder`, and `Workflow.make` preserve literal container
+    image types on machine-declaring steps (`code`, `agent`, `decision`, `inputsChanged`, `syncList`) while excluding
+    non-machine steps. `WorkflowStepImagesOf<typeof workflow>` and `Workflow.stepImagesOf(workflow)` (`workflowStepImagesOf`)
+    extract the typed `WorkflowStepImages` map directly from a `Workflow.make` definition so `bindWorkflowRunnerGroups`
+    checks compiled workflow step images against org-declared runner groups (`RunnerGroupImageMismatch` on mismatch or
+    widened `string`, failing closed at runtime).
 - **Workflow comments (`src/comments`):** `commentTables` (`workflowComments`, `workflowCommentReactions`),
   `workflowVersionValidator`, `commentAuthorValidator`, `reactorValidator`, `WORKFLOW_COMMENTS_SERVICE`,
   `WORKFLOW_COMMENTS_DEFAULTS`, `COMMENT_TASK_EVENT`, and `workflowCommentFunctions` (`list`, `add`, `react`, `edit`,

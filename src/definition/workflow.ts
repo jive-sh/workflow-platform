@@ -3,7 +3,8 @@ import type { MachineSpec } from "../compute/machine";
 import { type DeclaredResources, type GroupName, type ModelGroups, modelGroupProblems, modelGroupsOf } from "../model-groups";
 import type { ActivityClassifier } from "../activity";
 import type { ResourceEventMapper } from "../resource-events";
-import { Array as Arr, Cause, Effect, Exit, Option, Record, Schema, type Types } from "effect";
+import { Array as Arr, Cause, Effect, Exit, Option, Predicate, Record, Schema, type Types } from "effect";
+import type { ImageRequirement, WorkflowStepImages, WorkflowStepImagesOf } from "../runner-groups";
 import {
   type Budgets,
   everySubWorkflowTaskEnded,
@@ -33,6 +34,7 @@ import type {
   ServicesOfSteps,
   StepAccess,
   StepActivity,
+  StepImagesOfSteps,
   StepInput,
   SubWorkflowStep,
   TasksGrant,
@@ -48,7 +50,12 @@ export * from "./outcome";
  * comes from, as that package's build recorded it, which an organization records when it registers the workflow; none
  * for a workflow defined outside a package build.
  */
-export interface WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, EndState extends string = string, Services = unknown> {
+export interface WorkflowDefinition<
+  Fields extends FieldsSchema = FieldsSchema,
+  EndState extends string = string,
+  Services = unknown,
+  StepImages extends WorkflowStepImages = WorkflowStepImages,
+> {
   readonly name: string;
   readonly maybeReview: Option.Option<ReviewSettings>;
   readonly package: Option.Option<WorkflowPackage>;
@@ -58,6 +65,8 @@ export interface WorkflowDefinition<Fields extends FieldsSchema = FieldsSchema, 
   readonly runnableSteps: Readonly<Record<string, RunnableStep<Fields["Type"], string, Services>>>;
   /** Pure mappers from incoming resource provider events to raw task fields, keyed by start event id. */
   readonly eventMappers: Readonly<Record<string, ResourceEventMapper>>;
+  /** Pure map of machine-declaring step IDs to their literal container image requirements (`bindWorkflowRunnerGroups`). */
+  readonly stepImages: StepImages;
 }
 
 /** A workflow whatever its fields and services are, for code that runs or reads all of them. */
@@ -175,9 +184,15 @@ export interface DecisionActivity extends StepActivity {
 }
 
 /** A step's code: what it may use (`access`), and its `run`, which may require only that. */
-interface RunnableStepInput<Fields, EndState extends string, Services extends ReadonlyArray<ServiceKey>, Grant extends TasksGrant> {
+interface RunnableStepInput<
+  Fields,
+  EndState extends string,
+  Services extends ReadonlyArray<ServiceKey>,
+  Grant extends TasksGrant,
+  MaybeMachine extends Option.Option<MachineSpec> = Option.Option<never>,
+> {
   readonly endStates: Outcomes<EndState>;
-  readonly maybeMachine: Option.Option<MachineSpec>;
+  readonly maybeMachine: MaybeMachine;
   readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
   readonly access: StepAccess<Services, Grant>;
   readonly run: (input: StepInput<Fields>) => Effect.fn.Return<StepOutcome<NoInfer<EndState>, Fields>, unknown, NoInfer<Granted<Services, Grant>>>;
@@ -192,33 +207,55 @@ type Assignment<Groups extends ModelGroups> =
   | { readonly kind: "code"; readonly maybeModelGroup: Option.Option<GroupName<Groups, "decision">> }
   | { readonly kind: "workflow" };
 
-type CodeStep<Fields, EndState extends string, Services, Group extends string = never> = RunnableStep<Fields, EndState, Services, Group> & {
+type CodeStep<
+  Fields,
+  EndState extends string,
+  Services,
+  Group extends string = never,
+  MaybeMachine extends Option.Option<MachineSpec> = Option.Option<never>,
+> = RunnableStep<Fields, EndState, Services, Group, MaybeMachine> & {
   readonly kind: "code";
 };
-type AgentStep<Fields, EndState extends string, Services, Group extends string> = RunnableStep<Fields, EndState, Services, Group> & { readonly kind: "agent" };
+type AgentStep<
+  Fields,
+  EndState extends string,
+  Services,
+  Group extends string,
+  MaybeMachine extends Option.Option<MachineSpec> = Option.Option<never>,
+> = RunnableStep<Fields, EndState, Services, Group, MaybeMachine> & { readonly kind: "agent" };
 
 /** Every input is a step's with `...STEP_DEFAULTS` before it. */
 export interface StepBuilder<Fields, Groups extends ModelGroups = Record<never, never>> {
-  code<const EndState extends string, const Services extends ReadonlyArray<ServiceKey>, const Grant extends TasksGrant>(
-    input: RunnableStepInput<Fields, EndState, Services, Grant> & { readonly maybeActivity: Option.Option<CodeActivity> },
-  ): CodeStep<Fields, EndState, Granted<Services, Grant>>;
+  code<
+    const EndState extends string,
+    const Services extends ReadonlyArray<ServiceKey>,
+    const Grant extends TasksGrant,
+    const MaybeMachine extends Option.Option<MachineSpec> = Option.Option<never>,
+  >(
+    input: RunnableStepInput<Fields, EndState, Services, Grant, MaybeMachine> & { readonly maybeActivity: Option.Option<CodeActivity> },
+  ): CodeStep<Fields, EndState, Granted<Services, Grant>, never, MaybeMachine>;
   /** A code step that asks a classifier: the model of `modelGroup` that is free when the task is taken. */
   decision<
     const EndState extends string,
     const Group extends GroupName<Groups, "decision">,
     const Services extends ReadonlyArray<ServiceKey>,
     const Grant extends TasksGrant,
+    const MaybeMachine extends Option.Option<MachineSpec> = Option.Option<never>,
   >(
-    input: RunnableStepInput<Fields, EndState, Services, Grant> & { readonly activity: DecisionActivity; readonly modelGroup: Group },
-  ): CodeStep<Fields, EndState, Granted<Services, Grant>, Group>;
+    input: RunnableStepInput<Fields, EndState, Services, Grant, MaybeMachine> & { readonly activity: DecisionActivity; readonly modelGroup: Group },
+  ): CodeStep<Fields, EndState, Granted<Services, Grant>, Group, MaybeMachine>;
   agent<
     const EndState extends string,
     const Group extends GroupName<Groups, "agent">,
     const Services extends ReadonlyArray<ServiceKey>,
     const Grant extends TasksGrant,
+    const MaybeMachine extends Option.Option<MachineSpec> = Option.Option<never>,
   >(
-    input: RunnableStepInput<Fields, EndState, Services, Grant> & { readonly maybeActivity: Option.Option<DescribedActivity>; readonly modelGroup: Group },
-  ): AgentStep<Fields, EndState, Granted<Services, Grant>, Group>;
+    input: RunnableStepInput<Fields, EndState, Services, Grant, MaybeMachine> & {
+      readonly maybeActivity: Option.Option<DescribedActivity>;
+      readonly modelGroup: Group;
+    },
+  ): AgentStep<Fields, EndState, Granted<Services, Grant>, Group, MaybeMachine>;
   /**
    * One task of `workflow` with this task's fields; the step ends with the end state that task reaches. An end the
    * child's change events resume is no end of this step: the step waits on while the child is parked there.
@@ -237,25 +274,33 @@ export interface StepBuilder<Fields, Groups extends ModelGroups = Record<never, 
    * failed settles nothing, so the next one does the work again. Put first in a workflow a timer starts, it lets a turn
    * do its work only when its inputs changed.
    */
-  inputsChanged<const Services extends ReadonlyArray<ServiceKey>, const Grant extends TasksGrant>(input: {
-    readonly maybeMachine: Option.Option<MachineSpec>;
+  inputsChanged<
+    const Services extends ReadonlyArray<ServiceKey>,
+    const Grant extends TasksGrant,
+    const MaybeMachine extends Option.Option<MachineSpec> = Option.Option<never>,
+  >(input: {
+    readonly maybeMachine: MaybeMachine;
     readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
     readonly access: StepAccess<Services, Grant>;
     readonly read: (input: StepInput<Fields>) => Effect.fn.Return<string, unknown, NoInfer<Granted<Services, Grant>>>;
     readonly settledBy: ReadonlyArray<string>;
-  }): CodeStep<Fields, "changed" | "unchanged", Granted<Services, Grant>>;
+  }): CodeStep<Fields, "changed" | "unchanged", Granted<Services, Grant>, never, MaybeMachine>;
   /**
    * Reads a declared item list, the `list` event `list`: `read` returns every item on it now, each as its task's fields,
    * and the step ends "synced" once the list's tasks are in step with it (each new item a task, each item gone from it
    * ended in the event's `leftAs`). Put in a workflow a timer starts, it keeps the list's tasks in step as it changes.
    */
-  syncList<const Services extends ReadonlyArray<ServiceKey>, const Grant extends TasksGrant>(input: {
-    readonly maybeMachine: Option.Option<MachineSpec>;
+  syncList<
+    const Services extends ReadonlyArray<ServiceKey>,
+    const Grant extends TasksGrant,
+    const MaybeMachine extends Option.Option<MachineSpec> = Option.Option<never>,
+  >(input: {
+    readonly maybeMachine: MaybeMachine;
     readonly maybeAffinityBranch: Option.Option<AffinityBranch>;
     readonly access: StepAccess<Services, Grant>;
     readonly list: string;
     readonly read: (input: StepInput<Fields>) => Effect.fn.Return<ReadonlyArray<Fields>, unknown, NoInfer<Granted<Services, Grant>>>;
-  }): CodeStep<Fields, "synced", Granted<Services, Grant>>;
+  }): CodeStep<Fields, "synced", Granted<Services, Grant>, never, MaybeMachine>;
   /**
    * One task of `workflow` per entry of the list field `each`; the step ends with `ended` once all of them have.
    * With `maybeCollect`, each one that ends in its `endState` has its fields appended to the list field `into`.
@@ -537,6 +582,14 @@ const graphStep = <Fields, Services>(id: string, step: RunnableStep<Fields, stri
   ),
 });
 
+/**
+ * Declares a step's machine specification (`Option.some(spec)`) while preserving the literal `image` string type
+ * without requiring `as const`, so `Workflow.make` and `bindWorkflowRunnerGroups` enforce exact image equality.
+ */
+export const machine = <const Image extends string>(spec: MachineSpec<Image>): Option.Option<MachineSpec<Image>> => Option.some(spec);
+
+const hasStepImages = <StepImages>(value: Readonly<Record<string, ImageRequirement>>): value is StepImages & WorkflowStepImages => Predicate.isObject(value);
+
 /** A step a worker runs. A workflow's services are those its steps' types name (`ServicesOfSteps`), so each of them requires no others. */
 const findRunnable = <Fields, Services>(step: AnyStep<Fields>): Option.Option<RunnableStep<Fields, string, Services>> =>
   Option.liftPredicate(step, (one): one is RunnableStep<Fields, string, Services> => one.kind !== "workflow");
@@ -584,7 +637,7 @@ export const make = <
   readonly events: Events;
   readonly steps: (step: StepBuilder<Fields["Type"], NoInfer<Groups>>) => Steps;
   readonly lines: ReadonlyArray<LineDefinition<NoInfer<Steps>, NoInfer<Events>, NoInfer<EndState>>>;
-}): WorkflowDefinition<Fields, EndState, ServicesOfSteps<Steps>> => {
+}): WorkflowDefinition<Fields, EndState, ServicesOfSteps<Steps>, StepImagesOfSteps<Steps>> => {
   refuseOldNames(`workflow ${input.name}`, input, OLD_NAMES.workflow);
   for (const inProgress of Option.toArray(input.maybeInProgress)) refuseOldNames(`what ${input.name} has in progress`, inProgress, OLD_NAMES.inProgress);
   for (const [id, event] of Object.entries(input.events)) refuseOldNames(`event ${id} of ${input.name}`, event, OLD_NAMES.event);
@@ -592,6 +645,7 @@ export const make = <
   const steps = input.steps(stepBuilder<Fields["Type"], Groups>());
   const modelGroups = modelGroupsOf(input.modelGroups);
   const runnableSteps: Record<string, RunnableStep<Fields["Type"], string, ServicesOfSteps<Steps>>> = {};
+  const stepImagesRecord: Record<string, ImageRequirement> = {};
   const eventMappers: Record<string, ResourceEventMapper> = {};
   for (const [id, event] of Object.entries(input.events)) {
     if (event.kind !== "task" && event.kind !== "request") continue;
@@ -613,6 +667,9 @@ export const make = <
     }
     // A step can use every model of its group, so its grant names their resources before its own.
     const declared = Option.getOrThrow(findRunnable<Fields["Type"], ServicesOfSteps<Steps>>(step));
+    if (Option.isSome(declared.maybeMachine)) {
+      stepImagesRecord[id] = { image: declared.maybeMachine.value.image };
+    }
     const maybeGroup = Option.flatMap(declared.maybeModelGroup, (group) => Record.get(modelGroups, group));
     const resources = Option.match(maybeGroup, {
       onNone: () => declared.access.resources,
@@ -626,7 +683,8 @@ export const make = <
     if ("step" in from) return Option.flatMap(Record.get(steps, from.step), (step) => Option.fromUndefinedOr(step.outcomeLabels.get(from.endState)));
     return "event" in from ? Option.flatMap(Record.get(input.events, from.event), (event) => event.maybeTitle) : Option.none();
   };
-  const definition: WorkflowDefinition<Fields, EndState, ServicesOfSteps<Steps>> = {
+  const stepImages = Option.getOrThrow(Option.liftPredicate(stepImagesRecord, hasStepImages<StepImagesOfSteps<Steps>>));
+  const definition: WorkflowDefinition<Fields, EndState, ServicesOfSteps<Steps>, StepImagesOfSteps<Steps>> = {
     name: input.name,
     maybeReview: input.maybeReview,
     package: input.maybePackage,
@@ -634,6 +692,7 @@ export const make = <
     endStates: input.endStates,
     runnableSteps,
     eventMappers,
+    stepImages,
     graph: {
       name: input.name,
       ...optionalField("title", input.maybeTitle),
@@ -743,3 +802,20 @@ export const withTurnFields = <W extends Pick<WorkflowDefinition, "name" | "grap
 /** The optional resource-event mapper attached to a workflow's start event, if any. */
 export const eventMapperOf = (workflow: Pick<WorkflowDefinition, "eventMappers">, eventId: string): Option.Option<ResourceEventMapper> =>
   Option.flatMap(Option.fromUndefinedOr(workflow.eventMappers), (mappers) => Record.get(mappers, eventId));
+
+/**
+ * Extracts the pure `WorkflowStepImages` map from a `WorkflowDefinition` built with `Workflow.make`, preserving
+ * each machine-declaring step's literal container image type so `bindWorkflowRunnerGroups` checks it at compile time
+ * and runtime. Falls back cleanly to inspecting `workflow.graph.steps` for definitions without `stepImages`.
+ */
+export const stepImagesOf = <W extends Pick<WorkflowDefinition, "graph" | "stepImages">>(workflow: W): WorkflowStepImagesOf<W> => {
+  const maybeFromDefinition = Option.fromUndefinedOr(workflow.stepImages);
+  const derived: Record<string, ImageRequirement> = {};
+  for (const step of workflow.graph.steps) {
+    if (step.kind === "workflow") continue;
+    const maybeMachine = Option.fromUndefinedOr(step.machine);
+    if (Option.isSome(maybeMachine)) derived[step.id] = { image: maybeMachine.value.image };
+  }
+  const raw = Option.getOrElse(maybeFromDefinition, () => derived);
+  return Option.getOrThrow(Option.liftPredicate(raw, hasStepImages<WorkflowStepImagesOf<W>>));
+};

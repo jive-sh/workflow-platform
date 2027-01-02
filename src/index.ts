@@ -6,7 +6,7 @@ export * as SpendingLimit from "./spending-limit";
 export * as Tasks from "./definition/tasks";
 export * as TaskSchema from "./definition/task-schema";
 export * as Workflow from "./definition/workflow";
-export { eventMapperOf, withEventMapper } from "./definition/workflow";
+export { eventMapperOf, stepImagesOf as workflowStepImagesOf, withEventMapper } from "./definition/workflow";
 export * as WorkflowComments from "./definition/workflow-comments";
 export type * from "./definition/step";
 export type { FieldWriters, NewFile, OtherTaskWrite, StepOutcome, StepReport, StepUse } from "./definition/outcome";

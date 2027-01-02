@@ -200,6 +200,7 @@ describe("event mappers on workflow definitions", () => {
       endStates: withMapper.endStates,
       runnableSteps: {},
       eventMappers: withMapper.eventMappers,
+      stepImages: {},
     };
     const pickedConcrete: PickedConcrete = withMapper;
     const omittedConcrete: OmittedConcrete = withMapper;
